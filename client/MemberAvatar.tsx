@@ -1,6 +1,8 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useTranslation } from "@getpaseo/plugin/client";
+import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
 import { Animated, Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { isDarkColor, withAlpha } from "../shared/color";
 import { STICKY_AVATAR_BOTTOM_INSET, stickyAvatarRange } from "../shared/feed-layout";
@@ -9,7 +11,21 @@ import { messages } from "./i18n";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
-/** Circular member avatar with smart monogram, User icon for human messages, and optional orchestrator ring. */
+/** Shared provider snapshot icons map (reuses Dashboard's ["dashboard", "providers"] query cache). */
+export function useProviderIcons(): ReadonlyMap<string, string | undefined> {
+  const paseo = usePaseo();
+  const providers = useQuery({
+    queryKey: ["dashboard", "providers"],
+    queryFn: () => paseo.providers.snapshot(),
+    staleTime: 60_000,
+  });
+  return useMemo(
+    () => new Map((providers.data?.entries ?? []).map(entry => [entry.provider, entry.iconSvg] as const)),
+    [providers.data],
+  );
+}
+
+/** Circular member avatar showing provider SVG icon (when available) or monogram over our colored badge. */
 export function MemberAvatar({
   visual,
   size = 26,
@@ -20,6 +36,7 @@ export function MemberAvatar({
   showOrchestratorRing?: boolean;
 }) {
   const iconSize = Math.max(10, Math.round(size * 0.54));
+  const svgSize = Math.max(10, Math.round(size * 0.62));
   const fontSize = visual.monogram.length > 1
     ? Math.max(8, Math.round(size * 0.4))
     : Math.max(9, Math.round(size * 0.48));
@@ -41,6 +58,8 @@ export function MemberAvatar({
     >
       {visual.isUser ? (
         <Icon name="User" size={iconSize} color={visual.avatarFg} />
+      ) : visual.iconSvg ? (
+        <Icon icon={{ svg: visual.iconSvg }} size={svgSize} color={visual.avatarFg} />
       ) : (
         <Text
           style={{

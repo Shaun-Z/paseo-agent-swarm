@@ -1,4 +1,5 @@
 import { hueDistance, isDarkColor, withAlpha } from "./color";
+import { monochromeProviderSvg, providerIcon } from "./provider-icons";
 import { USER_PARTICIPANT } from "./team-history";
 
 export const MEMBER_HUE_NAMES = [
@@ -17,6 +18,7 @@ export type MemberHueName = (typeof MEMBER_HUE_NAMES)[number];
 export interface MemberVisual {
   id: string;
   monogram: string;
+  iconSvg?: string;
   hueName: MemberHueName | null;
   isUser: boolean;
   isOrchestrator: boolean;
@@ -82,12 +84,23 @@ export interface ThemePaletteColors {
   accentForeground: string;
 }
 
+function resolveMemberIconSvg(
+  member: { provider?: string; launchSnapshot?: { provider?: string } },
+  providerIcons?: ReadonlyMap<string, string | undefined>,
+): string | undefined {
+  const provider = (member.provider ?? member.launchSnapshot?.provider ?? "").trim();
+  if (!provider) return undefined;
+  const icon = providerIcon(provider, providerIcons?.get(provider) ?? providerIcons?.get(provider.toLowerCase()));
+  return icon.kind === "svg" ? monochromeProviderSvg(icon.svg) : undefined;
+}
+
 function visualFromSlot(
   id: string,
   monogram: string,
   slot: number,
   isOrchestrator: boolean,
   dark: boolean,
+  iconSvg?: string,
 ): MemberVisual {
   const pair = MEMBER_HUES[((slot % MEMBER_HUES.length) + MEMBER_HUES.length) % MEMBER_HUES.length]!;
   const scheme = dark ? pair.dark : pair.light;
@@ -98,6 +111,7 @@ function visualFromSlot(
   return {
     id,
     monogram,
+    ...(iconSvg ? { iconSvg } : {}),
     hueName: pair.name,
     isUser: false,
     isOrchestrator,
@@ -126,9 +140,10 @@ function hashSlot(id: string, length: number): number {
 
 /** Builds collision-free, theme-calibrated visual identities for all team members and the user. */
 export function buildMemberVisuals(input: {
-  members: readonly { id: string; name?: string; color?: MemberHueName }[];
+  members: readonly { id: string; name?: string; color?: MemberHueName; provider?: string; launchSnapshot?: { provider?: string } }[];
   orchestratorMemberId: string;
   colors: ThemePaletteColors;
+  providerIcons?: ReadonlyMap<string, string | undefined>;
 }): {
   map: ReadonlyMap<string, MemberVisual>;
   get: (id: string, fallbackName?: string) => MemberVisual;
@@ -176,6 +191,7 @@ export function buildMemberVisuals(input: {
         slot,
         member.id === input.orchestratorMemberId,
         dark,
+        resolveMemberIconSvg(member, input.providerIcons),
       ),
     );
   }
@@ -205,13 +221,33 @@ export function buildMemberVisuals(input: {
   const lead = input.members.find(member => member.id === input.orchestratorMemberId);
   if (lead && !map.has(lead.id)) {
     const slot = claimUnusedSlot(0);
-    map.set(lead.id, visualFromSlot(lead.id, memberMonogram(lead.name ?? lead.id), slot, true, dark));
+    map.set(
+      lead.id,
+      visualFromSlot(
+        lead.id,
+        memberMonogram(lead.name ?? lead.id),
+        slot,
+        true,
+        dark,
+        resolveMemberIconSvg(lead, input.providerIcons),
+      ),
+    );
   }
 
   for (const member of input.members) {
     if (member.id === input.orchestratorMemberId || map.has(member.id)) continue;
     const slot = claimUnusedSlot();
-    map.set(member.id, visualFromSlot(member.id, memberMonogram(member.name ?? member.id), slot, false, dark));
+    map.set(
+      member.id,
+      visualFromSlot(
+        member.id,
+        memberMonogram(member.name ?? member.id),
+        slot,
+        false,
+        dark,
+        resolveMemberIconSvg(member, input.providerIcons),
+      ),
+    );
   }
 
   const nonClashingSlots = MEMBER_HUES

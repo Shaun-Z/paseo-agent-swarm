@@ -1,6 +1,8 @@
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import { describe, expect, it } from "vitest";
 import { contrastRatio, rgbHue } from "../shared/color";
 import { buildMemberVisuals, hueScheme, MEMBER_HUES, memberMonogram, type ThemePaletteColors } from "../shared/member-identity";
+import { monochromeProviderSvg, PROVIDER_LOGOS } from "../shared/provider-icons";
 import { USER_PARTICIPANT } from "../shared/team-history";
 
 const DARK_COLORS: ThemePaletteColors = {
@@ -140,5 +142,45 @@ describe("member visual palette and contrast", () => {
     });
     expect(orangeAccent.get("lead").hueName).toBe("indigo");
     expect(orangeAccent.get("coder").hueName).toBe("violet");
+  });
+
+  it("normalizes provider SVGs to monochrome currentColor and preserves monogram fallback", () => {
+    const claudeMono = monochromeProviderSvg(PROVIDER_LOGOS.claude!);
+    expect(claudeMono).toContain('fill="currentColor"');
+    expect(claudeMono).not.toContain("#D97757");
+
+    const strokeOnly = monochromeProviderSvg('<svg viewBox="0 0 24 24" fill="none"><path stroke="#00FF00" d="M0 0L24 24"/><path fill="url(#grad)" stroke="none" d="M1 1"/></svg>');
+    expect(strokeOnly).toContain('fill="none"');
+    expect(strokeOnly).toContain('stroke="currentColor"');
+    expect(strokeOnly).toContain('stroke="none"');
+    expect(strokeOnly).not.toContain("#00FF00");
+    expect(strokeOnly).not.toContain("url(#grad)");
+
+    const visuals = buildMemberVisuals({
+      members: [
+        { id: "lead", name: "Anchor", launchSnapshot: { provider: "claude" } },
+        { id: "coder", name: "Codex", provider: "codex" },
+        { id: "pi-coder", name: "programmer-pi", launchSnapshot: { provider: "pi" } },
+        { id: "plugin", name: "Gemini", provider: "antigravity-cli" },
+        { id: "custom", name: "Custom", provider: "unknown-provider" },
+      ],
+      orchestratorMemberId: "lead",
+      colors: DARK_COLORS,
+      providerIcons: new Map([
+        ["antigravity-cli", '<svg viewBox="0 0 24 24"><path fill="#4285F4" d="M12 2L2 22h20z"/></svg>'],
+      ]),
+    });
+
+    expect(visuals.get("lead").iconSvg).toContain('fill="currentColor"');
+    expect(visuals.get("lead").iconSvg).not.toContain("#D97757");
+    expect(visuals.get("coder").iconSvg).toContain('fill="currentColor"');
+    expect(visuals.get("pi-coder").iconSvg).toContain('fill="currentColor"');
+    expect(visuals.get("pi-coder").iconSvg).toContain('fill-rule="evenodd"');
+    expect(findSvgIconProblem(visuals.get("pi-coder").iconSvg!)).toBeNull();
+    expect(visuals.get("plugin").iconSvg).toContain('fill="currentColor"');
+    expect(visuals.get("plugin").iconSvg).not.toContain("#4285F4");
+    expect(visuals.get("custom").iconSvg).toBeUndefined();
+    expect(visuals.get("custom").monogram).toBe("Cu");
+    expect(visuals.get(USER_PARTICIPANT).iconSvg).toBeUndefined();
   });
 });

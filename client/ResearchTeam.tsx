@@ -11,7 +11,7 @@ import { buildMemberVisuals } from "../shared/member-identity";
 import { canonical, launchFromProfile, messageEdges, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { messages } from "./i18n";
 import { teamHistory, type HistoryFilter } from "../shared/team-history";
-import { MemberAvatar, MemberColorPicker } from "./MemberAvatar";
+import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
 import { TeamTimeline } from "./TeamTimeline";
 import { useTeamHistory } from "./useTeamHistory";
 import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
@@ -58,6 +58,7 @@ export function ResearchGraph({ data, theme, navigation, openConfiguration, open
   const activeIds = new Set(data.members.flatMap(member => member.agentId ? [member.agentId] : []));
   const sources = [...new Set([...Object.keys(data.identities), ...activeIds])].sort().map(agentId => ({ agentId, live: activeIds.has(agentId) }));
   const history = useTeamHistory(sources);
+  const providerIcons = useProviderIcons();
   const pages = history.pages.filter(page => activeIds.has(page.recipient));
   const team = data.team;
   if (!team) return null;
@@ -68,7 +69,15 @@ export function ResearchGraph({ data, theme, navigation, openConfiguration, open
   const selectEdge = (from: string, to: string) => { setHistoryFilter({ from, to, kind: "message" }); setTab("timeline"); };
   const memberName = (id: string) => team.members.find(member => member.id === id)?.name ?? id;
   const lead = team.members.find(member => member.id === team.orchestratorMemberId)!;
-  const visuals = buildMemberVisuals({ members: team.members, orchestratorMemberId: team.orchestratorMemberId, colors: c });
+  const visuals = buildMemberVisuals({
+    members: team.members.map(member => ({
+      ...member,
+      provider: data.members.find(entry => entry.id === member.id)?.sessionSettings?.provider ?? member.launchSnapshot.provider,
+    })),
+    orchestratorMemberId: team.orchestratorMemberId,
+    colors: c,
+    providerIcons,
+  });
   const graph = memberCommunicationGraph(team.members.map(member => member.id), lead.id, edges);
   const fittedGraph = fitMemberGraph(graph, graphViewportWidth);
   const leadState = data.members.find(member => member.id === lead.id);
@@ -174,6 +183,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const { t } = useTranslation(messages);
   const c = surface.theme.colors;
   const query = useResearch(target);
+  const providerIcons = useProviderIcons();
   const apply = useRpc(researchApplyRpc);
   const reset = useRpc(researchResetRpc);
   const cache = useQueryClient();
@@ -235,7 +245,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   }
   const parsed = ResearchTeamSchema.safeParse(draft);
   const needsLaunchSettings = draft.members.some(member => !member.launchSnapshot.provider || !member.launchSnapshot.model);
-  const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c });
+  const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: surface.layout.compact ? 12 : 20, paddingTop: 14, paddingBottom: 12, gap: 14, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
@@ -288,6 +298,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         }),
         orchestratorMemberId: draft.orchestratorMemberId,
         colors: c,
+        providerIcons,
       }).get(member.id, member.name ?? member.id);
       const hueLabel = member.color ? t(`research.colors.${member.color}`) : t("research.colors.auto");
       return <View key={index} style={{ ...card, borderLeftWidth: mv.isOrchestrator ? 4.5 : 3.5, borderLeftColor: mv.avatarBg }}>

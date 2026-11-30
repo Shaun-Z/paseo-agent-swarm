@@ -13,7 +13,7 @@ import { buildTeamFeed, type FeedMessage, type FeedThread } from "../shared/team
 import { USER_PARTICIPANT } from "../shared/team-history";
 import { FeedMessageRow, formatShortTime } from "./FeedMessageRow";
 import { messages } from "./i18n";
-import { StickyAvatarRail } from "./MemberAvatar";
+import { StickyAvatarRail, useProviderIcons } from "./MemberAvatar";
 import { useResearch } from "./ResearchTeam";
 import { useTeamHistory } from "./useTeamHistory";
 
@@ -144,11 +144,24 @@ export function TeamFeedPanel({
     return id;
   };
 
+  const providerIcons = useProviderIcons();
+  const liveProviders = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const state of data?.members ?? []) {
+      if (state.sessionSettings?.provider) map.set(state.id, state.sessionSettings.provider);
+    }
+    return map;
+  }, [data?.members]);
+
   const visuals = useMemo(() => buildMemberVisuals({
-    members: team?.members ?? [],
+    members: (team?.members ?? []).map(member => ({
+      ...member,
+      provider: liveProviders.get(member.id) ?? member.launchSnapshot.provider,
+    })),
     orchestratorMemberId: team?.orchestratorMemberId ?? "",
     colors: c,
-  }), [team?.members, team?.orchestratorMemberId, c]);
+    providerIcons,
+  }), [team?.members, team?.orchestratorMemberId, c, liveProviders, providerIcons]);
 
   const orderedMembers = useMemo(() => {
     if (!team) return [];
