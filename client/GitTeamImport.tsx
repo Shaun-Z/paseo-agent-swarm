@@ -24,7 +24,7 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
   const lifecycle = { onMutate: () => onBusyChange(true), onSettled: () => onBusyChange(false) };
   const fetching = useMutation({ ...lifecycle, mutationFn: () => fetchRepo({ ...target, repository, ref }), onSuccess: result => { setPlan(null); setConfigFile(result.configFiles.length === 1 ? result.configFiles[0] : ""); } });
   const comparing = useMutation({ ...lifecycle, mutationFn: () => compare({ ...target, sourceId: fetching.data!.sourceId, configFile, ...("projectId" in target && workspaceName ? { workspaceName } : {}) }), onSuccess: result => {
-    setPlan({ ...result, before: result.before ? ResearchTeamSchema.parse(result.before) : null, incoming: ResearchTeamSchema.parse(result.incoming) }); setSelected(result.before ? [] : result.changes.filter(change => change.status !== "removed").map(change => change.id)); setExpanded(null); importing.reset();
+    setPlan({ ...result, before: result.before ? ResearchTeamSchema.parse(result.before) : null, incoming: ResearchTeamSchema.parse(result.incoming) }); setSelected(result.before ? [] : result.changes.filter(change => change.status !== "removed" && (change.kind !== "record" || change.status === "added")).map(change => change.id)); setExpanded(null); importing.reset();
   } });
   const importing = useMutation({ ...lifecycle, mutationFn: () => importSelected({ ...target, planId: plan!.planId, selected }), onSuccess: onImported });
   const busy = fetching.isPending || comparing.isPending || importing.isPending;
@@ -57,6 +57,7 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
             </View>
             <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(plan.before ? "research.git.updateHint" : "research.git.createHint")}</Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.git.sessionHint")}</Text>
+            {plan.changes.some(change => change.kind === "record") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.git.recordsHint")}</Text>}
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
               <Text style={{ color: c.foregroundMuted, flex: 1, fontSize: 12 }}>{t("research.git.selected", { count: selected.length, total: plan.changes.length })}</Text>
               <TeamAction label={t("research.git.selectAll")} icon="CheckCheck" iconOnly colors={c} disabled={busy} onPress={() => setSelected(plan.changes.map(change => change.id))} />

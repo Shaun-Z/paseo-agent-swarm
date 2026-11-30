@@ -7,15 +7,22 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { cleanupGitImports, compareResearchGit, fetchResearchGit, importResearchGit } from "../server/git-team";
-import { extractGitTeam, fetchGitSnapshot, gitConfigFiles, promptImportPath, readGitSnapshot, repositoryRef, repositoryUrl } from "../server/git-source";
+import { extractGitTeam, fetchGitSnapshot, gitConfigFiles, promptImportPath, readGitSnapshot, repositoryRef, repositoryUrl, storedPromptPath } from "../server/git-source";
+import { TEAM_STORE_IGNORE as PROMPT_STORE_IGNORE } from "../server/prompt-storage";
+import { teamPromptsDirectory, PROJECT_STATE_TEMPLATE, teamProjectState } from "../shared/team-storage";
+import { readPrompt } from "../server/research-team";
 import { gitTeamChanges, mergeGitTeam } from "../shared/git-team";
-import { runtimeFile, type ResearchTeam } from "../shared/research-team";
+import { ResearchTeamSchema, runtimeFile, type ResearchTeam } from "../shared/research-team";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamFixture } from "./fixtures/research";
 
 vi.mock("../server/git-source", async original => ({ ...await original<typeof import("../server/git-source")>(), fetchGitSnapshot: vi.fn() }));
 const exec = promisify(execFile), roots: string[] = [];
 const target = { workspaceId: "w" }, url = "https://example.com/team.git";
+function storedTeam(team: ResearchTeam) {
+  const path = (file: string) => storedPromptPath(team.id, file);
+  return { ...team, commonPromptFiles: team.commonPromptFiles.map(path), roles: team.roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(path) })) };
+}
 async function temp(prefix: string) { const root = await realpath(await mkdtemp(join(tmpdir(), prefix))); roots.push(root); return root; }
 async function put(root: string, path: string, text: string) { await mkdir(join(root, path, ".."), { recursive: true }); await writeFile(join(root, path), text); }
 async function commit(root: string) {
@@ -107,29 +114,37 @@ describe("selective Git team import", () => {
     const result = await importResearchGit({ ...target, planId: plan.planId, selected: plan.changes.map(change => change.id) }, f.ctx);
     expect(result.file).toBe(join(f.root, ".agents/teams/local.yaml"));
     expect(await readFile(result.file, "utf8")).toContain("# Repository team");
-    expect(parse(await readFile(result.file, "utf8"))).toEqual({ ...teamFixture(), workspace: "Local" });
-    expect(await readFile(join(f.root, "prompts/common.md"), "utf8")).toContain("Repository:");
+    const saved = ResearchTeamSchema.parse(result.team);
+    expect(parse(await readFile(result.file, "utf8"))).toEqual({ ...storedTeam(teamFixture()), workspace: "Local" });
+    expect(await readPrompt(f.root, saved.commonPromptFiles[0])).toBe("Repository: prompts/common.md\n");
+    expect(await readdir(f.root)).toEqual([".agents"]);
+    await exec("git", ["init", "-q", "--template=", f.root]);
+    const status = (await exec("git", ["-C", f.root, "status", "--porcelain", "--untracked-files=all"])).stdout;
+    expect(status).not.toContain(".agents/paseo-agent-team");
+    expect(status).toContain(".agents/teams/local.yaml");
+    expect((await exec("git", ["-C", f.root, "check-ignore", "--", saved.commonPromptFiles[0], PROMPT_STORE_IGNORE])).stdout.trim().split("\n")).toHaveLength(2);
+    expect((await f.compare()).changes).toEqual([]);
     expect(result.changedFiles).not.toContain("README.md"); expect(result.changedFiles).not.toContain("research/RESEARCH_STATE.md");
     expect(f.create).not.toHaveBeenCalled(); expect(f.archive).not.toHaveBeenCalled();
   });
 
   it("lets Role names and prompt text update independently while preserving local models, metadata and unselected files", async () => {
-    const local = teamFixture(), remote = teamFixture();
+    const local = storedTeam(teamFixture()), remote = teamFixture();
     remote.id = "external-id"; remote.goal = "Remote goal"; remote.roles[0].name = "Remote Anchor";
     remote.members[0].launchSnapshot = { provider: "other", model: "remote-model", thinkingOptionId: "low" };
     const f = await fixture(remote, local), plan = await f.compare();
-    const selected = plan.changes.filter(change => change.kind === "role" && change.key === "anchor" || change.kind === "prompt" && change.key === "prompts/common.md").map(change => change.id);
+    const selected = plan.changes.filter(change => change.kind === "role" && change.key === "anchor" || change.kind === "prompt" && change.key === local.commonPromptFiles[0]).map(change => change.id);
     const result = await importResearchGit({ ...target, planId: plan.planId, selected }, f.ctx);
     const saved = parse(await readFile(result.file, "utf8"));
     expect(saved.roles[0].name).toBe("Remote Anchor"); expect(saved.members).toEqual(local.members);
     expect(saved.id).toBe(local.id); expect(saved.goal).toBe(local.goal); expect(saved.workspace).toBe("Local");
     expect(await readFile(result.file, "utf8")).toContain("# Local team");
-    expect(await readFile(join(f.root, "prompts/anchor.md"), "utf8")).toBe("Local: prompts/anchor.md\n");
-    expect(await readFile(join(f.root, "prompts/common.md"), "utf8")).toBe("Repository: prompts/common.md\n");
+    expect(await readFile(join(f.root, local.roles[0].promptFiles[0]), "utf8")).toBe(`Local: ${local.roles[0].promptFiles[0]}\n`);
+    expect(await readFile(join(f.root, local.commonPromptFiles[0]), "utf8")).toBe("Repository: prompts/common.md\n");
   });
 
   it("selects thinking separately and drops only changed launch snapshots' source Profile bindings", async () => {
-    const local = teamFixture(), remote = teamFixture();
+    const local = storedTeam(teamFixture()), remote = teamFixture();
     remote.members[1].launchSnapshot.model = "remote-model";
     remote.members[1].launchSnapshot.thinkingOptionId = "low";
     const f = await fixture(remote, local);
@@ -144,8 +159,60 @@ describe("selective Git team import", () => {
     expect(f.archive).not.toHaveBeenCalled();
   });
 
+  it("seeds PROJECT_STATE from its template, preserves env references verbatim, and never overwrites working progress", async () => {
+    const f = await fixture();
+    const prompt = "Read $PASEO_TEAM_STATE_DIR/PROJECT_STATE.md. Prompts: $PASEO_TEAM_PROMPTS_DIR.\n";
+    await put(f.repo, "prompts/common.md", prompt);
+    await put(f.repo, PROJECT_STATE_TEMPLATE, "# State template v1\n");
+    await put(f.repo, "docs/unrelated.md", "Must not be imported");
+    await commit(f.repo);
+    vi.mocked(fetchGitSnapshot).mockResolvedValue(await readGitSnapshot(join(f.repo, ".git"), "HEAD"));
+    const source = await fetchResearchGit({ ...target, repository: url, ref: "HEAD" }, f.ctx);
+    const compare = () => compareResearchGit({ ...target, sourceId: source.sourceId, configFile: "team.yaml" }, f.ctx);
+    const first = await compare();
+    expect(first.changes.filter(change => change.kind === "record").map(change => change.key)).toEqual([teamProjectState("research")]);
+    const result = await importResearchGit({ ...target, planId: first.planId, selected: first.changes.map(change => change.id) }, f.ctx);
+    expect(await readFile(join(f.root, storedPromptPath("research", "prompts/common.md")), "utf8")).toBe(prompt);
+    expect(await readFile(join(f.root, teamProjectState("research")), "utf8")).toBe("# State template v1\n");
+    expect(result.changedFiles.some(file => file.startsWith("docs/") || file.startsWith("templates/"))).toBe(false);
+    await put(f.root, teamProjectState("research"), "# Actual progress\n".repeat(60_000));
+    const second = await compare();
+    expect(second.changes.some(change => change.kind === "record")).toBe(false);
+    await put(f.root, teamProjectState("research"), "# Newer progress\n");
+    expect((await compare()).changes).toEqual([]);
+  });
+
+  it("preserves a state file created after comparison while importing the remaining selected files", async () => {
+    const f = await fixture(); await put(f.repo, PROJECT_STATE_TEMPLATE, "# Initial seed\n"); await commit(f.repo);
+    vi.mocked(fetchGitSnapshot).mockResolvedValue(await readGitSnapshot(join(f.repo, ".git"), "HEAD"));
+    const source = await fetchResearchGit({ ...target, repository: url, ref: "HEAD" }, f.ctx);
+    const plan = await compareResearchGit({ ...target, sourceId: source.sourceId, configFile: "team.yaml" }, f.ctx);
+    await put(f.root, teamProjectState("research"), "# Progress created in parallel\n");
+    await importResearchGit({ ...target, planId: plan.planId, selected: plan.changes.map(change => change.id) }, f.ctx);
+    expect(await readFile(join(f.root, teamProjectState("research")), "utf8")).toBe("# Progress created in parallel\n");
+  });
+
+  it("rewrites accepted repository prompt references while leaving original Project files and root ignore rules untouched", async () => {
+    const local = teamFixture(); local.id = "local-team";
+    const f = await fixture(teamFixture(), local);
+    await put(f.root, ".gitignore", "# Project rules\nbuild/\n");
+    await put(f.root, PROMPT_STORE_IGNORE, "# Existing local rules\n!keep.md\n");
+    const otherPrompt = storedPromptPath("other-team", "prompts/common.md");
+    await put(f.root, otherPrompt, "Another team's prompt");
+    const plan = await f.compare();
+    const result = await importResearchGit({ ...target, planId: plan.planId, selected: plan.changes.map(change => change.id) }, f.ctx);
+    const saved = ResearchTeamSchema.parse(result.team);
+    expect(saved.commonPromptFiles).toEqual([storedPromptPath(local.id, "prompts/common.md")]);
+    expect(saved.roles.every(role => role.promptFiles.every(path => path.startsWith(`${teamPromptsDirectory(local.id)}/`)))).toBe(true);
+    expect(await readFile(join(f.root, "prompts/common.md"), "utf8")).toBe("Local: prompts/common.md\n");
+    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toBe("# Project rules\nbuild/\n");
+    expect(await readFile(join(f.root, otherPrompt), "utf8")).toBe("Another team's prompt");
+    expect(await readFile(join(f.root, PROMPT_STORE_IGNORE), "utf8")).toContain("# Existing local rules");
+    expect((await f.compare()).changes).toEqual([]);
+  });
+
   it("keeps local-only members unless selected and rejects broken Role dependencies before writing", async () => {
-    const local = teamFixture(), remote = teamFixture(); remote.members = remote.members.slice(0, 1); remote.roles = remote.roles.slice(0, 1);
+    const local = storedTeam(teamFixture()), remote = teamFixture(); remote.members = remote.members.slice(0, 1); remote.roles = remote.roles.slice(0, 1);
     const f = await fixture(remote, local), plan = await f.compare();
     const removal = plan.changes.find(change => change.kind === "role" && change.status === "removed")!;
     const before = await readFile(join(f.root, ".agents/team.yml"), "utf8");
@@ -154,7 +221,7 @@ describe("selective Git team import", () => {
     const selected = plan.changes.filter(change => change.status === "removed").map(change => change.id);
     await importResearchGit({ ...target, planId: plan.planId, selected }, f.ctx);
     expect(parse(await readFile(join(f.root, ".agents/team.yml"), "utf8")).members).toHaveLength(1);
-    expect(await readFile(join(f.root, "prompts/programmer.md"), "utf8")).toContain("Local:");
+    expect(await readFile(join(f.root, local.roles[1].promptFiles[0]), "utf8")).toContain("Local:");
     expect(f.archive).not.toHaveBeenCalled();
   });
 
@@ -175,8 +242,8 @@ describe("selective Git team import", () => {
   });
 
   it.each(["prompt", "configuration"])("refuses stale %s comparisons without overwriting new local edits", async kind => {
-    const f = await fixture(teamFixture(), teamFixture()), plan = await f.compare();
-    const path = kind === "prompt" ? "prompts/common.md" : ".agents/team.yml";
+    const f = await fixture(teamFixture(), storedTeam(teamFixture())), plan = await f.compare();
+    const path = kind === "prompt" ? storedPromptPath("research", "prompts/common.md") : ".agents/team.yml";
     const before = await readFile(join(f.root, path), "utf8"); await put(f.root, path, before + "\n# New local edit\n");
     await expect(importResearchGit({ ...target, planId: plan.planId, selected: plan.changes.map(change => change.id) }, f.ctx)).rejects.toThrow(/changed after comparison/);
     expect(await readFile(join(f.root, path), "utf8")).toBe(before + "\n# New local edit\n");
@@ -184,7 +251,7 @@ describe("selective Git team import", () => {
 
   it("refuses symlink ancestors before preview can read or overwrite external files", async () => {
     const f = await fixture(), outside = await temp("git-team-outside-");
-    await put(outside, "common.md", "external"); await symlink(outside, join(f.root, "prompts"));
+    await put(outside, "common.md", "external"); await mkdir(join(f.root, ".agents")); await symlink(outside, join(f.root, ".agents/paseo-agent-team"));
     await expect(f.compare()).rejects.toThrow("regular Project path");
     expect(await readFile(join(outside, "common.md"), "utf8")).toBe("external");
   });
@@ -207,5 +274,21 @@ describe("Git field selection preview", () => {
     const merged = mergeGitTeam(local, remote, changes, changes.map(change => change.id));
     expect(merged.members[1].launchSnapshot).not.toHaveProperty("modeId");
     expect(merged.members[1].launchSnapshot.featureValues).toEqual({ enabled: false, budget: 0 });
+  });
+
+  it("compares, applies and clears optional member colors", () => {
+    const local = teamFixture(), remote = teamFixture();
+    remote.members[0]!.color = "orchid";
+    const addChanges = gitTeamChanges(local, remote);
+    const colorAdd = addChanges.find(change => change.kind === "member" && change.key === local.members[0]!.id && change.field.at(-1) === "color")!;
+    expect(colorAdd.status).toBe("added");
+    const withColor = mergeGitTeam(local, remote, addChanges, [colorAdd.id]);
+    expect(withColor.members[0]!.color).toBe("orchid");
+
+    const clearChanges = gitTeamChanges(withColor, local);
+    const colorClear = clearChanges.find(change => change.kind === "member" && change.key === local.members[0]!.id && change.field.at(-1) === "color")!;
+    expect(colorClear.status).toBe("removed");
+    const cleared = mergeGitTeam(withColor, local, clearChanges, [colorClear.id]);
+    expect(cleared.members[0]).not.toHaveProperty("color");
   });
 });

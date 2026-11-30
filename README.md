@@ -6,7 +6,7 @@ A Role defines responsibilities and prompt files. A member assigns that Role to 
 
 ## Requirements
 
-- Paseo 0.13.0 or later, with plugins enabled.
+- Paseo 0.18.0 or later, with plugins enabled.
 - Configured providers/models on the Host; Paseo Agent Profiles are optional templates.
 - Paseo tools available to each selected provider for native agent communication.
 - A Workspace using the Project checkout; all members share its files.
@@ -23,7 +23,7 @@ Paseo bundles the TypeScript sources. Use `paseo plugin reload paseo-agent-team`
 
 ## Configure a team
 
-1. Create the common and Role prompt files in your Project. Their paths are explicitly configured; no prompt directories are scanned.
+1. Create common and Role prompt files under `.agents/paseo-agent-team/<teamId>/prompts/` in your Project. Their paths are explicitly configured; no prompt directories are scanned. Apply creates a self-ignored `.agents/paseo-agent-team/.gitignore` to keep local prompts and state out of Git without changing root ignore rules for these files.
 2. Open the Workspace's **Agent team** panel and choose **Create configuration**, or choose **Agent teams → New team** and then **Create configuration**. Start with empty Roles and members, fill the goal and prompt paths, add members, configure launch settings manually or copy a Profile, and choose the Orchestrator.
 3. Alternatively, write `.agents/team.yaml` or a `.yaml`, `.yml` or `.json` file under `.agents/teams/`, optionally adapting [`templates/research/team.yaml`](templates/research/team.yaml). The single-team names `.agents/team.yml` and `.agents/team.json` are also supported. Set `workspace` to the intended Paseo Workspace title, then **Reload from file**. A team without an active Workspace appears in **Agent teams**, where **Start new workspace** applies it.
 4. Press **Apply**. Both configuration methods use the same editor. UI creation writes a YAML team definition; existing files retain their format. Apply creates or reuses independent idle member sessions without sending model tasks. Before Apply, Create configuration only opens a draft and does not write files or create sessions.
@@ -44,6 +44,8 @@ The configuration panel uses a compact icon toolbar for Load, Export, reload and
 Opposite message directions use separate paths and count badges. Filled arrowheads stop outside the cards, and each count badge includes a direction arrow. Badges are placed clear of cards and one another, above the lines, and remain clickable to open that direction in Timeline. A configured relationship is drawn once when the pair has no observed messages.
 
 The Dashboard's **Timeline** merges current and archived sessions of configured members. It defaults to member messages, newest first. **All activity** adds user instructions, local replies, tools and events. Search stays visible; participant, activity and date/time controls expand through **Filters**. Select a graph arrow's message count to view that exchange. Expand a record for full text, tool details and native conversation links. Matching records are displayed 20 at a time. History is observed for the user; it is not forwarded to the Orchestrator.
+
+The **Team feed** panel opens in the right Explorer sidebar (and optionally as a Workspace tab) to present team conversations as a chronological Discord/Slack-style feed. Interactive member sessions receive a launch-only `team_send_message` tool that requires `toMemberId`, `threadId`, a concise `summary`, and optional `replyTo` (`#N`) references, persisting structured records in `.agents/paseo-agent-team/<teamId>/feed.jsonl` while delivering via queued native messages. The feed fuses those structured records with causal timeline reconstruction for historical sessions and native `send_agent_prompt` calls, displaying one- or two-line previews (expandable to Markdown), clickable cite links that scroll to and highlight the referenced message, and grouped peer threads.
 
 The sidebar's **Agent teams** screen keeps the project card layout and lists all configured teams. **All agents** displays native sessions across projects, including activity filters and compact tree cards. Its counts describe agent trees. Configured members without sessions are shown in their team's Dashboard.
 
@@ -78,17 +80,17 @@ workspace: Research # Match the Paseo Workspace title.
 goal: |
   Investigate and validate a method.
 commonPromptFiles:
-  - prompts/research-team-common.md
+  - .agents/paseo-agent-team/research-team/prompts/research-team-common.md
 orchestratorMemberId: anchor-main
 roles:
   - id: anchor
     name: Anchor
     promptFiles:
-      - prompts/anchor.md
+      - .agents/paseo-agent-team/research-team/prompts/anchor.md
   - id: programmer
     name: Programmer
     promptFiles:
-      - prompts/programmer.md
+      - .agents/paseo-agent-team/research-team/prompts/programmer.md
 members:
   - id: anchor-main
     roleId: anchor
@@ -108,9 +110,9 @@ YAML supports comments and multiline text. Editor saves retain unchanged nodes a
 
 ### Load and export
 
-The Workspace's **Agent team** panel offers **Load** and **Export**, including Load before a team has been configured. Both browse directories on the **current agent host**: when the Workspace is on raspi5, the browser lists raspi5 files. It does not open the client computer's system file chooser. The same React Native UI works on desktop, Web and mobile. Project-level New team still opens the configuration editor.
+The Workspace's **Agent team** panel offers **Load** and **Export**, including Load before a team has been configured. Project-level New team also offers **Load** to populate the editor draft before Apply creates a new Workspace. Both browse directories on the **current agent host**: when the Workspace is on raspi5, the browser lists raspi5 files. It does not open the client computer's system file chooser. The same React Native UI works on desktop, Web and mobile.
 
-**Load** opens a modal host directory browser at the Project root. Open folders, jump to **Project**, **Home** or the parent, filter the current directory, or enter an absolute, Project-relative or `~/` directory path and press **Go**. The browser shows directories and JSON/YAML/YML files, including hidden directories and readable symlinks. Select a configuration file, then confirm **Load and replace configuration**. Browsing and selection alone do not write configuration or change sessions. The source file path may also be entered manually.
+**Load** opens a modal host directory browser at the Project root. Open folders, jump to **Project**, **Home** or the parent, filter the current directory, or enter an absolute, Project-relative or `~/` directory path and press **Go**. The browser shows directories and JSON/YAML/YML files, including hidden directories and readable symlinks. Select a configuration file, then confirm **Load and replace configuration** (or **Load into draft** during Project-level creation). Browsing and selection alone do not write configuration or change sessions. The source file path may also be entered manually.
 
 Load retains the target Workspace title and an existing Team ID so current sessions remain associated with their team. A Workspace with no team keeps the imported Team ID, provided it does not belong to another Workspace. The existing definition path and format are preserved; a new definition defaults to YAML. Common and Role prompt paths remain relative to the target Project root. Invalid files and conflicting Team IDs leave the configuration untouched. Profile bindings are retained only for unchanged member launch snapshots; imported settings do not guess a matching host Profile. Load does not create, archive, reset or message sessions. Apply synchronizes the configured member set; changed prompts and launch parameters still need explicit member reset.
 
@@ -132,7 +134,22 @@ The **Import from Git** icon is available before and after configuring a team, i
 
 **Import selected** saves only selected prompt files and the merged team definition, then reloads the editor draft. Existing Team ID, Workspace title, definition path and format are retained. New teams save YAML. Unchanged member launch snapshots keep source Profile bindings; importing different launch parameters removes that member's binding without selecting another Profile. No sessions are started, archived or reset. Review launch settings and use Apply and explicit member reset afterward.
 
-Comparisons use the fetched commit even if the remote branch moves. If local configuration or compared prompt contents change before import, compare again. Previews expire after 20 minutes or plugin reload, with at most ten fetched sources retained. The import rejects symlink destinations, traversal/reserved prompt paths, case-colliding source paths, files over 512 KiB, more than 100 prompts, and bundles over 4 MiB. Only referenced prompts and the team definition are imported; README, research state, experiments and other repository files are left out.
+Imported prompts go under `.agents/paseo-agent-team/<teamId>/prompts/`. A leading repository `prompts/` prefix is removed; other source subdirectories are retained and conflicting destinations are rejected. Common and Role references are rewritten before comparison. For example, `prompts/anchor.md` becomes `.agents/paseo-agent-team/research-team/prompts/anchor.md`. The store's self-ignored `.gitignore` excludes its contents without modifying root ignore rules. Existing custom files and unselected references elsewhere are retained.
+
+## Team storage environment
+
+All configured members receive absolute paths on the current agent host:
+
+| Environment variable | Default directory |
+| --- | --- |
+| `PASEO_TEAM_STATE_DIR` | `<Project>/.agents/paseo-agent-team/<teamId>/` |
+| `PASEO_TEAM_PROMPTS_DIR` | `$PASEO_TEAM_STATE_DIR/prompts/` |
+
+The canonical working record is `$PASEO_TEAM_STATE_DIR/PROJECT_STATE.md`. A Git template may contain `templates/PROJECT_STATE.md`; the import preview offers it only when the working copy is absent. Import never overwrites existing progress, even if the file is created after preview. Prompt bodies and their environment-variable references are copied unchanged. The plugin neither scans `docs/` for records nor rewrites `docs/` strings. Agents use the working copy and do not modify the source template.
+
+On Apply or an interactive reopen, the plugin creates any missing storage directories and state file. Initialization uses the Project's own `templates/PROJECT_STATE.md` when present, otherwise a minimal empty state. It never reads existing progress into system prompts or fingerprints. A session-open hook restores the two variables on create, resume and refresh for labelled, configured members, preserves unrelated environment variables, and skips history reads and unrelated agents. Existing running conversations adopt new prompt instructions through the normal explicit reset workflow; no model tasks or automatic resets are sent.
+
+Comparisons use the fetched commit even if the remote branch moves. If local configuration or compared prompt contents change before import, compare again. Previews expire after 20 minutes or plugin reload, with at most ten fetched sources retained. The import rejects symlink destinations, traversal/reserved prompt paths, case-colliding source paths, source files over 512 KiB, more than 100 prompts, and source bundles over 4 MiB. Only referenced prompts, the team definition and the optional `templates/PROJECT_STATE.md` initializer are imported; other repository documents and experiments are left out. Evolving local working state is neither compared to templates nor subject to the source-file size limit.
 
 ## Language
 
@@ -140,13 +157,14 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 
 ## Limitations
 
+- Managed prompts and state are local and ignored under `.agents/paseo-agent-team/`; team definitions remain separately versionable. Existing files are not automatically moved or untracked. YAML prompt paths remain Project-relative; environment variables are supplied to members for working-file access. Apply/reset is still required to update session instructions.
 - Git import requires host Git access and a version 2 team definition with explicit prompt paths. It does not infer Roles from prompt directories, merge arbitrary repository files, or synchronize future repository updates automatically. Preview compares saved files; importing replaces the editor draft.
 - Launch settings are stored per member; Profiles are optional templates. Unsupported provider/model values are rejected on Apply. Existing sessions require explicit reset to adopt saved changes.
 - Secondary actions use icons with hover/focus hints and accessibility labels. Compact clients present Load/Export in a Paseo sheet; modal size and gestures follow the host client.
 - Load/Export browses the selected agent host and shows at most 300 entries per directory; filesystem permissions determine which locations are readable or writable. Prompt selection is restricted to that host's Project and also shows at most 300 entries per folder. There is no client-device upload/download or system file dialog.
 - External JSON/YAML edits are not automatically applied to sessions. Reload discards unsaved editor changes. Changed prompts or launch parameters still require an explicit per-member reset. YAML comments are preserved where possible; alias-dependent rewrites can reformat them.
 - Roles, members and prompt paths are explicitly configured through the UI or a team definition file. The plugin does not scan prompt directories or preselect member Profiles or the Orchestrator.
-- Reporting rules are prompt instructions. Members organize and send their own reports; the plugin does not summarize or relay ordinary conversation. Agent behavior and user steering depend on the provider.
+- Reporting rules are prompt instructions. Interactive configured member sessions receive the schema-validated `team_send_message` tool via `agent.open.before` alongside Paseo's native `send_agent_prompt`. Plugins cannot hide native tools, so the Team feed combines structured `feed.jsonl` entries with causal timeline reconstruction for native or historical messages (which may fall back to time-window inference when multiple unrelated tasks run concurrently without `replyTo`/`threadId`). Members organize and send their own reports; the plugin does not summarize or relay ordinary conversation. Agent behavior and user steering depend on the provider.
 - Tool injection must be supported by each harness. For agy, use the separate `antigravity-cli` adapter with **Share Paseo tools with Antigravity** enabled. The built-in Antigravity adapter cannot inject those tools. Pi depends on its installed integration.
 - Native communication has been verified with an Antigravity CLI coordinator and two Codex members using saved Profiles. Other combinations, active user interruption and daemon restart recovery still need live validation.
 - Automatic approval review can reject peer-requested tool calls without a recognized user-authorized task scope. The plugin preserves the selected Profile and does not grant that authorization automatically.

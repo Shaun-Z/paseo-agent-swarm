@@ -4,7 +4,7 @@ import { parse, stringify } from "yaml";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "../server/team-config";
 import { teamFileFor } from "../server/team-directory";
 import { teamFixture } from "./fixtures/research";
-import { ResearchTeamSchema } from "../shared/research-team";
+import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 
 describe("JSON and YAML team definitions", () => {
   it("ships a complete editable YAML example with existing Role/common prompt paths", async () => {
@@ -78,5 +78,33 @@ describe("JSON and YAML team definitions", () => {
     expect(teamFileFor(team, [], [])).toBe(".agents/teams/research.yaml");
     expect(teamFileFor(team, [], [".agents/teams/research.yaml"])).toBe(".agents/teams/research-2.yaml");
     expect(teamFileFor(team, [{ file: ".agents/team.json", team }], [])).toBe(".agents/team.json");
+  });
+
+  it("preserves YAML comments when setting and clearing optional member colors without writing null", () => {
+    const team = teamFixture();
+    const source = `# Team comment\n${stringify(team)}`.replace("- id: coder-a", "# independent coder\n  - id: coder-a");
+    const colored: ResearchTeam = {
+      ...team,
+      members: team.members.map(member => member.id === "coder-a" ? { ...member, color: "cyan" } : member),
+    };
+    const savedColor = serializeTeamConfig("team.yaml", colored, source);
+    expect(savedColor).toContain("# Team comment");
+    expect(savedColor).toContain("# independent coder");
+    expect(savedColor).toContain("color: cyan");
+    expect(ResearchTeamSchema.parse(parse(savedColor)).members.find(m => m.id === "coder-a")?.color).toBe("cyan");
+
+    // Reverting back to Auto via omitted key or explicit undefined removes the YAML key completely.
+    const revertedUndefined = serializeTeamConfig("team.yaml", {
+      ...team,
+      members: team.members.map(member => member.id === "coder-a" ? { ...member, color: undefined } : member),
+    }, savedColor);
+    expect(revertedUndefined).not.toContain("color:");
+    expect(revertedUndefined).not.toContain("null");
+    expect(revertedUndefined).toContain("# independent coder");
+    expect(ResearchTeamSchema.parse(parse(revertedUndefined))).toEqual(team);
+
+    const revertedOmitted = serializeTeamConfig("team.yaml", team, savedColor);
+    expect(revertedOmitted).not.toContain("color:");
+    expect(ResearchTeamSchema.parse(parse(revertedOmitted))).toEqual(team);
   });
 });

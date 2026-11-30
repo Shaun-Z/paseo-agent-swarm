@@ -8,14 +8,16 @@ import { researchBrowseHostRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { TeamAction, TeamFileRow } from "./TeamControls";
 
-export function HostConfigBrowser({ workspaceId, mode, suggestedName, value, onSelect, disabled, colors: c }: {
-  workspaceId: string; mode: "load" | "export"; suggestedName: string; value: string; onSelect(path: string): void; disabled: boolean;
+type Target = { workspaceId: string } | { projectId: string };
+
+export function HostConfigBrowser({ target, mode, suggestedName, value, onSelect, disabled, colors: c }: {
+  target: Target; mode: "load" | "export"; suggestedName: string; value: string; onSelect(path: string): void; disabled: boolean;
   colors: PluginWorkspacePanelProps["theme"]["colors"];
 }) {
   const { t } = useTranslation(messages), browse = useRpc(researchBrowseHostRpc);
   const [directory, setDirectory] = useState(""), [address, setAddress] = useState(""), [filter, setFilter] = useState("");
   const [name, setName] = useState(suggestedName.split(/[\\/]/).pop() || "team.yaml");
-  const listing = useQuery({ queryKey: ["research-host-files", workspaceId, directory], queryFn: () => browse({ workspaceId, directory }), retry: false });
+  const listing = useQuery({ queryKey: ["research-host-files", target, directory], queryFn: () => browse({ ...target, directory }), retry: false });
   const validName = /^[^/\\]+\.(json|ya?ml)$/i.test(name) && name.trim() === name;
   useEffect(() => { if (listing.data) setAddress(listing.data.directory); }, [listing.data?.directory]);
   useEffect(() => {

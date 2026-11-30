@@ -11,6 +11,7 @@ import { allPages } from "../server/pagination";
 import { CONFIG_LABEL, MEMBER_LABEL, ResearchTeamSchema, runtimeFile, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { serializeTeamConfig } from "../server/team-config";
+import { TEAM_STORAGE_ROOT, teamProjectState, teamPromptsDirectory } from "../shared/team-storage";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture() {
@@ -19,35 +20,74 @@ async function fixture() {
   for (const name of ["common", "anchor", "programmer"]) await writeFile(join(root, `prompts/${name}.md`), `${name} standing instructions`);
   const project = { projectId: "prj", projectRootPath: root, projectDisplayName: "Research" };
   const workspace = { ...project, id: "wks", name: "research", title: "research", workspaceDirectory: root, archivingAt: null };
+  const workspaces = [workspace];
   type Agent = { id: string; workspaceId: string; labels: Record<string,string>; provider: string; model: string | null; currentModeId?: string | null; thinkingOptionId?: string | null; effectiveThinkingOptionId?: string | null; status: string; archivedAt: string | null; requiresAttention: boolean };
   const agents: Agent[] = [];
   const configs: Record<string, unknown>[] = [];
   const archive = vi.fn(async (id: string) => { agents.find(a => a.id === id)!.archivedAt = "now"; return { archivedAt: "now" }; });
   let failMember = "";
-  const create = vi.fn(async (options: { config: Record<string, unknown>; labels: Record<string,string>; prompt?: string }) => {
+  let targetWorkspaceId = "wks";
+  const create = vi.fn(async (options: { config: Record<string, unknown>; labels: Record<string,string>; env?: Record<string, string>; prompt?: string }) => {
+    const workspaceId = targetWorkspaceId;
+    targetWorkspaceId = "wks";
     if (options.labels[MEMBER_LABEL] === failMember) throw new Error("simulated provider failure");
     configs.push(options.config);
     const id = `agent-${agents.length + 1}`;
     const selected = String(options.config.provider), slash = selected.indexOf("/");
-    agents.push({ id, workspaceId: "wks", labels: options.labels, provider: selected.slice(0, slash), model: selected.slice(slash + 1),
+    agents.push({ id, workspaceId, labels: options.labels, provider: selected.slice(0, slash), model: selected.slice(slash + 1),
       currentModeId: options.config.modeId as string | undefined ?? null,
       thinkingOptionId: options.config.thinkingOptionId as string | undefined ?? null,
       effectiveThinkingOptionId: options.config.thinkingOptionId as string | undefined ?? null,
       status: "idle", archivedAt: null, requiresAttention: false });
     return { id };
   });
+  const createWorkspace = vi.fn(async (options: { title: string }) => {
+    const created = { ...project, id: `wks-${workspaces.length + 1}`, name: options.title, title: options.title, workspaceDirectory: root, archivingAt: null };
+    workspaces.push(created);
+    return { id: created.id };
+  });
   const profiles = [{ id: "profile", name: "Configured", provider: "test", model: "m", modeId: "ask", featureValues: { flag: false } }];
   const api = {
     projects: { list: async () => ({ projects: [project] }) },
     providers: { snapshot: async () => ({ entries: ["test", "other"].map(provider => ({ provider, enabled: true, status: "ready", models: [{ id: "m", label: "M" }, { id: "alternative", label: "Alternative" }], modes: [{ id: "auto" }] })) }) },
     config: { get: async () => ({ config: { agentProfiles: profiles } }) },
-    workspaces: { list: async () => ({ entries: [workspace] }), ref: () => ({ refresh: async () => workspace, agents: { create } }) },
+    workspaces: {
+      list: async () => ({ entries: workspaces }),
+      create: createWorkspace,
+      ref: (id: string) => ({ refresh: async () => workspaces.find(entry => entry.id === id) ?? null, agents: { create: (options: Parameters<typeof create>[0]) => { targetWorkspaceId = id; return create(options); } } }),
+    },
     agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }), ref: (id: string) => ({ archive: () => archive(id) }) },
   };
   const ctx = { paseo: api as unknown as PluginHandlerContext["paseo"] };
-  return { root, ctx, workspace, agents, configs, create, archive, fail: (member: string) => { failMember = member; } };
+  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, fail: (member: string) => { failMember = member; } };
 }
 describe("research sessions", () => {
+  it("exports team directories to every harness without injecting state bodies or replacing progress on reset", async () => {
+    const f = await fixture(), team = teamFixture();
+    await mkdir(join(f.root, "templates")); await writeFile(join(f.root, "templates/PROJECT_STATE.md"), "PRIVATE_STATE_TEMPLATE_BODY");
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    const root = await import("node:fs/promises").then(fs => fs.realpath(f.root));
+    for (const [options] of f.create.mock.calls) expect(options.env).toEqual({ PASEO_TEAM_STATE_DIR: join(root, TEAM_STORAGE_ROOT, team.id), PASEO_TEAM_PROMPTS_DIR: join(root, teamPromptsDirectory(team.id)) });
+    expect(f.configs.every(config => String(config.systemPrompt).includes("PASEO_TEAM_STATE_DIR") && !String(config.systemPrompt).includes("PRIVATE_STATE_TEMPLATE_BODY"))).toBe(true);
+    await writeFile(join(f.root, teamProjectState(team.id)), "ACTUAL_PROGRESS_DO_NOT_REPLACE");
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).members.every(member => !member.pending)).toBe(true);
+    await resetResearchMember({ workspaceId: "wks", memberId: "lead" }, f.ctx);
+    expect(await readFile(join(f.root, teamProjectState(team.id)), "utf8")).toBe("ACTUAL_PROGRESS_DO_NOT_REPLACE");
+  });
+  it("ignores manually configured .agents prompts and injects their content without changing their paths", async () => {
+    const f = await fixture(), team = teamFixture();
+    const hidden = (path: string) => `.agents/prompts/${team.id}/${path}`;
+    for (const path of new Set([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)])) {
+      await mkdir(join(f.root, hidden(path), ".."), { recursive: true });
+      await writeFile(join(f.root, hidden(path)), await readFile(join(f.root, path)));
+    }
+    team.commonPromptFiles = team.commonPromptFiles.map(hidden);
+    team.roles = team.roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(hidden) }));
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    expect(await readFile(join(f.root, ".agents/prompts/.gitignore"), "utf8")).toContain("*\n");
+    expect(f.configs[0].systemPrompt).toContain("common standing instructions");
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).team!.commonPromptFiles).toEqual(team.commonPromptFiles);
+  });
   it("loads a configuration into an empty Workspace without creating sessions", async () => {
     const f = await fixture(), team = { ...teamFixture(), workspace: "Portable Workspace" };
     await writeFile(join(f.root, "portable.yml"), "# Portable team\n" + serializeTeamConfig("portable.yml", team));
@@ -100,6 +140,38 @@ describe("research sessions", () => {
     await writeFile(join(f.root, "portable.json"), JSON.stringify(team));
     await expect(loadResearch({ workspaceId: "wks", path: "portable.json" }, f.ctx)).rejects.toThrow("already belongs");
     expect((await projectTeams({ id: "prj", name: "P", root: f.root })).teams).toHaveLength(1);
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it("loads a configuration into a Project draft without writing files or creating workspaces until Apply", async () => {
+    const f = await fixture();
+    const outside = await mkdtemp(join(tmpdir(), "outside-team-config-")); roots.push(outside);
+    const portable = { ...teamFixture(), id: "isolated-team", workspace: "isolated-team", goal: "Isolated draft" };
+    const source = join(outside, "portable.yaml");
+    await writeFile(source, serializeTeamConfig(source, portable));
+    const loaded = await loadResearch({ projectId: "prj", path: source }, f.ctx);
+    expect(loaded).toEqual({ file: source, team: portable });
+    expect((await projectTeams({ id: "prj", name: "Research", root: f.root })).teams).toHaveLength(0);
+    expect(f.createWorkspace).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+
+    const applied = await applyResearch({ projectId: "prj", team: ResearchTeamSchema.parse(loaded.team), bindings: {} }, f.ctx);
+    expect(applied.workspaceId).toBe("wks-2");
+    expect(f.createWorkspace).toHaveBeenCalledWith({ title: "isolated-team", source: { kind: "directory", path: f.root, projectId: "prj" } });
+    expect(f.agents).toHaveLength(3);
+    expect(f.agents.every(agent => agent.workspaceId === "wks-2")).toBe(true);
+    expect(f.agents.some(agent => agent.workspaceId === "wks")).toBe(false);
+  });
+
+  it("rejects invalid, missing, or unsupported files when loading into a Project draft", async () => {
+    const f = await fixture();
+    await writeFile(join(f.root, "invalid.yaml"), "version: 1\n");
+    await writeFile(join(f.root, "notes.md"), "# Not config");
+    await expect(loadResearch({ projectId: "prj", path: "invalid.yaml" }, f.ctx)).rejects.toThrow();
+    await expect(loadResearch({ projectId: "prj", path: "missing.yaml" }, f.ctx)).rejects.toThrow("ENOENT");
+    await expect(loadResearch({ projectId: "prj", path: "notes.md" }, f.ctx)).rejects.toThrow(".json, .yaml or .yml");
+    expect((await projectTeams({ id: "prj", name: "Research", root: f.root })).teams).toHaveLength(0);
+    expect(f.createWorkspace).not.toHaveBeenCalled();
     expect(f.create).not.toHaveBeenCalled();
   });
 

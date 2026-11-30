@@ -271,3 +271,11 @@ Load / Export 在 Paseo SDK Modal 中操作，窄客户端由宿主转为 sheet�
 ### 成员启动参数的手动编辑
 
 Profile 是可选模板。未选择 Profile 时也能手动配置 Provider、模型、mode 和 thinking；选择 Profile 会复制一套参数，之后仍可继续编辑该成员，不修改全局 Profile。输入框提供当前 Host 的目录选项，Provider 功能区读取原生开关和枚举选项；目录刷新不选取默认值，也不覆盖草稿中的自定义参数。来源 Profile 绑定仅用于记录来源和显示差异，切换“手动配置”解除绑定但保留参数。启动始终以成员的 `launchSnapshot` 为准；Apply 保存参数并复用已有会话，显式重置才将新参数用于该成员的新会话。
+
+### Team 存储环境变量
+
+`PASEO_TEAM_STATE_DIR` 为当前 agent 主机上 `.agents/paseo-agent-team/<teamId>/` 的绝对路径，`PASEO_TEAM_PROMPTS_DIR` 指向其 `prompts/` 子目录。创建成员时传入环境变量，会话 interactive open 的 create、resume、refresh 均通过限定到已配置成员的钩子重新注入；保留其他环境变量，不影响 history 读取和非 Team agent。运行中的会话不自动重置。
+
+Git 导入将来源 `prompts/` 前缀去掉后保留子目录，配置引用指向本地副本，prompt 正文和 `$PASEO_TEAM_STATE_DIR` 等引用不做字符串改写。根目录 `templates/PROJECT_STATE.md` 是唯一约定状态初始化模板，工作副本为 `$PASEO_TEAM_STATE_DIR/PROJECT_STATE.md`。只在文件不存在时初始化，已有进展和并发生成的状态文件均不覆盖；模板自身不写入目标 Project，也不修改源模板。不再扫描 `docs/` 或改写其中引用。
+
+Apply 和 interactive open 保证目录存在，缺失工作状态时使用 Project 本地模板或最小空白状态。记录正文不注入 system prompt、不参与指纹；system prompt 仅说明环境变量和访问约定。各 Team 目录独立，统一的本地忽略规则忽略持久化记录和 prompt；Team 定义仍可独立版本管理。已有用户文件与自定义路径不自动删除或迁移。

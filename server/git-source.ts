@@ -5,6 +5,7 @@ import { join, posix } from "node:path";
 import { promisify } from "node:util";
 import { ResearchTeamSchema } from "../shared/research-team";
 import { isTeamConfigFile, parseTeamConfig } from "./team-config";
+import { PROJECT_STATE_TEMPLATE, teamProjectState, teamPromptsDirectory } from "../shared/team-storage";
 
 const exec = promisify(execFile);
 export type GitSnapshot = { directory: string; commit: string; files: Map<string, { mode: string; oid: string }> };
@@ -58,6 +59,15 @@ export function promptImportPath(path: string): string {
   if (normalized === "." || normalized.split("/").some(segment => segment.toLowerCase() === ".git") || /^\.agents\/(\.runtime(?:\/|$)|teams(?:\/|$)|team\.(json|ya?ml)$)/i.test(normalized)) throw new Error(`Reserved prompt destination: ${path}`);
   return normalized;
 }
+/** Keep the source hierarchy and isolate teams. Re-importing the same repository stays at the same destination. */
+export function storedPromptPath(teamId: string, sourcePath: string): string {
+  const path = promptImportPath(sourcePath).replace(/^prompts\//, "");
+  return `${teamPromptsDirectory(teamId)}/${path}`;
+}
+export function storedRecordPath(teamId: string, sourcePath: string): string {
+  if (promptImportPath(sourcePath) !== PROJECT_STATE_TEMPLATE) throw new Error(`Unsupported state template: ${sourcePath}`);
+  return teamProjectState(teamId);
+}
 export async function gitBlob(snapshot: GitSnapshot, path: string): Promise<string> {
   const entry = snapshot.files.get(path);
   if (!entry || !/^100(644|755)$/.test(entry.mode)) throw new Error(`Repository file is missing or not a regular file: ${path}`);
@@ -72,9 +82,11 @@ export async function extractGitTeam(snapshot: GitSnapshot, configFile: string) 
   const source = await gitBlob(snapshot, configFile);
   const team = ResearchTeamSchema.parse(parseTeamConfig(configFile, source));
   const paths = [...new Set([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].map(promptImportPath))];
+  if (paths.some(path => path === PROJECT_STATE_TEMPLATE || /(^|\/)PROJECT_STATE\.md$/i.test(path))) throw new Error("Project state is a persistent record, not a system prompt file");
+  if (new Set(paths.map(path => storedPromptPath(team.id, path).normalize("NFC").toLowerCase())).size !== paths.length) throw new Error("Prompt storage destinations collide");
   if (new Set(paths.map(path => path.normalize("NFC").toLowerCase())).size !== paths.length) throw new Error("Prompt paths collide on case-insensitive filesystems");
   if (paths.length > 100) throw new Error("A repository team may reference at most 100 prompt files");
-  const prompts = new Map<string, string>();
+  const prompts = new Map<string, string>(), records = new Map<string, string>();
   let bytes = Buffer.byteLength(source);
   for (const path of paths) {
     const text = await gitBlob(snapshot, path);
@@ -82,5 +94,12 @@ export async function extractGitTeam(snapshot: GitSnapshot, configFile: string) 
     if (bytes > 4 * 1024 * 1024) throw new Error("Team definition and prompts exceed 4 MiB");
     prompts.set(path, text);
   }
-  return { source, team, prompts };
+  const recordPaths = snapshot.files.has(PROJECT_STATE_TEMPLATE) ? [PROJECT_STATE_TEMPLATE] : [];
+  for (const path of recordPaths) {
+    const text = await gitBlob(snapshot, path);
+    bytes += Buffer.byteLength(text);
+    if (bytes > 4 * 1024 * 1024) throw new Error("Team definition, prompts and shared records exceed 4 MiB");
+    records.set(path, text);
+  }
+  return { source, team, prompts, records };
 }

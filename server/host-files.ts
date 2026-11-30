@@ -10,8 +10,8 @@ import { isTeamConfigFile } from "./team-config";
 const portable = (path: string) => path.replace(/\\/g, "/");
 
 /** Browse one explicitly requested directory on the selected agent host. */
-export async function browseHost({ workspaceId, directory }: RpcInput<typeof researchBrowseHostRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchBrowseHostRpc>> {
-  const project = await projectOf(paseo, { workspaceId });
+export async function browseHost({ directory, ...target }: RpcInput<typeof researchBrowseHostRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchBrowseHostRpc>> {
+  const project = await projectOf(paseo, target);
   const requested = directory === "~" ? homedir() : directory.startsWith("~/") ? resolve(homedir(), directory.slice(2)) : resolve(project.root, directory);
   const path = await realpath(requested);
   const entries = await Promise.all((await readdir(path, { withFileTypes: true })).map(async entry => {

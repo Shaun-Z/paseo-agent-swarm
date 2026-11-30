@@ -6,22 +6,22 @@ workspace: Research # Must match the intended Workspace title.
 goal: |
   Investigate the method, verify the theory and run reproducible experiments.
 commonPromptFiles:
-  - prompts/research-team-common.md
+  - .agents/paseo-agent-team/research-team/prompts/research-team-common.md
 orchestratorMemberId: anchor-main
 
 roles:
   - id: anchor
     name: Anchor
     promptFiles:
-      - prompts/anchor.md
+      - .agents/paseo-agent-team/research-team/prompts/anchor.md
   - id: programmer
     name: Programmer
     promptFiles:
-      - prompts/programmer.md
+      - .agents/paseo-agent-team/research-team/prompts/programmer.md
   - id: mathematician
     name: Mathematician
     promptFiles:
-      - prompts/mathematician.md
+      - .agents/paseo-agent-team/research-team/prompts/mathematician.md
 
 members:
   - id: anchor-main

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { canonical, ResearchTeamSchema, type ResearchTeam } from "./research-team";
 
 export const GitChangeSchema = z.object({
-  id: z.string(), kind: z.enum(["team", "role", "member", "prompt"]), key: z.string(), field: z.array(z.string()),
+  id: z.string(), kind: z.enum(["team", "role", "member", "prompt", "record"]), key: z.string(), field: z.array(z.string()),
   status: z.enum(["added", "changed", "removed"]), before: z.string().nullable(), after: z.string().nullable(),
 });
 export type GitChange = z.infer<typeof GitChangeSchema>;
@@ -26,7 +26,7 @@ export function gitTeamChanges(before: ResearchTeam | null, incoming: ResearchTe
         for (const field of ["name", "promptFiles"] as const) changes.push(gitChange(kind, entry.id, a[field], b[field], [field]));
       } else {
         const a = old as ResearchTeam["members"][number], b = entry as typeof a;
-        for (const field of ["name", "roleId"] as const) changes.push(gitChange(kind, entry.id, a[field], b[field], [field]));
+        for (const field of ["name", "roleId", "color"] as const) changes.push(gitChange(kind, entry.id, a[field], b[field], [field]));
         for (const field of ["provider", "model", "modeId", "thinkingOptionId", "featureValues"] as const) changes.push(gitChange(kind, entry.id, a.launchSnapshot[field], b.launchSnapshot[field], ["launchSnapshot", field]));
       }
     }
@@ -37,13 +37,18 @@ export function gitTeamChanges(before: ResearchTeam | null, incoming: ResearchTe
 
 /** Pure preview of the exact selection. Structural validation is shared with the import writer. */
 export function mergeGitTeam(before: ResearchTeam | null, incoming: ResearchTeam, changes: readonly GitChange[], selected: readonly string[]): ResearchTeam {
-  const result: ResearchTeam = JSON.parse(JSON.stringify(before ?? { ...incoming, goal: "", commonPromptFiles: [], orchestratorMemberId: "", roles: [], members: [] }));
+  const result: ResearchTeam = JSON.parse(JSON.stringify(before ?? { ...incoming, goal: "", commonPromptFiles: [], recordFiles: undefined, orchestratorMemberId: "", roles: [], members: [] }));
   const ids = new Set(selected);
   for (const change of changes) {
     if (!ids.has(change.id) || change.kind === "prompt") continue;
+    if (change.kind === "record") {
+      // The local record inventory follows selected files, never the template's complete inventory.
+      if (change.after !== null) result.recordFiles = [...new Set([...(result.recordFiles ?? []), change.key])];
+      continue;
+    }
     const value: unknown = change.after === null ? undefined : JSON.parse(change.after);
     if (change.kind === "team") {
-      if (!["goal", "commonPromptFiles", "orchestratorMemberId"].includes(change.key)) throw new Error("Unknown team field");
+      if (!["goal", "commonPromptFiles", "recordFiles", "orchestratorMemberId"].includes(change.key)) throw new Error("Unknown team field");
       Object.assign(result, { [change.key]: value });
       continue;
     }

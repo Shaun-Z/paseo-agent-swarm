@@ -25,8 +25,8 @@ export function parseTeamConfig(file: string, source: string): unknown {
 function updateNode(doc: Document, node: Node | null | undefined, before: unknown, after: unknown): Node {
   if (node && canonical(before) === canonical(after)) return node;
   if (isMap(node) && object(before) && object(after)) {
-    for (const key of Object.keys(before)) if (!(key in after)) node.delete(key);
-    for (const [key, value] of Object.entries(after)) node.set(key, updateNode(doc, node.get(key, true) as Node | undefined, before[key], value));
+    for (const key of Object.keys(before)) if (!(key in after) || after[key] === undefined) node.delete(key);
+    for (const [key, value] of Object.entries(after)) if (value !== undefined) node.set(key, updateNode(doc, node.get(key, true) as Node | undefined, before[key], value));
     return node;
   }
   if (isSeq(node) && Array.isArray(before) && Array.isArray(after)) {

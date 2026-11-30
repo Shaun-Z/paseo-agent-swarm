@@ -9,7 +9,10 @@ const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "host-config-browser-"))); roots.push(root);
-  const ctx = { paseo: { workspaces: { ref: () => ({ refresh: async () => ({ projectId: "p", projectRootPath: root, projectDisplayName: "P" }) }) } } } as unknown as PluginHandlerContext;
+  const ctx = { paseo: {
+    projects: { list: async () => ({ projects: [{ projectId: "p", projectRootPath: root, projectDisplayName: "P" }] }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ projectId: "p", projectRootPath: root, projectDisplayName: "P" }) }) },
+  } } as unknown as PluginHandlerContext;
   return { root, ctx };
 }
 describe("agent host configuration browsing", () => {
@@ -54,5 +57,17 @@ describe("agent host configuration browsing", () => {
     expect(result.entries).toHaveLength(300); expect(result.truncated).toBe(true);
     await expect(browseHost({ workspaceId: "w", directory: "0.yaml" }, ctx)).rejects.toThrow("ENOTDIR");
     await expect(browseHost({ workspaceId: "w", directory: "missing" }, ctx)).rejects.toThrow("ENOENT");
+  });
+
+  it("browses Project root and outside directories using projectId without a workspace", async () => {
+    const { root, ctx } = await fixture(), other = await fixture();
+    await writeFile(join(root, "team.yaml"), "");
+    await writeFile(join(other.root, "external.yml"), "");
+    const local = await browseHost({ projectId: "p", directory: "" }, ctx);
+    expect(local.directory).toBe(root);
+    expect(local.entries).toEqual([{ name: "team.yaml", path: join(root, "team.yaml"), kind: "file" }]);
+    const external = await browseHost({ projectId: "p", directory: other.root }, ctx);
+    expect(external.directory).toBe(other.root);
+    expect(external.entries).toEqual([{ name: "external.yml", path: join(other.root, "external.yml"), kind: "file" }]);
   });
 });

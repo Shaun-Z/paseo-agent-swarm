@@ -1,0 +1,61 @@
+import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { mkdir, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import { PROJECT_STATE_TEMPLATE, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, teamProjectState, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
+import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
+import { teamIgnoreWrite } from "./prompt-storage";
+import { projectOf, projectTeams } from "./team-directory";
+import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
+import { workspaceLabel } from "../shared/apply-plan";
+
+const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
+export function teamEnvironment(root: string, teamId: string) {
+  return { [TEAM_STATE_ENV]: resolve(root, teamStateDirectory(teamId)), [TEAM_PROMPTS_ENV]: resolve(root, teamPromptsDirectory(teamId)) };
+}
+/** Seed only a missing working copy. Templates and existing progress are never modified. */
+export async function ensureTeamStorage(projectRoot: string, teamId: string) {
+  const root = await realpath(projectRoot), state = teamProjectState(teamId);
+  await projectFileInfo(root, `${teamPromptsDirectory(teamId)}/.directory-check`);
+  await mkdir(join(root, teamPromptsDirectory(teamId)), { recursive: true });
+  const ignore = await teamIgnoreWrite(root);
+  if (ignore) await writeProjectFile(root, ignore.file, ignore.text);
+  if (!await projectFileInfo(root, state)) {
+    const template = await projectImportText(root, PROJECT_STATE_TEMPLATE) ?? emptyState;
+    await writeProjectFile(root, state, template, false);
+  }
+  return teamEnvironment(root, teamId);
+}
+
+/** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */
+export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext) {
+  if (request.purpose !== "interactive" || !request.workspaceId) return;
+  const agent = (await paseo.agents.ref(request.agentId).refresh())?.agent;
+  const teamId = agent?.labels[TEAM_LABEL], memberId = agent?.labels[MEMBER_LABEL];
+  if (!agent || agent.archivedAt || agent.workspaceId !== request.workspaceId || !teamId || !memberId) return;
+  const project = await projectOf(paseo, { workspaceId: request.workspaceId });
+  const listing = await projectTeams(project);
+  if (listing.errors.length) throw new Error(listing.errors.join("\n"));
+  const team = listing.teams.find(entry => entry.team.id === teamId)?.team;
+  if (!team?.members.some(member => member.id === memberId)) return;
+  const workspace = await paseo.workspaces.ref(request.workspaceId).refresh();
+  if (!workspace || workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) return;
+  const env = await ensureTeamStorage(project.root, team.id);
+  const tool = createTeamSendMessageTool({
+    projectRoot: project.root,
+    projectId: project.id,
+    projectName: project.name,
+    workspaceId: request.workspaceId,
+    teamId: team.id,
+    senderMemberId: memberId,
+    senderAgentId: request.agentId,
+    paseo,
+    ensureStorage: ensureTeamStorage,
+  });
+  return {
+    ...request,
+    env: { ...request.env, ...env },
+    tools: [...request.tools.filter(existing => existing.name !== tool.name), tool],
+    appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId)],
+  };
+}

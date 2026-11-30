@@ -5,10 +5,14 @@ import { promptFiles } from "./server/prompt-files";
 import { browseHost } from "./server/host-files";
 import { cleanupGitImports, compareResearchGit, fetchResearchGit, importResearchGit } from "./server/git-team";
 import { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc } from "./shared/research-rpc";
-import { researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
+import { teamSessionEnvironment } from "./server/team-environment";
+import { readTeamFeed } from "./server/team-messenger";
+import { researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
+  server.addHook("agent.open.before", teamSessionEnvironment);
   server.handle(researchReadRpc, readResearch);
+  server.handle(researchFeedRpc, readTeamFeed);
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, resetResearchMember);
   server.handle(researchLoadRpc, loadResearch);

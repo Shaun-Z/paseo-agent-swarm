@@ -14,6 +14,8 @@ import { projectOf, projectTeams, teamFileFor } from "./team-directory";
 import { allPages } from "./pagination";
 import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-settings";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
+import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from "./prompt-storage";
+import { ensureTeamStorage, teamEnvironment } from "./team-environment";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -54,11 +56,12 @@ export async function readPrompt(root: string, path: string): Promise<string> {
   return readFile(file, "utf8");
 }
 async function compiled(root: string, team: ResearchTeam, file: string) {
+  const env = teamEnvironment(await realpath(root), team.id);
   const common = (await Promise.all(team.commonPromptFiles.map(path => readPrompt(root, path)))).join("\n\n");
   const roles = new Map(await Promise.all(team.roles.map(async role => [role.id, (await Promise.all(role.promptFiles.map(path => readPrompt(root, path)))).join("\n\n")] as const)));
   return new Map(team.members.map(member => {
     const systemPrompt = memberPrompt(team, member, file, common, roles.get(member.roleId)!);
-    const fingerprint = createHash("sha256").update(canonical({ config: member.launchSnapshot, systemPrompt })).digest("hex");
+    const fingerprint = createHash("sha256").update(canonical({ config: member.launchSnapshot, systemPrompt, env })).digest("hex");
     return [member.id, { systemPrompt, fingerprint }];
   }));
 }
@@ -132,10 +135,19 @@ async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<st
   const workspacePath = leadWorkspace.workspaceDirectory;
   if (workspacePath && await realpath(workspacePath) !== await realpath(project.root)) throw new Error("Research teams require a workspace in the Project checkout");
   const workspaceId = leadWorkspace.id;
+  const env = await ensureTeamStorage(project.root, team.id);
   let previous: z.infer<typeof RuntimeSchema> | null = null;
   try { const saved = await runtime(project.root, team.id); if (saved?.workspaceId === workspaceId) previous = saved; }
   catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
   const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap(member => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [{ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" }] : []; }) };
+  if ([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.replace(/^(\.\/)+/, "").startsWith(`${PROMPT_STORE}/`))) {
+    const ignore = await promptIgnoreWrite(project.root);
+    if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
+  }
+  if (team.recordFiles?.some(path => path.replace(/^(\.\/)+/, "").startsWith(`${RECORD_STORE}/`))) {
+    const ignore = await recordIgnoreWrite(project.root);
+    if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
+  }
   await ignoreRuntime(project.root);
   const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
   await atomic(join(project.root, file), serializeTeamConfig(file, team, source));
@@ -151,6 +163,7 @@ async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<st
       const { provider, model, ...settings } = member.launchSnapshot;
       const handle = await paseo.workspaces.ref(workspaceId).agents.create({
         config: { provider: `${provider}/${model}`, ...settings, systemPrompt: prompt.systemPrompt },
+        env,
         idempotencyKey: resetId === member.id ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`,
         title: member.name ?? member.id,
         labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: member.id, [CONFIG_LABEL]: prompt.fingerprint, role: member.roleId,
@@ -189,20 +202,21 @@ export async function researchDefinitionWrites(root: string, workspaceId: string
   return writes;
 }
 
-/** Replace configuration only. Session lifecycle remains an explicit Apply/reset action. */
-export async function loadResearch({ workspaceId, path }: RpcInput<typeof researchLoadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchLoadRpc>> {
-  const project = await projectOf(paseo, { workspaceId });
+/** Replace configuration in a Workspace or validate a host file into a Project draft. */
+export async function loadResearch({ path, ...target }: RpcInput<typeof researchLoadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchLoadRpc>> {
+  const project = await projectOf(paseo, target);
   return exclusive(project.root, async () => {
-    const { workspace, listing, own } = await researchContext({ workspaceId }, paseo);
-    if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const sourceFile = transferPath(project.root, path);
     const source = await readFile(sourceFile, "utf8");
     const incoming = ResearchTeamSchema.parse(parseTeamConfig(sourceFile, source));
+    if ("projectId" in target) return { file: sourceFile, team: incoming };
+    const { workspace, listing, own } = await researchContext(target, paseo);
+    if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const team = { ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) };
     if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
     const file = own?.file ?? teamFileFor(team, listing.teams, listing.names);
-    for (const write of await researchDefinitionWrites(project.root, workspaceId, file, own?.team ?? null, team, /\.ya?ml$/i.test(sourceFile) ? source : undefined)) await atomic(join(project.root, write.file), write.text);
-    return { file: join(project.root, file) };
+    for (const write of await researchDefinitionWrites(project.root, target.workspaceId, file, own?.team ?? null, team, /\.ya?ml$/i.test(sourceFile) ? source : undefined)) await atomic(join(project.root, write.file), write.text);
+    return { file: join(project.root, file), team };
   });
 }
 

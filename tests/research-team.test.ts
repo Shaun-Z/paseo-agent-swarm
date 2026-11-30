@@ -21,6 +21,14 @@ describe("research team identity", () => {
     const team = teamFixture();
     expect(ResearchTeamSchema.parse({ ...team, roles: [...team.roles, { id: "reviewer", name: "Reviewer", promptFiles: [".prompts/review.md"] }], members: [...team.members, { ...team.members[0], id: "review", roleId: "reviewer" }] }).members).toHaveLength(4);
   });
+  it("accepts optional curated member colors and rejects unknown color names", () => {
+    const team = teamFixture();
+    const withColor = { ...team, members: team.members.map((member, index) => index === 0 ? { ...member, color: "rose" } : index === 1 ? { ...member, color: "cyan" } : member) };
+    const parsed = ResearchTeamSchema.parse(withColor);
+    expect(parsed.members[0]?.color).toBe("rose");
+    expect(parsed.members[1]?.color).toBe("cyan");
+    expect(ResearchTeamSchema.safeParse({ ...team, members: [{ ...team.members[0], color: "neon-pink" }, ...team.members.slice(1)] }).success).toBe(false);
+  });
 });
 describe("observed member communication", () => {
   it("deduplicates timeline pages, ignores callbacks and preserves identities across session reset", () => {
