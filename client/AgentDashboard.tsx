@@ -1173,7 +1173,7 @@ function AnimationAnchor({ value }: { value: Animated.Value }) {
   );
 }
 
-export function AgentDashboard(props: PluginWorkspacePanelProps & { openConfiguration?(): void; openFeed?(): void }) {
+export function AgentDashboard(props: PluginWorkspacePanelProps & { openConfiguration?(): void }) {
   const { t } = useTranslation(messages);
   const query = useResearch({ workspaceId: props.workspaceId });
   if (query.data?.team) return <ResearchGraph {...props} data={query.data} />;

@@ -1,6 +1,7 @@
+import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { usePaseo, useRpc, useTabState, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Loading } from "@getpaseo/plugin/client/ui";
+import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
@@ -8,16 +9,15 @@ import { z } from "zod";
 import { withAlpha } from "../shared/color";
 import { groupFeedRows, STICKY_AVATAR_BOTTOM_INSET } from "../shared/feed-layout";
 import { buildMemberVisuals } from "../shared/member-identity";
-import { researchFeedRpc } from "../shared/research-rpc";
+import { researchFeedRpc, type researchReadRpc } from "../shared/research-rpc";
 import { buildTeamFeed, type FeedMessage, type FeedThread } from "../shared/team-feed";
 import { USER_PARTICIPANT } from "../shared/team-history";
 import { FeedMessageRow, formatShortTime } from "./FeedMessageRow";
 import { messages } from "./i18n";
 import { StickyAvatarRail, useProviderIcons } from "./MemberAvatar";
-import { useResearch } from "./ResearchTeam";
-import { useTeamHistory } from "./useTeamHistory";
+import type { useTeamHistory } from "./useTeamHistory";
 
-const FeedTabStateSchema = z.object({
+export const FeedTabStateSchema = z.object({
   mode: z.enum(["channel", "threads", "all"]).catch("channel"),
   density: z.enum(["compact", "normal"]).catch("normal"),
   showOrchestratorReplies: z.boolean().catch(true),
@@ -25,7 +25,9 @@ const FeedTabStateSchema = z.object({
   showEvents: z.boolean().catch(false),
 });
 
-const DEFAULT_FEED_STATE: z.infer<typeof FeedTabStateSchema> = {
+export type FeedTabState = z.infer<typeof FeedTabStateSchema>;
+
+export const DEFAULT_FEED_STATE: FeedTabState = {
   mode: "channel",
   density: "normal",
   showOrchestratorReplies: true,
@@ -44,30 +46,36 @@ export function TeamFeedPanel({
   theme,
   layout,
   navigation,
-  tab,
+  data,
+  history,
+  feedState,
+  onFeedStateChange,
+  directionFilter,
+  onClearDirectionFilter,
   openConfiguration,
-  openDashboard,
-}: PluginWorkspacePanelProps & { openConfiguration?(): void; openDashboard?(): void }) {
+}: Pick<PluginWorkspacePanelProps, "workspaceId" | "theme" | "layout" | "navigation"> & {
+  data: RpcOutput<typeof researchReadRpc>;
+  history: ReturnType<typeof useTeamHistory>;
+  feedState: FeedTabState;
+  onFeedStateChange: (next: FeedTabState) => void;
+  directionFilter?: { from: string; to: string } | null;
+  onClearDirectionFilter?: () => void;
+  openConfiguration?(): void;
+}) {
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const paseo = usePaseo();
   const readFeed = useRpc(researchFeedRpc);
-  const [tabState, setTabState] = useTabState(tab, FeedTabStateSchema, DEFAULT_FEED_STATE);
+  const tabState = feedState;
+  const setTabState = onFeedStateChange;
 
-  const research = useResearch({ workspaceId });
-  const data = research.data;
-  const team = data?.team ?? null;
+  const team = data.team;
 
   const activeIds = useMemo(
-    () => new Set((data?.members ?? []).flatMap(member => (member.agentId ? [member.agentId] : []))),
-    [data?.members],
+    () => new Set(data.members.flatMap(member => (member.agentId ? [member.agentId] : []))),
+    [data.members],
   );
-  const sources = useMemo(() => {
-    const ids = new Set<string>([...Object.keys(data?.identities ?? {}), ...activeIds]);
-    return [...ids].sort().map(agentId => ({ agentId, live: activeIds.has(agentId) }));
-  }, [data?.identities, activeIds]);
 
-  const history = useTeamHistory(sources);
   const ledger = useQuery({
     queryKey: ["research-feed", workspaceId],
     queryFn: () => readFeed({ workspaceId }),
@@ -172,6 +180,7 @@ export function TeamFeedPanel({
 
   const normalizedQuery = search.trim().toLowerCase();
   const matchesFilter = (msg: FeedMessage) => {
+    if (directionFilter && (msg.from !== directionFilter.from || msg.to !== directionFilter.to)) return false;
     if (memberFilter && msg.from !== memberFilter && msg.to !== memberFilter && msg.memberId !== memberFilter) return false;
     if (!normalizedQuery) return true;
     return [msg.shortId ?? "", msg.summary, msg.body, nameOf(msg.from), msg.to ? nameOf(msg.to) : "", msg.threadId ?? ""]
@@ -186,7 +195,7 @@ export function TeamFeedPanel({
       ? feed.mainItems
       : feed.allItems.map(message => ({ message, threadAnchor: undefined }));
     return base.filter(entry => matchesFilter(entry.message));
-  }, [feed, tabState.mode, memberFilter, normalizedQuery]);
+  }, [feed, tabState.mode, directionFilter, memberFilter, normalizedQuery]);
 
   const visibleItems = useMemo(() => {
     if (rawItems.length <= visibleCount) return rawItems;
@@ -225,12 +234,27 @@ export function TeamFeedPanel({
   }, [workspaceId]);
 
   useEffect(() => {
+    if (!directionFilter) return;
+    setMemberFilter(null);
+    setActiveThreadId(null);
+  }, [directionFilter?.from, directionFilter?.to]);
+
+  useEffect(() => {
     threadOffsetsRef.current.clear();
     threadGroupRectsRef.current.clear();
     threadItemOffsetRef.current.clear();
     setThreadGroupLayouts({});
     threadScrollYRef.current.setValue(0);
   }, [activeThreadId]);
+
+  useEffect(() => {
+    mainGroupRectsRef.current.clear();
+    threadGroupRectsRef.current.clear();
+    mainItemOffsetRef.current.clear();
+    threadItemOffsetRef.current.clear();
+    setMainGroupLayouts({});
+    setThreadGroupLayouts({});
+  }, [tabState.density]);
 
   const flashHighlight = (id: string) => {
     setHighlightedId(id);
@@ -350,22 +374,6 @@ export function TeamFeedPanel({
     }
   };
 
-  if (research.isLoading && !data) {
-    return (
-      <View style={{ flex: 1, backgroundColor: c.surface0, padding: 16 }}>
-        <Loading />
-      </View>
-    );
-  }
-
-  if (research.error && !data) {
-    return (
-      <View style={{ flex: 1, backgroundColor: c.surface0, padding: 16, gap: 8 }}>
-        <Text style={{ color: c.statusDanger, fontSize: 13 }}>{String(research.error)}</Text>
-      </View>
-    );
-  }
-
   if (!team || !feed) {
     return (
       <View style={{ flex: 1, backgroundColor: c.surface0, padding: layout.compact ? 16 : 24, gap: 12 }}>
@@ -476,15 +484,56 @@ export function TeamFeedPanel({
                 style={{
                   alignSelf: "center",
                   paddingHorizontal: 10,
-                  paddingVertical: 3,
+                  paddingVertical: compact ? 2 : 3,
                   borderRadius: 12,
                   backgroundColor: withAlpha(c.surface2, 0.85),
-                  marginVertical: 8,
+                  marginVertical: compact ? 5 : 8,
                 }}
               >
                 <Text style={{ color: c.foregroundMuted, fontSize: 10, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{group.day}</Text>
               </View>
             ) : null;
+
+            if (compact) {
+              return (
+                <Fragment key={group.id}>
+                  {dayDivider}
+                  {group.items.map(entry => (
+                    <View
+                      key={entry.message.id}
+                      onLayout={event => handleRowLayout(entry.message.id, event.nativeEvent.layout.y, options.isThreadList)}
+                      style={{ minWidth: 0 }}
+                    >
+                      <FeedMessageRow
+                        message={entry.message}
+                        threadAnchor={entry.threadAnchor}
+                        byId={feed.byId}
+                        nameOf={nameOf}
+                        visualOf={id => visuals.get(id, nameOf(id))}
+                        activeIds={activeIds}
+                        density="compact"
+                        align="left"
+                        grouped={false}
+                        isLastInGroup
+                        showAvatar={false}
+                        inGroup={false}
+                        expanded={expandedIds.has(entry.message.id)}
+                        highlighted={highlightedId === entry.message.id}
+                        inThreadView={options.isThreadList}
+                        colors={c}
+                        navigation={navigation}
+                        onToggleExpand={toggleExpand}
+                        onJumpToMessage={jumpToMessage}
+                        onOpenThread={id => {
+                          setActiveThreadId(id);
+                          threadOffsetsRef.current.clear();
+                        }}
+                      />
+                    </View>
+                  ))}
+                </Fragment>
+              );
+            }
 
             if (group.align === "right") {
               const entry = group.items[0]!;
@@ -768,123 +817,173 @@ export function TeamFeedPanel({
     </Pressable>
   );
 
+  const wideToolbar = panelWidth >= 720 || (panelWidth === 0 && !layout.compact);
+
+  const modePills = (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
+      {(["channel", "threads", "all"] as const).map(mode => {
+        const selected = tabState.mode === mode && !showThreadOnly;
+        const label = mode === "channel"
+          ? t("research.feed.modeChannel")
+          : mode === "threads"
+            ? `${t("research.feed.modeThreads")} (${feed.threads.length})`
+            : `${t("research.feed.modeAll")} (${feed.allItems.length})`;
+        return (
+          <Pressable
+            key={mode}
+            accessibilityRole="button"
+            accessibilityState={{ selected }}
+            onPress={() => {
+              setActiveThreadId(null);
+              setTabState({ ...tabState, mode });
+            }}
+            style={{
+              height: 26,
+              justifyContent: "center",
+              paddingHorizontal: 9,
+              borderRadius: 6,
+              backgroundColor: selected ? c.accent : c.surface1,
+            }}
+          >
+            <Text style={{ color: selected ? c.accentForeground : c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+              {label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
+  const memberPills = orderedMembers.length > 0 || directionFilter ? (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      {directionFilter ? (() => {
+        const fromVisual = visuals.get(directionFilter.from, nameOf(directionFilter.from));
+        const toVisual = visuals.get(directionFilter.to, nameOf(directionFilter.to));
+        return (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("research.history.clear")}
+            onPress={() => onClearDirectionFilter?.()}
+            style={{
+              height: 24,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 8,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: fromVisual.avatarBg,
+              backgroundColor: fromVisual.badgeBg,
+            }}
+          >
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: fromVisual.avatarBg }} />
+            <Text style={{ color: fromVisual.nameColor, fontSize: 11, fontWeight: "700" }}>
+              {nameOf(directionFilter.from)}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>→</Text>
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: toVisual.avatarBg }} />
+            <Text style={{ color: toVisual.nameColor, fontSize: 11, fontWeight: "700" }}>
+              {nameOf(directionFilter.to)}
+            </Text>
+            <Icon name="X" size={10} color={fromVisual.nameColor} />
+          </Pressable>
+        );
+      })() : null}
+      {orderedMembers.map(member => {
+        const mv = visuals.get(member.id, member.name ?? member.id);
+        const active = memberFilter === member.id && !directionFilter;
+        return (
+          <Pressable
+            key={member.id}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            onPress={() => {
+              onClearDirectionFilter?.();
+              setMemberFilter(active ? null : member.id);
+            }}
+            style={{
+              height: 24,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 7,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: active ? mv.avatarBg : c.border,
+              backgroundColor: active ? mv.badgeBg : c.surface1,
+            }}
+          >
+            <View style={{ width: 9, height: 9, borderRadius: 4.5, backgroundColor: mv.avatarBg }} />
+            {mv.isOrchestrator ? <Icon name="Crown" size={10} color={mv.nameColor} /> : null}
+            <Text style={{ color: active ? mv.nameColor : c.foregroundMuted, fontSize: 11, fontWeight: active ? "700" : "500" }}>
+              {member.name ?? member.id}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  ) : null;
+
+  const actionButtons = (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => setTabState({ ...tabState, density: tabState.density === "compact" ? "normal" : "compact" })}
+        style={{ height: 26, justifyContent: "center", paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
+      >
+        <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}>
+          {t(tabState.density === "compact" ? "research.feed.densityCompact" : "research.feed.densityNormal")}
+        </Text>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("research.ui.filters")}
+        accessibilityState={{ selected: filtersOpen }}
+        onPress={() => setFiltersOpen(value => !value)}
+        style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center", borderRadius: 6, borderWidth: 1, borderColor: filtersOpen ? c.accent : c.border, backgroundColor: filtersOpen ? withAlpha(c.accent, 0.12) : c.surface1 }}
+      >
+        <Icon name="SlidersHorizontal" size={13} color={filtersOpen ? c.accent : c.foregroundMuted} />
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("research.feed.jumpBottom")}
+        onPress={() => {
+          stickToBottomRef.current = true;
+          setUnreadCount(0);
+          scrollRef.current?.scrollToEnd({ animated: true });
+        }}
+        style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center", borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
+      >
+        <Icon name="ArrowDown" size={12} color={c.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+
   return (
     <View onLayout={event => setPanelWidth(Math.round(event.nativeEvent.layout.width))} style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
-      <View style={{ paddingHorizontal: 10, paddingTop: 10, paddingBottom: 8, gap: 8, borderBottomWidth: 1, borderColor: c.border }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 14, fontWeight: "700" }}>{t("feedTitle")}</Text>
-            <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11 }}>
-              {t("research.feed.summaryCount", { members: team.members.length, messages: feed.allItems.length })}
-            </Text>
+      <View style={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, borderBottomWidth: 1, borderColor: c.border }}>
+        {wideToolbar ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {modePills}
+            {memberPills ? (
+              <>
+                <View style={{ width: 1, height: 16, backgroundColor: c.border }} />
+                <View style={{ flex: 1, minWidth: 0 }}>{memberPills}</View>
+              </>
+            ) : (
+              <View style={{ flex: 1 }} />
+            )}
+            {actionButtons}
           </View>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setTabState({ ...tabState, density: tabState.density === "compact" ? "normal" : "compact" })}
-            style={{ paddingHorizontal: 7, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
-          >
-            <Text style={{ color: c.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
-              {t(tabState.density === "compact" ? "research.feed.densityCompact" : "research.feed.densityNormal")}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("research.ui.filters")}
-            accessibilityState={{ selected: filtersOpen }}
-            onPress={() => setFiltersOpen(value => !value)}
-            style={{ padding: 6, borderRadius: 6, borderWidth: 1, borderColor: filtersOpen ? c.accent : c.border, backgroundColor: filtersOpen ? withAlpha(c.accent, 0.12) : c.surface1 }}
-          >
-            <Icon name="SlidersHorizontal" size={13} color={filtersOpen ? c.accent : c.foregroundMuted} />
-          </Pressable>
-          {openDashboard ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("research.ui.openDashboard")}
-              onPress={openDashboard}
-              style={{ padding: 6, borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
-            >
-              <Icon name="Network" size={13} color={c.foregroundMuted} />
-            </Pressable>
-          ) : null}
-        </View>
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {(["channel", "threads", "all"] as const).map(mode => {
-            const selected = tabState.mode === mode && !showThreadOnly;
-            const label = mode === "channel"
-              ? t("research.feed.modeChannel")
-              : mode === "threads"
-                ? `${t("research.feed.modeThreads")} (${feed.threads.length})`
-                : t("research.feed.modeAll");
-            return (
-              <Pressable
-                key={mode}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                onPress={() => {
-                  setActiveThreadId(null);
-                  setTabState({ ...tabState, mode });
-                }}
-                style={{
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: selected ? c.accent : c.surface1,
-                }}
-              >
-                <Text style={{ color: selected ? c.accentForeground : c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                  {label}
-                </Text>
-              </Pressable>
-            );
-          })}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("research.feed.jumpBottom")}
-            onPress={() => {
-              stickToBottomRef.current = true;
-              setUnreadCount(0);
-              scrollRef.current?.scrollToEnd({ animated: true });
-            }}
-            style={{ marginLeft: "auto", paddingHorizontal: 7, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: c.border }}
-          >
-            <Icon name="ArrowDown" size={12} color={c.foregroundMuted} />
-          </Pressable>
-        </View>
-
-        {orderedMembers.length > 0 ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 2 }}>
-            {orderedMembers.map(member => {
-              const mv = visuals.get(member.id, member.name ?? member.id);
-              const active = memberFilter === member.id;
-              return (
-                <Pressable
-                  key={member.id}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setMemberFilter(active ? null : member.id)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    paddingHorizontal: 7,
-                    paddingVertical: 3,
-                    borderRadius: 12,
-                    borderWidth: 1,
-                    borderColor: active ? mv.avatarBg : c.border,
-                    backgroundColor: active ? mv.badgeBg : c.surface1,
-                  }}
-                >
-                  <View style={{ width: 9, height: 9, borderRadius: 4.5, backgroundColor: mv.avatarBg }} />
-                  {mv.isOrchestrator ? <Icon name="Crown" size={10} color={mv.nameColor} /> : null}
-                  <Text style={{ color: active ? mv.nameColor : c.foregroundMuted, fontSize: 11, fontWeight: active ? "700" : "500" }}>
-                    {member.name ?? member.id}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        ) : null}
+        ) : (
+          <>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              {modePills}
+              <View style={{ marginLeft: "auto" }}>{actionButtons}</View>
+            </View>
+            {memberPills}
+          </>
+        )}
 
         {filtersOpen ? (
           <View style={{ gap: 7, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}>
@@ -912,16 +1011,19 @@ export function TeamFeedPanel({
               {chip(t("research.feed.showEvents"), tabState.showEvents, () => setTabState({ ...tabState, showEvents: !tabState.showEvents }))}
             </View>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-              {chip(t("research.feed.allParticipants"), memberFilter === null, () => setMemberFilter(null), "all-members")}
+              {chip(t("research.feed.allParticipants"), memberFilter === null && !directionFilter, () => { onClearDirectionFilter?.(); setMemberFilter(null); }, "all-members")}
               {team.members.map(m => {
                 const mv = visuals.get(m.id, m.name ?? m.id);
-                const selected = memberFilter === m.id;
+                const selected = memberFilter === m.id && !directionFilter;
                 return (
                   <Pressable
                     key={m.id}
                     accessibilityRole="button"
                     accessibilityState={{ selected }}
-                    onPress={() => setMemberFilter(selected ? null : m.id)}
+                    onPress={() => {
+                      onClearDirectionFilter?.();
+                      setMemberFilter(selected ? null : m.id);
+                    }}
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
@@ -945,6 +1047,10 @@ export function TeamFeedPanel({
             </View>
           </View>
         ) : null}
+
+        {(data.errors ?? []).map(err => (
+          <Text key={err} style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text>
+        ))}
 
         {Object.entries(history.errors).map(([agentId, error]) => (
           <Text key={agentId} style={{ color: c.statusDanger, fontSize: 11 }}>{nameOf(identities.get(agentId) ?? agentId)}: {error}</Text>

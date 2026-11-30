@@ -193,9 +193,8 @@ export function TeamHeaderPopover({
   );
 
   const quickLinks = [
-    { id: "team-feed", icon: "MessagesSquare", label: t("feedTitle"), location: "explorer" as const },
-    { id: "agent-dashboard", icon: "Network", label: t("dashboardTitle"), location: undefined },
-    { id: "team", icon: "Users", label: t("panelTitle"), location: undefined },
+    { id: "agent-dashboard", icon: "Network", label: t("dashboardTitle") },
+    { id: "team", icon: "Users", label: t("panelTitle") },
   ] as const;
 
   return (
@@ -310,10 +309,7 @@ export function TeamHeaderPopover({
             accessibilityRole="button"
             onPress={() => {
               close();
-              client.openPanel(link.id, {
-                workspaceId: props.workspaceId,
-                ...(link.location ? { location: link.location } : {}),
-              });
+              client.openPanel(link.id, { workspaceId: props.workspaceId });
             }}
             style={({ pressed }) => ({
               flexDirection: "row",

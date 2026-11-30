@@ -1,7 +1,6 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 import { AgentDashboard } from "./client/AgentDashboard";
 import { messages } from "./client/i18n";
-import { TeamFeedPanel } from "./client/TeamFeedPanel";
 import { TeamHeaderIcon, TeamHeaderPopover } from "./client/TeamHeaderButton";
 import { TeamPanel } from "./client/TeamPanel";
 import { SCREEN_ID, TeamScreen, TeamSidebarItem } from "./client/TeamScreen";
@@ -17,20 +16,6 @@ export default function contribute(client: PluginClientContext) {
       <AgentDashboard
         {...props}
         openConfiguration={() => client.openPanel("team", { workspaceId: props.workspaceId })}
-        openFeed={() => client.openPanel("team-feed", { workspaceId: props.workspaceId, location: "explorer" })}
-      />
-    ),
-  });
-  client.addWorkspacePanel({
-    id: "team-feed",
-    title: messages.message("feedTitle"),
-    icon: "MessagesSquare",
-    locations: ["explorer", "workspace"],
-    Component: props => (
-      <TeamFeedPanel
-        {...props}
-        openConfiguration={() => client.openPanel("team", { workspaceId: props.workspaceId })}
-        openDashboard={() => client.openPanel("agent-dashboard", { workspaceId: props.workspaceId })}
       />
     ),
   });
@@ -48,13 +33,13 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   client.addCommandCenterItem({
-    id: "team-feed",
-    title: messages.message("feedTitle"),
-    icon: "MessagesSquare",
-    keywords: ["feed", "chat", "messages", "threads", "cite", "피드", "스레드", "대화", "フィード", "スレッド", "消息流", "群聊", "线程"],
+    id: "agent-dashboard",
+    title: messages.message("dashboardTitle"),
+    icon: "Network",
+    keywords: ["dashboard", "activity", "graph", "feed", "chat", "messages", "threads", "cite", "대시보드", "피드", "스레드", "대화", "ダッシュボード", "フィード", "スレッド", "仪表盘", "消息流", "群聊", "线程"],
     context: "workspace",
     onSelect({ openPanel }) {
-      openPanel("team-feed", { location: "explorer" });
+      openPanel("agent-dashboard");
     },
   });
 
