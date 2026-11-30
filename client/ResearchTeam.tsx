@@ -153,26 +153,28 @@ export function ResearchGraph({
     showEvents: tabState.showEvents,
   };
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
-    <View style={{ paddingHorizontal: 12, paddingVertical: 7, borderBottomWidth: 1, borderColor: c.border, flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 10, rowGap: 6 }}>
-      <View style={{ flexDirection: "row", padding: 2, gap: 2, borderRadius: 8, backgroundColor: c.surface1, borderWidth: 1, borderColor: c.border }}>
+    <View style={{ paddingHorizontal: 14, paddingTop: 9, gap: 4, borderBottomWidth: 1, borderColor: c.border }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 10, rowGap: 4 }}>
+        <View style={{ flex: 1, minWidth: 140, flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 6, rowGap: 2 }}>
+          <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 14.5, fontWeight: "700" }}>{team.workspace}</Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>· {t("research.ui.memberCount", { count: team.members.length })}</Text>
+          {!!working && <Text style={{ color: c.accent, fontSize: 12 }}>· {t("research.ui.workingCount", { count: working })}</Text>}
+          {!!attention && <Text style={{ color: c.statusWarning, fontSize: 12 }}>· {t("research.ui.attentionCount", { count: attention })}</Text>}
+          {!!pending && <Text style={{ color: c.accent, fontSize: 12 }}>· {t("research.ui.pendingCount", { count: pending })}</Text>}
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Pressable accessibilityRole="button" disabled={!leadState?.agentId || !navigation} onPress={() => leadState?.agentId && navigation?.openAgent({ agentId: leadState.agentId })} style={{ paddingHorizontal: 8, paddingVertical: 4, opacity: leadState?.agentId && navigation ? 1 : 0.5 }}><Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.ui.openCoordinator")}</Text></Pressable>
+          {openConfiguration && <Pressable accessibilityRole="button" onPress={openConfiguration} style={{ borderWidth: 1, borderColor: c.border, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.openConfiguration")}</Text></Pressable>}
+        </View>
+      </View>
+      <View style={{ flexDirection: "row", gap: 18 }}>
         {(["overview", "feed"] as const).map(id => {
           const selected = tab === id;
           return <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected }} onPress={() => setTab(id)}
-            style={{ paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6, backgroundColor: selected ? c.surface2 : "transparent" }}>
-            <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: selected ? "700" : "500" }}>{t(id === "overview" ? "research.ui.overview" : "feedTitle")}</Text>
+            style={{ paddingTop: 3, paddingBottom: 7, borderBottomWidth: 2, borderColor: selected ? c.accent : "transparent" }}>
+            <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 12.5, fontWeight: "600" }}>{t(id === "overview" ? "research.ui.overview" : "feedTitle")}</Text>
           </Pressable>;
         })}
-      </View>
-      <View style={{ flex: 1, minWidth: 120, flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 6, rowGap: 2 }}>
-        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600" }}>{team.workspace}</Text>
-        <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>· {t("research.ui.memberCount", { count: team.members.length })}</Text>
-        {!!working && <Text style={{ color: c.accent, fontSize: 11.5 }}>· {t("research.ui.workingCount", { count: working })}</Text>}
-        {!!attention && <Text style={{ color: c.statusWarning, fontSize: 11.5 }}>· {t("research.ui.attentionCount", { count: attention })}</Text>}
-        {!!pending && <Text style={{ color: c.accent, fontSize: 11.5 }}>· {t("research.ui.pendingCount", { count: pending })}</Text>}
-      </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-        <Pressable accessibilityRole="button" disabled={!leadState?.agentId || !navigation} onPress={() => leadState?.agentId && navigation?.openAgent({ agentId: leadState.agentId })} style={{ paddingHorizontal: 8, paddingVertical: 4, opacity: leadState?.agentId && navigation ? 1 : 0.5 }}><Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.ui.openCoordinator")}</Text></Pressable>
-        {openConfiguration && <Pressable accessibilityRole="button" onPress={openConfiguration} style={{ borderWidth: 1, borderColor: c.border, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.openConfiguration")}</Text></Pressable>}
       </View>
     </View>
     {tab === "feed" ? (
