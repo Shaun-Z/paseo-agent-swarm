@@ -3,7 +3,7 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { z } from "zod";
 import { withAlpha } from "../shared/color";
@@ -16,6 +16,7 @@ import { FeedMessageRow, formatShortTime } from "./FeedMessageRow";
 import { messages } from "./i18n";
 import { StickyAvatarRail, useProviderIcons } from "./MemberAvatar";
 import type { useTeamHistory } from "./useTeamHistory";
+import { bindFeedJump, feedArrivalId, matchesFeedJump, observeFeedArrivals, type FeedArrivals, type FeedJump, type FeedLayoutGeneration } from "./team-feed-state";
 
 export const FeedTabStateSchema = z.object({
   mode: z.enum(["channel", "threads", "all"]).catch("channel"),
@@ -117,8 +118,9 @@ export function TeamFeedPanel({
   const [mainGroupLayouts, setMainGroupLayouts] = useState<Record<string, { y: number; height: number }>>({});
   const [threadGroupLayouts, setThreadGroupLayouts] = useState<Record<string, { y: number; height: number }>>({});
   const stickToBottomRef = useRef(true);
-  const prevTotalRef = useRef(0);
-  const pendingJumpRef = useRef<string | null>(null);
+  const arrivalsRef = useRef<FeedArrivals | undefined>(undefined);
+  const pendingJumpRef = useRef<FeedJump | null>(null);
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const viewportHeightRef = useRef(0);
   const contentHeightRef = useRef(0);
@@ -203,21 +205,18 @@ export function TeamFeedPanel({
   }, [rawItems, visibleCount]);
 
   const hiddenEarlierCount = Math.max(0, rawItems.length - visibleItems.length);
+  const feedScope = JSON.stringify([workspaceId, team?.id]);
+  const viewKeyFor = (mode: FeedTabState["mode"], thread: string | null) => JSON.stringify([
+    feedScope, mode, thread, panelWidth >= 840, tabState.density, tabState.showOrchestratorReplies,
+    tabState.showAllReplies, tabState.showEvents, normalizedQuery, memberFilter, directionFilter?.from, directionFilter?.to,
+  ]);
+  const viewKey = viewKeyFor(tabState.mode, activeThreadId);
+  const generation = useMemo<FeedLayoutGeneration>(() => ({ key: viewKey }), [viewKey]);
+  const activeGeneration = useRef<FeedLayoutGeneration | null>(null);
 
-  // Track new arrivals when user has scrolled up.
-  useEffect(() => {
-    const nextLen = rawItems.length;
-    if (prevTotalRef.current > 0 && nextLen > prevTotalRef.current && !stickToBottomRef.current) {
-      setUnreadCount(count => count + (nextLen - prevTotalRef.current));
-    }
-    prevTotalRef.current = nextLen;
-  }, [rawItems.length]);
-
-  useEffect(() => () => { if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current); }, []);
-  useEffect(() => {
-    setActiveThreadId(null);
-    setUnreadCount(0);
-    setVisibleCount(40);
+  useLayoutEffect(() => {
+    activeGeneration.current = generation;
+    pendingJumpRef.current = bindFeedJump(pendingJumpRef.current, generation);
     offsetsRef.current.clear();
     threadOffsetsRef.current.clear();
     mainGroupRectsRef.current.clear();
@@ -226,11 +225,29 @@ export function TeamFeedPanel({
     threadItemOffsetRef.current.clear();
     setMainGroupLayouts({});
     setThreadGroupLayouts({});
+    return () => {
+      activeGeneration.current = null;
+      if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+    };
+  }, [generation]);
+
+  useEffect(() => {
+    const previous = arrivalsRef.current;
+    const { next, appended } = observeFeedArrivals(previous, feedScope, (feed?.orderedMessages ?? []).map(feedArrivalId), new Set(rawItems.map(entry => feedArrivalId(entry.message))));
+    arrivalsRef.current = next;
+    if (previous?.scope !== feedScope || stickToBottomRef.current) setUnreadCount(0);
+    else if (appended > 0) setUnreadCount(count => count + appended);
+  }, [feed, feedScope, rawItems]);
+
+  useEffect(() => () => { if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current); }, []);
+  useEffect(() => {
+    setActiveThreadId(null);
+    setUnreadCount(0);
+    setVisibleCount(40);
     mainScrollYRef.current.setValue(0);
     threadScrollYRef.current.setValue(0);
     contentHeightRef.current = 0;
     stickToBottomRef.current = true;
-    prevTotalRef.current = 0;
   }, [workspaceId]);
 
   useEffect(() => {
@@ -240,21 +257,8 @@ export function TeamFeedPanel({
   }, [directionFilter?.from, directionFilter?.to]);
 
   useEffect(() => {
-    threadOffsetsRef.current.clear();
-    threadGroupRectsRef.current.clear();
-    threadItemOffsetRef.current.clear();
-    setThreadGroupLayouts({});
     threadScrollYRef.current.setValue(0);
   }, [activeThreadId]);
-
-  useEffect(() => {
-    mainGroupRectsRef.current.clear();
-    threadGroupRectsRef.current.clear();
-    mainItemOffsetRef.current.clear();
-    threadItemOffsetRef.current.clear();
-    setMainGroupLayouts({});
-    setThreadGroupLayouts({});
-  }, [tabState.density]);
 
   const flashHighlight = (id: string) => {
     setHighlightedId(id);
@@ -262,8 +266,8 @@ export function TeamFeedPanel({
     highlightTimerRef.current = setTimeout(() => setHighlightedId(current => (current === id ? null : current)), 2400);
   };
 
-  const scrollToOffset = (targetScroll: ScrollView | null, y: number) => {
-    stickToBottomRef.current = false;
+  const scrollToOffset = (targetScroll: ScrollView | null, y: number, thread: boolean) => {
+    if (!thread) stickToBottomRef.current = false;
     targetScroll?.scrollTo({ y: Math.max(0, y - 16), animated: true });
   };
 
@@ -271,46 +275,62 @@ export function TeamFeedPanel({
     if (!feed) return;
     const targetMsg = feed.byId.get(targetId);
     if (!targetMsg) return;
+    if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+    pendingJumpRef.current = null;
+    const queueJump = (thread: boolean, destination = viewKey) => {
+      pendingJumpRef.current = { id: targetId, viewKey: destination, thread, generation: destination === viewKey ? generation : null };
+    };
 
     const wide = panelWidth >= 840;
     const inActiveThread = activeThreadId && feed.threadById.get(activeThreadId)?.messageIds.includes(targetId);
     if (inActiveThread) {
       const y = threadOffsetsRef.current.get(targetId);
       if (y !== undefined) {
-        scrollToOffset(threadScrollRef.current, y);
+        scrollToOffset(threadScrollRef.current, y, true);
         flashHighlight(targetId);
       } else {
-        pendingJumpRef.current = targetId;
+        queueJump(true);
       }
       return;
     }
 
     const idxInRaw = rawItems.findIndex(entry => entry.message.id === targetId);
-    if (idxInRaw >= 0 && (!activeThreadId || wide)) {
+    if (idxInRaw >= 0 && tabState.mode !== "threads" && (!activeThreadId || wide)) {
       const needed = rawItems.length - idxInRaw;
       if (needed > visibleCount) {
-        pendingJumpRef.current = targetId;
+        queueJump(false);
         setVisibleCount(needed + 10);
         return;
       }
       const y = offsetsRef.current.get(targetId);
       if (y !== undefined) {
-        scrollToOffset(scrollRef.current, y);
+        scrollToOffset(scrollRef.current, y, false);
         flashHighlight(targetId);
-        return;
+      } else {
+        queueJump(false);
       }
+      return;
     }
 
     // Target is hidden inside a collapsed thread or different mode.
     if (targetMsg.threadId && feed.threadById.has(targetMsg.threadId)) {
-      pendingJumpRef.current = targetId;
+      queueJump(true, viewKeyFor(tabState.mode, targetMsg.threadId));
       setActiveThreadId(targetMsg.threadId);
       return;
     }
 
-    pendingJumpRef.current = targetId;
+    if (!feed.allItems.includes(targetMsg) || !matchesFilter(targetMsg)) return;
+    queueJump(false, viewKeyFor("all", null));
     setActiveThreadId(null);
     setTabState({ ...tabState, mode: "all" });
+  };
+
+  const jumpToBottom = () => {
+    if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+    pendingJumpRef.current = null;
+    stickToBottomRef.current = true;
+    setUnreadCount(0);
+    scrollRef.current?.scrollToEnd({ animated: true });
   };
 
   const toggleExpand = (id: string) => {
@@ -323,13 +343,15 @@ export function TeamFeedPanel({
   };
 
   const commitMessageOffset = (id: string, absoluteY: number, isThreadList: boolean) => {
+    if (generation !== activeGeneration.current) return;
     const map = isThreadList ? threadOffsetsRef.current : offsetsRef.current;
     map.set(id, absoluteY);
-    if (pendingJumpRef.current === id) {
+    if (matchesFeedJump(pendingJumpRef.current, id, isThreadList, generation, activeGeneration.current)) {
       pendingJumpRef.current = null;
-      const targetScroll = isThreadList ? threadScrollRef.current : scrollRef.current;
-      setTimeout(() => {
-        scrollToOffset(targetScroll, absoluteY);
+      jumpTimerRef.current = setTimeout(() => {
+        if (generation !== activeGeneration.current) return;
+        const targetScroll = isThreadList ? threadScrollRef.current : scrollRef.current;
+        scrollToOffset(targetScroll, absoluteY, isThreadList);
         flashHighlight(id);
       }, 20);
     }
@@ -346,6 +368,7 @@ export function TeamFeedPanel({
     height: number,
     isThreadList: boolean,
   ) => {
+    if (generation !== activeGeneration.current) return;
     const rectMap = isThreadList ? threadGroupRectsRef.current : mainGroupRectsRef.current;
     rectMap.set(groupId, { y, height });
     const itemMap = isThreadList ? threadItemOffsetRef.current : mainItemOffsetRef.current;
@@ -366,6 +389,7 @@ export function TeamFeedPanel({
   };
 
   const handleGroupItemLayout = (groupId: string, messageId: string, y: number, isThreadList: boolean) => {
+    if (generation !== activeGeneration.current) return;
     const itemMap = isThreadList ? threadItemOffsetRef.current : mainItemOffsetRef.current;
     itemMap.set(messageId, { groupId, y });
     const rect = (isThreadList ? threadGroupRectsRef.current : mainGroupRectsRef.current).get(groupId);
@@ -420,6 +444,7 @@ export function TeamFeedPanel({
           contentContainerStyle={{ paddingTop: 6, paddingBottom: 12, paddingHorizontal: 0 }}
           keyboardShouldPersistTaps="handled"
           onContentSizeChange={(_, h) => {
+            if (generation !== activeGeneration.current) return;
             if (!options.isThreadList) {
               const changed = Math.abs(h - contentHeightRef.current) > 1;
               contentHeightRef.current = h;
@@ -430,6 +455,7 @@ export function TeamFeedPanel({
             }
           }}
           onLayout={event => {
+            if (generation !== activeGeneration.current) return;
             const height = event.nativeEvent.layout.height;
             if (options.isThreadList) {
               setThreadViewportHeight(current => (current === height ? current : height));
@@ -439,15 +465,17 @@ export function TeamFeedPanel({
             }
           }}
           onScroll={event => {
+            if (generation !== activeGeneration.current) return;
             const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
             activeScrollY.setValue(contentOffset.y);
             if (options.isThreadList) return;
             const atBottom = layoutMeasurement.height + contentOffset.y >= contentSize.height - 48;
             stickToBottomRef.current = atBottom;
-            if (atBottom && unreadCount > 0) setUnreadCount(0);
+            if (atBottom) setUnreadCount(0);
           }}
           scrollEventThrottle={16}
         >
+          <Fragment key={viewKey}>
           {options.showEarlier && hiddenEarlierCount > 0 ? (
             <Pressable
               accessibilityRole="button"
@@ -660,16 +688,13 @@ export function TeamFeedPanel({
               </Fragment>
             );
           })}
+          </Fragment>
         </ScrollView>
 
         {!options.isThreadList && unreadCount > 0 ? (
           <Pressable
             accessibilityRole="button"
-            onPress={() => {
-              stickToBottomRef.current = true;
-              setUnreadCount(0);
-              scrollRef.current?.scrollToEnd({ animated: true });
-            }}
+            onPress={jumpToBottom}
             style={{
               position: "absolute",
               bottom: 12,
@@ -947,11 +972,7 @@ export function TeamFeedPanel({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("research.feed.jumpBottom")}
-        onPress={() => {
-          stickToBottomRef.current = true;
-          setUnreadCount(0);
-          scrollRef.current?.scrollToEnd({ animated: true });
-        }}
+        onPress={jumpToBottom}
         style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center", borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}
       >
         <Icon name="ArrowDown" size={12} color={c.foregroundMuted} />

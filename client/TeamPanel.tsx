@@ -3,8 +3,6 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { researchApplyRpc } from "../shared/research-rpc";
 import { ResearchTeamEditor } from "./ResearchTeam";
 
-export const PROJECT_TEAMS_KEY = ["workspace-agents", "projects"] as const;
-
 type EditorProps = Pick<PluginScreenProps, "theme" | "layout" | "navigation"> & {
   target: { workspaceId: string } | { projectId: string };
   onApplied?(result: RpcOutput<typeof researchApplyRpc>): void;

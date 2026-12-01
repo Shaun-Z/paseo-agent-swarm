@@ -5,7 +5,7 @@ import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { PROJECT_STATE_TEMPLATE, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, teamProjectState, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamIgnoreWrite } from "./prompt-storage";
-import { projectOf, projectTeams } from "./team-directory";
+import { projectOf, projectTeams, resolveProjectTeam } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
 import { workspaceLabel } from "../shared/apply-plan";
 
@@ -33,29 +33,35 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
   const agent = (await paseo.agents.ref(request.agentId).refresh())?.agent;
   const teamId = agent?.labels[TEAM_LABEL], memberId = agent?.labels[MEMBER_LABEL];
   if (!agent || agent.archivedAt || agent.workspaceId !== request.workspaceId || !teamId || !memberId) return;
-  const project = await projectOf(paseo, { workspaceId: request.workspaceId });
-  const listing = await projectTeams(project);
-  if (listing.errors.length) throw new Error(listing.errors.join("\n"));
-  const team = listing.teams.find(entry => entry.team.id === teamId)?.team;
-  if (!team?.members.some(member => member.id === memberId)) return;
-  const workspace = await paseo.workspaces.ref(request.workspaceId).refresh();
-  if (!workspace || workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) return;
-  const env = await ensureTeamStorage(project.root, team.id);
-  const tool = createTeamSendMessageTool({
-    projectRoot: project.root,
-    projectId: project.id,
-    projectName: project.name,
-    workspaceId: request.workspaceId,
-    teamId: team.id,
-    senderMemberId: memberId,
-    senderAgentId: request.agentId,
-    paseo,
-    ensureStorage: ensureTeamStorage,
-  });
-  return {
-    ...request,
-    env: { ...request.env, ...env },
-    tools: [...request.tools.filter(existing => existing.name !== tool.name), tool],
-    appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId)],
-  };
+  try {
+    const project = await projectOf(paseo, { workspaceId: request.workspaceId });
+    const { own, errors } = resolveProjectTeam(await projectTeams(project), teamId);
+    if (errors.length) throw new Error(errors.join("\n"));
+    if (!own?.team.members.some(member => member.id === memberId)) throw new Error("The team or member is no longer configured.");
+    const { team, file } = own;
+    const workspace = await paseo.workspaces.ref(request.workspaceId).refresh();
+    if (!workspace || workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The team definition does not match the Workspace title.");
+    // Apply can open a session while holding the Project write lock, so this hook must stay outside it.
+    const env = await ensureTeamStorage(project.root, team.id);
+    const tool = createTeamSendMessageTool({
+      projectRoot: project.root,
+      projectId: project.id,
+      projectName: project.name,
+      workspaceId: request.workspaceId,
+      teamId: team.id,
+      teamFile: file,
+      senderMemberId: memberId,
+      senderAgentId: request.agentId,
+      paseo,
+      ensureStorage: ensureTeamStorage,
+    });
+    return {
+      ...request,
+      env: { ...request.env, ...env },
+      tools: [...request.tools.filter(existing => existing.name !== tool.name), tool],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId)],
+    };
+  } catch (error) {
+    console.warn(`Could not initialize team ${teamId} for agent ${request.agentId}: ${String(error)}`);
+  }
 }

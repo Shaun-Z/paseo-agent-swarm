@@ -6,19 +6,20 @@ import { appendFile, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { researchFeedRpc } from "../shared/research-rpc";
+import { THREAD_ID_PATTERN } from "../shared/message-digest";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
 import { FeedTagSchema, StructuredFeedMessageSchema, type StructuredFeedMessage } from "../shared/team-feed";
 import { teamFeedFile } from "../shared/team-storage";
 import { allPages } from "./pagination";
 import { projectFileInfo } from "./project-files";
 import { exclusive, researchContext } from "./research-team";
-import { projectTeams } from "./team-directory";
+import { projectTeams, resolveProjectTeam } from "./team-directory";
 
 type Api = PluginHandlerContext["paseo"];
 
 const ToolInputSchema = z.object({
   toMemberId: z.string().trim().min(1).describe("Target teammate member ID (not agentId or roleId)."),
-  threadId: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, "Use a short alphanumeric/hyphen/underscore thread slug.").describe("Short thread slug; reuse the incoming thread ID when replying, or pick a short kebab-case slug for a new topic."),
+  threadId: z.string().trim().regex(THREAD_ID_PATTERN, "Use a short alphanumeric/hyphen/underscore thread slug.").describe("Short thread slug; reuse the incoming thread ID when replying, or pick a short kebab-case slug for a new topic."),
   threadTitle: z.string().trim().min(1).max(80).optional().describe("Optional short human-readable title when starting a new thread."),
   replyTo: z.string().trim().regex(/^#[1-9]\d*$/, "Use #N format such as #3.").optional().describe("Optional #N message ID this message replies to or cites."),
   summary: z.string().trim().min(1).max(160).describe("Required concise 1-sentence summary shown in the team chat feed."),
@@ -26,24 +27,52 @@ const ToolInputSchema = z.object({
   tag: FeedTagSchema.optional().describe("Optional semantic tag: task, question, update, report, blocker, or decision."),
 });
 
-export async function readFeedLedger(projectRoot: string, teamId: string): Promise<StructuredFeedMessage[]> {
-  const root = await realpath(projectRoot);
+// A pending record precedes its terminal marker. Legacy records are delivered by default.
+// Only delivered records appear in the feed. Delivered and pending records can be cited.
+type DeliveryStatus = "delivered" | "failed";
+const deliveryKey = (seq: number, deliveryId: string) => JSON.stringify([seq, deliveryId]);
+
+async function readLedger(root: string, teamId: string) {
   const rel = teamFeedFile(teamId);
   const info = await projectFileInfo(root, rel);
-  if (!info) return [];
-  const raw = await readFile(join(root, rel), "utf8");
-  const messages: StructuredFeedMessage[] = [];
+  const raw = info ? await readFile(join(root, rel), "utf8") : "";
+  const records = new Map<number, { message: StructuredFeedMessage; pending: boolean }>();
+  const outcomes = new Map<string, DeliveryStatus>();
+  let maxSeq = 0;
   for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!line.trim()) continue;
+    let entry: unknown;
     try {
-      const parsed = StructuredFeedMessageSchema.safeParse(JSON.parse(trimmed));
-      if (parsed.success) messages.push(parsed.data);
+      entry = JSON.parse(line);
     } catch {
       // Skip malformed partial lines so the feed remains readable.
+      continue;
     }
+    if (!entry || typeof entry !== "object" || !("seq" in entry) || typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq <= 0) continue;
+    const { seq } = entry;
+    maxSeq = Math.max(maxSeq, seq);
+    const status = "status" in entry ? entry.status : undefined;
+    if ((status === "delivered" || status === "failed") && "deliveryId" in entry && typeof entry.deliveryId === "string" && entry.deliveryId) {
+      const key = deliveryKey(seq, entry.deliveryId);
+      if (!outcomes.has(key)) outcomes.set(key, status);
+      continue;
+    }
+    if ((status !== undefined && status !== "pending") || records.has(seq)) continue;
+    const parsed = StructuredFeedMessageSchema.safeParse(entry);
+    if (parsed.success) records.set(seq, { message: parsed.data, pending: status === "pending" });
   }
-  return messages;
+  const messages: StructuredFeedMessage[] = [];
+  const statuses = new Map<number, DeliveryStatus | "pending">();
+  for (const [seq, { message, pending }] of records) {
+    const status = outcomes.get(deliveryKey(seq, message.deliveryId)) ?? (pending ? "pending" : "delivered");
+    statuses.set(seq, status);
+    if (status === "delivered") messages.push(message);
+  }
+  return { messages, statuses, maxSeq, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
+}
+
+export async function readFeedLedger(projectRoot: string, teamId: string): Promise<StructuredFeedMessage[]> {
+  return (await readLedger(await realpath(projectRoot), teamId)).messages;
 }
 
 export async function readTeamFeed(
@@ -71,7 +100,7 @@ export function teamMessengerPrompt(team: ResearchTeam, memberId: string): strin
   ].join("\n");
 }
 
-function formatDeliveredEnvelope(record: StructuredFeedMessage): string {
+function formatDeliveredEnvelope(record: StructuredFeedMessage & { threadId: string }): string {
   const parts = [`#${record.seq}`, `thread: ${record.threadId}`];
   if (record.replyToSeq !== undefined) parts.push(`re: #${record.replyToSeq}`);
   if (record.tag) parts.push(record.tag);
@@ -84,6 +113,7 @@ export function createTeamSendMessageTool(params: {
   projectName: string;
   workspaceId: string;
   teamId: string;
+  teamFile?: string;
   senderMemberId: string;
   senderAgentId: string;
   paseo: Api;
@@ -95,13 +125,14 @@ export function createTeamSendMessageTool(params: {
     description: "Send a tracked message to another configured member of this Paseo team with mandatory threadId and concise summary.",
     input: ToolInputSchema,
     async execute(input) {
-      const root = await realpath(params.projectRoot);
+      let root: string;
+      try { root = await realpath(params.projectRoot); }
+      catch (error) { return { isError: true, text: `Could not read the Project checkout: ${String(error)}` }; }
       return exclusive(`${root}:${params.teamId}:feed`, async () => {
-        const listing = await projectTeams({ id: params.projectId, name: params.projectName, root });
-        if (listing.errors.length) {
-          return { isError: true, text: `Team configuration has errors: ${listing.errors.join("; ")}` };
+        const { own, errors } = resolveProjectTeam(await projectTeams({ id: params.projectId, name: params.projectName, root }), params.teamId, params.teamFile);
+        if (errors.length) {
+          return { isError: true, text: `Team configuration has errors: ${errors.join("; ")}` };
         }
-        const own = listing.teams.find(entry => entry.team.id === params.teamId);
         if (!own) {
           return { isError: true, text: `Team ${params.teamId} is no longer configured in this Project.` };
         }
@@ -114,15 +145,20 @@ export function createTeamSendMessageTool(params: {
           return { isError: true, text: `Unknown teammate "${input.toMemberId}". Valid teammates: ${validRecipients.join(", ") || "none"}.` };
         }
 
-        const existing = await readFeedLedger(root, params.teamId);
+        let ledger: Awaited<ReturnType<typeof readLedger>>;
+        try { ledger = await readLedger(root, params.teamId); }
+        catch (error) { return { isError: true, text: `Could not read the team feed. The message was not delivered. ${String(error)}` }; }
+        const existing = ledger.messages;
         let replyToSeq: number | undefined;
         if (input.replyTo) {
           const parsedSeq = Number(input.replyTo.slice(1));
-          if (!existing.some(entry => entry.seq === parsedSeq)) {
-            const recent = existing.slice(-5).map(entry => `#${entry.seq} (${entry.threadId})`).join(", ");
+          const status = ledger.statuses.get(parsedSeq);
+          if (status === undefined || status === "failed") {
+            const recent = existing.slice(-5).map(entry => `#${entry.seq}${entry.threadId ? ` (${entry.threadId})` : ""}`).join(", ");
+            const reason = status === "failed" ? `Referenced message ${input.replyTo} failed to deliver.` : `Referenced message ${input.replyTo} does not exist in this team feed.`;
             return {
               isError: true,
-              text: `Referenced message ${input.replyTo} does not exist in this team feed.${recent ? ` Recent IDs: ${recent}.` : " No structured messages exist yet; omit replyTo."}`,
+              text: `${reason}${recent ? ` Recent IDs: ${recent}.` : " No delivered messages are available to list."}`,
             };
           }
           replyToSeq = parsedSeq;
@@ -140,9 +176,10 @@ export function createTeamSendMessageTool(params: {
         }
         const targetAgent = targets[0]!;
 
-        const seq = existing.reduce((max, entry) => Math.max(max, entry.seq), 0) + 1;
+        const seq = ledger.maxSeq + 1;
+        if (!Number.isSafeInteger(seq)) return { isError: true, text: "The team feed has run out of message numbers. The message was not delivered." };
         const deliveryId = `teammsg:${params.teamId}:${seq}:${randomUUID().slice(0, 8)}`;
-        const record: StructuredFeedMessage = {
+        const record: StructuredFeedMessage & { threadId: string } = {
           seq,
           deliveryId,
           threadId: input.threadId,
@@ -158,19 +195,37 @@ export function createTeamSendMessageTool(params: {
           timestamp: Date.now(),
         };
 
-        await params.paseo.agents.ref(targetAgent.id).send(formatDeliveredEnvelope(record), {
-          sourceAgentId: params.senderAgentId,
-          activeTurnBehavior: "queue",
-          messageId: deliveryId,
-        });
-
-        await params.ensureStorage(root, params.teamId);
         const rel = teamFeedFile(params.teamId);
-        await projectFileInfo(root, rel);
-        await appendFile(join(root, rel), `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+        const append = (entry: object, leadingNewline = false) => appendFile(join(root, rel), `${leadingNewline ? "\n" : ""}${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
+        try {
+          await params.ensureStorage(root, params.teamId);
+          await projectFileInfo(root, rel);
+          await append({ ...record, status: "pending" }, ledger.needsNewline);
+        } catch (error) {
+          return { isError: true, text: `Could not write to the team feed. The message was not delivered. ${String(error)}` };
+        }
+
+        try {
+          await params.paseo.agents.ref(targetAgent.id).send(formatDeliveredEnvelope(record), {
+            sourceAgentId: params.senderAgentId,
+            activeTurnBehavior: "queue",
+            messageId: deliveryId,
+          });
+        } catch (error) {
+          const detail = String(error);
+          try { await append({ seq, deliveryId, status: "failed", error: detail }); }
+          catch (ledgerError) { console.warn(`Could not record failure for team ${params.teamId} message #${seq}: ${String(ledgerError)}`); }
+          return { isError: true, text: `Message #${seq} was not delivered. ${detail}` };
+        }
+        let warning = "";
+        try { await append({ seq, deliveryId, status: "delivered" }); }
+        catch (error) {
+          warning = " The team feed could not record the confirmation.";
+          console.warn(`Could not confirm delivery for team ${params.teamId} message #${seq}: ${String(error)}`);
+        }
 
         return {
-          text: `Delivered #${seq} to ${input.toMemberId} in thread "${input.threadId}".`,
+          text: `Delivered #${seq} to ${input.toMemberId} in thread "${input.threadId}".${warning}`,
           structuredContent: {
             seq,
             messageId: `#${seq}`,

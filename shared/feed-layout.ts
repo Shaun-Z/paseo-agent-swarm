@@ -1,4 +1,4 @@
-import type { FeedMessage, FeedThread } from "./team-feed";
+import { forwardTimeDelta, type FeedMessage, type FeedThread } from "./team-feed";
 
 export const STICKY_AVATAR_BOTTOM_INSET = 8;
 
@@ -37,11 +37,13 @@ export function stickyAvatarRange(input: {
   viewportHeight: number;
   bottomInset?: number;
 }): StickyAvatarRange | null {
-  const maxTravel = input.groupHeight - input.avatarSize;
-  if (maxTravel <= 0.5 || input.viewportHeight <= 0) return null;
-  const inset = input.bottomInset ?? STICKY_AVATAR_BOTTOM_INSET;
-  const s0 = input.groupTop + input.avatarSize + inset - input.viewportHeight;
+  const { groupTop, groupHeight, avatarSize, viewportHeight, bottomInset = STICKY_AVATAR_BOTTOM_INSET } = input;
+  if (![groupTop, groupHeight, avatarSize, viewportHeight, bottomInset].every(Number.isFinite)) return null;
+  const maxTravel = groupHeight - avatarSize;
+  if (maxTravel <= 0.5 || viewportHeight <= 0) return null;
+  const s0 = groupTop + avatarSize + bottomInset - viewportHeight;
   const s1 = s0 + maxTravel;
+  if (!Number.isFinite(s0) || !Number.isFinite(s1) || s1 <= s0) return null;
   return {
     inputRange: [s0, s1],
     outputRange: [-maxTravel, 0],
@@ -66,7 +68,7 @@ export function groupFeedRows(
 ): FeedRowGroup[] {
   let lastDay = "";
   const prepared = items.map(item => {
-    const day = dayKeyOf(item.message.timestamp);
+    const day = dayKeyOf(Number.isFinite(item.message.timestamp) ? item.message.timestamp : null);
     const showDay = Boolean(day && day !== lastDay);
     if (day) lastDay = day;
     return {
@@ -86,9 +88,7 @@ export function groupFeedRows(
     && curr.message.kind !== "user"
     && prev.message.from === curr.message.from
     && prev.message.to === curr.message.to
-    && prev.message.timestamp !== null
-    && curr.message.timestamp !== null
-    && curr.message.timestamp - prev.message.timestamp <= 5 * 60_000,
+    && (forwardTimeDelta(prev.message.timestamp, curr.message.timestamp) ?? Infinity) <= 5 * 60_000,
   );
 
   const rawGroups: (typeof prepared)[] = [];

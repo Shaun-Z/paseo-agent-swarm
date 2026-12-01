@@ -15,6 +15,7 @@ import {
 } from "react-native";
 import { z } from "zod";
 import { withAlpha } from "../shared/color";
+import { dashboardBadgeColors } from "../shared/dashboard-status";
 import { buildAgentForest, canArchive, canDismiss, dismissibleIds, filterForest, type ActivityFilter, type AgentForest, titleParts, type AgentNode } from "../shared/agent-tree";
 import {
   DASHBOARD_DENSITIES,
@@ -32,9 +33,6 @@ import {
 } from "../shared/subagents";
 import { messages } from "./i18n";
 
-const RED = "#ff5a5f";
-const GLOW = "#ff9a9d";
-const AMBER = "#ffb347";
 const stateSchema = z.object({
   showClosed: z.boolean(),
   dismissed: z.array(z.string()).catch([]),
@@ -148,7 +146,7 @@ function Badge({
           width: dotSize,
           height: dotSize,
           borderRadius: dotSize / 2,
-          backgroundColor: AMBER,
+          backgroundColor: colors.statusWarning,
           opacity: flow.interpolate({
             inputRange: [0, 0.5, 1],
             outputRange: [0.45, 1, 0.45],
@@ -160,21 +158,21 @@ function Badge({
   const badgeSize = layout.showChips ? 17 : layout.autoWidth ? 13 : 15;
   const badgeFontSize = layout.showChips ? 11 : layout.autoWidth ? 9 : 10;
   const badgeLineHeight = layout.showChips ? 14 : layout.autoWidth ? 11 : 12;
+  const badgeColors = dashboardBadgeColors(node.badge, colors);
   return (
     <View
       style={{
         width: badgeSize,
         height: badgeSize,
         borderRadius: Math.ceil(badgeSize / 2),
-        backgroundColor:
-          node.badge === "attention" ? RED : node.badge === "question" ? colors.statusWarning : colors.statusSuccess,
+        backgroundColor: badgeColors.background,
         alignItems: "center",
         justifyContent: "center",
       }}
     >
       <Text
         style={{
-          color: node.badge === "question" ? colors.surface0 : colors.accentForeground,
+          color: badgeColors.foreground,
           fontSize: badgeFontSize,
           fontWeight: "800",
           lineHeight: badgeLineHeight,
@@ -556,15 +554,15 @@ function Card(
     borderStyle:
       !layout.showChips && node.waiting ? ("dashed" as const) : undefined,
     borderColor: node.live
-      ? RED
+      ? colors.statusDanger
       : node.delegating
-        ? AMBER
+        ? colors.statusWarning
         : root
           ? colors.accent
           : colors.border,
     borderRadius: layout.borderRadius,
     backgroundColor: colors.surface1,
-    shadowColor: RED,
+    shadowColor: colors.statusDanger,
     shadowOpacity: node.live ? layout.glowOpacity : 0,
     shadowRadius: layout.glowRadius,
     shadowOffset: { width: 0, height: 0 },
@@ -639,6 +637,7 @@ function Card(
       outputRange: [0, 0, layout.arrivalFlash.opacity, 0],
     }) ?? 0;
   const flashInset = layout.autoWidth ? -1 : -2;
+  const glowColor = withAlpha(colors.statusDanger, 0.65);
   const liveCard = (
     <Animated.View style={{ transform: [{ scale: ping }] }}>
       <Animated.View
@@ -651,9 +650,9 @@ function Card(
           right: -1,
           borderRadius: layout.borderRadius,
           borderWidth: 1,
-          borderColor: GLOW,
-          backgroundColor: GLOW,
-          shadowColor: GLOW,
+          borderColor: glowColor,
+          backgroundColor: glowColor,
+          shadowColor: colors.statusDanger,
           shadowOpacity: layout.arrivalFlash.opacity,
           shadowRadius: Math.max(2, layout.glowRadius * 0.6),
           shadowOffset: { width: 0, height: 0 },
@@ -684,8 +683,8 @@ function Card(
           left: flashInset,
           right: flashInset,
           borderRadius: layout.borderRadius,
-          backgroundColor: GLOW,
-          shadowColor: GLOW,
+          backgroundColor: glowColor,
+          shadowColor: colors.statusDanger,
           shadowOpacity: Math.min(1, layout.glowOpacity * 5.6),
           shadowRadius: layout.glowRadius * 1.4,
           elevation: 8,
@@ -708,11 +707,13 @@ function Card(
 function Dashes({
   flow,
   layout,
+  color,
   vertical = false,
   reverse = false,
 }: {
   flow: Animated.Value;
   layout: DashboardDensityLayout;
+  color: string;
   vertical?: boolean;
   reverse?: boolean;
 }) {
@@ -753,7 +754,7 @@ function Dashes({
               height: vertical ? layout.dashLength : 2,
               marginBottom: vertical ? layout.dashGap : 0,
               marginRight: vertical ? 0 : layout.dashGap,
-              backgroundColor: RED,
+              backgroundColor: color,
             }}
           />
         ))}
@@ -841,7 +842,7 @@ function CommandPacket({
         height: signalDotSize,
         borderRadius: Math.ceil(signalDotSize / 2),
         backgroundColor: colors.foreground,
-        shadowColor: RED,
+        shadowColor: colors.statusDanger,
         shadowOpacity: 1,
         shadowRadius: Math.max(2, Math.round(glowRadius * 0.6)),
         shadowOffset: { width: 0, height: 0 },
@@ -975,7 +976,7 @@ function Connector({
                       width: 2,
                     }}
                   >
-                    <Dashes flow={flow} layout={layout} vertical reverse={above} />
+                    <Dashes flow={flow} layout={layout} color={colors.statusDanger} vertical reverse={above} />
                   </View>
                 )}
                 <View
@@ -987,7 +988,7 @@ function Connector({
                     height: 2,
                   }}
                 >
-                  <Dashes flow={flow} layout={layout} />
+                  <Dashes flow={flow} layout={layout} color={colors.statusDanger} />
                 </View>
               </>
             )}
@@ -1004,7 +1005,7 @@ function Connector({
             height: 2,
           }}
         >
-          <Dashes flow={flow} layout={layout} />
+          <Dashes flow={flow} layout={layout} color={colors.statusDanger} />
         </View>
       )}
       {positioned
@@ -1218,13 +1219,13 @@ export function useDashboardData(showClosed: boolean) {
           toValue: 1,
           duration: 700,
           easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== "web",
         }),
         Animated.timing(glow, {
           toValue: 0,
           duration: 700,
           easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== "web",
         }),
       ]),
     );

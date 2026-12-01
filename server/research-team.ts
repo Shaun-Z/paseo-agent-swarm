@@ -1,21 +1,23 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { z } from "zod";
 import { workspaceLabel } from "../shared/apply-plan";
 import { LABEL } from "../shared/cleanup";
-import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
+import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
 import type { researchApplyRpc, researchExportRpc, researchLoadRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { catalogFrom } from "../shared/validate";
-import { projectOf, projectTeams, teamFileFor } from "./team-directory";
+import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
 import { allPages } from "./pagination";
 import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-settings";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from "./prompt-storage";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
+import { rebaseTeamStoragePath } from "../shared/team-storage";
+import { projectFileInfo, writeProjectFile } from "./project-files";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -30,16 +32,35 @@ export async function exclusive<T>(key: string, work: () => Promise<T>): Promise
   queues.set(key, next);
   try { return await next; } finally { if (queues.get(key) === next) queues.delete(key); }
 }
+export async function withProjectWriteLock<T>(root: string, work: () => Promise<T>): Promise<T> {
+  return exclusive(`project:${await realpath(root)}`, work);
+}
 const allAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: 100, cursor } }));
 const allWorkspaces = (paseo: Api) => allPages(cursor => paseo.workspaces.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
-async function runtime(root: string, teamId: string) {
+async function hasAppliedTeam(project: Project, teamId: string, workspaces: Awaited<ReturnType<typeof allWorkspaces>>, entries: Awaited<ReturnType<typeof allAgents>>): Promise<boolean> {
+  const workspaceIds = new Set(workspaces.filter(workspace => workspace.projectId === project.id).map(workspace => workspace.id));
+  if (entries.some(({ agent }) => !agent.archivedAt && agent.workspaceId && workspaceIds.has(agent.workspaceId) && agent.labels[TEAM_LABEL] === teamId)) return true;
+  try { await lstat(join(project.root, runtimeFile(teamId))); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
+export async function readResearchRuntime(root: string, teamId: string) {
   try { return RuntimeSchema.parse(JSON.parse(await readFile(join(root, runtimeFile(teamId)), "utf8"))); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
-async function atomic(file: string, text: string, overwrite = true) {
+export async function atomic(file: string, text: string, overwrite = true) {
   await mkdir(dirname(file), { recursive: true });
   const temp = `${file}.${randomUUID()}.tmp`;
-  try { await writeFile(temp, text, { encoding: "utf8", mode: 0o600 }); if (overwrite) await rename(temp, file); else await link(temp, file); }
+  try {
+    await writeFile(temp, text, { encoding: "utf8", mode: 0o600 });
+    if (overwrite) await rename(temp, file);
+    else {
+      try { await link(temp, file); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === "EEXIST") throw new Error(`Destination ${file} already exists. Enable overwrite to replace it.`);
+        throw error;
+      }
+    }
+  }
   finally { await unlink(temp).catch(() => {}); }
 }
 async function ignoreRuntime(root: string) {
@@ -55,21 +76,39 @@ export async function readPrompt(root: string, path: string): Promise<string> {
   if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) throw new Error(`Prompt is outside the project: ${path}`);
   return readFile(file, "utf8");
 }
-async function compiled(root: string, team: ResearchTeam, file: string) {
+async function compiled(root: string, team: ResearchTeam, file: string, copies?: ReadonlyMap<string, Buffer>) {
   const env = teamEnvironment(await realpath(root), team.id);
-  const common = (await Promise.all(team.commonPromptFiles.map(path => readPrompt(root, path)))).join("\n\n");
-  const roles = new Map(await Promise.all(team.roles.map(async role => [role.id, (await Promise.all(role.promptFiles.map(path => readPrompt(root, path)))).join("\n\n")] as const)));
+  const prompt = (path: string) => copies?.get(path)?.toString("utf8") ?? readPrompt(root, path);
+  const common = (await Promise.all(team.commonPromptFiles.map(prompt))).join("\n\n");
+  const roles = new Map(await Promise.all(team.roles.map(async role => [role.id, (await Promise.all(role.promptFiles.map(prompt))).join("\n\n")] as const)));
   return new Map(team.members.map(member => {
     const systemPrompt = memberPrompt(team, member, file, common, roles.get(member.roleId)!);
     const fingerprint = createHash("sha256").update(canonical({ config: member.launchSnapshot, systemPrompt, env })).digest("hex");
     return [member.id, { systemPrompt, fingerprint }];
   }));
 }
+
+async function planStorageMigration(root: string, team: ResearchTeam, originId: string) {
+  const copies = new Map<string, Buffer>();
+  const records = new Set(team.recordFiles);
+  const files = new Set([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...records]);
+  for (const file of files) {
+    const source = rebaseTeamStoragePath(file, team.id, originId);
+    if (source === file || await projectFileInfo(root, file)) continue;
+    if (!await projectFileInfo(root, source)) {
+      // Records are optional at Apply time. Storage bootstrap can seed PROJECT_STATE.md.
+      if (records.has(file)) continue;
+      throw new Error(`Required prompt is missing: ${file}`);
+    }
+    copies.set(file, await readFile(join(root, source)));
+  }
+  return copies;
+}
 function candidates(entries: Awaited<ReturnType<typeof allAgents>>, workspaceId: string, teamId: string, memberId: string) {
   return entries.map(entry => entry.agent).filter(agent => !agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === teamId && agent.labels[MEMBER_LABEL] === memberId);
 }
-export async function researchContext(target: Target, paseo: Api) {
-  const project = await projectOf(paseo, target);
+export async function researchContext(target: Target, paseo: Api, lockedProject?: Project) {
+  const project = lockedProject ?? await projectOf(paseo, target);
   const workspaces = await allWorkspaces(paseo);
   const workspace = "workspaceId" in target ? workspaces.find(entry => entry.id === target.workspaceId && entry.projectId === project.id && !entry.archivingAt) : undefined;
   if ("workspaceId" in target && !workspace) throw new Error("Workspace is not active in this project");
@@ -78,7 +117,7 @@ export async function researchContext(target: Target, paseo: Api) {
   return { project, workspaces, workspace, listing, own };
 }
 export async function readResearch(target: RpcInput<typeof researchReadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchReadRpc>> {
-  const { project, workspace, listing, own } = await researchContext(target, paseo);
+  const { project, workspaces, workspace, listing, own } = await researchContext(target, paseo);
   const errors = [...listing.errors];
   let profiles: z.infer<typeof AgentProfileSchema>[] = [];
   try {
@@ -92,30 +131,43 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   const bindings: Record<string, string> = {};
   const identities: Record<string, string> = {};
   const members: RpcOutput<typeof researchReadRpc>["members"] = [];
+  let teamIdEditable = false;
   if (team && workspace && own) {
     const entries = await allAgents(paseo);
+    try { teamIdEditable = !await hasAppliedTeam(project, team.id, workspaces, entries); }
+    catch (error) { errors.push(`Could not verify whether the team has been applied: ${String(error)}`); }
     for (const { agent } of entries) if (agent.workspaceId === workspace.id && agent.labels[TEAM_LABEL] === team.id && team.members.some(member => member.id === agent.labels[MEMBER_LABEL])) identities[agent.id] = agent.labels[MEMBER_LABEL]!;
     let prompts: Awaited<ReturnType<typeof compiled>> | undefined;
     try { prompts = await compiled(project.root, team, own.file); } catch (error) { errors.push(String(error)); }
-    try { const saved = await runtime(project.root, team.id); if (saved?.workspaceId === workspace.id) Object.assign(bindings, saved.bindings); } catch (error) { errors.push(`Member directory: ${String(error)}`); }
+    try { const saved = await readResearchRuntime(project.root, team.id); if (saved?.workspaceId === workspace.id) Object.assign(bindings, saved.bindings); } catch (error) { errors.push(`Member directory: ${String(error)}`); }
     for (const member of team.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id);
       const agent = agents[0];
-      const pending = !!agent && (!prompts || agent.labels[CONFIG_LABEL] !== prompts.get(member.id)?.fingerprint);
+      const orchestratorLabelMismatch = (agent?.labels[LABEL] === "orchestrator") !== (member.id === team.orchestratorMemberId);
+      const pending = !!agent && (orchestratorLabelMismatch || !prompts || agent.labels[CONFIG_LABEL] !== prompts.get(member.id)?.fingerprint);
       members.push({ id: member.id, agentId: agent?.id ?? null, status: agent?.requiresAttention ? "attention" : agent?.status ?? "missing", pending,
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
         error: agents.length > 1 ? "Multiple active sessions for this member; resolve them before applying." : null });
     }
   }
-  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, profiles, bindings, identities, members, errors };
+  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, teamIdEditable, profiles, bindings, identities, members, errors };
 }
-async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, resetId?: string) {
-  const { project, workspaces, workspace, listing } = await researchContext(rootTarget, paseo);
-  if (listing.errors.length) throw new Error(listing.errors.join("\n"));
+/** Apply using a context read under the caller's Project write lock. */
+export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string } = {}) {
+  const { resetId, storageOriginId } = options;
   if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Team workspace must match the current workspace");
   const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
-  if (sameWorkspace && (sameWorkspace.team.id !== team.id)) throw new Error("Workspace belongs to another team; use a free workspace for a new research team");
-  if (listing.teams.some(entry => entry.team.id === team.id && entry.team.workspace.toLowerCase() !== team.workspace.toLowerCase())) throw new Error("Team ID already belongs to another workspace");
+  if (listing.teams.some(entry => entry.team.workspace.toLowerCase() !== team.workspace.toLowerCase() && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
+  const errors = sameWorkspace ? teamFileErrors(listing, sameWorkspace.file) : listing.errors;
+  if (errors.length) throw new Error(errors.join("\n"));
+  let originId = sameWorkspace ? undefined : storageOriginId;
+  let entries: Awaited<ReturnType<typeof allAgents>> | undefined;
+  if (sameWorkspace && sameWorkspace.team.id !== team.id) {
+    if (sameWorkspace.team.id.toLowerCase() === team.id.toLowerCase()) throw new Error(`Team ID ${team.id} differs only by case from the saved ID ${sameWorkspace.team.id}. Use the saved spelling.`);
+    entries = await allAgents(paseo);
+    if (await hasAppliedTeam(project, sameWorkspace.team.id, workspaces, entries)) throw new Error(`Cannot rename Team ID ${sameWorkspace.team.id} after the team has been applied.`);
+    originId = sameWorkspace.team.id;
+  }
   const catalog = catalogFrom((await paseo.providers.snapshot()).entries);
   const problems = validateResearch(team, catalog);
   if (problems.length) throw new Error(problems.join("\n"));
@@ -127,9 +179,13 @@ async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<st
   }));
   const invalidFeatures = featureErrors.filter(Boolean);
   if (invalidFeatures.length) throw new Error(invalidFeatures.join("\n"));
-  const entries = await allAgents(paseo);
+  entries ??= await allAgents(paseo);
   const file = sameWorkspace?.file ?? teamFileFor(team, listing.teams, listing.names);
-  const prompts = await compiled(project.root, team, file);
+  const root = await realpath(project.root);
+  const copies = originId && originId.toLowerCase() !== team.id.toLowerCase()
+    ? await planStorageMigration(root, team, originId)
+    : undefined;
+  let prompts = await compiled(root, team, file, copies);
   let leadWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
   if (leadWorkspace) {
     for (const member of team.members) if (candidates(entries, leadWorkspace.id, team.id, member.id).length > 1) throw new Error(`Multiple sessions for member ${member.id}`);
@@ -141,18 +197,24 @@ async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<st
   }
   // Project-root prompt paths are unambiguous only in this shared checkout.
   const workspacePath = leadWorkspace.workspaceDirectory;
-  if (workspacePath && await realpath(workspacePath) !== await realpath(project.root)) throw new Error("Research teams require a workspace in the Project checkout");
+  if (workspacePath && await realpath(workspacePath) !== root) throw new Error("Research teams require a workspace in the Project checkout");
   const workspaceId = leadWorkspace.id;
+  let destinationAppeared = false;
+  // Keep completed create-only copies if a later Apply step fails. A retry reuses them.
+  for (const [path, contents] of copies ?? []) {
+    if (!await writeProjectFile(root, path, contents, false)) destinationAppeared = true;
+  }
+  if (destinationAppeared) prompts = await compiled(root, team, file);
   const env = await ensureTeamStorage(project.root, team.id);
   let previous: z.infer<typeof RuntimeSchema> | null = null;
-  try { const saved = await runtime(project.root, team.id); if (saved?.workspaceId === workspaceId) previous = saved; }
+  try { const saved = await readResearchRuntime(project.root, team.id); if (saved?.workspaceId === workspaceId) previous = saved; }
   catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
   const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap(member => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [{ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" }] : []; }) };
-  if ([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.replace(/^(\.\/)+/, "").startsWith(`${PROMPT_STORE}/`))) {
+  if ([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.startsWith(`${PROMPT_STORE}/`))) {
     const ignore = await promptIgnoreWrite(project.root);
     if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
   }
-  if (team.recordFiles?.some(path => path.replace(/^(\.\/)+/, "").startsWith(`${RECORD_STORE}/`))) {
+  if (team.recordFiles?.some(path => path.startsWith(`${RECORD_STORE}/`))) {
     const ignore = await recordIgnoreWrite(project.root);
     if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
   }
@@ -184,10 +246,11 @@ async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<st
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
   return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file) };
 }
-export async function applyResearch({ team: input, bindings, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
+export async function applyResearch({ team: input, bindings, storageOriginId, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
   const team = ResearchTeamSchema.parse(input);
+  const origin = ResearchIdSchema.optional().parse(storageOriginId);
   const project = await projectOf(paseo, target);
-  return exclusive(project.root, () => apply(target, team, bindings, paseo));
+  return withProjectWriteLock(project.root, async () => applyResearchUnlocked(await researchContext(target, paseo, project), team, bindings, paseo, { storageOriginId: origin }));
 }
 
 function transferPath(root: string, path: string) {
@@ -199,7 +262,7 @@ function transferPath(root: string, path: string) {
 /** Shared by file and Git imports; source bindings survive only unchanged launch snapshots. */
 export async function researchDefinitionWrites(root: string, workspaceId: string | undefined, file: string, before: ResearchTeam | null, team: ResearchTeam, source?: string) {
   const writes = [{ file, text: serializeTeamConfig(file, team, source) }];
-  const saved = await runtime(root, team.id);
+  const saved = await readResearchRuntime(root, team.id);
   if (workspaceId && saved?.workspaceId === workspaceId) {
     const bindings = Object.fromEntries(Object.entries(saved.bindings).filter(([id]) => {
       const old = before?.members.find(member => member.id === id), next = team.members.find(member => member.id === id);
@@ -213,12 +276,12 @@ export async function researchDefinitionWrites(root: string, workspaceId: string
 /** Replace configuration in a Workspace or validate a host file into a Project draft. */
 export async function loadResearch({ path, ...target }: RpcInput<typeof researchLoadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchLoadRpc>> {
   const project = await projectOf(paseo, target);
-  return exclusive(project.root, async () => {
+  return withProjectWriteLock(project.root, async () => {
     const sourceFile = transferPath(project.root, path);
     const source = await readFile(sourceFile, "utf8");
     const incoming = ResearchTeamSchema.parse(parseTeamConfig(sourceFile, source));
     if ("projectId" in target) return { file: sourceFile, team: incoming };
-    const { workspace, listing, own } = await researchContext(target, paseo);
+    const { workspace, listing, own } = await researchContext(target, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const team = { ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) };
     if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
@@ -231,8 +294,8 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
 /** Export only the saved definition, never host-local routing or an editor draft. */
 export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<typeof researchExportRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchExportRpc>> {
   const project = await projectOf(paseo, { workspaceId });
-  return exclusive(project.root, async () => {
-    const { listing, own } = await researchContext({ workspaceId }, paseo);
+  return withProjectWriteLock(project.root, async () => {
+    const { listing, own } = await researchContext({ workspaceId }, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     if (!own) throw new Error("Save the Workspace team configuration before exporting");
     const file = transferPath(project.root, path);
@@ -252,11 +315,12 @@ export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<
 }
 export async function resetResearchMember({ workspaceId, memberId }: RpcInput<typeof researchResetRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchResetRpc>> {
   const project = await projectOf(paseo, { workspaceId });
-  return exclusive(project.root, async () => {
-    const { own } = await researchContext({ workspaceId }, paseo);
+  return withProjectWriteLock(project.root, async () => {
+    const context = await researchContext({ workspaceId }, paseo, project);
+    const { own } = context;
     if (!own?.team.members.some(member => member.id === memberId)) throw new Error("Unknown team member");
-    await apply({ workspaceId }, own.team, {}, paseo, memberId);
-    const directory = await runtime(project.root, own.team.id);
+    await applyResearchUnlocked(context, own.team, {}, paseo, { resetId: memberId });
+    const directory = await readResearchRuntime(project.root, own.team.id);
     return { agentId: directory!.members.find(member => member.id === memberId)!.agentId };
   });
 }

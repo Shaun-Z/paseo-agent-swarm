@@ -22,12 +22,12 @@ export async function projectImportText(root: string, file: string): Promise<str
   return readFile(join(root, file), "utf8");
 }
 
-export async function writeProjectFile(root: string, file: string, text: string, overwrite = true) {
+export async function writeProjectFile(root: string, file: string, contents: string | Uint8Array, overwrite = true) {
   if (await projectFileInfo(root, file) && !overwrite) return false;
   const target = join(root, file), temp = `${target}.${randomUUID()}.tmp`;
   await mkdir(dirname(target), { recursive: true });
   try {
-    await writeFile(temp, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await writeFile(temp, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
     if (overwrite) await rename(temp, target); else await link(temp, target);
     return true;
   } catch (error) { if (!overwrite && (error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }

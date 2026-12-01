@@ -10,7 +10,7 @@ export type HistoryCache = { epoch: string; entries: unknown[]; cursor: Cursor |
 export class HistoryPageError extends Error {}
 /** Backfill once, then fetch after the last cursor. Replacement never mixes epochs. */
 export async function readHistoryPages(fetchPage: (options: Options) => Promise<Page>, previous?: HistoryCache, active: () => boolean = () => true): Promise<HistoryCache> {
-  let old = previous;
+  let old = previous?.cursor ? previous : undefined;
   let page = await fetchPage(old?.cursor ? { direction: "after", cursor: old.cursor, limit: 200 } : { limit: 200 });
   if (old && (old.epoch !== page.epoch || page.reset || page.staleCursor || page.gap)) {
     old = undefined;

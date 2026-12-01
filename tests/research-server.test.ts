@@ -254,7 +254,8 @@ describe("research sessions", () => {
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     const path = join(f.root, "export.json");
     await writeFile(path, "existing file");
-    await expect(exportResearch({ workspaceId: "wks", path, overwrite: false }, f.ctx)).rejects.toThrow("EEXIST");
+    // The raw EEXIST/link failure is translated into an actionable message naming the destination.
+    await expect(exportResearch({ workspaceId: "wks", path, overwrite: false }, f.ctx)).rejects.toThrow(/export\.json[\s\S]*overwrite/i);
     expect(await readFile(path, "utf8")).toBe("existing file");
     await exportResearch({ workspaceId: "wks", path, overwrite: true }, f.ctx);
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual(team);

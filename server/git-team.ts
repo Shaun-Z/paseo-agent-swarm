@@ -7,33 +7,56 @@ import type { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc }
 import { gitChange, gitTeamChanges, mergeGitTeam, type GitChange } from "../shared/git-team";
 import { canonical, type ResearchTeam } from "../shared/research-team";
 import { workspaceLabel } from "../shared/apply-plan";
-import { exclusive, researchContext, researchDefinitionWrites } from "./research-team";
-import { projectOf, teamFileFor } from "./team-directory";
+import { researchContext, researchDefinitionWrites, withProjectWriteLock } from "./research-team";
+import { projectOf, teamFileFor, type Project } from "./team-directory";
 import { extractGitTeam, fetchGitSnapshot, gitConfigFiles, promptImportPath, storedPromptPath, storedRecordPath, type GitSnapshot } from "./git-source";
 import { TEAM_STORE_IGNORE, teamIgnoreWrite } from "./prompt-storage";
 import { projectFileInfo, projectImportText } from "./project-files";
 
 type Target = { workspaceId: string } | { projectId: string };
-type Source = { snapshot: GitSnapshot; root: string; target: string; expires: number };
+type Source = { snapshot: GitSnapshot; root: string; target: string; expires: number; users: number };
 type Plan = { sourceId: string; file: string; fileSource: string | null; configSource: string; before: ResearchTeam | null; incoming: ResearchTeam; changes: GitChange[]; prompts: Map<string, string>; records: Map<string, string>; baseline: Map<string, string | null>; workspaceId?: string };
 const sources = new Map<string, Source>(), plans = new Map<string, Plan>();
+const MAX_SOURCES = 10;
 const scope = (target: Target) => "workspaceId" in target ? `workspace:${target.workspaceId}` : `project:${target.projectId}`;
 export async function cleanupGitImports() {
   const old = [...sources.values()]; sources.clear(); plans.clear();
   await Promise.all([...new Set(old.map(source => source.snapshot.directory))].map(directory => rm(directory, { recursive: true, force: true })));
 }
 async function expireSources() {
-  for (const [id, source] of sources) if (source.expires < Date.now() || sources.size > 10) {
+  const removed: Source[] = [];
+  const remove = (id: string, source: Source) => {
     sources.delete(id);
     for (const [key, plan] of plans) if (plan.sourceId === id) plans.delete(key);
-    await rm(source.snapshot.directory, { recursive: true, force: true });
+    removed.push(source);
+  };
+  const now = Date.now();
+  for (const [id, source] of sources) if (!source.users && source.expires <= now) remove(id, source);
+  // Map iteration order is fetch order. Unlink from the cache before awaiting filesystem work.
+  for (const [id, source] of sources) {
+    if (sources.size <= MAX_SOURCES) break;
+    if (!source.users) remove(id, source);
   }
+  await Promise.all(removed.map(source => rm(source.snapshot.directory, { recursive: true, force: true })));
 }
-async function sourceFor(id: string, target: Target, paseo: PluginHandlerContext["paseo"]) {
-  await expireSources();
-  const source = sources.get(id), project = await projectOf(paseo, target);
-  if (!source || source.target !== scope(target) || source.root !== await realpath(project.root)) throw new Error("Git preview expired or belongs to another Workspace. Fetch and compare again.");
-  return source;
+async function withGitSource<T>(id: string, target: Target, paseo: PluginHandlerContext["paseo"], work: (source: Source, project: Project) => Promise<T>): Promise<T> {
+  const source = sources.get(id);
+  const unavailable = "Git preview expired or belongs to another Workspace. Fetch and compare again.";
+  if (!source || source.expires <= Date.now() || source.target !== scope(target)) {
+    await expireSources();
+    throw new Error(unavailable);
+  }
+  // Acquire before any await so eviction cannot race with target validation.
+  source.users++;
+  try {
+    await expireSources();
+    const project = await projectOf(paseo, target), root = await realpath(project.root);
+    if (source.root !== root) throw new Error(unavailable);
+    return await work(source, { ...project, root });
+  } finally {
+    source.users--;
+    await expireSources().catch(error => console.warn(`Could not remove a Git preview: ${String(error)}`));
+  }
 }
 
 export async function fetchResearchGit(input: RpcInput<typeof researchGitFetchRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchGitFetchRpc>> {
@@ -41,48 +64,50 @@ export async function fetchResearchGit(input: RpcInput<typeof researchGitFetchRp
   const project = await projectOf(paseo, input), root = await realpath(project.root);
   const snapshot = await fetchGitSnapshot(input.repository, input.ref);
   const sourceId = randomUUID();
-  sources.set(sourceId, { snapshot, root, target: scope(input), expires: Date.now() + 20 * 60_000 });
+  sources.set(sourceId, { snapshot, root, target: scope(input), expires: Date.now() + 20 * 60_000, users: 0 });
   await expireSources();
+  if (!sources.has(sourceId)) throw new Error("Too many Git previews are in use. Wait for a comparison or import to finish, then try again.");
   return { sourceId, commit: snapshot.commit, configFiles: gitConfigFiles(snapshot) };
 }
 
 export async function compareResearchGit(input: RpcInput<typeof researchGitCompareRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchGitCompareRpc>> {
-  const source = await sourceFor(input.sourceId, input, paseo);
-  const { team: remote, prompts: sourcePrompts, records: sourceRecords, source: configSource } = await extractGitTeam(source.snapshot, input.configFile);
-  return exclusive(source.root, async () => {
-    const { project, workspace, workspaces, listing, own: workspaceTeam } = await researchContext(input, paseo);
-    if (listing.errors.length) throw new Error(listing.errors.join("\n"));
-    const workspaceName = workspace ? workspaceLabel(workspace) : input.workspaceName || remote.workspace;
-    const own = workspaceTeam ?? listing.teams.find(entry => entry.team.workspace.toLowerCase() === workspaceName.toLowerCase());
-    const teamId = own?.team.id ?? remote.id;
-    const destination = (path: string) => storedPromptPath(teamId, path);
-    const records = new Map([...sourceRecords].map(([path, text]) => [storedRecordPath(teamId, path), text]));
-    const recordFiles = [...new Set([...(own?.team.recordFiles ?? []), ...records.keys()])];
-    const incoming = { ...remote, workspace: workspaceName, id: teamId,
-      recordFiles: recordFiles.length ? recordFiles : undefined,
-      commonPromptFiles: remote.commonPromptFiles.map(destination), roles: remote.roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(destination) })) };
-    const prompts = new Map([...sourcePrompts].map(([path, text]) => [destination(path), text]));
-    if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === incoming.id.toLowerCase())) throw new Error(`Team ID ${incoming.id} already belongs to another Workspace`);
-    const before = own?.team ?? null, file = own?.file ?? teamFileFor(incoming, listing.teams, listing.names);
-    const fileSource = await projectImportText(source.root, file);
-    const changes = gitTeamChanges(before, incoming), baseline = new Map<string, string | null>();
-    let localBytes = Buffer.byteLength(fileSource ?? "");
-    for (const [path, text] of [...prompts, ...records]) {
-      // An existing working state is never compared with, or replaced by, a template.
-      if (records.has(path) && await projectFileInfo(source.root, path)) continue;
-      const old = await projectImportText(source.root, path);
-      localBytes += Buffer.byteLength(old ?? "");
-      if (localBytes > 4 * 1024 * 1024) throw new Error("Local configuration and compared prompts exceed 4 MiB");
-      baseline.set(path, old);
-      const change = gitChange(records.has(path) ? "record" : "prompt", path, old ?? undefined, text);
-      if (change) { change.before = old; change.after = text; changes.push(change); }
-    }
-    baseline.set(TEAM_STORE_IGNORE, await projectImportText(source.root, TEAM_STORE_IGNORE));
-    const planId = randomUUID();
-    // Replacing a comparison bounds retained prompt contents without discarding its fetched commit.
-    for (const [id, plan] of plans) if (plan.sourceId === input.sourceId) plans.delete(id);
-    plans.set(planId, { sourceId: input.sourceId, file, fileSource, configSource: /\.ya?ml$/i.test(input.configFile) ? configSource : "", before, incoming, changes, prompts, records, baseline, workspaceId: workspace?.id ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === workspaceName.toLowerCase())?.id });
-    return { planId, commit: source.snapshot.commit, configFile: input.configFile, before, incoming, changes };
+  return withGitSource(input.sourceId, input, paseo, async (source, lockedProject) => {
+    const { team: remote, prompts: sourcePrompts, records: sourceRecords, source: configSource } = await extractGitTeam(source.snapshot, input.configFile);
+    return withProjectWriteLock(source.root, async () => {
+      const { project, workspace, workspaces, listing, own: workspaceTeam } = await researchContext(input, paseo, lockedProject);
+      if (listing.errors.length) throw new Error(listing.errors.join("\n"));
+      const workspaceName = workspace ? workspaceLabel(workspace) : input.workspaceName || remote.workspace;
+      const own = workspaceTeam ?? listing.teams.find(entry => entry.team.workspace.toLowerCase() === workspaceName.toLowerCase());
+      const teamId = own?.team.id ?? remote.id;
+      const destination = (path: string) => storedPromptPath(teamId, path);
+      const records = new Map([...sourceRecords].map(([path, text]) => [storedRecordPath(teamId, path), text]));
+      const recordFiles = [...new Set([...(own?.team.recordFiles ?? []), ...records.keys()])];
+      const incoming = { ...remote, workspace: workspaceName, id: teamId,
+        recordFiles: recordFiles.length ? recordFiles : undefined,
+        commonPromptFiles: remote.commonPromptFiles.map(destination), roles: remote.roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(destination) })) };
+      const prompts = new Map([...sourcePrompts].map(([path, text]) => [destination(path), text]));
+      if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === incoming.id.toLowerCase())) throw new Error(`Team ID ${incoming.id} already belongs to another Workspace`);
+      const before = own?.team ?? null, file = own?.file ?? teamFileFor(incoming, listing.teams, listing.names);
+      const fileSource = await projectImportText(source.root, file);
+      const changes = gitTeamChanges(before, incoming), baseline = new Map<string, string | null>();
+      let localBytes = Buffer.byteLength(fileSource ?? "");
+      for (const [path, text] of [...prompts, ...records]) {
+        // An existing working state is never compared with, or replaced by, a template.
+        if (records.has(path) && await projectFileInfo(source.root, path)) continue;
+        const old = await projectImportText(source.root, path);
+        localBytes += Buffer.byteLength(old ?? "");
+        if (localBytes > 4 * 1024 * 1024) throw new Error("Local configuration and compared prompts exceed 4 MiB");
+        baseline.set(path, old);
+        const change = gitChange(records.has(path) ? "record" : "prompt", path, old ?? undefined, text);
+        if (change) { change.before = old; change.after = text; changes.push(change); }
+      }
+      baseline.set(TEAM_STORE_IGNORE, await projectImportText(source.root, TEAM_STORE_IGNORE));
+      const planId = randomUUID();
+      // Replacing a comparison bounds retained prompt contents without discarding its fetched commit.
+      for (const [id, plan] of plans) if (plan.sourceId === input.sourceId) plans.delete(id);
+      plans.set(planId, { sourceId: input.sourceId, file, fileSource, configSource: /\.ya?ml$/i.test(input.configFile) ? configSource : "", before, incoming, changes, prompts, records, baseline, workspaceId: workspace?.id ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === workspaceName.toLowerCase())?.id });
+      return { planId, commit: source.snapshot.commit, configFile: input.configFile, before, incoming, changes };
+    });
   });
 }
 
@@ -119,10 +144,9 @@ async function writeTransaction(root: string, writes: { file: string; text: stri
 export async function importResearchGit(input: RpcInput<typeof researchGitImportRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchGitImportRpc>> {
   const plan = plans.get(input.planId);
   if (!plan) throw new Error("Git comparison expired. Compare again before importing.");
-  const source = await sourceFor(plan.sourceId, input, paseo);
-  return exclusive(source.root, async () => {
-    if (plans.get(input.planId) !== plan || source.expires < Date.now()) throw new Error("Git comparison expired. Compare again before importing.");
-    const { listing, workspace } = await researchContext(input, paseo);
+  return withGitSource(plan.sourceId, input, paseo, (source, project) => withProjectWriteLock(source.root, async () => {
+    if (plans.get(input.planId) !== plan) throw new Error("Git comparison expired. Compare again before importing.");
+    const { listing, workspace } = await researchContext(input, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const own = listing.teams.find(entry => entry.file === plan.file);
     if (canonical(own?.team ?? null) !== canonical(plan.before) || await projectImportText(source.root, plan.file) !== plan.fileSource || workspace && workspaceLabel(workspace) !== plan.incoming.workspace) throw new Error("The local team changed after comparison. Compare again before importing.");
@@ -146,5 +170,5 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     await writeTransaction(source.root, writes);
     plans.delete(input.planId);
     return { file: join(source.root, plan.file), team, changedFiles: writes.map(write => relative(source.root, join(source.root, write.file)).replace(/\\/g, "/")) };
-  });
+  }));
 }

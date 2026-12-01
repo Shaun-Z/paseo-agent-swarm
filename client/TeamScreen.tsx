@@ -10,7 +10,8 @@ import { activityCounts, filterForest, forestActivityCounts, type ActivityFilter
 import { messages } from "./i18n";
 import { teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { AgentDashboardView, ClosedControls, DEFAULT_STATE, DensityToggle, useDashboardData, type DashboardState } from "./AgentDashboard";
-import { PROJECT_TEAMS_KEY, TeamEditor } from "./TeamPanel";
+import { TeamEditor } from "./TeamPanel";
+import { invalidateTeamQueries, PROJECT_TEAMS_KEY } from "./team-cache";
 import { Button, styles } from "./ui";
 
 export const SCREEN_ID = "team";
@@ -80,12 +81,7 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
   // The team row waiting for a second press, keyed by project and file.
   const [confirming, setConfirming] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState<string | null>(null);
-  const invalidateTeams = () => {
-    void queryClient.invalidateQueries({ queryKey: PROJECT_TEAMS_KEY });
-    void queryClient.invalidateQueries({ queryKey: ["workspace-agents", "team"] });
-    void queryClient.invalidateQueries({ queryKey: ["dashboard", "agents"] });
-    void queryClient.invalidateQueries({ queryKey: ["dashboard", "roster"] });
-  };
+  const invalidateTeams = () => { void invalidateTeamQueries(queryClient); };
   const deleted = useMutation({
     mutationFn: (team: { projectId: string; file: string }) => remove(team),
     onSuccess: (result) => {
@@ -111,7 +107,6 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
 
   const openApplied = (result: RpcOutput<typeof teamRestoreRpc>) => {
     setProjectId(null);
-    invalidateTeams();
     navigation?.openWorkspace({ workspaceId: result.workspaceId });
     openTeamPanel?.(result.workspaceId);
   };

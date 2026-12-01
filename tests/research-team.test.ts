@@ -39,6 +39,27 @@ describe("research team identity", () => {
     expect(ResearchTeamSchema.safeParse({ ...team, members: [{ ...team.members[0], color: "neon-pink" }, ...team.members.slice(1)] }).success).toBe(false);
   });
 });
+describe("Project-relative team paths", () => {
+  it("normalizes record, common prompt and Role prompt paths to POSIX form", () => {
+    const team = teamFixture();
+    const parsed = ResearchTeamSchema.parse({
+      ...team,
+      recordFiles: ["./notes/archive/../state.md"],
+      commonPromptFiles: [".\\prompts\\common.md"],
+      roles: team.roles.map(role => ({ ...role, promptFiles: [`./unused/../prompts//${role.id}.md`] })),
+    });
+    expect(parsed.recordFiles).toEqual(["notes/state.md"]);
+    expect(parsed.commonPromptFiles).toEqual(["prompts/common.md"]);
+    expect(parsed.roles.map(role => role.promptFiles)).toEqual(team.roles.map(role => role.promptFiles));
+  });
+  it.each(["", "./", "/notes/state.md", "C:\\notes\\state.md", "\\\\host\\share\\state.md", "notes/../../state.md"])("rejects invalid path %j", path => {
+    expect(ResearchTeamSchema.safeParse({ ...teamFixture(), recordFiles: [path] }).success).toBe(false);
+  });
+  it("rejects normalized record aliases as system prompts", () => {
+    const result = ResearchTeamSchema.safeParse({ ...teamFixture(), recordFiles: ["./notes/state.md"], commonPromptFiles: ["notes\\drafts\\..\\state.md"] });
+    expect(result.error?.issues).toContainEqual(expect.objectContaining({ path: ["commonPromptFiles", 0], message: "Shared records cannot be system prompt files" }));
+  });
+});
 describe("observed member communication", () => {
   it("deduplicates timeline pages, ignores callbacks and preserves identities across session reset", () => {
     const message = { seq: 1, item: { callId: "delivery-1", agentMessage: { event: "message", sender: { id: "old-a" }, text: "curated result" } } };

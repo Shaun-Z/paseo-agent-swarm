@@ -2,13 +2,14 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { researchExportRpc, researchLoadRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { HostConfigBrowser } from "./HostConfigBrowser";
 import { TeamAction } from "./TeamControls";
+import { invalidateTeamQueries } from "./team-cache";
 
 type Target = { workspaceId: string } | { projectId: string };
 
@@ -18,13 +19,15 @@ export function TeamConfigTransfer({ target, hasFile, fileName, disabled, theme,
 }) {
   const { t } = useTranslation(messages), c = theme.colors;
   const load = useRpc(researchLoadRpc), exportFile = useRpc(researchExportRpc);
+  const cache = useQueryClient();
   const isWorkspace = "workspaceId" in target;
   const [action, setAction] = useState<"load" | "export" | null>(null);
   const [path, setPath] = useState(""), [overwrite, setOverwrite] = useState(false), [help, setHelp] = useState(false);
   const transfer = useMutation({ onMutate: () => onBusyChange(true), onSettled: () => onBusyChange(false), mutationFn: async () => {
     if (action === "load") {
       const result = await load({ ...target, path });
-      await onLoaded(result);
+      try { await onLoaded(result); }
+      finally { await invalidateTeamQueries(cache); }
       return { action, file: result.file };
     }
     if (!("workspaceId" in target)) throw new Error("Export requires a Workspace");

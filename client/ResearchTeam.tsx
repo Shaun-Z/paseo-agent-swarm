@@ -22,8 +22,9 @@ import { PromptFilePicker } from "./PromptFilePicker";
 import { TeamAction } from "./TeamControls";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { GitTeamImport } from "./GitTeamImport";
+import { invalidateTeamQueries } from "./team-cache";
+import { addEditorMember, addEditorRole, createTeamEditorDraft, removeEditorMember, removeEditorRole, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorMember, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
 
-function nextId(prefix: string, used: string[]) { let n = 1; while (used.includes(`${prefix}-${n}`)) n++; return `${prefix}-${n}`; }
 type Target = { workspaceId: string } | { projectId: string };
 type Surface = Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation">;
 type State = RpcOutput<typeof researchReadRpc>;
@@ -251,10 +252,9 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const apply = useRpc(researchApplyRpc);
   const reset = useRpc(researchResetRpc);
   const cache = useQueryClient();
-  const [draft, setDraft] = useState<ResearchTeam | null>(null);
-  const [bindings, setBindings] = useState<Record<string, string>>({});
-  const [profilePicker, setProfilePicker] = useState<string | null>(null);
-  const [resetId, setResetId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<TeamEditorDraft | null>(null);
+  const [profilePicker, setProfilePicker] = useState<number | null>(null);
+  const [resetRow, setResetRow] = useState<number | null>(null);
   const [saved, setSaved] = useState(false);
   const [section, setSection] = useState<"team" | "roles" | "members">("team");
   const [openRole, setOpenRole] = useState<number | null>(null);
@@ -264,14 +264,22 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   useEffect(() => setSaved(false), [draft]);
   useEffect(() => {
     if (!data?.team || draft) return;
-    setDraft(data.team);
-    setBindings(data.bindings);
+    setDraft(createTeamEditorDraft(data.team, data.bindings, true, data.teamIdEditable === true));
   }, [data, draft]);
-  const refresh = async () => { await query.refetch(); void cache.invalidateQueries({ queryKey: ["research"] }); void cache.invalidateQueries({ queryKey: ["workspace-agents"] }); void cache.invalidateQueries({ queryKey: ["dashboard"] }); };
-  const save = useMutation({ mutationFn: () => apply({ ...target, team: draft!, bindings }), onSuccess: async result => { setSaved(true); await refresh(); onApplied?.(result); } });
-  const restart = useMutation({ mutationFn: (memberId: string) => reset({ workspaceId: "workspaceId" in target ? target.workspaceId : save.data!.workspaceId, memberId }), onSuccess: () => { setResetId(null); refresh(); } });
+  const changeDraft = (edit: (current: TeamEditorDraft) => TeamEditorDraft) => setDraft(current => current && edit(current));
+  const save = useMutation({ mutationFn: (submitted: TeamEditorDraft) => apply({
+    ...target, ...serializeTeamEditorDraft(submitted),
+    ...(!submitted.hasSavedDefinition ? { storageOriginId: submitted.storageOriginId } : {}),
+  }), onSuccess: async (result, submitted) => {
+    const savedIds = new Map(submitted.members.map(member => [member.rowKey, member.id]));
+    changeDraft(current => ({ ...current, hasSavedDefinition: true, teamIdEditable: false, members: current.members.map(member => savedIds.get(member.rowKey) === member.id ? { ...member, saved: true } : member) }));
+    await invalidateTeamQueries(cache);
+    setSaved(true);
+    onApplied?.(result);
+  } });
+  const restart = useMutation({ mutationFn: (memberId: string) => reset({ workspaceId: "workspaceId" in target ? target.workspaceId : save.data!.workspaceId, memberId }), onSuccess: () => { setResetRow(null); void invalidateTeamQueries(cache); } });
   const discard = () => {
-    setDraft(null); setOpenRole(null); setOpenMember(null); setProfilePicker(null); setResetId(null);
+    setDraft(null); setOpenRole(null); setOpenMember(null); setProfilePicker(null); setResetRow(null);
     setSection("team");
     save.reset(); restart.reset();
   };
@@ -280,7 +288,15 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     if (result.error) throw result.error;
     if (result.data?.errors.length && !result.data.team) throw new Error(result.data.errors.join("\n"));
     return result.data;
-  }, onSuccess: fresh => { discard(); setDraft(fresh?.team ?? null); setBindings(fresh?.bindings ?? {}); void cache.invalidateQueries({ queryKey: ["workspace-agents"] }); } });
+  }, onSuccess: fresh => { discard(); setDraft(fresh?.team ? createTeamEditorDraft(fresh.team, fresh.bindings, true, fresh.teamIdEditable === true) : null); } });
+  const loadDraft = async (result: { team: unknown }) => {
+    if ("workspaceId" in target) await reload.mutateAsync();
+    else { discard(); reload.reset(); setDraft(createTeamEditorDraft(ResearchTeamSchema.parse(result.team), {}, false)); }
+  };
+  const importDraft = async (result: { team: unknown }) => {
+    await reload.mutateAsync();
+    if ("projectId" in target) setDraft(createTeamEditorDraft(ResearchTeamSchema.parse(result.team), {}, false));
+  };
   const card = { borderWidth: 1, borderColor: c.border, borderRadius: 12, padding: 18, gap: 14, backgroundColor: c.surface1 };
   const input = { borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, fontSize: 13, color: c.foreground, backgroundColor: c.surface0 };
   const button = (label: string, action: () => void, disabled = false, icon = "Plus", iconOnly = false, primary = false, danger = false) => <TeamAction label={label} onPress={action} disabled={disabled} icon={icon} iconOnly={iconOnly} primary={primary} danger={danger} colors={c} />;
@@ -296,30 +312,38 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{t("research.setup.createHint")}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           {button(t("research.setup.createConfiguration"), () => {
-            discard(); reload.reset(); setBindings({});
-            setDraft({ version: 2, id: "research-team", workspace: data.workspace ?? "research", goal: "", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" });
+            discard(); reload.reset();
+            setDraft(createTeamEditorDraft({ version: 2, id: "research-team", workspace: data.workspace ?? "research", goal: "", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" }, {}, false));
           }, reload.isPending || transferring, "Plus", false, true)}
-          <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={reload.isPending || transferring} theme={surface.theme} onLoaded={async result => { if ("workspaceId" in target) await reload.mutateAsync(); else { discard(); reload.reset(); setBindings({}); setDraft(ResearchTeamSchema.parse(result.team)); } }} onBusyChange={setTransferring} />
-        <GitTeamImport target={target} theme={surface.theme} disabled={reload.isPending || transferring} onBusyChange={setTransferring} onImported={async result => { await reload.mutateAsync(); if ("projectId" in target) setDraft(ResearchTeamSchema.parse(result.team)); }} />
+          <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={reload.isPending || transferring} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
+        <GitTeamImport target={target} theme={surface.theme} disabled={reload.isPending || transferring} onBusyChange={setTransferring} onImported={importDraft} />
         </View>
         {reload.error && <Text style={{ color: c.statusDanger }}>{String(reload.error)}</Text>}
         {onBack && button(t("review.cancel"), onBack, false, "ArrowLeft", true)}
       </View>
     </ScrollView>;
   }
-  const parsed = ResearchTeamSchema.safeParse(draft);
+  const parsed = ResearchTeamSchema.safeParse(serializeTeamEditorDraft(draft).team);
   const needsLaunchSettings = draft.members.some(member => !member.launchSnapshot.provider || !member.launchSnapshot.model);
+  const duplicateRoleId = parsed.error?.issues.some(issue => issue.path[0] === "roles" && issue.path[2] === "id" && issue.message === "duplicate id");
+  const teamIdEditable = !save.isPending && !save.isSuccess && (data.team ? data.teamIdEditable === true : draft.teamIdEditable);
+  const storageErrors = (field: string, roleIndex?: number) => parsed.error?.issues.flatMap(issue => {
+    if (issue.code !== "custom" || issue.params?.kind !== "foreignTeamStorage" || issue.path[0] !== field || (roleIndex !== undefined && issue.path[1] !== roleIndex)) return [];
+    return [<Text key={issue.path.join(".")} style={{ color: c.statusDanger, fontSize: 12 }}>{t("research.ui.foreignTeamStorage", {
+      file: issue.params.file, owner: issue.params.owner, directory: issue.params.directory,
+    })}</Text>];
+  });
   const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: surface.layout.compact ? 12 : 20, paddingTop: 14, paddingBottom: 12, gap: 14, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <Text style={{ color: c.foreground, fontSize: 20, fontWeight: "600", flex: 1, minWidth: 140 }}>{t(data.team ? "research.ui.configuration" : "research.create")}</Text>
         {openDashboard && data.team && button(t("research.ui.openDashboard"), openDashboard, false, "Network", true)}
-        <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={save.isPending || restart.isPending || reload.isPending || transferring} theme={surface.theme} onLoaded={async result => { if ("workspaceId" in target) await reload.mutateAsync(); else { discard(); reload.reset(); setBindings({}); setDraft(ResearchTeamSchema.parse(result.team)); } }} onBusyChange={setTransferring} />
-        <GitTeamImport target={target} workspaceName={draft.workspace} theme={surface.theme} disabled={save.isPending || restart.isPending || reload.isPending || transferring} onBusyChange={setTransferring} onImported={async result => { await reload.mutateAsync(); if ("projectId" in target) setDraft(ResearchTeamSchema.parse(result.team)); }} />
+        <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={save.isPending || restart.isPending || reload.isPending || transferring} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
+        <GitTeamImport target={target} workspaceName={draft.workspace} theme={surface.theme} disabled={save.isPending || restart.isPending || reload.isPending || transferring} onBusyChange={setTransferring} onImported={importDraft} />
         {button(t("research.ui.reloadFile"), () => reload.mutate(), save.isPending || restart.isPending || reload.isPending || transferring, "RotateCw", true)}
         {button(t("review.cancel"), discard, save.isPending || restart.isPending || reload.isPending || transferring, "X", true)}
-        {button(t("review.apply"), () => { setSaved(false); save.mutate(); }, !parsed.success || save.isPending || restart.isPending || reload.isPending || transferring, "Check", false, true)}
+        {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || save.isPending || restart.isPending || reload.isPending || transferring, "Check", false, true)}
       </View>
       <View style={{ flexDirection: "row", alignSelf: "flex-start", padding: 3, gap: 3, borderRadius: 10, backgroundColor: c.surface1 }}>{(["team", "roles", "members"] as const).map(id => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: section === id }} onPress={() => setSection(id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 7, backgroundColor: section === id ? c.surface2 : "transparent" }}><Text style={{ color: section === id ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : "research.members")}</Text>{id !== "team" && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{id === "roles" ? draft.roles.length : draft.members.length}</Text>}</Pressable>)}</View>
     </View>
@@ -327,36 +351,39 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {section !== "members" && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.promptHint")}</Text>}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
     {section === "team" && <View style={card}>
-      {field(t("research.teamId"), draft.id, id => setDraft({ ...draft, id }), !data.team)}
+      {field(t("research.teamId"), draft.id, id => changeDraft(current => renameEditorTeam({ ...current, teamIdEditable }, id)), teamIdEditable)}
       {field(t("role.workspace"), draft.workspace, workspace => setDraft({ ...draft, workspace }), !data.workspace && !data.team)}
       {field(t("research.goal"), draft.goal, goal => setDraft({ ...draft, goal }))}
-      <PromptFilesInput target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={commonPromptFiles => setDraft({ ...draft, commonPromptFiles })} />
+      <PromptFilesInput target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />
+      {storageErrors("commonPromptFiles")}
       {!!draft.recordFiles?.length && <View style={{ gap: 6 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.git.record")}</Text><Text selectable style={{ color: c.foreground, fontSize: 12 }}>{draft.recordFiles.join("\n")}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.git.recordsHint")}</Text></View>}
+      {storageErrors("recordFiles")}
       {data.file && <Text selectable style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.teamDefinition")}: {data.file}</Text>}
       {data.file && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.fileHint")}</Text>}
     </View>}
     {section === "roles" && <>
     {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
-    {draft.roles.map((role, index) => <View key={index} style={card}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: openRole === index }} onPress={() => setOpenRole(openRole === index ? null : index)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View style={{ flex: 1, gap: 4 }}><Text style={{ color: c.foreground, fontWeight: "600" }}>{role.name || role.id}</Text><Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{role.promptFiles.join(", ") || t("research.rolePrompts")}</Text></View><Text style={{ color: c.foregroundMuted }}>{openRole === index ? "▾" : "▸"}</Text>
+    {draft.roles.map((role, index) => <View key={role.rowKey} style={card}>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: openRole === role.rowKey }} onPress={() => setOpenRole(openRole === role.rowKey ? null : role.rowKey)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flex: 1, gap: 4 }}><Text style={{ color: c.foreground, fontWeight: "600" }}>{role.name || role.id}</Text><Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{role.promptFiles.join(", ") || t("research.rolePrompts")}</Text></View><Text style={{ color: c.foregroundMuted }}>{openRole === role.rowKey ? "▾" : "▸"}</Text>
       </Pressable>
-      {openRole === index && <View style={{ gap: 10, paddingTop: 6 }}>
-      {field(t("research.roleId"), role.id, id => setDraft({ ...draft, roles: draft.roles.map((r, i) => i === index ? { ...r, id } : r), members: draft.members.map(m => m.roleId === role.id ? { ...m, roleId: id } : m) }))}
-      {field(t("role.name"), role.name, name => setDraft({ ...draft, roles: draft.roles.map((r, i) => i === index ? { ...r, name } : r) }))}
-      <PromptFilesInput target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => setDraft({ ...draft, roles: draft.roles.map((r, i) => i === index ? { ...r, promptFiles } : r) })} />
-      {button(t("role.remove"), () => { setOpenRole(null); setDraft({ ...draft, roles: draft.roles.filter((_, i) => i !== index) }); }, false, "Trash2", true, false, true)}
+      {openRole === role.rowKey && <View style={{ gap: 10, paddingTop: 6 }}>
+      {field(t("research.roleId"), role.id, id => changeDraft(current => updateEditorRole(current, role.rowKey, { id })))}
+      {field(t("role.name"), role.name, name => changeDraft(current => updateEditorRole(current, role.rowKey, { name })))}
+      <PromptFilesInput target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />
+      {button(t("role.remove"), () => { setOpenRole(null); changeDraft(current => removeEditorRole(current, role.rowKey)); }, false, "Trash2", true, false, true)}
       </View>}
+      {storageErrors("roles", index)}
     </View>)}
-    {button(t("review.addRole"), () => { setOpenRole(draft.roles.length); setDraft({ ...draft, roles: [...draft.roles, { id: nextId("role", draft.roles.map(role => role.id)), name: "", promptFiles: [] }] }); })}
+    {button(t("review.addRole"), () => { setOpenRole(draft.nextRowKey); changeDraft(addEditorRole); })}
     </>}
     {section === "members" && <>
     {!draft.members.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Users" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyMembers")}</Text></View>}
-    {draft.members.map((member, index) => {
+    {draft.members.map(member => {
       const mv = draftVisuals.get(member.id, member.name ?? member.id);
       const autoVisual = buildMemberVisuals({
-        members: draft.members.map((entry, entryIndex) => {
-          if (entryIndex !== index) return entry;
+        members: draft.members.map(entry => {
+          if (entry.rowKey !== member.rowKey) return entry;
           const { color: _omitted, ...rest } = entry;
           return rest;
         }),
@@ -365,8 +392,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         providerIcons,
       }).get(member.id, member.name ?? member.id);
       const hueLabel = member.color ? t(`research.colors.${member.color}`) : t("research.colors.auto");
-      return <View key={index} style={{ ...card, borderLeftWidth: mv.isOrchestrator ? 4.5 : 3.5, borderLeftColor: mv.avatarBg }}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: openMember === index }} onPress={() => { setOpenMember(openMember === index ? null : index); setProfilePicker(null); }} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+      return <View key={member.rowKey} style={{ ...card, borderLeftWidth: mv.isOrchestrator ? 4.5 : 3.5, borderLeftColor: mv.avatarBg }}>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: openMember === member.rowKey }} onPress={() => { setOpenMember(openMember === member.rowKey ? null : member.rowKey); setProfilePicker(null); }} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <MemberAvatar visual={mv} size={32} />
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
@@ -374,43 +401,33 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
             <Text style={{ color: mv.nameColor, fontWeight: "700" }}>{member.name ?? member.id}</Text>
             {mv.isOrchestrator && <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, backgroundColor: mv.badgeBg }}><Text style={{ color: mv.nameColor, fontSize: 10, fontWeight: "700" }}>{t("orchestrator")}</Text></View>}
           </View>
-          <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{draft.roles.find(role => role.id === member.roleId)?.name} · {member.launchSnapshot.provider} / {member.launchSnapshot.model || t("research.selectProfile")}</Text>
+          <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{draft.roles.find(role => role.rowKey === member.roleRowKey)?.name} · {member.launchSnapshot.provider} / {member.launchSnapshot.model || t("research.selectProfile")}</Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 10, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0 }}>
           <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: mv.avatarBg }} />
           <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{hueLabel}</Text>
         </View>
-        <Text style={{ color: c.foregroundMuted }}>{openMember === index ? "▾" : "▸"}</Text>
+        <Text style={{ color: c.foregroundMuted }}>{openMember === member.rowKey ? "▾" : "▸"}</Text>
       </Pressable>
-      {openMember === index && <View style={{ gap: 10, paddingTop: 6 }}>
-      {field(t("research.memberId"), member.id, id => { const next = { ...bindings, [id]: bindings[member.id] ?? "" }; delete next[member.id]; setBindings(next); setDraft({ ...draft, orchestratorMemberId: draft.orchestratorMemberId === member.id ? id : draft.orchestratorMemberId, members: draft.members.map((m, i) => i === index ? { ...m, id } : m) }); }, !data.team?.members.some(m => m.id === member.id))}
-      {field(t("research.memberName"), member.name ?? member.id, name => setDraft({ ...draft, members: draft.members.map((m, i) => i === index ? { ...m, name } : m) }))}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{draft.roles.map(role => <Pressable key={role.id} accessibilityRole="button" accessibilityState={{ selected: member.roleId === role.id }} onPress={() => setDraft({ ...draft, members: draft.members.map((m, i) => i === index ? { ...m, roleId: role.id } : m) })} style={{ paddingHorizontal: 11, paddingVertical: 7, borderRadius: 16, backgroundColor: member.roleId === role.id ? c.surface2 : c.surface0, borderWidth: 1, borderColor: member.roleId === role.id ? c.accent : c.border }}><Text style={{ color: member.roleId === role.id ? c.accent : c.foregroundMuted, fontSize: 12 }}>{role.name || role.id}</Text></Pressable>)}</View>
+      {openMember === member.rowKey && <View style={{ gap: 10, paddingTop: 6 }}>
+      {field(t("research.memberId"), member.id, id => changeDraft(current => updateEditorMember(current, member.rowKey, { id })), !member.saved)}
+      {field(t("research.memberName"), member.name ?? member.id, name => changeDraft(current => updateEditorMember(current, member.rowKey, { name })))}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{draft.roles.map(role => <Pressable key={role.rowKey} accessibilityRole="button" accessibilityState={{ selected: member.roleRowKey === role.rowKey }} onPress={() => changeDraft(current => updateEditorMember(current, member.rowKey, { roleId: role.id, roleRowKey: role.rowKey }))} style={{ paddingHorizontal: 11, paddingVertical: 7, borderRadius: 16, backgroundColor: member.roleRowKey === role.rowKey ? c.surface2 : c.surface0, borderWidth: 1, borderColor: member.roleRowKey === role.rowKey ? c.accent : c.border }}><Text style={{ color: member.roleRowKey === role.rowKey ? c.accent : c.foregroundMuted, fontSize: 12 }}>{role.name || role.id}</Text></Pressable>)}</View>
       <View style={{ gap: 6 }}>
         <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{t("research.memberColor")}</Text>
         <MemberColorPicker
           value={member.color}
           autoVisual={autoVisual}
           colors={c}
-          onChange={color => setDraft({
-            ...draft,
-            members: draft.members.map((m, i) => {
-              if (i !== index) return m;
-              if (color === undefined) {
-                const { color: _removed, ...rest } = m;
-                return rest;
-              }
-              return { ...m, color };
-            }),
-          })}
+          onChange={color => changeDraft(current => updateEditorMember(current, member.rowKey, { color }))}
         />
         <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.memberColorHint")}</Text>
       </View>
-      <Pressable accessibilityRole="button" accessibilityLabel={t("research.selectProfile")} accessibilityState={{ expanded: profilePicker === member.id }} onPress={() => setProfilePicker(profilePicker === member.id ? null : member.id)} style={{ flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, backgroundColor: c.surface0 }}><Icon name="Settings2" size={15} color={c.foregroundMuted} /><Text style={{ flex: 1, color: c.foreground, fontSize: 13 }}>{data.profiles.find(profile => profile.id === bindings[member.id])?.name ?? t("research.selectProfile")}</Text><Icon name={profilePicker === member.id ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /></Pressable>
-      {profilePicker === member.id && <View style={{ gap: 2, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 4, backgroundColor: c.surface0 }}><Pressable accessibilityRole="button" onPress={() => { setBindings({ ...bindings, [member.id]: "" }); setProfilePicker(null); }} style={{ padding: 10 }}><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.launch.manual")}</Text></Pressable>{!data.profiles.length && <Text style={{ color: c.foregroundMuted }}>{t("research.noProfiles")}</Text>}{data.profiles.map(profile => <Pressable key={profile.id} accessibilityRole="button" onPress={() => { setBindings({ ...bindings, [member.id]: profile.id }); setDraft({ ...draft, members: draft.members.map((m, i) => i === index ? { ...m, launchSnapshot: launchFromProfile(profile) } : m) }); setProfilePicker(null); }} style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderRadius: 6, backgroundColor: bindings[member.id] === profile.id ? c.surface2 : "transparent" }}><View style={{ flex: 1, gap: 3 }}><Text style={{ color: c.foreground, fontSize: 13 }}>{profile.name}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{profile.provider}/{profile.model ?? "—"}</Text></View>{bindings[member.id] === profile.id && <Icon name="Check" size={14} color={c.accent} />}</Pressable>)}</View>}
+      <Pressable accessibilityRole="button" accessibilityLabel={t("research.selectProfile")} accessibilityState={{ expanded: profilePicker === member.rowKey }} onPress={() => setProfilePicker(profilePicker === member.rowKey ? null : member.rowKey)} style={{ flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, backgroundColor: c.surface0 }}><Icon name="Settings2" size={15} color={c.foregroundMuted} /><Text style={{ flex: 1, color: c.foreground, fontSize: 13 }}>{data.profiles.find(profile => profile.id === member.profileBinding)?.name ?? t("research.selectProfile")}</Text><Icon name={profilePicker === member.rowKey ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /></Pressable>
+      {profilePicker === member.rowKey && <View style={{ gap: 2, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 4, backgroundColor: c.surface0 }}><Pressable accessibilityRole="button" onPress={() => { changeDraft(current => updateEditorMember(current, member.rowKey, { profileBinding: "" })); setProfilePicker(null); }} style={{ padding: 10 }}><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.launch.manual")}</Text></Pressable>{!data.profiles.length && <Text style={{ color: c.foregroundMuted }}>{t("research.noProfiles")}</Text>}{data.profiles.map(profile => <Pressable key={profile.id} accessibilityRole="button" onPress={() => { changeDraft(current => updateEditorMember(current, member.rowKey, { profileBinding: profile.id, launchSnapshot: launchFromProfile(profile) })); setProfilePicker(null); }} style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderRadius: 6, backgroundColor: member.profileBinding === profile.id ? c.surface2 : "transparent" }}><View style={{ flex: 1, gap: 3 }}><Text style={{ color: c.foreground, fontSize: 13 }}>{profile.name}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{profile.provider}/{profile.model ?? "—"}</Text></View>{member.profileBinding === profile.id && <Icon name="Check" size={14} color={c.accent} />}</Pressable>)}</View>}
       <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.launch.profileHint")}</Text>
-      {data.profiles.some(profile => profile.id === bindings[member.id] && canonical(launchFromProfile(profile)) !== canonical(member.launchSnapshot)) && <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.launch.customized")}</Text>}
-      <MemberLaunchEditor key={member.id} value={member.launchSnapshot} cwd={data.project.root} colors={c} onChange={launchSnapshot => setDraft({ ...draft, members: draft.members.map((m, i) => i === index ? { ...m, launchSnapshot } : m) })} />
+      {data.profiles.some(profile => profile.id === member.profileBinding && canonical(launchFromProfile(profile)) !== canonical(member.launchSnapshot)) && <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.launch.customized")}</Text>}
+      <MemberLaunchEditor key={member.rowKey} value={member.launchSnapshot} cwd={data.project.root} colors={c} onChange={launchSnapshot => changeDraft(current => updateEditorMember(current, member.rowKey, { launchSnapshot }))} />
       <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.launch.sessionHint")}</Text>
       {data.team?.members.filter(saved => saved.id === member.id).map(saved => <SettingsLine key={saved.id} settings={saved.launchSnapshot} saved colors={c} />)}
       <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} colors={c} />
@@ -418,19 +435,20 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         {state?.pending && <Text style={{ color: c.statusWarning, fontSize: 11 }}>{t("research.ui.pending")}</Text>}
         {state?.error && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{state.error}</Text>}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, borderTopWidth: 1, borderColor: c.border, paddingTop: 8 }}>
-          <TeamAction label={t("research.coordinator")} icon="Crown" iconOnly selected={draft.orchestratorMemberId === member.id} colors={c} onPress={() => setDraft({ ...draft, orchestratorMemberId: member.id })} />
+          <TeamAction label={t("research.coordinator")} icon="Crown" iconOnly selected={draft.orchestratorRowKey === member.rowKey} colors={c} onPress={() => changeDraft(current => ({ ...current, orchestratorRowKey: member.rowKey, orchestratorMemberId: member.id }))} />
           {state?.agentId && surface.navigation && button(t("research.history.openConversation"), () => surface.navigation?.openAgent({ agentId: state.agentId! }), false, "MessageSquare", true)}
-          {state && button(t("research.resetMember"), () => setResetId(member.id), restart.isPending || transferring, "RotateCcw", true)}
+          {state && button(t("research.resetMember"), () => setResetRow(member.rowKey), restart.isPending || transferring, "RotateCcw", true)}
           <View style={{ flex: 1 }} />
-          {button(t("role.remove"), () => { setOpenMember(null); setDraft({ ...draft, members: draft.members.filter((_, i) => i !== index) }); }, false, "Trash2", true, false, true)}
+          {button(t("role.remove"), () => { setOpenMember(null); changeDraft(current => removeEditorMember(current, member.rowKey)); }, false, "Trash2", true, false, true)}
         </View>
       </>; })()}
-      {resetId === member.id && <View style={{ gap: 6 }}><Text style={{ color: c.foreground }}>{t("research.resetHint")}</Text>{button(t("current.restartConfirm"), () => restart.mutate(member.id), restart.isPending || transferring, "RotateCcw", false, false, true)}{button(t("review.cancel"), () => setResetId(null), false, "X", true)}</View>}
+      {resetRow === member.rowKey && <View style={{ gap: 6 }}><Text style={{ color: c.foreground }}>{t("research.resetHint")}</Text>{button(t("current.restartConfirm"), () => restart.mutate(member.id), restart.isPending || transferring, "RotateCcw", false, false, true)}{button(t("review.cancel"), () => setResetRow(null), false, "X", true)}</View>}
       </View>}
     </View>;
     })}
-    {button(t("research.addMember"), () => { setOpenMember(draft.members.length); setDraft({ ...draft, members: [...draft.members, { id: nextId("member", draft.members.map(member => member.id)), roleId: draft.roles[0]?.id ?? "", launchSnapshot: { provider: "", model: "" } }] }); })}
+    {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
     </>}
+    {duplicateRoleId && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{t("research.ui.duplicateRoleId")}</Text>}
     {!parsed.success && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(needsLaunchSettings ? "research.ui.chooseProfiles" : "research.ui.requiredSettings")}</Text>}
     {save.isPending && <Text style={{ color: c.foregroundMuted }}>{t("research.applying")}</Text>}
     {saved && <Text style={{ color: c.statusSuccess }}>{t("research.saved")}</Text>}

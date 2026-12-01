@@ -5,20 +5,22 @@ export const isTeamConfigFile = (file: string) => /\.(json|ya?ml)$/i.test(file);
 const isJson = (file: string) => /\.json$/i.test(file);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
+function requireFiniteNumber(_key: string, value: unknown): unknown {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Team configuration numbers must be finite");
+  return value;
+}
+
 function yamlDocument(source: string) {
   const doc: Document = parseDocument(source, { version: "1.2", uniqueKeys: true, stringKeys: true, resolveKnownTags: false });
   if (doc.errors.length || doc.warnings.length) throw new Error([...doc.errors, ...doc.warnings].map(error => error.message).join("\n"));
   const value: unknown = doc.toJS({ maxAliasCount: 100 });
   // Team definitions, including provider feature values, have JSON data semantics.
-  JSON.stringify(value, (_key, item) => {
-    if (typeof item === "number" && !Number.isFinite(item)) throw new Error("Team configuration numbers must be finite");
-    return item;
-  }); // Also rejects circular alias graphs.
+  JSON.stringify(value, requireFiniteNumber); // Also rejects circular alias graphs.
   return { doc, value };
 }
 
 export function parseTeamConfig(file: string, source: string): unknown {
-  return isJson(file) ? JSON.parse(source) : yamlDocument(source).value;
+  return isJson(file) ? JSON.parse(source, requireFiniteNumber) : yamlDocument(source).value;
 }
 
 /** Update existing nodes so comments on unchanged fields survive an editor save. */

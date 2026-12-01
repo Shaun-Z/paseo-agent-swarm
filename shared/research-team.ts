@@ -2,10 +2,30 @@ import { z } from "zod";
 import { MEMBER_HUE_NAMES } from "./member-identity";
 import type { Team } from "./team";
 import type { ProviderInfo } from "./validate";
-import { TEAM_PROMPTS_ENV, TEAM_STATE_ENV } from "./team-storage";
+import { TEAM_ID_PATTERN, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, TEAM_STORAGE_ROOT, teamStoragePathParts } from "./team-storage";
 
-const id = z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "use letters, digits, underscores or hyphens");
+export const ResearchIdSchema = z.string().trim().regex(TEAM_ID_PATTERN, "use letters, digits, underscores or hyphens");
+const id = ResearchIdSchema;
 const text = z.string().trim().min(1);
+export const ProjectPathSchema = text.transform((value, ctx) => {
+  const path = value.replace(/\\/g, "/");
+  const invalid = () => {
+    ctx.addIssue({ code: "custom", message: "Use a nonempty Project-relative file path that stays inside the Project" });
+    return z.NEVER;
+  };
+  // Reject rooted paths, including Windows drive and UNC paths, on every host.
+  if (path.startsWith("/") || path.endsWith("/") || /^[a-z]:/i.test(path) || path.includes("\0")) return invalid();
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (!segments.length) return invalid();
+      segments.pop();
+    } else segments.push(segment);
+  }
+  const normalized = segments.join("/");
+  return normalized && normalized.trim() === normalized && !/^[a-z]:/i.test(normalized) ? normalized : invalid();
+});
 export const LaunchSchema = z.object({
   provider: text, model: text, modeId: text.optional(), thinkingOptionId: text.optional(),
   featureValues: z.record(z.string(), z.unknown()).optional(),
@@ -16,20 +36,28 @@ export const AgentProfileSchema = z.object({
   featureValues: z.record(z.string(), z.unknown()).optional(), notes: z.string().optional(),
 });
 export type AgentProfile = z.infer<typeof AgentProfileSchema>;
-export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(text).min(1) });
+export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(ProjectPathSchema).min(1) });
 export const MemberColorSchema = z.enum(MEMBER_HUE_NAMES);
 export const MemberSchema = z.object({ id, roleId: id, name: text.optional(), color: MemberColorSchema.optional(), launchSnapshot: LaunchSchema });
 export const ResearchTeamSchema = z.object({
   version: z.literal(2), id, goal: z.string().default(""), workspace: text,
-  commonPromptFiles: z.array(text).default([]), recordFiles: z.array(text).optional(), orchestratorMemberId: id,
+  commonPromptFiles: z.array(ProjectPathSchema).default([]), recordFiles: z.array(ProjectPathSchema).optional(), orchestratorMemberId: id,
   roles: z.array(ResearchRoleSchema).min(1), members: z.array(MemberSchema).min(1),
 }).superRefine((team, ctx) => {
   const records = new Set(team.recordFiles ?? []);
+  const checkStorage = (file: string, path: (string | number)[]) => {
+    const owner = teamStoragePathParts(file)?.teamId;
+    if (!owner || owner.toLowerCase() === team.id.toLowerCase()) return;
+    const directory = `${TEAM_STORAGE_ROOT}/${team.id}/`;
+    ctx.addIssue({ code: "custom", path, params: { kind: "foreignTeamStorage", owner, directory, file }, message: `Path points into another team's storage (${owner}). Use ${directory}…` });
+  };
   const checkPrompt = (file: string, path: (string | number)[]) => {
-    if (records.has(file) || file.replace(/^(\.\/)+/, "").startsWith(".agents/records/") || /(^|\/)PROJECT_STATE\.md$/i.test(file)) ctx.addIssue({ code: "custom", path, message: "Shared records cannot be system prompt files" });
+    checkStorage(file, path);
+    if (records.has(file) || file.startsWith(".agents/records/") || /(^|\/)PROJECT_STATE\.md$/i.test(file)) ctx.addIssue({ code: "custom", path, message: "Shared records cannot be system prompt files" });
   };
   team.commonPromptFiles.forEach((file, index) => checkPrompt(file, ["commonPromptFiles", index]));
   team.roles.forEach((role, index) => role.promptFiles.forEach((file, prompt) => checkPrompt(file, ["roles", index, "promptFiles", prompt])));
+  team.recordFiles?.forEach((file, index) => checkStorage(file, ["recordFiles", index]));
   for (const field of ["roles", "members"] as const) {
     const seen = new Set<string>();
     team[field].forEach((entry, index) => {
@@ -113,15 +141,15 @@ export function messageEdges(pages: readonly { recipient: string; entries: reado
   const seen = new Set<string>();
   for (const page of pages) for (const raw of page.entries) {
     if (!raw || typeof raw !== "object") continue;
-    const entry = raw as { seq?: number; item?: { callId?: string; agentMessage?: { event?: string; sender?: { id?: string }; text?: string } } };
+    const entry = raw as { seq?: number; seqStart?: number; item?: { callId?: string; agentMessage?: { event?: string; sender?: { id?: string }; text?: string } } };
     const message = entry.item?.agentMessage;
     if (message?.event !== "message") continue;
     const from = agentToMember.get(message.sender?.id ?? "");
     const to = agentToMember.get(page.recipient);
     if (!from || !to || from === to) continue;
-    const identity = entry.item?.callId ?? entry.seq;
+    const identity = entry.item?.callId ?? entry.seqStart ?? entry.seq;
     if (identity === undefined) continue;
-    const key = `${page.recipient}:${identity}`;
+    const key = JSON.stringify([page.recipient, identity]);
     if (seen.has(key)) continue;
     seen.add(key);
     const edgeKey = JSON.stringify([from, to]);

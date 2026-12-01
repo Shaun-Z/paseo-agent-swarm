@@ -3,6 +3,7 @@ import { AgentDashboard } from "./client/AgentDashboard";
 import { messages } from "./client/i18n";
 import { TeamHeaderIcon, TeamHeaderPopover } from "./client/TeamHeaderButton";
 import { TeamPanel } from "./client/TeamPanel";
+import { subscribeTeamChanges } from "./client/team-cache";
 import { SCREEN_ID, TeamScreen, TeamSidebarItem } from "./client/TeamScreen";
 import { teamProjectsRpc } from "./shared/research-rpc";
 
@@ -122,6 +123,7 @@ export default function contribute(client: PluginClientContext) {
 
   void syncHeaderButtons();
   const offs = [
+    subscribeTeamChanges(() => { void syncHeaderButtons(); }),
     client.paseo.workspaces.subscribe(scheduleSync),
     client.paseo.projects.subscribe(scheduleSync),
     client.paseo.agents.subscribe(scheduleSync),

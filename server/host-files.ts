@@ -7,7 +7,7 @@ import type { researchBrowseHostRpc } from "../shared/research-rpc";
 import { projectOf } from "./team-directory";
 import { isTeamConfigFile } from "./team-config";
 
-const portable = (path: string) => path.replace(/\\/g, "/");
+const portable = (path: string) => process.platform === "win32" ? path.replace(/\\/g, "/") : path;
 
 /** Browse one explicitly requested directory on the selected agent host. */
 export async function browseHost({ directory, ...target }: RpcInput<typeof researchBrowseHostRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchBrowseHostRpc>> {

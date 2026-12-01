@@ -17,9 +17,10 @@ export interface MessageDigest {
   fileCount: number;
 }
 
-const FEED_TAG_SET = new Set<string>(FEED_TAGS);
-const STRUCTURED_ENVELOPE = /^\[#([1-9]\d*)\s*\|\s*thread:\s*([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:\s*\|\s*re:\s*#([1-9]\d*))?(?:\s*\|\s*([a-z]+))?\]\s*(?:Summary:\s*([^\r\n]+)(?:\r?\n+)?)?([\s\S]*)$/i;
-const LOOSE_THREAD_HEADER = /^\[thread:\s*([a-zA-Z0-9][a-zA-Z0-9_-]*)\]\s*\r?\n+([\s\S]*)$/i;
+export const THREAD_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export const validThreadId = (value: unknown): string | undefined => typeof value === "string" && THREAD_ID_PATTERN.test(value) ? value : undefined;
+const STRUCTURED_ENVELOPE = new RegExp(String.raw`^\[#([1-9]\d*)\s*\|\s*thread:[ \t]*([^\r\n\]]*?)(?:[ \t]*\|\s*re:\s*#([1-9]\d*))?(?:[ \t]*\|\s*(${FEED_TAGS.join("|")}))?\]\s*(?:Summary:\s*([^\r\n]+)(?:\r?\n+)?)?([\s\S]*)$`, "i");
+const LOOSE_THREAD_HEADER = /^\[thread:[ \t]*([^\r\n\]]*)\]\s*\r?\n+([\s\S]*)$/i;
 const PRIORITY_HEADING = /^(?:#{1,6}\s*)?(?:\*\*|__)?(Conclusions?|TL;DR|Summary|Key findings?|Blockers?|Decisions?\s+needed|结论|总结|核心结论|核心发现|阻塞|待决策)(?:\*\*|__)?\s*[:：]?\s*(.*)$/i;
 const TRIVIAL_GREETING = /^(?:hi|hello|hey|ok|okay|thanks|thank you|sure|got it|收到|好的|明白|谢谢|你好)[,.!！。]?$/i;
 
@@ -28,19 +29,21 @@ export function parseTeamEnvelope(text: string): ParsedTeamEnvelope {
   const trimmed = text.trimStart();
   const match = STRUCTURED_ENVELOPE.exec(trimmed);
   if (match) {
-    const rawTag = match[4]?.toLowerCase();
+    const tag = match[4]?.toLowerCase() as FeedTag | undefined;
+    const threadId = validThreadId(match[2]?.trim());
     return {
       seq: Number(match[1]),
-      threadId: match[2],
+      ...(threadId !== undefined ? { threadId } : {}),
       ...(match[3] ? { replyToSeq: Number(match[3]) } : {}),
-      ...(rawTag && FEED_TAG_SET.has(rawTag) ? { tag: rawTag as FeedTag } : {}),
+      ...(tag ? { tag } : {}),
       ...(match[5]?.trim() ? { summary: match[5].trim() } : {}),
       body: (match[6] ?? "").trim(),
     };
   }
   const loose = LOOSE_THREAD_HEADER.exec(trimmed);
   if (loose) {
-    return { threadId: loose[1], body: (loose[2] ?? "").trim() };
+    const threadId = validThreadId(loose[1]?.trim());
+    return { ...(threadId !== undefined ? { threadId } : {}), body: (loose[2] ?? "").trim() };
   }
   return { body: text };
 }

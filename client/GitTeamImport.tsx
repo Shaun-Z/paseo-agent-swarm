@@ -2,7 +2,7 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { mergeGitTeam } from "../shared/git-team";
@@ -10,6 +10,7 @@ import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { TeamAction } from "./TeamControls";
+import { invalidateTeamQueries } from "./team-cache";
 
 type Target = { workspaceId: string } | { projectId: string };
 type Plan = Omit<RpcOutput<typeof researchGitCompareRpc>, "before" | "incoming"> & { before: ResearchTeam | null; incoming: ResearchTeam };
@@ -19,6 +20,7 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
 }) {
   const { t } = useTranslation(messages), c = theme.colors;
   const fetchRepo = useRpc(researchGitFetchRpc), compare = useRpc(researchGitCompareRpc), importSelected = useRpc(researchGitImportRpc);
+  const cache = useQueryClient();
   const [open, setOpen] = useState(false), [repository, setRepository] = useState(""), [ref, setRef] = useState("HEAD"), [configFile, setConfigFile] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null), [selected, setSelected] = useState<string[]>([]), [expanded, setExpanded] = useState<string | null>(null);
   const lifecycle = { onMutate: () => onBusyChange(true), onSettled: () => onBusyChange(false) };
@@ -26,7 +28,10 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
   const comparing = useMutation({ ...lifecycle, mutationFn: () => compare({ ...target, sourceId: fetching.data!.sourceId, configFile, ...("projectId" in target && workspaceName ? { workspaceName } : {}) }), onSuccess: result => {
     setPlan({ ...result, before: result.before ? ResearchTeamSchema.parse(result.before) : null, incoming: ResearchTeamSchema.parse(result.incoming) }); setSelected(result.before ? [] : result.changes.filter(change => change.status !== "removed" && (change.kind !== "record" || change.status === "added")).map(change => change.id)); setExpanded(null); importing.reset();
   } });
-  const importing = useMutation({ ...lifecycle, mutationFn: () => importSelected({ ...target, planId: plan!.planId, selected }), onSuccess: onImported });
+  const importing = useMutation({ ...lifecycle, mutationFn: () => importSelected({ ...target, planId: plan!.planId, selected }), onSuccess: async result => {
+    try { await onImported(result); }
+    finally { await invalidateTeamQueries(cache); }
+  } });
   const busy = fetching.isPending || comparing.isPending || importing.isPending;
   let valid = true;
   if (plan && selected.length) { try { mergeGitTeam(plan.before, plan.incoming, plan.changes, selected); } catch { valid = false; } }

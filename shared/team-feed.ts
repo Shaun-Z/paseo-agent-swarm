@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { FEED_TAGS, parseTeamEnvelope, summarizeMessage, type FeedTag } from "./message-digest";
+import { FEED_TAGS, parseTeamEnvelope, summarizeMessage, validThreadId, type FeedTag } from "./message-digest";
 import { USER_PARTICIPANT, type HistoryPage } from "./team-history";
 
 export const FeedTagSchema = z.enum(FEED_TAGS);
@@ -7,7 +7,7 @@ export const FeedTagSchema = z.enum(FEED_TAGS);
 export const StructuredFeedMessageSchema = z.object({
   seq: z.number().int().positive(),
   deliveryId: z.string().min(1),
-  threadId: z.string().min(1),
+  threadId: z.unknown().transform(validThreadId).optional(),
   threadTitle: z.string().optional(),
   replyToSeq: z.number().int().positive().optional(),
   fromMemberId: z.string().min(1),
@@ -78,6 +78,7 @@ export interface TeamFeedOptions {
 }
 
 export interface TeamFeedResult {
+  orderedMessages: readonly FeedMessage[];
   allItems: FeedMessage[];
   mainItems: MainFeedItem[];
   threads: FeedThread[];
@@ -195,6 +196,12 @@ function parseTimestamp(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+export function forwardTimeDelta(earlier: number | null, later: number | null): number | null {
+  if (earlier === null || later === null) return null;
+  const delta = later - earlier;
+  return Number.isFinite(delta) && delta >= 0 ? delta : null;
+}
+
 function normalizeForMatch(text: string): string {
   return parseTeamEnvelope(text).body.replace(/\s+/g, " ").trim().toLowerCase();
 }
@@ -301,8 +308,7 @@ export function buildTeamFeed(input: {
   const showEvents = input.options?.showEvents ?? false;
 
   const inboundMap = new Map<string, InternalInbound>();
-  const outboundCalls: OutboundCall[] = [];
-  const assistantRecords: InternalInbound[] = [];
+  const outboundCalls = new Map<string, OutboundCall>();
 
   for (const page of pages) {
     const memberId = identities.get(page.recipient);
@@ -394,7 +400,7 @@ export function buildTeamFeed(input: {
           const targetMemberId = asString(toolInput?.toMemberId) ?? (targetAgentId ? identities.get(targetAgentId) : undefined);
 
           if (item.status !== "failed" && item.status !== "canceled") {
-            outboundCalls.push({
+            outboundCalls.set(id, {
               id,
               tool: toolKind,
               senderAgentId: page.recipient,
@@ -403,7 +409,7 @@ export function buildTeamFeed(input: {
               targetMemberId,
               promptText,
               summaryText: asString(toolInput?.summary),
-              threadId: asString(toolInput?.threadId),
+              threadId: validThreadId(toolInput?.threadId),
               timestamp,
               sequence,
               turnId: entry.turnId,
@@ -417,7 +423,7 @@ export function buildTeamFeed(input: {
         const kind: FeedMessageKind = memberId === orchestratorMemberId ? "orchestrator_reply" : "assistant";
         const rawText = item.text ?? "";
         if (rawText.trim()) {
-          assistantRecords.push({
+          inboundMap.set(id, {
             id,
             rawText,
             kind,
@@ -452,19 +458,22 @@ export function buildTeamFeed(input: {
   }
 
   // Fuse structured feed ledger records with matching inbound timeline rows.
-  const inboundList = [...inboundMap.values(), ...assistantRecords];
+  const inboundList = [...inboundMap.values()];
   const matchedInboundIds = new Set<string>();
   const fusedRecords: InternalInbound[] = [];
   const messageRows = inboundList.filter(row => row.kind === "message");
+  const structuredSeqs = new Set<number>();
 
   for (const record of structured) {
+    if (structuredSeqs.has(record.seq)) continue;
+    structuredSeqs.add(record.seq);
     const match = messageRows.find(row => {
       if (matchedInboundIds.has(row.id)) return false;
       if (row.from !== record.fromMemberId || row.to !== record.toMemberId) return false;
       if (row.rawMessageId === record.deliveryId || row.callId === record.deliveryId) return true;
       if (row.seqNumber !== undefined && row.seqNumber === record.seq) return true;
-      const closeInTime = row.timestamp === null || Math.abs(row.timestamp - record.timestamp) <= 120_000;
-      return closeInTime && textsMatch(row.rawText, record.body);
+      const delta = forwardTimeDelta(record.timestamp, row.timestamp);
+      return delta !== null && delta <= 120_000 && textsMatch(row.rawText, record.body);
     });
 
     if (match) matchedInboundIds.add(match.id);
@@ -482,12 +491,12 @@ export function buildTeamFeed(input: {
       toAgentId: match?.toAgentId ?? record.toAgentId,
       agentId: match?.agentId ?? record.toAgentId,
       memberId: record.toMemberId,
-      timestamp: match?.timestamp ?? record.timestamp,
+      timestamp: match?.timestamp ?? (Number.isFinite(record.timestamp) ? record.timestamp : null),
       sequence: match?.sequence ?? record.seq,
       turnId: match?.turnId,
       seqNumber: record.seq,
       replyToSeq: record.replyToSeq,
-      threadId: record.threadId,
+      threadId: validThreadId(record.threadId),
       threadTitle: record.threadTitle,
       explicitTag: record.tag,
       explicitSummary: record.summary,
@@ -545,7 +554,7 @@ export function buildTeamFeed(input: {
   for (const row of allInternal) {
     if (row.seqNumber !== undefined) {
       const msg = byId.get(row.id);
-      if (msg) bySeq.set(row.seqNumber, msg);
+      if (msg && !bySeq.has(row.seqNumber)) bySeq.set(row.seqNumber, msg);
     }
     if (row.threadId && row.threadTitle && !threadTitles.has(row.threadId)) {
       threadTitles.set(row.threadId, row.threadTitle);
@@ -570,18 +579,18 @@ export function buildTeamFeed(input: {
     let best: OutboundCall | undefined;
     let bestScore = Infinity;
 
-    for (const call of outboundCalls) {
+    for (const call of outboundCalls.values()) {
       if (call.used) continue;
       if (call.senderMemberId !== msg.from) continue;
       if (call.targetMemberId && call.targetMemberId !== msg.to) continue;
       if (call.targetAgentId && msg.toAgentId && call.targetAgentId !== msg.toAgentId) continue;
-      if (call.timestamp !== null && msg.timestamp !== null && call.timestamp > msg.timestamp + 60_000) continue;
+      const delta = forwardTimeDelta(call.timestamp, msg.timestamp);
+      if (delta === null) continue;
 
       const textMatched = textsMatch(call.promptText, msg.body) || (call.summaryText ? textsMatch(call.summaryText, msg.summary) : false);
       const threadMatched = !!(msg.threadId && call.threadId && msg.threadId === call.threadId);
       if (!textMatched && !threadMatched) continue;
 
-      const delta = call.timestamp !== null && msg.timestamp !== null ? Math.abs(msg.timestamp - call.timestamp) : 0;
       const score = (textMatched ? 0 : 1_000_000) + delta;
       if (score < bestScore) {
         bestScore = score;
@@ -607,7 +616,9 @@ export function buildTeamFeed(input: {
     for (let j = i - 1; j >= 0; j--) {
       const prev = chronMessages[j]!;
       if (prev.kind !== "message" && prev.kind !== "user") continue;
-      if (prev.timestamp !== null && msg.timestamp !== null && msg.timestamp - prev.timestamp > 30 * 60_000) break;
+      const delta = forwardTimeDelta(prev.timestamp, msg.timestamp);
+      if (delta === null) continue;
+      if (delta > 30 * 60_000) break;
       if (prev.from === msg.to && prev.to === msg.from) {
         candidate = prev;
         break;
@@ -754,6 +765,7 @@ export function buildTeamFeed(input: {
     });
 
   return {
+    orderedMessages: allSorted,
     allItems: visibleAll,
     mainItems,
     threads,
