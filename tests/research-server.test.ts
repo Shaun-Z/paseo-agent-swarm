@@ -8,7 +8,7 @@ import { applyResearch, exportResearch, loadResearch, readPrompt, readResearch, 
 import { projectTeams, projectTeamsList, reconnectTeam, restoreTeam, deleteTeam } from "../server/team-directory";
 import { buildAgentForest, filterForest } from "../shared/agent-tree";
 import { allPages } from "../server/pagination";
-import { CONFIG_LABEL, MEMBER_LABEL, ResearchTeamSchema, runtimeFile, TEAM_LABEL } from "../shared/research-team";
+import { changeLaunchProvider, CONFIG_LABEL, MEMBER_LABEL, ResearchTeamSchema, runtimeFile, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { serializeTeamConfig } from "../server/team-config";
 import { TEAM_STORAGE_ROOT, teamProjectState, teamPromptsDirectory } from "../shared/team-storage";
@@ -47,9 +47,12 @@ async function fixture() {
     return { id: created.id };
   });
   const profiles = [{ id: "profile", name: "Configured", provider: "test", model: "m", modeId: "ask", featureValues: { flag: false } }];
+  const listFeatures = vi.fn(async ({ provider }: Parameters<PluginHandlerContext["paseo"]["providers"]["listFeatures"]>[0]) => ({
+    provider, requestId: "features", fetchedAt: new Date().toISOString(), error: null as string | null, features: [],
+  }));
   const api = {
     projects: { list: async () => ({ projects: [project] }) },
-    providers: { snapshot: async () => ({ entries: ["test", "other"].map(provider => ({ provider, enabled: true, status: "ready", models: [{ id: "m", label: "M" }, { id: "alternative", label: "Alternative" }], modes: [{ id: "auto" }] })) }) },
+    providers: { listFeatures, snapshot: async () => ({ entries: ["test", "other"].map(provider => ({ provider, enabled: true, status: "ready", models: [{ id: "m", label: "M" }, { id: "alternative", label: "Alternative" }], modes: [{ id: "auto" }] })) }) },
     config: { get: async () => ({ config: { agentProfiles: profiles } }) },
     workspaces: {
       list: async () => ({ entries: workspaces }),
@@ -59,9 +62,26 @@ async function fixture() {
     agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }), ref: (id: string) => ({ archive: () => archive(id) }) },
   };
   const ctx = { paseo: api as unknown as PluginHandlerContext["paseo"] };
-  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, fail: (member: string) => { failMember = member; } };
+  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, listFeatures, fail: (member: string) => { failMember = member; } };
 }
 describe("research sessions", () => {
+  it("rejects invalid feature overrides before saving a draft or archiving a session", async () => {
+    const f = await fixture(), team = teamFixture();
+    const target = { workspaceId: "wks" };
+    const { file } = await applyResearch({ ...target, team, bindings: {} }, f.ctx);
+    const saved = await readFile(file, "utf8");
+    team.members[1].launchSnapshot.featureValues = { sandbox: "on" };
+    const error = "Invalid providerOptions: sandbox expected an object";
+    f.listFeatures.mockResolvedValue({ provider: "test/m", requestId: "features", fetchedAt: new Date().toISOString(), error, features: [] });
+    await expect(applyResearch({ ...target, team, bindings: {} }, f.ctx)).rejects.toThrow(`coder-a: ${error}`);
+    expect(await readFile(file, "utf8")).toBe(saved);
+
+    await writeFile(file, serializeTeamConfig(file, team, saved));
+    await expect(resetResearchMember({ ...target, memberId: "coder-a" }, f.ctx)).rejects.toThrow(`coder-a: ${error}`);
+    expect(f.archive).not.toHaveBeenCalled();
+    expect(f.create).toHaveBeenCalledTimes(3);
+    expect(f.listFeatures).toHaveBeenLastCalledWith(expect.objectContaining({ provider: "test/m", featureValues: { sandbox: "on" } }));
+  });
   it("exports team directories to every harness without injecting state bodies or replacing progress on reset", async () => {
     const f = await fixture(), team = teamFixture();
     await mkdir(join(f.root, "templates")); await writeFile(join(f.root, "templates/PROJECT_STATE.md"), "PRIVATE_STATE_TEMPLATE_BODY");
@@ -98,6 +118,43 @@ describe("research sessions", () => {
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).team?.id).toBe(team.id);
     expect(f.create).not.toHaveBeenCalled();
     expect(f.archive).not.toHaveBeenCalled();
+  });
+
+  it("applies a loaded team after switching its Antigravity member to Claude", async () => {
+    const f = await fixture(), template = teamFixture();
+    const originalSnapshot = await f.ctx.paseo.providers.snapshot();
+    vi.spyOn(f.ctx.paseo.providers, "snapshot").mockResolvedValue({
+      ...originalSnapshot,
+      entries: [...originalSnapshot.entries, {
+        ...originalSnapshot.entries[0]!, provider: "claude",
+        models: [{ provider: "claude", id: "claude-opus-5-5", label: "Claude Opus" }],
+      }],
+    });
+    const antigravityLaunch = {
+      provider: "antigravity-cli", model: "gemini-4-carbon",
+      featureValues: { approvalPolicy: "skip", sandbox: "on", shareMcp: "on" },
+    };
+    template.members[0].launchSnapshot = antigravityLaunch;
+    const templateSource = serializeTeamConfig("template.yaml", template);
+    await writeFile(join(f.root, "template.yaml"), templateSource);
+    const target = { workspaceId: "wks" };
+    const loaded = await loadResearch({ ...target, path: "template.yaml" }, f.ctx);
+    const team = ResearchTeamSchema.parse(loaded.team);
+    const member = team.members[0]!;
+    expect(member.launchSnapshot).toEqual(antigravityLaunch);
+    member.launchSnapshot = {
+      ...changeLaunchProvider(member.launchSnapshot, "claude"),
+      model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "high",
+    };
+    const { file } = await applyResearch({ ...target, team, bindings: {} }, f.ctx);
+
+    expect(parse(await readFile(file, "utf8")).members[0].launchSnapshot).toEqual({
+      provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "high",
+    });
+    expect(f.configs[0]).toMatchObject({ provider: "claude/claude-opus-5-5", modeId: "auto", thinkingOptionId: "high" });
+    expect(f.configs[0]).not.toHaveProperty("featureValues");
+    expect(f.configs[1]).toMatchObject({ featureValues: template.members[1].launchSnapshot.featureValues });
+    expect(await readFile(join(f.root, "template.yaml"), "utf8")).toBe(templateSource);
   });
 
   it.each(["json", "yaml", "yml"])("replaces an existing %s file while preserving Workspace identity, sessions and unchanged Profile bindings", async ext => {

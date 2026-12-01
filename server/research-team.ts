@@ -119,6 +119,14 @@ async function apply(rootTarget: Target, team: ResearchTeam, bindings: Record<st
   const catalog = catalogFrom((await paseo.providers.snapshot()).entries);
   const problems = validateResearch(team, catalog);
   if (problems.length) throw new Error(problems.join("\n"));
+  const featureErrors = await Promise.all(team.members.map(async member => {
+    const { provider, model, modeId, thinkingOptionId, featureValues } = member.launchSnapshot;
+    if (!featureValues || !Object.keys(featureValues).length) return null;
+    const result = await paseo.providers.listFeatures({ provider: `${provider}/${model}`, modeId, thinkingOptionId, featureValues, cwd: project.root });
+    return result.error ? `${member.id}: ${result.error}` : null;
+  }));
+  const invalidFeatures = featureErrors.filter(Boolean);
+  if (invalidFeatures.length) throw new Error(invalidFeatures.join("\n"));
   const entries = await allAgents(paseo);
   const file = sameWorkspace?.file ?? teamFileFor(team, listing.teams, listing.names);
   const prompts = await compiled(project.root, team, file);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonical, launchFromProfile, messageEdges, ResearchTeamSchema } from "../shared/research-team";
+import { canonical, changeLaunchProvider, launchFromProfile, messageEdges, ResearchTeamSchema } from "../shared/research-team";
 import { graphLine, memberGraph } from "../shared/member-graph";
 
 import { teamFixture } from "./fixtures/research";
@@ -16,6 +16,15 @@ describe("research team identity", () => {
     expect(launchFromProfile({ id: "p", name: "P", provider: "pi", model: "vendor/model", featureValues: { toggle: false } })).toEqual({ provider: "pi", model: "vendor/model", featureValues: { toggle: false } });
     expect(canonical({ b: 2, a: { b: false, a: 1 } })).toBe(canonical({ a: { a: 1, b: false }, b: 2 }));
     expect(JSON.parse(canonical({ b: 2, a: 1 }))).toEqual({ a: 1, b: 2 });
+  });
+  it("drops feature overrides only when the member switches providers", () => {
+    const launch = { provider: "antigravity-cli", model: "gemini-4-carbon", modeId: "accept-edits", thinkingOptionId: "low",
+      featureValues: { approvalPolicy: "skip", sandbox: "on", shareMcp: "on" } };
+    expect(changeLaunchProvider(launch, launch.provider)).toEqual(launch);
+    expect(changeLaunchProvider(launch, "claude")).toEqual({
+      provider: "claude", model: launch.model, modeId: launch.modeId, thinkingOptionId: launch.thinkingOptionId,
+    });
+    expect(launch.featureValues.sandbox).toBe("on");
   });
   it("accepts additional user-defined roles without a built-in role enumeration", () => {
     const team = teamFixture();

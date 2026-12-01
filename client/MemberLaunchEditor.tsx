@@ -4,7 +4,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import type { Member } from "../shared/research-team";
+import { changeLaunchProvider, type Member } from "../shared/research-team";
 import { messages } from "./i18n";
 import { TeamAction } from "./TeamControls";
 
@@ -54,7 +54,8 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
   const features = useQuery({ queryKey: ["research-launch-features", cwd, value],
     queryFn: () => paseo.providers.listFeatures({ ...value, provider: `${value.provider}/${value.model}`, cwd }),
     enabled: showFeatures && !!provider && !!model, retry: false, staleTime: 30_000 });
-  const setField = (key: "provider" | "model" | "modeId" | "thinkingOptionId", text: string) => {
+  const featureError = features.error ?? features.data?.error;
+  const setField = (key: "model" | "modeId" | "thinkingOptionId", text: string) => {
     const next = { ...value, [key]: text };
     if (!text && (key === "modeId" || key === "thinkingOptionId")) delete next[key];
     onChange(next);
@@ -68,7 +69,7 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} onChange={text => setField("provider", text)} colors={c} />
+      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} onChange={text => onChange(changeLaunchProvider(value, text))} colors={c} />
       <LaunchField label={t("role.model")} value={value.model} options={models} onChange={text => setField("model", text)} colors={c} />
     </View>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
@@ -79,7 +80,12 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: showFeatures }} onPress={() => setShowFeatures(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}><Icon name={showFeatures ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.launch.features")}</Text></Pressable>
     {showFeatures && <View style={{ gap: 10 }}>
       {features.isFetching && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("loading")}</Text>}
-      {(features.error || features.data?.error) && <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}><Text style={{ color: c.statusDanger, fontSize: 12, flex: 1 }}>{String(features.error ?? features.data?.error)}</Text><TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} onPress={() => { void features.refetch(); }} disabled={!provider || !model || features.isFetching} /></View>}
+      {!!featureError && <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}><Text style={{ color: c.statusDanger, fontSize: 12, flex: 1 }}>{String(featureError)}</Text><TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} onPress={() => { void features.refetch(); }} disabled={!provider || !model || features.isFetching} /></View>}
+      {!!featureError && value.featureValues && <TeamAction label={t("research.launch.clearFeatures")} icon="Eraser" colors={c} onPress={() => {
+        const next = { ...value };
+        delete next.featureValues;
+        onChange(next);
+      }} />}
       {features.data?.features?.map(feature => <View key={feature.id} style={{ flexDirection: "row" }}>
         <LaunchField label={feature.label} value={value.featureValues?.[feature.id] == null ? "" : String(value.featureValues[feature.id])} optional selectionOnly
           options={feature.type === "toggle" ? [{ id: "true", label: t("research.launch.on") }, { id: "false", label: t("research.launch.off") }] : feature.options}

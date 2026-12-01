@@ -16,6 +16,7 @@ export const en = {
     },
     launch: {
       manual: "Manual configuration", mode: "Mode", features: "Provider features", on: "On", off: "Off",
+      clearFeatures: "Clear provider feature overrides",
       profileHint: "A Profile is an optional template. Selecting one replaces these launch settings; you can edit them afterward without changing the Profile.",
       customized: "Customized from Profile",
       sessionHint: "Apply saves these member settings. Existing sessions keep their current settings until an explicit reset.",
@@ -310,6 +311,7 @@ export const ko: Shape<typeof en> = {
     },
     launch: {
       manual: "수동 설정", mode: "모드", features: "Provider 기능", on: "켜짐", off: "꺼짐",
+      clearFeatures: "Provider 기능 재정의 지우기",
       profileHint: "Profile은 선택적인 템플릿입니다. 선택하면 시작 설정을 대체하며, 이후 Profile을 변경하지 않고 이 팀원의 설정을 수정할 수 있습니다.",
       customized: "Profile에서 개별 수정됨",
       sessionHint: "적용하면 이 팀원의 설정이 저장됩니다. 기존 세션은 명시적으로 초기화할 때까지 현재 설정을 유지합니다.",
@@ -602,6 +604,7 @@ export const ja: Shape<typeof en> = {
     },
     launch: {
       manual: "手動設定", mode: "モード", features: "Provider の機能", on: "オン", off: "オフ",
+      clearFeatures: "Provider 機能の上書きをクリア",
       profileHint: "Profile は任意のテンプレートです。選択すると起動設定を置き換えます。その後、Profile を変更せずにこのメンバーの設定を編集できます。",
       customized: "Profile から個別に変更済み",
       sessionHint: "適用するとこのメンバーの設定を保存します。既存のセッションは明示的にリセットするまで現在の設定を維持します。",
@@ -894,6 +897,7 @@ export const zh: Shape<typeof en> = {
     },
     launch: {
       manual: "手动配置", mode: "模式", features: "Provider 功能", on: "开启", off: "关闭",
+      clearFeatures: "清除 Provider 功能覆盖",
       profileHint: "Profile 是可选模板。选择后会填入一套启动参数，之后仍可修改该成员的设置，不影响原始 Profile。",
       customized: "已在 Profile 基础上自定义",
       sessionHint: "应用后保存成员设置；已有会话保持当前参数，显式重置后才使用新设置。",

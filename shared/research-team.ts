@@ -56,6 +56,12 @@ export function launchFromProfile(profile: AgentProfile) {
     ...(profile.thinkingOptionId ? { thinkingOptionId: profile.thinkingOptionId } : {}),
     ...(profile.featureValues !== undefined ? { featureValues: profile.featureValues } : {}) };
 }
+
+export function changeLaunchProvider(launch: Member["launchSnapshot"], provider: string): Member["launchSnapshot"] {
+  const next = { ...launch, provider };
+  if (provider.trim() !== launch.provider.trim()) delete next.featureValues;
+  return next;
+}
 /** Compatibility view for the existing project/workspace listing, never serialized as v2. */
 export function legacyView(team: ResearchTeam): Team {
   const lead = team.members.find(member => member.id === team.orchestratorMemberId)!;
