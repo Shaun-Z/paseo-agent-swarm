@@ -367,7 +367,7 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
     expect(createEnvs.get("run-1")?.ENABLE_CLAUDEAI_MCP_SERVERS).toBe("false");
     expect(revCreate.config.options).toEqual({
       extraArgs: {
-        "strict-mcp-config": null, restricted: null, "no-chrome": null, "disable-slash-commands": null,
+        "strict-mcp-config": null, "no-chrome": null, "disable-slash-commands": null,
         tools: "Read,Edit,Write,WebSearch,WebFetch",
       },
       disallowedTools: ["Agent", "Task", "PowerShell", "Bash"],
@@ -378,9 +378,10 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
         },
       },
     });
+    expect("restricted" in ((revCreate.config.options as { extraArgs: Record<string, unknown> }).extraArgs)).toBe(false);
     expect(runCreate.config.options).toEqual({
       extraArgs: {
-        "strict-mcp-config": null, restricted: null, "no-chrome": null, "disable-slash-commands": null,
+        "strict-mcp-config": null, "no-chrome": null, "disable-slash-commands": null,
         tools: "Read,Bash",
       },
       disallowedTools: ["Agent", "Task", "PowerShell"],
@@ -391,6 +392,7 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
         },
       },
     });
+    expect("restricted" in ((runCreate.config.options as { extraArgs: Record<string, unknown> }).extraArgs)).toBe(false);
 
     // No tools during initial create hook before commit; reload triggers after commit and subsequent reopen grants tools.
     expect(createHookResults.find(e => e.memberId === "rev-1")?.result).toBeUndefined();

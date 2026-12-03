@@ -15,7 +15,7 @@ export const generatedHash = (value: unknown) => createHash("sha256").update(can
 
 const OptionsSchema = z.object({
   extraArgs: z.object({
-    "strict-mcp-config": z.null(), restricted: z.null(), "no-chrome": z.null(), "disable-slash-commands": z.null(), tools: z.string(),
+    "strict-mcp-config": z.null(), "no-chrome": z.null(), "disable-slash-commands": z.null(), tools: z.string(),
   }),
   disallowedTools: z.array(z.string()),
   settings: z.object({ permissions: z.object({ allow: z.array(z.string()), deny: z.array(z.string()) }) }),
@@ -261,7 +261,7 @@ export function claudeLimits(grants: GeneratedMember["grants"]): Pick<GeneratedM
   }
   const deny = ["Agent", "Task", "PowerShell", ...(tools.has("Bash") ? [] : ["Bash"])];
   return {
-    options: { extraArgs: { "strict-mcp-config": null, restricted: null, "no-chrome": null, "disable-slash-commands": null, tools: [...tools].join(",") },
+    options: { extraArgs: { "strict-mcp-config": null, "no-chrome": null, "disable-slash-commands": null, tools: [...tools].join(",") },
       disallowedTools: deny, settings: { permissions: { allow: [...allow], deny } } },
     env: { ENABLE_CLAUDEAI_MCP_SERVERS: "false" },
   };

@@ -14,7 +14,7 @@ export const en = {
   },
   generatedMembers: {
     title: "Generated members",
-    bestEffort: "Phase 1 creates Claude members. Native tool restrictions are best effort and come with no guarantee.",
+    bestEffort: "Phase 1 creates Claude members. Native tool restrictions are best effort and come with no guarantee. User, Project and local Claude settings can add permissions. Managed policy can take precedence.",
     reviewApproval: "Review saved selection",
     confirmApproval: "Approve {{label}} and create its members?",
     approve: "Approve and create members",
@@ -369,7 +369,7 @@ export const ko: Shape<typeof en> = {
   },
   generatedMembers: {
     title: "생성된 멤버",
-    bestEffort: "1단계에서는 Claude 멤버를 생성합니다. 네이티브 도구 제한은 최선의 노력으로 적용되며 보장되지 않습니다.",
+    bestEffort: "1단계에서는 Claude 멤버를 생성합니다. 네이티브 도구 제한은 최선의 노력으로 적용되며 보장되지 않습니다. 사용자, 프로젝트 및 로컬 Claude 설정에서 권한을 추가할 수 있습니다. 관리형 정책이 우선할 수 있습니다.",
     reviewApproval: "저장된 선택 검토",
     confirmApproval: "{{label}} 구성을 승인하고 멤버를 생성할까요?",
     approve: "승인하고 멤버 생성",
@@ -722,7 +722,7 @@ export const ja: Shape<typeof en> = {
   },
   generatedMembers: {
     title: "生成されたメンバー",
-    bestEffort: "フェーズ 1 では Claude メンバーを作成します。ネイティブツールの制限はベストエフォートであり、保証されません。",
+    bestEffort: "フェーズ 1 では Claude メンバーを作成します。ネイティブツールの制限はベストエフォートであり、保証されません。ユーザー、プロジェクト、ローカルの Claude 設定で権限が追加される場合があります。管理ポリシーが優先される場合があります。",
     reviewApproval: "保存した選択を確認",
     confirmApproval: "{{label}} を承認し、メンバーを作成しますか？",
     approve: "承認してメンバーを作成",
@@ -1075,7 +1075,7 @@ export const zh: Shape<typeof en> = {
   },
   generatedMembers: {
     title: "生成的成员",
-    bestEffort: "第一阶段创建 Claude 成员。原生工具限制会尽力执行，但无法保证。",
+    bestEffort: "第一阶段创建 Claude 成员。原生工具限制会尽力执行，但无法保证。用户、项目和本地 Claude 设置可能添加权限。受管策略可能优先。",
     reviewApproval: "检查已保存的选择",
     confirmApproval: "批准 {{label}} 并创建其成员吗？",
     approve: "批准并创建成员",

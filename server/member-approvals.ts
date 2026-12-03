@@ -21,13 +21,16 @@ const currentAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({
   filter: { includeArchived: true, includeBackground: true }, page: { limit: 100, cursor },
 }));
 
-async function archiveGenerated(paseo: Api, root: string, intent: GeneratedIntent, memberId?: string) {
+async function generatedAgents(paseo: Api, root: string, intent: GeneratedIntent) {
   const key = generatedKey(intent);
   const sessions = await reservedGeneratedSessions(root, intent);
-  const ids = new Set(intent.members.filter(member => !memberId || member.id === memberId).map(member => member.id));
-  const agents = (await currentAgents(paseo)).map(({ agent }) => agent).filter(agent =>
+  return (await currentAgents(paseo)).map(({ agent }) => agent).filter(agent =>
     agent.workspaceId === intent.workspaceId && agent.labels[TEAM_LABEL] === intent.teamId &&
-    agent.labels[GENERATED_LABEL] === key && ids.has(agent.labels[MEMBER_LABEL]!) && sessions.get(agent.id) === agent.labels[MEMBER_LABEL]);
+    agent.labels[GENERATED_LABEL] === key && sessions.has(agent.id) && sessions.get(agent.id) === agent.labels[MEMBER_LABEL]);
+}
+
+async function archiveGenerated(paseo: Api, root: string, intent: GeneratedIntent, memberId?: string) {
+  const agents = (await generatedAgents(paseo, root, intent)).filter(agent => !memberId || agent.labels[MEMBER_LABEL] === memberId);
   const failures = await Promise.allSettled(agents.filter(agent => !agent.archivedAt).map(agent => paseo.agents.ref(agent.id).archive()));
   if (failures.some(outcome => outcome.status === "rejected")) throw new Error("Some generated sessions could not be archived. Retry after they are available.");
   const archived = new Set(agents.map(agent => agent.id));
@@ -39,6 +42,24 @@ async function archiveGenerated(paseo: Api, root: string, intent: GeneratedInten
       if (members.length !== runtime.members.length) await writeProjectFile(root, file, JSON.stringify({ ...runtime, members }, null, 2) + "\n");
     }
   }
+}
+
+class StartupError extends Error {
+  constructor(memberId: string, error: unknown) {
+    const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    const code = /\bexit(?:ed with)? code[ :]+(\d{1,3})\b/i.exec(detail)?.[1];
+    const reason = code ? `Claude exited with code ${code}`
+      : /timed? ?out|deadline exceeded/i.test(detail) ? "Claude initialization timed out"
+      : "Claude did not initialize";
+    super(`Generated member ${memberId}: ${reason}.`);
+  }
+}
+
+async function startIdle(paseo: Api, agentId: string, memberId: string) {
+  let result: Awaited<ReturnType<ReturnType<Api["agents"]["ref"]>["commands"]>>;
+  try { result = await paseo.agents.ref(agentId).commands(); }
+  catch (error) { throw new StartupError(memberId, error); }
+  if (!Array.isArray(result?.commands) || result.error != null) throw new StartupError(memberId, result?.error);
 }
 
 export async function approveMemberProposal(
@@ -117,24 +138,33 @@ export async function approveMemberProposal(
         }
       }
       await applyResearchUnlocked(context, own.team, {}, paseo, { approval: intent });
+      const agents = await generatedAgents(paseo, root, intent);
+      for (const member of members) {
+        const agent = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === member.id);
+        if (!agent) throw new StartupError(member.id, null);
+        // Creating a session handle does not start the Claude subprocess. The commands request starts it without inference.
+        await startIdle(paseo, agent.id, member.id);
+      }
       await finishGeneratedApproval(store, key, "approved");
-    } catch {
+    } catch (error) {
       const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent), finishGeneratedApproval(store, key, "failed")]);
       await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
-      if (cleanup.some(outcome => outcome.status === "rejected")) throw new Error("Approval failed and cleanup is incomplete. Retry to finish cleanup.");
-      throw new Error("Approval failed. Generated sessions were archived. Retry approval after checking the Project and provider.");
+      const reason = error instanceof StartupError ? ` ${error.message}` : "";
+      if (cleanup.some(outcome => outcome.status === "rejected")) throw new Error(`Approval failed and cleanup is incomplete.${reason} Retry to finish cleanup.`);
+      throw new Error(`Approval failed.${reason} Generated sessions were archived. Retry approval after checking the Project and provider.`);
     }
     // The host receipt commits admission. A later retry can repair display files without creating again.
     await writeGeneratedMirror(root, store, intent, "approved");
     const memberIds = members.map(member => member.id);
     // The create hook could not admit these members before approval committed.
-    const reservations = await reservedGeneratedSessions(root, intent).catch(() => new Map<string, string>());
-    const agents = await currentAgents(paseo).then(entries => entries.map(({ agent }) => agent)).catch(() => []);
+    const agents = await generatedAgents(paseo, root, intent).catch(() => []);
     const reopenFailed = (await Promise.all(memberIds.map(async id => {
-      const current = agents.find(agent => !agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === own.team.id &&
-        agent.labels[MEMBER_LABEL] === id && agent.labels[GENERATED_LABEL] === key && reservations.get(agent.id) === id);
+      const current = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === id);
       if (!current) return id;
-      try { await paseo.agents.ref(current.id).reload(); }
+      try {
+        await paseo.agents.ref(current.id).reload();
+        await startIdle(paseo, current.id, id);
+      }
       catch { return id; }
       return null;
     }))).filter(id => id !== null);

@@ -157,6 +157,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
       list: async () => { await wait("agentsList"); return { entries: agents.map(agent => ({ agent })) }; },
       ref: (id: string) => ({
         refresh: async () => { const agent = agents.find(entry => entry.id === id); return agent ? { agent } : null; },
+        commands: async () => ({ commands: [], error: null }),
         archive: () => archive(id),
         send: async (text: string, options?: unknown) => { sends.push({ agentId: id, text, options }); },
       }),
