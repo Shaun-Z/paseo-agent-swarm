@@ -147,17 +147,17 @@ describe("#4 Git preview sources", () => {
     for (let index = 0; index < 10; index++) ids.push((await fetchSource(f)).sourceId);
     const active = directories.slice();
 
-    // Every slot is leased: ten comparisons parked inside Git extraction.
-    const gates = Array.from({ length: 10 }, () => hold());
-    let call = 0;
-    vi.mocked(extractGitTeam).mockImplementation(async () => {
-      const gate = gates[call++] ?? gates[0]!;
-      gate.markReached();
-      await gate.wait;
+    // Every slot is leased: ten comparisons parked inside Git extraction. Gates are keyed by the
+    // source directory because extraction arrival order need not match comparison submission order.
+    const gates = new Map(active.map(directory => [directory, hold()]));
+    vi.mocked(extractGitTeam).mockImplementation(async (snapshot: { directory: string }) => {
+      const gate = gates.get(snapshot.directory);
+      gate?.markReached();
+      await gate?.wait;
       return extractionPayload();
     });
     const comparing = active.map((_, index) => track(compare(f, ids[index]!)));
-    await Promise.all(gates.map(gate => gate.reached));
+    await Promise.all([...gates.values()].map(gate => gate.reached));
     expect(comparing.every(entry => !entry.state.done)).toBe(true);
 
     const rejected = await fetchSource(f).then((value: { sourceId?: string }) => value, (error: Error) => error);
@@ -172,14 +172,14 @@ describe("#4 Git preview sources", () => {
     expect(active.every(directory => existsSync(directory))).toBe(true);
 
     // Releasing one lease frees the slot; a new fetch succeeds and its id is usable.
-    gates[0]!.release();
+    gates.get(directories[0]!)!.release();
     await comparing[0]!.promise;
     const fetched = await fetchSource(f);
     await expect(compare(f, fetched.sourceId)).resolves.toMatchObject({ configFile: "team.yaml" });
 
     // The ten originally leased sources are still usable: their comparisons complete and
     // a retained ID can be compared again afterwards.
-    for (const gate of gates) gate.release();
+    for (const gate of gates.values()) gate.release();
     await expect(Promise.all(comparing.map(entry => entry.promise))).resolves.toHaveLength(10);
     await expect(compare(f, ids[5]!)).resolves.toMatchObject({ configFile: "team.yaml" });
   }, 20000);

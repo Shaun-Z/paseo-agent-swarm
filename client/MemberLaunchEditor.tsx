@@ -6,21 +6,25 @@ import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { changeLaunchProvider, type Member } from "../shared/research-team";
 import { messages } from "./i18n";
+import { launchCatalogChoices, launchDropdown, type CatalogStatus, type LaunchOption } from "./launch-dropdown";
 import { TeamAction } from "./TeamControls";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type Launch = Member["launchSnapshot"];
-type Option = { id: string; label: string };
 
 /** Typed values remain editable even when discovery is unavailable or a saved value is absent from the catalog. */
-function LaunchField({ label, value, options, onChange, colors: c, optional, selectionOnly }: {
-  label: string; value: string; options: Option[]; onChange(value: string): void; colors: Colors;
-  optional?: boolean; selectionOnly?: boolean;
+function LaunchField({ label, value, options, onChange, colors: c, optional, selectionOnly, catalogStatus, retryCatalog }: {
+  label: string; value: string; options: readonly LaunchOption[]; onChange(value: string): void; colors: Colors;
+  optional?: boolean; selectionOnly?: boolean; catalogStatus?: CatalogStatus; retryCatalog?(): void;
 }) {
   const { t } = useTranslation(messages);
   const [open, setOpen] = useState(false), [search, setSearch] = useState("");
-  const choices = options.filter(option => `${option.label} ${option.id}`.toLowerCase().includes(search.toLowerCase()));
+  const { choices, status, searchable } = launchDropdown(options, search, catalogStatus);
   const placeholder = optional ? t("research.ui.providerDefault") : label;
+  const hint = status === "loading" ? t("loading")
+    : status === "error" ? t("research.launch.choicesError")
+    : status === "noMatches" ? t("research.launch.noMatchingChoices")
+    : status === "empty" && !optional ? t("research.launch.noChoices") : null;
   const choose = (id: string) => { onChange(id); setOpen(false); setSearch(""); };
   return <View style={{ flexGrow: 1, flexBasis: 220, minWidth: 0, gap: 6 }}>
     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{label}</Text>
@@ -30,11 +34,15 @@ function LaunchField({ label, value, options, onChange, colors: c, optional, sel
       <TeamAction label={label} icon={open ? "ChevronUp" : "ChevronDown"} iconOnly selected={open} colors={c} onPress={() => { setOpen(value => !value); setSearch(""); }} />
     </View>
     {open && <View style={{ borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 5, gap: 4, backgroundColor: c.surface0 }}>
-      {options.length > 8 && <TextInput accessibilityLabel={t("role.searchPlaceholder")} placeholder={t("role.searchPlaceholder")} placeholderTextColor={c.foregroundMuted} value={search} onChangeText={setSearch} autoCapitalize="none" autoCorrect={false} style={{ padding: 8, color: c.foreground, fontSize: 12 }} />}
-      <ScrollView nestedScrollEnabled style={{ maxHeight: 180 }} keyboardShouldPersistTaps="handled">
+      {searchable && <TextInput accessibilityLabel={t("role.searchPlaceholder")} placeholder={t("role.searchPlaceholder")} placeholderTextColor={c.foregroundMuted} value={search} onChangeText={setSearch} autoCapitalize="none" autoCorrect={false} style={{ padding: 8, color: c.foreground, fontSize: 12 }} />}
+      {hint && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8 }}>
+        <Text accessibilityLiveRegion="polite" style={{ flex: 1, color: status === "error" ? c.statusDanger : c.foregroundMuted, fontSize: 12 }}>{hint}</Text>
+        {status === "error" && retryCatalog && <TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} onPress={retryCatalog} />}
+      </View>}
+      {(optional || choices.length > 0) && <ScrollView nestedScrollEnabled style={{ maxHeight: 180 }} keyboardShouldPersistTaps="handled">
         {optional && <Pressable accessibilityRole="button" onPress={() => choose("")} style={{ padding: 9 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.providerDefault")}</Text></Pressable>}
         {choices.map(option => <Pressable key={option.id} accessibilityRole="button" accessibilityState={{ selected: value === option.id }} onPress={() => choose(option.id)} style={{ padding: 9, borderRadius: 6, backgroundColor: value === option.id ? c.surface2 : "transparent", flexDirection: "row", gap: 8, alignItems: "center" }}><Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>{option.label}</Text>{value === option.id && <Icon name="Check" size={14} color={c.accent} />}</Pressable>)}
-      </ScrollView>
+      </ScrollView>}
     </View>}
   </View>;
 }
@@ -46,10 +54,8 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
   const [showFeatures, setShowFeatures] = useState(false);
   const catalog = useQuery({ queryKey: ["research-launch-providers", cwd], queryFn: () => paseo.providers.snapshot({ cwd }), staleTime: 30_000 });
   useEffect(() => paseo.providers.subscribe(() => { void cache.invalidateQueries({ queryKey: ["research-launch-providers", cwd] }); }), [paseo, cache, cwd]);
-  const providers = catalog.data?.entries.filter(entry => entry.enabled) ?? [];
-  const provider = providers.find(entry => entry.provider === value.provider);
-  const models = provider?.models?.filter(model => model.isSelectable !== false) ?? [];
-  const model = models.find(model => model.id === value.model);
+  const { providers, provider, models, model, modes, thinkingOptions } = launchCatalogChoices(catalog.data, value.provider, value.model);
+  const catalogField = { catalogStatus: catalog.status, retryCatalog: () => { void catalog.refetch(); } };
   // Discovery supplies choices only. Never copy defaults or resolved feature values into the draft.
   const features = useQuery({ queryKey: ["research-launch-features", cwd, value],
     queryFn: () => paseo.providers.listFeatures({ ...value, provider: `${value.provider}/${value.model}`, cwd }),
@@ -69,14 +75,13 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} onChange={text => onChange(changeLaunchProvider(value, text))} colors={c} />
-      <LaunchField label={t("role.model")} value={value.model} options={models} onChange={text => setField("model", text)} colors={c} />
+      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} onChange={text => onChange(changeLaunchProvider(value, text))} colors={c} {...catalogField} />
+      <LaunchField label={t("role.model")} value={value.model} options={models} onChange={text => setField("model", text)} colors={c} {...catalogField} />
     </View>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("research.launch.mode")} value={value.modeId ?? ""} options={provider?.modes ?? []} optional onChange={text => setField("modeId", text)} colors={c} />
-      <LaunchField label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={model?.thinkingOptions ?? []} optional onChange={text => setField("thinkingOptionId", text)} colors={c} />
+      <LaunchField label={t("research.launch.mode")} value={value.modeId ?? ""} options={modes} optional onChange={text => setField("modeId", text)} colors={c} />
+      <LaunchField label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={thinkingOptions} optional onChange={text => setField("thinkingOptionId", text)} colors={c} />
     </View>
-    {catalog.error && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{String(catalog.error)}</Text>}
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: showFeatures }} onPress={() => setShowFeatures(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}><Icon name={showFeatures ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.launch.features")}</Text></Pressable>
     {showFeatures && <View style={{ gap: 10 }}>
       {features.isFetching && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("loading")}</Text>}

@@ -23,6 +23,7 @@ import {
   densityLayout,
   type DashboardDensityLayout,
 } from "../shared/dashboard-density";
+import { providerCatalogEntries } from "../shared/provider-catalog";
 import { providerIcon } from "../shared/provider-icons";
 import {
   applySubagentUpdate,
@@ -1327,9 +1328,10 @@ export function useDashboardData(showClosed: boolean) {
     queryKey: ["dashboard", "providers"],
     queryFn: () => paseo.providers.snapshot(),
   });
+  const providerEntries = useMemo(() => providerCatalogEntries(providers.data), [providers.data]);
   const defaultEfforts = useMemo(() => {
     const defaults: Record<string, string> = {};
-    for (const entry of providers.data?.entries ?? []) {
+    for (const entry of providerEntries) {
       for (const model of entry.models ?? []) {
         if (model.defaultThinkingOptionId) {
           defaults[`${entry.provider}/${model.id}`] =
@@ -1338,13 +1340,10 @@ export function useDashboardData(showClosed: boolean) {
       }
     }
     return defaults;
-  }, [providers.data]);
+  }, [providerEntries]);
   const icons = useMemo(
-    () =>
-      new Map(
-        (providers.data?.entries ?? []).map((p) => [p.provider, p.iconSvg]),
-      ),
-    [providers.data],
+    () => new Map(providerEntries.map((p) => [p.provider, p.iconSvg])),
+    [providerEntries],
   );
   return { paseo, agents, workspaces, archived, live, flow, glow, packet, defaultEfforts, icons };
 }

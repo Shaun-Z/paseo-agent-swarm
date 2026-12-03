@@ -7,6 +7,7 @@ import { Animated, Platform, Pressable, Text, View, type ViewStyle } from "react
 import { isDarkColor, withAlpha } from "../shared/color";
 import { STICKY_AVATAR_BOTTOM_INSET, stickyAvatarRange } from "../shared/feed-layout";
 import { hueScheme, MEMBER_HUES, type MemberHueName, type MemberVisual } from "../shared/member-identity";
+import { providerCatalogEntries } from "../shared/provider-catalog";
 import { messages } from "./i18n";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
@@ -20,7 +21,7 @@ export function useProviderIcons(): ReadonlyMap<string, string | undefined> {
     staleTime: 60_000,
   });
   return useMemo(
-    () => new Map((providers.data?.entries ?? []).map(entry => [entry.provider, entry.iconSvg] as const)),
+    () => new Map(providerCatalogEntries(providers.data).map(entry => [entry.provider, entry.iconSvg] as const)),
     [providers.data],
   );
 }

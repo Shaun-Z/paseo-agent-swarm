@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { z } from "zod";
 import { workspaceLabel } from "../shared/apply-plan";
 import { LABEL } from "../shared/cleanup";
+import { providerCatalogEntries } from "../shared/provider-catalog";
 import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
 import type { researchApplyRpc, researchExportRpc, researchLoadRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { catalogFrom } from "../shared/validate";
@@ -168,7 +169,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     if (await hasAppliedTeam(project, sameWorkspace.team.id, workspaces, entries)) throw new Error(`Cannot rename Team ID ${sameWorkspace.team.id} after the team has been applied.`);
     originId = sameWorkspace.team.id;
   }
-  const catalog = catalogFrom((await paseo.providers.snapshot()).entries);
+  const catalog = catalogFrom(providerCatalogEntries(await paseo.providers.snapshot()));
   const problems = validateResearch(team, catalog);
   if (problems.length) throw new Error(problems.join("\n"));
   const featureErrors = await Promise.all(team.members.map(async member => {
