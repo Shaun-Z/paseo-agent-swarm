@@ -1,6 +1,6 @@
 ## Concept
 
-Paseo Agent Team organizes user-configured agents in one shared Workspace. A Role defines responsibilities and local prompt files. A member has a stable identity, a Role and launch parameters configured manually or copied from a Paseo Agent Profile. Several members can perform the same Role on different providers or models.
+Paseo Agent Swarm organizes user-configured agents in one shared Workspace. A Role defines responsibilities and local prompt files. A member has a stable identity, a Role and launch parameters configured manually or copied from a Paseo Agent Profile. Several members can perform the same Role on different providers or models.
 
 The user selects one member as Orchestrator. It discusses direction with the user and wakes configured members through native Paseo messages. Members collaborate directly and proactively send organized key findings or blockers to the Orchestrator. Common prompts, Role prompts and coordination instructions supplement each member's harness instructions.
 

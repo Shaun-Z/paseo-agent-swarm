@@ -1,8 +1,10 @@
-# Paseo Agent Team
+# Paseo Agent Swarm
 
 A [Paseo](https://paseo.sh) plugin for teams with user-configured members, Agent Profiles and local Role prompts. All members work in one Workspace and keep independent conversations. The Orchestrator talks with the user, guides the work and wakes the configured members it needs through Paseo's native communication.
 
 A Role defines responsibilities and prompt files. A member assigns that Role to user-selected provider, model and launch settings, optionally copied from a Profile. Multiple members can share a Role or Profile, and users can add new Roles at any time.
+
+Originally forked from `gyuha/paseo-agent-team`; this repository is now maintained independently.
 
 ## Requirements
 
@@ -13,13 +15,24 @@ A Role defines responsibilities and prompt files. A member assigns that Role to 
 
 ## Install
 
+From GitHub (latest `main`, or a release tag with `--ref v<version>`):
+
+```bash
+paseo plugin add git:Shaun-Z/paseo-agent-team
+paseo plugin ls
+```
+
+From a local checkout:
+
 ```bash
 npm install
 paseo plugin install "$(pwd)"
 paseo plugin ls
 ```
 
-Paseo bundles the TypeScript sources. Use `paseo plugin reload paseo-agent-team` after changes; do not restart the daemon.
+The plugin ID is `paseo-agent-swarm`. If the earlier `paseo-agent-team` plugin is installed, run `paseo plugin remove paseo-agent-team` first. Existing team definitions, member sessions and records keep working.
+
+Paseo bundles the TypeScript sources. Use `paseo plugin reload paseo-agent-swarm` after changes; do not restart the daemon.
 
 ## Configure a team
 
@@ -189,8 +202,8 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 npm install
 npm run typecheck
 npm test
-paseo plugin reload paseo-agent-team
-paseo plugin logs paseo-agent-team
+paseo plugin reload paseo-agent-swarm
+paseo plugin logs paseo-agent-swarm
 ```
 
 `client/` runs in the Paseo app, `server/` runs in the daemon plugin process, and `shared/` contains pure contracts, identity and prompt logic. `server/team-directory.ts` manages supported team definitions and `server/research-team.ts` manages member sessions. The original planner helpers remain unregistered and are outside the current product workflow.

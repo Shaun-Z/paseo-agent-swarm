@@ -1,6 +1,6 @@
 {
-  "id": "paseo-agent-team",
-  "name": "Paseo Agent Team",
+  "id": "paseo-agent-swarm",
+  "name": "Paseo Agent Swarm",
   "media": [],
   "requirements": {
     "paseo": ">=0.18.0"

@@ -4,5 +4,3 @@ node_modules/
 .forge/*
 !.forge/CONTEXT.md
 !.forge/adr/
-!.forge/retro/
-!.forge/followups.md

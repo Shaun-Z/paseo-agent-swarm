@@ -2,7 +2,7 @@
 
 This file provides guidance to Coding Agents when working with code in this repository.
 
-A Paseo plugin (`paseo-plugin.json`, id `paseo-agent-team`) for user-configured teams: extensible Roles define local prompts, members select Paseo Agent Profile launch settings, and one selected member is the Orchestrator. All members run independent reusable sessions in one shared Workspace. Team definitions live in the project repo, one per workspace, as `.agents/teams/<orchestrator workspace>.yaml` by default (JSON, YAML and YML are supported, including `.agents/team.json`, `.agents/team.yaml` and `.agents/team.yml`), not in plugin settings (see `.forge/adr/`). Domain terms (Project, Workspace, Role, Orchestrator, Team definition) are defined in `.forge/CONTEXT.md`; use them as written.
+A Paseo plugin (`paseo-plugin.json`, id `paseo-agent-swarm`, display name Paseo Agent Swarm) for user-configured teams: extensible Roles define local prompts, members select Paseo Agent Profile launch settings, and one selected member is the Orchestrator. All members run independent reusable sessions in one shared Workspace. Team definitions live in the project repo, one per workspace, as `.agents/teams/<orchestrator workspace>.yaml` by default (JSON, YAML and YML are supported, including `.agents/team.json`, `.agents/team.yaml` and `.agents/team.yml`), not in plugin settings (see `.forge/adr/`). Domain terms (Project, Workspace, Role, Orchestrator, Team definition) are defined in `.forge/CONTEXT.md`; use them as written.
 
 ## Commands
 
@@ -15,8 +15,8 @@ npx vitest run -t "returns auto only"            # one test by name
 PASEO_RESEARCH_E2E=1 npx vitest run tests/research-live.e2e.test.ts   # opt-in live models; costs tokens, retain sessions for review
 
 paseo plugin install "$(pwd)"      # local install; then `paseo plugin ls` must show "running"
-paseo plugin reload paseo-agent-team
-paseo plugin logs paseo-agent-team
+paseo plugin reload paseo-agent-swarm
+paseo plugin logs paseo-agent-swarm
 ```
 
 There is no TypeScript build or lint step; Paseo bundles the sources itself on install. The manifest preparation command installs production dependencies (`yaml`) with `npm ci --omit=dev --ignore-scripts` for Git installs. Do not restart the daemon to pick up changes; use `paseo plugin reload`.
@@ -59,7 +59,7 @@ Key details:
 
 ## Publishing
 
-- Releases follow `.claude/skills/deploy/SKILL.md` ("배포해줘"): bump the version, tag, create a GitHub release, then open a PR on the registry record.
-- The registry listing is `gyuha/agent-team` in `getpaseo/plugins` (`plugins/gyuha/agent-team.json`). It pins one reviewed Git commit, so pushing to `main` does not update `paseo plugin add gyuha/agent-team`. Update it with a PR that changes the record's commit. Do not use `gh issue create --label submission`: the label is dropped for this account, and the intake bot skips unlabeled issues. A pin change requested only in a review-PR comment was not applied (#1526).
-- The pinned commit must contain `OVERVIEW.md`. Keep it factual, with no install instructions, and update it, and README "Limitations", when behaviour changes.
-- To test the latest `main` before review, install directly with `paseo plugin add git:gyuha/paseo-agent-team`. A local-directory install and a Git or registry install share the id `paseo-agent-team`, so `paseo plugin remove paseo-agent-team` first.
+- This repository (`Shaun-Z/paseo-agent-team`) is maintained independently of its original upstream. There is no Paseo registry listing; do not open PRs or issues on `getpaseo/plugins` or the original repository.
+- Releases follow `.claude/skills/deploy/SKILL.md`: bump the version, tag, push and create a GitHub release on `Shaun-Z/paseo-agent-team`.
+- Users install with `paseo plugin add git:Shaun-Z/paseo-agent-team` (optionally `--ref v<version>`) or from a local checkout with `paseo plugin install "$(pwd)"`. Both use the id `paseo-agent-swarm`, so `paseo plugin remove paseo-agent-swarm` before switching between them. A host that still has the earlier `paseo-agent-team` id installed must remove it first.
+- Keep `OVERVIEW.md` factual, with no install instructions, and update it and README "Limitations" when behaviour changes.

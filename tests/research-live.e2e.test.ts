@@ -59,7 +59,7 @@ describe.skipIf(process.env.PASEO_RESEARCH_E2E !== "1")("research team with save
     workspaceId = workspace.id;
     report.workspaceId = workspaceId;
     report.root = root;
-    const applied = researchApplyRpc.output.parse(await wire.invokePluginRpc("paseo-agent-team", researchApplyRpc.name, { workspaceId, team, bindings: Object.fromEntries(selected.map(({ role, profile }) => [label(role), profile.id])) }));
+    const applied = researchApplyRpc.output.parse(await wire.invokePluginRpc("paseo-agent-swarm", researchApplyRpc.name, { workspaceId, team, bindings: Object.fromEntries(selected.map(({ role, profile }) => [label(role), profile.id])) }));
     report.applied = applied;
     console.log(`Live test Workspace: ${workspaceId}; report: ${join(root, "smoke-report.json")}`);
   }, 90_000);
@@ -93,7 +93,7 @@ describe.skipIf(process.env.PASEO_RESEARCH_E2E !== "1")("research team with save
     }
   }, 45_000);
   it("reuses prepared sessions and completes anchor → programmer → mathematician → programmer → anchor", async () => {
-    const read = async () => researchReadRpc.output.parse(await wire.invokePluginRpc("paseo-agent-team", researchReadRpc.name, { workspaceId }));
+    const read = async () => researchReadRpc.output.parse(await wire.invokePluginRpc("paseo-agent-swarm", researchReadRpc.name, { workspaceId }));
     const initial = await read();
     expect(initial.errors).toEqual([]);
     expect(initial.members).toHaveLength(3);
@@ -108,7 +108,7 @@ describe.skipIf(process.env.PASEO_RESEARCH_E2E !== "1")("research team with save
       expect(snapshot?.agent.currentModeId).toBe(launch.modeId);
       expect(snapshot?.agent.thinkingOptionId).toBe(launch.thinkingOptionId);
     }
-    const reapplied = researchApplyRpc.output.parse(await wire.invokePluginRpc("paseo-agent-team", researchApplyRpc.name, { workspaceId, team, bindings: {} }));
+    const reapplied = researchApplyRpc.output.parse(await wire.invokePluginRpc("paseo-agent-swarm", researchApplyRpc.name, { workspaceId, team, bindings: {} }));
     expect(reapplied.orchestratorAgentId).toBe(members.get(label("anchor")));
     expect((await read()).members.map(member => member.agentId)).toEqual(initial.members.map(member => member.agentId));
     (report.checks as Record<string, unknown>).reuse = true;
@@ -166,7 +166,7 @@ describe.skipIf(process.env.PASEO_RESEARCH_E2E !== "1")("research team with save
     }
     expect(complete, `Native message chain did not complete; inspect ${join(root, "smoke-report.json")}`).toBe(true);
     const beforeReset = await read();
-    const reset = researchResetRpc.output.parse(await wire.invokePluginRpc("paseo-agent-team", researchResetRpc.name, { workspaceId, memberId: label("programmer") }));
+    const reset = researchResetRpc.output.parse(await wire.invokePluginRpc("paseo-agent-swarm", researchResetRpc.name, { workspaceId, memberId: label("programmer") }));
     ids.add(reset.agentId);
     expect(reset.agentId).not.toBe(members.get(label("programmer")));
     const afterReset = await read();
