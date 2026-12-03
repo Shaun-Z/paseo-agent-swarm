@@ -6,6 +6,13 @@ export const en = {
     outside: "Choose a file inside this Swarm package.",
     remains: "Package paths that remain. Remove them manually if needed.",
   },
+  modelGuide: {
+    title: "Model guide update", pending: "Awaiting review", stale: "The guide changed. Request a new proposal before approving.", unavailable: "Current guide unavailable",
+    approved: "Approved", rejected: "Rejected", approve: "Approve model guide update", reject: "Reject model guide update", reviewError: "Could not review this update.",
+    added: "Added", changed: "Changed", removed: "Removed", before: "Before", after: "After", sources: "Sources",
+    reviewed: "Reviewed {{date}}", verified: "Verified", inferred: "Inferred", tiers: "Cost tier {{cost}} / 5 · Speed tier {{speed}} / 5",
+    context: "Context window · {{count}} tokens", strengths: "Strengths · {{tags}}", weaknesses: "Weaknesses · {{tags}}", thinking: "Thinking · {{notes}}",
+  },
   proposals: {
     title: "Proposals",
     empty: "No proposals yet.",
@@ -332,6 +339,13 @@ export const ko: Shape<typeof en> = {
     outside: "이 Swarm 패키지 안의 파일을 선택하세요.",
     remains: "패키지 경로가 남습니다. 필요한 경우 직접 삭제하세요.",
   },
+  modelGuide: {
+    title: "모델 가이드 업데이트", pending: "검토 대기 중", stale: "가이드가 변경되었습니다. 승인하려면 새 제안을 요청하세요.", unavailable: "현재 가이드를 확인할 수 없음",
+    approved: "승인됨", rejected: "거절됨", approve: "모델 가이드 업데이트 승인", reject: "모델 가이드 업데이트 거절", reviewError: "이 업데이트를 검토할 수 없습니다.",
+    added: "추가", changed: "변경", removed: "삭제", before: "변경 전", after: "변경 후", sources: "출처",
+    reviewed: "검토일 {{date}}", verified: "검증됨", inferred: "추정", tiers: "비용 등급 {{cost}} / 5 · 속도 등급 {{speed}} / 5",
+    context: "컨텍스트 창 · {{count}} 토큰", strengths: "강점 · {{tags}}", weaknesses: "약점 · {{tags}}", thinking: "추론 · {{notes}}",
+  },
   proposals: {
     title: "제안",
     empty: "아직 제안이 없습니다.",
@@ -656,6 +670,13 @@ export const ja: Shape<typeof en> = {
     outside: "この Swarm パッケージ内のファイルを選択してください。",
     remains: "残るパッケージのパスです。必要に応じて手動で削除してください。",
   },
+  modelGuide: {
+    title: "モデルガイドの更新", pending: "レビュー待ち", stale: "ガイドが変更されました。承認するには新しい提案を依頼してください。", unavailable: "現在のガイドを確認できません",
+    approved: "承認済み", rejected: "却下済み", approve: "モデルガイドの更新を承認", reject: "モデルガイドの更新を却下", reviewError: "この更新をレビューできませんでした。",
+    added: "追加", changed: "変更", removed: "削除", before: "変更前", after: "変更後", sources: "出典",
+    reviewed: "確認日 {{date}}", verified: "検証済み", inferred: "推定", tiers: "費用ランク {{cost}} / 5 · 速度ランク {{speed}} / 5",
+    context: "コンテキストウィンドウ · {{count}} トークン", strengths: "強み · {{tags}}", weaknesses: "弱み · {{tags}}", thinking: "思考 · {{notes}}",
+  },
   proposals: {
     title: "提案",
     empty: "提案はまだありません。",
@@ -979,6 +1000,13 @@ export const zh: Shape<typeof en> = {
     hint: "提示词和记录路径相对于 Swarm 包目录。",
     outside: "请选择此 Swarm 包内的文件。",
     remains: "以下包路径将保留。如有需要，请手动移除。",
+  },
+  modelGuide: {
+    title: "模型指南更新", pending: "等待审核", stale: "指南已更改。请先请求新的提案，再批准更新。", unavailable: "当前指南不可用",
+    approved: "已批准", rejected: "已拒绝", approve: "批准模型指南更新", reject: "拒绝模型指南更新", reviewError: "无法审核此更新。",
+    added: "新增", changed: "变更", removed: "移除", before: "变更前", after: "变更后", sources: "来源",
+    reviewed: "审核日期 {{date}}", verified: "已验证", inferred: "推断", tiers: "成本等级 {{cost}} / 5 · 速度等级 {{speed}} / 5",
+    context: "上下文窗口 · {{count}} 个词元", strengths: "优势 · {{tags}}", weaknesses: "弱点 · {{tags}}", thinking: "推理 · {{notes}}",
   },
   proposals: {
     title: "提案",

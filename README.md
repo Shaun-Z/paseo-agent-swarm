@@ -74,7 +74,11 @@ The relationship graph automatically scales down as a whole to fit its available
 
 Only the configured Orchestrator receives `swarm_propose_members` when its session opens. The tool proposes Roles and members with prompt text, launch settings, a rationale, and references. It checks the proposed settings against the host's provider catalog, rejects secret-like values, and stores a review record in `$PASEO_TEAM_STATE_DIR/proposals/`.
 
-Open **Proposals** in the Workspace's **Agent team** panel to review submissions. The view revalidates each proposal against the current definition and provider catalog and marks stale submissions. The view is read-only and has no Apply action.
+Open **Proposals** in the Workspace's **Agent team** panel to review submissions. Member proposals are revalidated against the current definition and provider catalog and remain read-only.
+
+The Orchestrator can consult `swarm_model_guide` to compare selectable host models with the Project's dated knowledge in `.agents/swarm-knowledge/models.yaml`. The guide reports missing or stale knowledge and supplies thinking options and modes from the host catalog. A missing file starts as an empty guide. Stable entries identify the exact provider and model, cite public HTTPS sources, use a UTC review date, and distinguish verified claims from inference. Cost tier 1 is least expensive and 5 most expensive. Speed tier 1 is slowest and 5 fastest.
+
+Submit knowledge updates through `swarm_propose_model_guide`. **Proposals** shows added, changed, and removed entries with sources. Approving saves the Project YAML and preserves its comments. An edit made after submission requires a new proposal. Rejecting adds a review record without editing the Project guide or original submission. [Model Researcher role template](templates/roles/model-researcher.md)
 
 ## Change a team
 
@@ -181,6 +185,9 @@ Comparisons use the fetched commit even if the remote branch moves. If local con
 The UI follows Paseo's app language. English, Korean, Japanese and Simplified Chinese are included. Daemon-side errors are English.
 
 ## Limitations
+
+- Model guide costs and speeds are relative estimates. Entries become stale after 90 days by default. The plugin does not fetch sources or refresh knowledge automatically. Only the Orchestrator receives the guide tools, so a separate research member passes findings to the Orchestrator for submission.
+- Model guide approval records provenance and human review within the plugin. Members with file-write or shell access can edit `.agents/swarm-knowledge/models.yaml` directly in the shared checkout. Restricting that access for spawned members requires a qualified launch profile under ADR T3/T4.
 
 - Proposed tool permissions and spawning flags are informational. Enforcement is outside this spike.
 

@@ -24,11 +24,13 @@ export function parseTeamConfig(file: string, source: string): unknown {
 }
 
 /** Update existing nodes so comments on unchanged fields survive an editor save. */
-function updateNode(doc: Document, node: Node | null | undefined, before: unknown, after: unknown): Node {
-  if (node && canonical(before) === canonical(after)) return node;
+type ItemIdentity = (value: unknown) => string | undefined;
+const idOf: ItemIdentity = value => object(value) && typeof value.id === "string" ? value.id : undefined;
+function updateNode(doc: Document, node: Node | null | undefined, before: unknown, after: unknown, identify: ItemIdentity, inlineAliases = false): Node {
+  if (node && (!inlineAliases || isScalar(node)) && canonical(before) === canonical(after)) return node;
   if (isMap(node) && object(before) && object(after)) {
     for (const key of Object.keys(before)) if (!(key in after) || after[key] === undefined) node.delete(key);
-    for (const [key, value] of Object.entries(after)) if (value !== undefined) node.set(key, updateNode(doc, node.get(key, true) as Node | undefined, before[key], value));
+    for (const [key, value] of Object.entries(after)) if (value !== undefined) node.set(key, updateNode(doc, node.get(key, true) as Node | undefined, before[key], value, identify, inlineAliases));
     return node;
   }
   if (isSeq(node) && Array.isArray(before) && Array.isArray(after)) {
@@ -36,31 +38,48 @@ function updateNode(doc: Document, node: Node | null | undefined, before: unknow
     const used = new Set<number>();
     node.items = after.map((value, index) => {
       // Role/member identity keeps comments with their owner when reordered.
-      const byIdentity = object(value) && typeof value.id === "string";
-      const match = before.findIndex((old, i) => !used.has(i) && (byIdentity ? object(old) && old.id === value.id : canonical(old) === canonical(value)));
-      const oldIndex = match >= 0 ? match : !byIdentity && !used.has(index) ? index : -1;
+      const id = identify(value);
+      const match = before.findIndex((old, i) => !used.has(i) && (id !== undefined ? identify(old) === id : canonical(old) === canonical(value)));
+      const oldIndex = match >= 0 ? match : id === undefined && !used.has(index) ? index : -1;
       if (oldIndex >= 0) used.add(oldIndex);
-      return updateNode(doc, oldIndex >= 0 ? previous[oldIndex] as Node : undefined, before[oldIndex], value);
+      return updateNode(doc, oldIndex >= 0 ? previous[oldIndex] as Node : undefined, before[oldIndex], value, identify, inlineAliases);
     });
     return node;
   }
   if (isScalar(node) && (after === null || typeof after !== "object")) { node.value = after; return node; }
   const next = doc.createNode(after);
-  if (node) { next.comment = node.comment; next.commentBefore = node.commentBefore; next.spaceBefore = node.spaceBefore; }
+  if (node) {
+    next.comment = node.comment;
+    next.commentBefore = node.commentBefore;
+    next.spaceBefore = node.spaceBefore;
+  }
   return next;
 }
 
 export function serializeTeamConfig(file: string, team: ResearchTeam, source?: string): string {
-  if (isJson(file)) return JSON.stringify(team, null, 2) + "\n";
+  return serializeCommentedConfig(file, team, source);
+}
+
+export function serializeCommentedConfig(file: string, content: unknown, source?: string, identify = idOf, preserveComments = false): string {
+  if (isJson(file)) return JSON.stringify(content, null, 2) + "\n";
   if (source !== undefined) {
     const { doc, value } = yamlDocument(source);
-    if (canonical(value) === canonical(team)) return source;
-    doc.contents = updateNode(doc, doc.contents, value, team);
+    if (canonical(value) === canonical(content)) return source;
+    doc.contents = updateNode(doc, doc.contents, value, content, identify);
     try {
       const output = doc.toString({ lineWidth: 0 });
       // An edited/removed anchor can affect aliases elsewhere. Never write altered settings.
-      if (canonical(parseTeamConfig(file, output)) === canonical(team)) return output;
+      if (canonical(parseTeamConfig(file, output)) === canonical(content)) return output;
     } catch { /* Rebuild alias-dependent documents from the validated team below. */ }
+    if (preserveComments) {
+      // An alias can outlive a removed entry or point to a field that changed.
+      // Inline aliases in a fresh document so other nodes keep their comments.
+      const original = yamlDocument(source);
+      original.doc.contents = updateNode(original.doc, original.doc.contents, original.value, content, identify, true);
+      const output = original.doc.toString({ lineWidth: 0 });
+      if (canonical(parseTeamConfig(file, output)) === canonical(content)) return output;
+      throw new Error("Could not update the model guide while preserving YAML comments.");
+    }
   }
-  return stringify(team, { lineWidth: 0 });
+  return stringify(content, { lineWidth: 0 });
 }

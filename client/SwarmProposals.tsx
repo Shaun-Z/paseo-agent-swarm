@@ -6,6 +6,7 @@ import { Linking, Pressable, Text, View } from "react-native";
 import { researchProposalsRpc } from "../shared/research-rpc";
 import type { SwarmProposal } from "../shared/swarm-proposal";
 import { messages } from "./i18n";
+import { ModelGuideProposal } from "./ModelGuideProposal";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -31,7 +32,10 @@ export function SwarmProposals({ workspaceId, colors }: { workspaceId: string; c
   const proposals = query.data.proposals;
   if (!proposals.length) return <Text style={{ color: colors.foregroundMuted }}>{t("proposals.empty")}</Text>;
   return <View style={{ gap: 12 }}>
-    {proposals.map(({ id, proposal, status, issues }) => <View key={id} style={{ gap: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 12 }}>
+    {proposals.map(record => {
+      if (record.kind === "model-guide") return <ModelGuideProposal key={record.id} record={record} workspaceId={workspaceId} colors={colors} refresh={() => { void query.refetch(); }} />;
+      const { id, proposal, status, issues } = record;
+      return <View key={id} style={{ gap: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 12 }}>
       <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{proposal.title}</Text>
       <Text style={{ color: status === "valid" ? colors.statusSuccess : colors.statusWarning }}>{t(status === "valid" ? "proposals.valid" : status === "stale" ? "proposals.stale" : "proposals.unavailable")}</Text>
       {!!issues.length && <Text selectable style={{ color: colors.foregroundMuted }}>{[...new Set(issues.map(issue => issue.path))].join("\n")}</Text>}
@@ -53,6 +57,7 @@ export function SwarmProposals({ workspaceId, colors }: { workspaceId: string; c
         ].filter(Boolean).join(" · ")}</Text>
         {member.launchSnapshot.featureValues && <Text selectable style={{ color: colors.foregroundMuted }}>{JSON.stringify(member.launchSnapshot.featureValues, null, 2)}</Text>}
       </View>)}
-    </View>)}
+    </View>;
+    })}
   </View>;
 }

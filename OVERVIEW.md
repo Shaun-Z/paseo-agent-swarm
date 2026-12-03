@@ -14,7 +14,9 @@ There is one team workflow. Earlier version 1 definitions are ignored and remain
 
 ## Orchestrator proposals
 
-Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. The tool validates suggested Roles, members, and launch settings against the saved definition and the provider catalog for that checkout, rejects secret-like values, and saves submissions for review in `$PASEO_TEAM_STATE_DIR/proposals/`. Apply and proposal validation briefly wait for requested providers that are still loading. The read-only **Proposals** view revalidates against the current definition and catalog when read and marks stale proposals. It has no Apply action.
+Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. The tool validates suggested Roles, members, and launch settings against the saved definition and the provider catalog for that checkout, rejects secret-like values, and saves submissions for review in `$PASEO_TEAM_STATE_DIR/proposals/`. Apply and proposal validation briefly wait for requested providers that are still loading. **Proposals** revalidates member proposals against the current definition and catalog and presents them for read-only review.
+
+The Orchestrator's `swarm_model_guide` tool compares selectable host models with sourced, dated entries in the Project's versionable `.agents/swarm-knowledge/models.yaml`. Its companion `swarm_propose_model_guide` tool proposes updates, including entries for models outside the host catalog. The Proposals view shows the diff and lets a reviewer approve or reject. Approval saves the YAML only while its submission baseline still matches. Review decisions are stored separately from the submitted proposal.
 
 ## Configuration and activity
 
@@ -90,6 +92,9 @@ English, Korean, Japanese and Simplified Chinese UI text are included. Daemon-si
 The plugin reads Project, Workspace, provider, Profile and agent metadata; local prompt files; and member conversation histories. It writes team definitions and a local member directory. Member prompts and task content are processed by the selected model providers under their normal behavior. Model turns consume provider usage. The plugin runs no separate external service.
 
 ## Limitations
+
+- Model guide cost and speed tiers are relative estimates. Entries become stale after 90 days by default, and updates require review. A separate research member can gather evidence for the Orchestrator, who receives the guide tools.
+- Model guide approval governs the plugin workflow and records the review decision. Members with file-write or shell access can edit the guide directly in the shared checkout. Restricting that access for spawned members requires a qualified launch profile.
 
 - Proposed tool permissions and spawning flags are informational. Enforcement is outside this spike.
 

@@ -28,16 +28,17 @@ export const SwarmProposalSchema = proposalSchema(false);
 export const SwarmProposalToolSchema = proposalSchema(true);
 export type SwarmProposal = z.infer<typeof SwarmProposalSchema>;
 export const StoredSwarmProposalSchema = z.object({
+  kind: z.literal("members").default("members"),
   id: z.uuid(), createdAt: z.iso.datetime(), fromMemberId: ResearchIdSchema, fromAgentId: text,
   proposal: SwarmProposalSchema,
   validation: z.object({ checkedAt: z.iso.datetime(), issues: issuePaths, canSpawnRoleIds: z.array(ResearchIdSchema) }),
 });
 export const SwarmProposalViewSchema = StoredSwarmProposalSchema.extend({
-  status: z.enum(["valid", "stale", "unavailable"]), issues: issuePaths,
+  kind: z.literal("members"), status: z.enum(["valid", "stale", "unavailable"]), issues: issuePaths,
 });
 type Issue = z.infer<typeof issuePaths>[number];
 
-function utf8Bytes(value: string) {
+export function utf8Bytes(value: string) {
   let bytes = 0;
   for (const character of value) {
     const code = character.codePointAt(0)!;
@@ -64,25 +65,30 @@ function looksLikeSecret(value: string): boolean {
       : /[a-z]/i.test(token) && (/\d/.test(token) || /[a-z]/.test(token) && /[A-Z]/.test(token)) && entropy(token) >= 4.2);
 }
 
-const pathOf = (parts: readonly PropertyKey[]) => parts.map(part => looksLikeSecret(String(part)) ? "[redacted]" : String(part)).join(".") || "$";
+export const proposalIssuePath = (parts: readonly PropertyKey[]) => parts.map(part => looksLikeSecret(String(part)) ? "[redacted]" : String(part)).join(".") || "$";
 
 function secretPaths(value: unknown, parts: string[], issues: Issue[]) {
-  if (typeof value === "string" && looksLikeSecret(value)) issues.push({ path: pathOf(parts), message: "Possible secret" });
+  if (typeof value === "string" && looksLikeSecret(value)) issues.push({ path: proposalIssuePath(parts), message: "Possible secret" });
   if (!value || typeof value !== "object") return;
   for (const [key, item] of Object.entries(value)) {
-    if (looksLikeSecret(key)) issues.push({ path: pathOf([...parts, key]), message: "Possible secret" });
+    if (looksLikeSecret(key)) issues.push({ path: proposalIssuePath([...parts, key]), message: "Possible secret" });
     secretPaths(item, [...parts, key], issues);
   }
 }
 
-export function validateSwarmProposal(input: unknown, team: Pick<ResearchTeam, "roles" | "members">, snapshot: ProviderCatalogSnapshot | undefined) {
+export function proposalSecretIssues(value: unknown): Issue[] {
   const issues: Issue[] = [];
+  secretPaths(value, [], issues);
+  return issues;
+}
+
+export function validateSwarmProposal(input: unknown, team: Pick<ResearchTeam, "roles" | "members">, snapshot: ProviderCatalogSnapshot | undefined) {
+  const issues = proposalSecretIssues(input);
   const add = (path: string, message: string) => issues.push({ path, message });
-  secretPaths(input, [], issues);
   if (issues.length) return { issues };
   const parsed = SwarmProposalSchema.safeParse(input);
   if (!parsed.success) return { issues: parsed.error.issues.map(issue => ({
-    path: pathOf(issue.path), message: issue.code === "custom" ? issue.message : "Invalid proposal field",
+    path: proposalIssuePath(issue.path), message: issue.code === "custom" ? issue.message : "Invalid proposal field",
   })) };
   const proposal = parsed.data;
   if (utf8Bytes(JSON.stringify(input)) > 256 * 1024) add("$", "Proposal exceeds 256 KiB");

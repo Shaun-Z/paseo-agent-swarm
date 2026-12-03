@@ -502,8 +502,10 @@ describe("TASK-012 5. Proposal view sorting, read-time re-validation, read-only 
     }
 
     const initial = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(initial.proposals.map(p => p.proposal.title)).toEqual(["Newer proposal", "Older proposal"]);
-    expect(initial.proposals.map(p => p.status)).toEqual(["valid", "valid"]);
+    const memberProposals = initial.proposals.filter((p): p is Extract<typeof p, { kind: "members" }> => p.kind === "members");
+    expect(memberProposals).toHaveLength(initial.proposals.length);
+    expect(memberProposals.map(p => p.proposal.title)).toEqual(["Newer proposal", "Older proposal"]);
+    expect(memberProposals.map(p => p.status)).toEqual(["valid", "valid"]);
 
     // 1) Definition change collides with Older proposal's role/member ID -> Older becomes stale.
     await put(f.root, ".agents/swarms/research.yaml", serializeTeamConfig("research.yaml", {
@@ -511,8 +513,9 @@ describe("TASK-012 5. Proposal view sorting, read-time re-validation, read-only 
       roles: [...team.roles, { id: "qa", name: "QA", promptFiles: ["prompts/anchor.md"] }],
     }));
     const afterDef = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(afterDef.proposals.find(p => p.proposal.title === "Newer proposal")?.status).toBe("valid");
-    const olderStale = afterDef.proposals.find(p => p.proposal.title === "Older proposal")!;
+    const afterDefMembers = afterDef.proposals.filter((p): p is Extract<typeof p, { kind: "members" }> => p.kind === "members");
+    expect(afterDefMembers.find(p => p.proposal.title === "Newer proposal")?.status).toBe("valid");
+    const olderStale = afterDefMembers.find(p => p.proposal.title === "Older proposal")!;
     expect(olderStale.status).toBe("stale");
     expect(olderStale.issues.map(i => i.path)).toContain("roles.0.id");
 

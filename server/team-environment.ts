@@ -11,6 +11,7 @@ import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 
 import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
+import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
 
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
 export function teamEnvironment(root: string, teamId: string, store: TeamStorageRoot) {
@@ -67,14 +68,18 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       ensureStorage: ensureTeamStorage,
     });
     const isOrchestrator = memberId === team.orchestratorMemberId;
-    const proposalTool = isOrchestrator ? [createSwarmProposeMembersTool({
+    const scope = {
       projectRoot: project.root, workspaceId: request.workspaceId, teamId: team.id,
       senderMemberId: memberId, senderAgentId: request.agentId, paseo,
-    })] : [];
+    };
+    const orchestratorTools = isOrchestrator ? [
+      createSwarmProposeMembersTool(scope), createSwarmModelGuideTool(scope), createSwarmProposeModelGuideTool(scope),
+    ] : [];
+    const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL];
     return {
       ...request,
       env: { ...request.env, ...env },
-      tools: [...request.tools.filter(existing => existing.name !== tool.name && existing.name !== SWARM_PROPOSAL_TOOL), tool, ...proposalTool],
+      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), tool, ...orchestratorTools],
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
     };
   } catch (error) {
