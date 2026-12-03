@@ -239,6 +239,10 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
                     <Text style={s.text}>{t("screen.deleteExternalFiles")}</Text>
                     {deletePreview.data.externalPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
                   </> : null}
+                  {deletePreview.data.remainingPackagePaths?.length ? <>
+                    <Text style={s.text}>{t("swarmPackage.remains")}</Text>
+                    {deletePreview.data.remainingPackagePaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
+                  </> : null}
                   <View style={s.row}>
                     <Switch accessibilityLabel={t("screen.deleteArchiveWorkspace")} value={archiveWorkspace} onValueChange={setArchiveWorkspace} disabled={deleted.isPending || !deletePreview.data.workspaces.length} />
                     <Text style={s.text}>{t("screen.deleteArchiveWorkspace")}</Text>

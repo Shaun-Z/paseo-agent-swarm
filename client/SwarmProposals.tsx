@@ -1,0 +1,58 @@
+import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { Linking, Pressable, Text, View } from "react-native";
+import { researchProposalsRpc } from "../shared/research-rpc";
+import type { SwarmProposal } from "../shared/swarm-proposal";
+import { messages } from "./i18n";
+
+type Colors = PluginWorkspacePanelProps["theme"]["colors"];
+
+function ProposalRole({ role, colors }: { role: SwarmProposal["roles"][number]; colors: Colors }) {
+  const { t } = useTranslation(messages);
+  const [expanded, setExpanded] = useState(false);
+  return <View style={{ gap: 5 }}>
+    <Text style={{ color: colors.foreground }}>{role.name} ({role.id})</Text>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)}>
+      <Text style={{ color: colors.accent }}>{expanded ? t("proposals.hidePrompt") : t("proposals.showPrompt")}</Text>
+    </Pressable>
+    {expanded && <Text selectable style={{ color: colors.foregroundMuted }}>{role.promptBody}</Text>}
+    {role.tools?.canSpawn && <Text style={{ color: colors.statusWarning }}>{t("proposals.spawnInfo")}</Text>}
+  </View>;
+}
+
+export function SwarmProposals({ workspaceId, colors }: { workspaceId: string; colors: Colors }) {
+  const { t } = useTranslation(messages);
+  const list = useRpc(researchProposalsRpc);
+  const query = useQuery({ queryKey: ["research", "proposals", workspaceId], queryFn: () => list({ workspaceId }), refetchInterval: 5000 });
+  if (query.isPending) return <Text style={{ color: colors.foregroundMuted }}>{t("loading")}</Text>;
+  if (query.isError) return <Text style={{ color: colors.statusDanger }}>{t("proposals.readError")}</Text>;
+  const proposals = query.data.proposals;
+  if (!proposals.length) return <Text style={{ color: colors.foregroundMuted }}>{t("proposals.empty")}</Text>;
+  return <View style={{ gap: 12 }}>
+    {proposals.map(({ id, proposal, status, issues }) => <View key={id} style={{ gap: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 12 }}>
+      <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{proposal.title}</Text>
+      <Text style={{ color: status === "valid" ? colors.statusSuccess : colors.statusWarning }}>{t(status === "valid" ? "proposals.valid" : status === "stale" ? "proposals.stale" : "proposals.unavailable")}</Text>
+      {!!issues.length && <Text selectable style={{ color: colors.foregroundMuted }}>{[...new Set(issues.map(issue => issue.path))].join("\n")}</Text>}
+      <Text selectable style={{ color: colors.foreground }}>{proposal.rationale}</Text>
+      {proposal.references?.map((ref, index) => <View key={index} style={{ gap: 3 }}>
+        {ref.url ? <Pressable accessibilityRole="link" onPress={() => { void Linking.openURL(ref.url!).catch(() => {}); }}>
+          <Text style={{ color: colors.accent }}>{ref.title}</Text>
+        </Pressable> : <Text style={{ color: colors.foreground }}>{ref.title}</Text>}
+        {!!ref.note && <Text style={{ color: colors.foregroundMuted }}>{ref.note}</Text>}
+      </View>)}
+      {!!proposal.roles.length && <Text style={{ color: colors.foregroundMuted, fontWeight: "600" }}>{t("proposals.roles")}</Text>}
+      {proposal.roles.map(role => <ProposalRole key={role.id} role={role} colors={colors} />)}
+      {!!proposal.members.length && <Text style={{ color: colors.foregroundMuted, fontWeight: "600" }}>{t("proposals.members")}</Text>}
+      {proposal.members.map(member => <View key={member.id} style={{ gap: 3 }}>
+        <Text style={{ color: colors.foreground }}>{member.name ?? member.id} · {member.roleId}</Text>
+        <Text selectable style={{ color: colors.foregroundMuted }}>{[
+          `${member.launchSnapshot.provider}/${member.launchSnapshot.model}`,
+          member.launchSnapshot.modeId, member.launchSnapshot.thinkingOptionId,
+        ].filter(Boolean).join(" · ")}</Text>
+        {member.launchSnapshot.featureValues && <Text selectable style={{ color: colors.foregroundMuted }}>{JSON.stringify(member.launchSnapshot.featureValues, null, 2)}</Text>}
+      </View>)}
+    </View>)}
+  </View>;
+}

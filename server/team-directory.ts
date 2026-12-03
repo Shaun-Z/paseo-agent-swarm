@@ -3,12 +3,13 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { workspaceLabel } from "../shared/apply-plan";
-import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
-import { DEFINITION_DIRECTORIES, SINGLE_DEFINITIONS, SWARMS_DIR } from "../shared/swarm-paths";
+import { PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { DEFINITION_DIRECTORIES, PACKAGE_DEFINITIONS, SINGLE_DEFINITIONS, SWARMS_DIR, swarmPackageDirectory } from "../shared/swarm-paths";
 import type { teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { allPages } from "./pagination";
 import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock } from "./research-team";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
+import { projectImportText } from "./project-files";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -41,19 +42,31 @@ export async function projectTeams(project: Project): Promise<TeamListing> {
   const issues: TeamConfigIssue[] = [];
   const names = [...single];
   for (const directory of DEFINITION_DIRECTORIES) {
-    const entries = await readdir(join(project.root, directory)).catch((error: NodeJS.ErrnoException) => {
+    const entries = await readdir(join(project.root, directory), { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") issues.push({ files: [directory], message: `${directory}: ${String(error)}` });
       return [];
     });
-    names.push(...entries.filter(isTeamConfigFile).sort().map(name => `${directory}/${name}`));
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = `${directory}/${entry.name}`;
+      if (directory === SWARMS_DIR && entry.isDirectory()) {
+        const children: string[] = await readdir(join(project.root, path)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") issues.push({ files: [path], message: `${path}: ${String(error)}` });
+          return [];
+        });
+        names.push(...PACKAGE_DEFINITIONS.filter(name => children.includes(name)).map(name => `${path}/${name}`));
+      } else if (isTeamConfigFile(entry.name)) names.push(path);
+    }
   }
   const teams: TeamFile[] = [];
   for (const file of names) {
     try {
-      const value = parseTeamConfig(file, await readFile(join(project.root, file), "utf8"));
+      const inPackage = !!swarmPackageDirectory(file);
+      const source = inPackage ? await projectImportText(project.root, file) : await readFile(join(project.root, file), "utf8");
+      if (source === null) continue;
+      const value = parseTeamConfig(file, source);
       // Retired definitions stay on disk; they are neither converted nor managed.
       if (value && typeof value === "object" && "version" in value && value.version === 1) continue;
-      const parsed = ResearchTeamSchema.safeParse(value);
+      const parsed = (inPackage ? PackageResearchTeamSchema : ResearchTeamSchema).safeParse(value);
       if (parsed.success) teams.push({ file, team: parsed.data });
       else issues.push(...parsed.error.issues.map(issue => ({ files: [file], message: `${file}: ${issue.path.join(".")}: ${issue.message}` })));
     } catch (error) { issues.push({ files: [file], message: `${file}: ${String(error)}` }); }

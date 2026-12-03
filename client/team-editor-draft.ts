@@ -55,8 +55,9 @@ function projectPaths(paths: string[], originId: string, id: string): string[] {
   });
 }
 
-export function renameEditorTeam(draft: TeamEditorDraft, id: string): TeamEditorDraft {
+export function renameEditorTeam(draft: TeamEditorDraft, id: string, inPackage = false): TeamEditorDraft {
   if (!draft.teamIdEditable || id === draft.id) return draft;
+  if (inPackage) return { ...draft, id, storageOriginId: id };
   const destination = ResearchIdSchema.safeParse(id);
   if (!destination.success) return { ...draft, id };
   const rewrite = (paths: string[]) => projectPaths(paths, draft.storageOriginId, destination.data);

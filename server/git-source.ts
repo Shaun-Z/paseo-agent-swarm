@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { ResearchTeamSchema } from "../shared/research-team";
 import { isTeamConfigFile, parseTeamConfig } from "./team-config";
 import { PROJECT_STATE_TEMPLATE, teamProjectState, teamPromptsDirectory, type TeamStorageRoot } from "../shared/team-storage";
-import { isManagedDefinition } from "../shared/swarm-paths";
+import { isManagedDefinition, swarmPackageDirectory } from "../shared/swarm-paths";
 
 const exec = promisify(execFile);
 export type GitSnapshot = { directory: string; commit: string; files: Map<string, { mode: string; oid: string }> };
@@ -79,6 +79,7 @@ export async function gitBlob(snapshot: GitSnapshot, path: string): Promise<stri
   return text;
 }
 export async function extractGitTeam(snapshot: GitSnapshot, configFile: string) {
+  if (swarmPackageDirectory(configFile)) throw new Error("Git import is not supported for Swarm packages.");
   if (!isTeamConfigFile(configFile)) throw new Error("Select a JSON or YAML team definition in the repository");
   const source = await gitBlob(snapshot, configFile);
   const team = ResearchTeamSchema.parse(parseTeamConfig(configFile, source));

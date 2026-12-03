@@ -70,6 +70,12 @@ The member editor shows **Current session** settings alongside the saved launch 
 
 The relationship graph automatically scales down as a whole to fit its available column, including cards, lines, arrows and count badges. It preserves aspect ratio, reserves only the scaled height and recalculates on panel resize or graph changes. Recent messages keep their own column; the graph no longer extends behind them. Graphs that already fit remain at their original size.
 
+## Orchestrator proposals
+
+Only the configured Orchestrator receives `swarm_propose_members` when its session opens. The tool proposes Roles and members with prompt text, launch settings, a rationale, and references. It checks the proposed settings against the host's provider catalog, rejects secret-like values, and stores a review record in `$PASEO_TEAM_STATE_DIR/proposals/`.
+
+Open **Proposals** in the Workspace's **Agent team** panel to review submissions. The view revalidates each proposal against the current definition and provider catalog and marks stale submissions. The view is read-only and has no Apply action.
+
 ## Change a team
 
 Reapplying reuses member sessions by team and member identity. Changed prompts or launch settings are marked pending. **Reset member session** explicitly archives that member's session and creates a fresh one using the saved configuration; other members keep their sessions. Removing a member and applying archives its session.
@@ -83,6 +89,8 @@ Teams match Workspaces by the team definition's `workspace` title. After renamin
 ## Team definition
 
 One team file configures the whole team in one Workspace: goal, common prompt files, Roles, members, launch parameters and Orchestrator. New configurations default to `.agents/swarms/<workspace>.yaml`. The loader accepts `.json`, `.yaml` and `.yml` in `.agents/swarms/`, and `.agents/swarm.json`, `.agents/swarm.yaml` or `.agents/swarm.yml`. Existing files retain their path and format. The plugin also reads legacy `.agents/teams/` and `.agents/team.{json,yaml,yml}` definitions and legacy `paseo-agent-team` storage and runtime paths. When both storage or runtime locations exist for an ID, the swarm location is used. Use exactly one definition per Workspace; duplicate definitions are reported instead of picking a format by priority.
+
+An existing Swarm package can use `.agents/swarms/<name>/swarm.yaml`, `swarm.yml` or `swarm.json`. Place its prompt and record files inside the package and reference them relative to that directory. Apply and Workspace Load preserve the definition path and format. For this spike, copy the package manually for transfer. Export and Git import of or into a package are unavailable. Destroy removes the package definition and the usual state and runtime files according to the confirmation options. Other package files are listed for manual cleanup. Changing a package Team ID before Apply leaves its references alone.
 
 You can create the configuration through the editor or write the file directly. Match `workspace` to the intended Paseo Workspace title and fill the launch snapshots from the Profiles you selected. Open **Agent team**, use **Reload from file** if the editor was already open, review, then **Apply**. Reload discards unsaved form edits and does not create sessions. A definition with no active Workspace is listed under **Agent teams**, where **Start new workspace** applies it. Saving a file alone does not create or restart sessions. Existing sessions are reused; changed prompts or launch settings require an explicit member reset.
 
@@ -162,7 +170,7 @@ All configured members receive absolute paths on the current agent host:
 
 The canonical working record is `$PASEO_TEAM_STATE_DIR/PROJECT_STATE.md`. A Git template may contain `templates/PROJECT_STATE.md`; the import preview offers it only when the working copy is absent. Import never overwrites existing progress, even if the file is created after preview. Prompt bodies and their environment-variable references are copied unchanged. The plugin neither scans `docs/` for records nor rewrites `docs/` strings. Agents use the working copy and do not modify the source template.
 
-When editing a Team ID before the first Apply, the editor rewrites team-owned prompt and record paths to the new ID under the swarm storage root. This includes imported definitions that have no runtime file or active labelled sessions. Apply verifies the prompts, copies available files without replacing existing files, and updates an imported definition in place. The original storage directory stays in place for manual cleanup. Validation rejects references into another team's storage directory.
+For a single-file definition, when editing a Team ID before the first Apply, the editor rewrites team-owned prompt and record paths to the new ID under the swarm storage root. This includes imported definitions that have no runtime file or active labelled sessions. Apply verifies the prompts, copies available files without replacing existing files, and updates an imported definition in place. The original storage directory stays in place for manual cleanup. Validation rejects references into another team's storage directory.
 
 On Apply or an interactive reopen, the plugin creates any missing storage directories and state file. Initialization uses the Project's own `templates/PROJECT_STATE.md` when present, otherwise a minimal empty state. It never reads existing progress into system prompts or fingerprints. A session-open hook restores the two variables on create, resume and refresh for labelled, configured members, preserves unrelated environment variables, and skips history reads and unrelated agents. Existing running conversations adopt new prompt instructions through the normal explicit reset workflow; no model tasks or automatic resets are sent.
 
@@ -173,6 +181,8 @@ Comparisons use the fetched commit even if the remote branch moves. If local con
 The UI follows Paseo's app language. English, Korean, Japanese and Simplified Chinese are included. Daemon-side errors are English.
 
 ## Limitations
+
+- Proposed tool permissions and spawning flags are informational. Enforcement is outside this spike.
 
 - **Also archive Workspace** is off by default. It applies only to the team’s title-matched or runtime Workspace candidates that use the Project root checkout. Paseo also archives any other active agents in those Workspaces. A failed member archive prevents file deletion. Workspace archiving runs after file deletion, and a Workspace archive failure leaves the files deleted. Managed worktrees and separate checkouts are skipped.
 

@@ -6,12 +6,15 @@ import { browseHost } from "./server/host-files";
 import { cleanupGitImports, compareResearchGit, fetchResearchGit, importResearchGit } from "./server/git-team";
 import { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc } from "./shared/research-rpc";
 import { teamSessionEnvironment } from "./server/team-environment";
+import { readSwarmProposals } from "./server/swarm-proposals";
+import { researchProposalsRpc } from "./shared/research-rpc";
 import { readTeamFeed } from "./server/team-messenger";
 import { researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
   server.addHook("agent.open.before", teamSessionEnvironment);
   server.handle(researchReadRpc, readResearch);
+  server.handle(researchProposalsRpc, readSwarmProposals);
   server.handle(researchFeedRpc, readTeamFeed);
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, resetResearchMember);

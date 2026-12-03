@@ -10,6 +10,8 @@ import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger
 import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 
+import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
+
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
 export function teamEnvironment(root: string, teamId: string, store: TeamStorageRoot) {
   return { [TEAM_STATE_ENV]: resolve(root, teamStateDirectory(teamId, store)), [TEAM_PROMPTS_ENV]: resolve(root, teamPromptsDirectory(teamId, store)) };
@@ -58,11 +60,16 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       paseo,
       ensureStorage: ensureTeamStorage,
     });
+    const isOrchestrator = memberId === team.orchestratorMemberId;
+    const proposalTool = isOrchestrator ? [createSwarmProposeMembersTool({
+      projectRoot: project.root, workspaceId: request.workspaceId, teamId: team.id,
+      senderMemberId: memberId, senderAgentId: request.agentId, paseo,
+    })] : [];
     return {
       ...request,
       env: { ...request.env, ...env },
-      tools: [...request.tools.filter(existing => existing.name !== tool.name), tool],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId)],
+      tools: [...request.tools.filter(existing => existing.name !== tool.name && existing.name !== SWARM_PROPOSAL_TOOL), tool, ...proposalTool],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
     };
   } catch (error) {
     console.warn(`Could not initialize team ${teamId} for agent ${request.agentId}: ${String(error)}`);

@@ -1,6 +1,24 @@
 // UI text. English is the default; Paseo picks the resource for the app's language.
 
 export const en = {
+  swarmPackage: {
+    hint: "Prompt and record paths are relative to the Swarm package directory.",
+    outside: "Choose a file inside this Swarm package.",
+    remains: "Package paths that remain. Remove them manually if needed.",
+  },
+  proposals: {
+    title: "Proposals",
+    empty: "No proposals yet.",
+    readError: "Could not load proposals.",
+    valid: "Valid against the current configuration",
+    stale: "Stale — review the fields below",
+    unavailable: "Current validation unavailable",
+    roles: "Proposed Roles",
+    members: "Proposed members",
+    showPrompt: "Show prompt",
+    hidePrompt: "Hide prompt",
+    spawnInfo: "Requested spawning permission is informational.",
+  },
   research: {
     git: {
       record: "State initialization", recordsHint: "templates/PROJECT_STATE.md only seeds a missing working state. Existing records are never replaced or injected as instructions. Members use PASEO_TEAM_STATE_DIR and PASEO_TEAM_PROMPTS_DIR.",
@@ -309,6 +327,24 @@ export const en = {
 type Shape<T> = { readonly [K in keyof T]: T[K] extends string ? string : Shape<T[K]> };
 
 export const ko: Shape<typeof en> = {
+  swarmPackage: {
+    hint: "프롬프트와 기록 경로는 Swarm 패키지 디렉터리를 기준으로 합니다.",
+    outside: "이 Swarm 패키지 안의 파일을 선택하세요.",
+    remains: "패키지 경로가 남습니다. 필요한 경우 직접 삭제하세요.",
+  },
+  proposals: {
+    title: "제안",
+    empty: "아직 제안이 없습니다.",
+    readError: "제안을 불러올 수 없습니다.",
+    valid: "현재 구성에서 유효함",
+    stale: "오래된 제안 — 아래 항목을 확인하세요",
+    unavailable: "현재 유효성을 검사할 수 없음",
+    roles: "제안된 역할",
+    members: "제안된 구성원",
+    showPrompt: "프롬프트 보기",
+    hidePrompt: "프롬프트 숨기기",
+    spawnInfo: "요청한 에이전트 생성 권한은 참고용입니다.",
+  },
   research: {
     git: {
       record: "상태 초기화", recordsHint: "templates/PROJECT_STATE.md는 작업 상태가 없을 때만 초기화에 사용됩니다. 기존 기록을 덮어쓰거나 지시문으로 주입하지 않습니다. 팀원은 PASEO_TEAM_STATE_DIR 및 PASEO_TEAM_PROMPTS_DIR를 사용합니다.",
@@ -615,6 +651,24 @@ export const ko: Shape<typeof en> = {
 };
 
 export const ja: Shape<typeof en> = {
+  swarmPackage: {
+    hint: "プロンプトと記録のパスは Swarm パッケージディレクトリが基準です。",
+    outside: "この Swarm パッケージ内のファイルを選択してください。",
+    remains: "残るパッケージのパスです。必要に応じて手動で削除してください。",
+  },
+  proposals: {
+    title: "提案",
+    empty: "提案はまだありません。",
+    readError: "提案を読み込めませんでした。",
+    valid: "現在の設定で有効",
+    stale: "古い提案 — 以下の項目を確認してください",
+    unavailable: "現在の検証ができません",
+    roles: "提案されたロール",
+    members: "提案されたメンバー",
+    showPrompt: "プロンプトを表示",
+    hidePrompt: "プロンプトを非表示",
+    spawnInfo: "エージェント作成権限の要求は参考情報です。",
+  },
   research: {
     git: {
       record: "状態の初期化", recordsHint: "templates/PROJECT_STATE.md は作業用状態がない場合のみ初期化に使用します。既存の記録を上書きしたり指示として注入したりしません。メンバーは PASEO_TEAM_STATE_DIR と PASEO_TEAM_PROMPTS_DIR を使用します。",
@@ -921,6 +975,24 @@ export const ja: Shape<typeof en> = {
 };
 
 export const zh: Shape<typeof en> = {
+  swarmPackage: {
+    hint: "提示词和记录路径相对于 Swarm 包目录。",
+    outside: "请选择此 Swarm 包内的文件。",
+    remains: "以下包路径将保留。如有需要，请手动移除。",
+  },
+  proposals: {
+    title: "提案",
+    empty: "暂无提案。",
+    readError: "无法加载提案。",
+    valid: "在当前配置下有效",
+    stale: "提案已过期，请检查以下字段",
+    unavailable: "无法进行当前验证",
+    roles: "拟新增角色",
+    members: "拟新增成员",
+    showPrompt: "显示提示词",
+    hidePrompt: "隐藏提示词",
+    spawnInfo: "请求的代理创建权限仅供参考。",
+  },
   research: {
     git: {
       record: "状态初始化", recordsHint: "templates/PROJECT_STATE.md 仅用于初始化不存在的工作状态文件。已有记录不会被覆盖，也不会注入为指令。成员通过 PASEO_TEAM_STATE_DIR 和 PASEO_TEAM_PROMPTS_DIR 访问存储目录。",

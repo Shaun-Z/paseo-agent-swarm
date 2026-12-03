@@ -9,7 +9,8 @@ import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { z } from "zod";
 import { researchApplyRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { buildMemberVisuals } from "../shared/member-identity";
-import { canonical, launchFromProfile, messageEdges, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { canonical, launchFromProfile, messageEdges, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { teamHistory } from "../shared/team-history";
 import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
@@ -19,6 +20,7 @@ import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
 import { MemberConnectionCounts, MemberConnectionPaths } from "./MemberConnections";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
+import { SwarmProposals } from "./SwarmProposals";
 import { TeamAction } from "./TeamControls";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { GitTeamImport } from "./GitTeamImport";
@@ -29,13 +31,13 @@ type Target = { workspaceId: string } | { projectId: string };
 type Surface = Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation">;
 type State = RpcOutput<typeof researchReadRpc>;
 type Applied = RpcOutput<typeof researchApplyRpc>;
-function PromptFilesInput({ label, files, onChange, colors, target }: { label: string; files: string[]; onChange(files: string[]): void; colors: Surface["theme"]["colors"]; target: Target }) {
+function PromptFilesInput({ label, files, onChange, colors, target, packageDirectory }: { label: string; files: string[]; onChange(files: string[]): void; colors: Surface["theme"]["colors"]; target: Target; packageDirectory?: string }) {
   const [value, setValue] = useState(files.join(", "));
   const own = useRef(JSON.stringify(files));
   const key = JSON.stringify(files);
   useEffect(() => { if (key !== own.current) { own.current = key; setValue(files.join(", ")); } }, [key]);
   return <View style={{ gap: 6 }}><Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text>
-    <PromptFilePicker target={target} selected={files} onChange={onChange} colors={colors} input={<TextInput accessibilityLabel={label} value={value}
+    <PromptFilePicker key={packageDirectory ?? ""} packageDirectory={packageDirectory} target={target} selected={files} onChange={onChange} colors={colors} input={<TextInput accessibilityLabel={label} value={value}
       onChangeText={text => { const next = text.split(/[,\n]/).map(path => path.trim()).filter(Boolean); own.current = JSON.stringify(next); setValue(text); onChange(next); }}
       style={{ flex: 1, minWidth: 0, borderWidth: 1, borderColor: colors.border, borderRadius: 9, padding: 10, fontSize: 13, color: colors.foreground, backgroundColor: colors.surface0 }} />} /></View>;
 
@@ -256,7 +258,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const [profilePicker, setProfilePicker] = useState<number | null>(null);
   const [resetRow, setResetRow] = useState<number | null>(null);
   const [saved, setSaved] = useState(false);
-  const [section, setSection] = useState<"team" | "roles" | "members">("team");
+  const [section, setSection] = useState<"team" | "roles" | "members" | "proposals">("team");
   const [openRole, setOpenRole] = useState<number | null>(null);
   const [openMember, setOpenMember] = useState<number | null>(null);
   const [transferring, setTransferring] = useState(false);
@@ -323,45 +325,56 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       </View>
     </ScrollView>;
   }
-  const parsed = ResearchTeamSchema.safeParse(serializeTeamEditorDraft(draft).team);
+  const packageDirectory = data.file ? swarmPackageDirectory(data.file) : undefined;
+  const parsed = (packageDirectory ? PackageResearchTeamSchema : ResearchTeamSchema).safeParse(serializeTeamEditorDraft(draft).team);
   const needsLaunchSettings = draft.members.some(member => !member.launchSnapshot.provider || !member.launchSnapshot.model);
   const duplicateRoleId = parsed.error?.issues.some(issue => issue.path[0] === "roles" && issue.path[2] === "id" && issue.message === "duplicate id");
   const teamIdEditable = !save.isPending && !save.isSuccess && (data.team ? data.teamIdEditable === true : draft.teamIdEditable);
   const storageErrors = (field: string, roleIndex?: number) => parsed.error?.issues.flatMap(issue => {
-    if (issue.code !== "custom" || issue.params?.kind !== "foreignTeamStorage" || issue.path[0] !== field || (roleIndex !== undefined && issue.path[1] !== roleIndex)) return [];
+    if (issue.code !== "custom" || issue.path[0] !== field || (roleIndex !== undefined && issue.path[1] !== roleIndex)) return [];
+    if (issue.params?.kind === "outsideSwarmPackage") return [<Text key={issue.path.join(".")} style={{ color: c.statusDanger, fontSize: 12 }}>{t("swarmPackage.outside")}</Text>];
+    if (issue.params?.kind !== "foreignTeamStorage") return [];
     return [<Text key={issue.path.join(".")} style={{ color: c.statusDanger, fontSize: 12 }}>{t("research.ui.foreignTeamStorage", {
       file: issue.params.file, owner: issue.params.owner, directory: issue.params.directory,
     })}</Text>];
   });
+  const proposalWorkspace = "workspaceId" in target && data.team ? target.workspaceId : undefined;
+  const tabs = proposalWorkspace ? (["team", "roles", "members", "proposals"] as const) : (["team", "roles", "members"] as const);
+  const visibleSection = section === "proposals" && !proposalWorkspace ? "team" : section;
   const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: surface.layout.compact ? 12 : 20, paddingTop: 14, paddingBottom: 12, gap: 14, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <Text style={{ color: c.foreground, fontSize: 20, fontWeight: "600", flex: 1, minWidth: 140 }}>{t(data.team ? "research.ui.configuration" : "research.create")}</Text>
         {openDashboard && data.team && button(t("research.ui.openDashboard"), openDashboard, false, "Network", true)}
+        {visibleSection !== "proposals" && <>
         <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={save.isPending || restart.isPending || reload.isPending || transferring} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
         <GitTeamImport target={target} workspaceName={draft.workspace} theme={surface.theme} disabled={save.isPending || restart.isPending || reload.isPending || transferring} onBusyChange={setTransferring} onImported={importDraft} />
         {button(t("research.ui.reloadFile"), () => reload.mutate(), save.isPending || restart.isPending || reload.isPending || transferring, "RotateCw", true)}
         {button(t("review.cancel"), discard, save.isPending || restart.isPending || reload.isPending || transferring, "X", true)}
         {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || save.isPending || restart.isPending || reload.isPending || transferring, "Check", false, true)}
+        </>}
       </View>
-      <View style={{ flexDirection: "row", alignSelf: "flex-start", padding: 3, gap: 3, borderRadius: 10, backgroundColor: c.surface1 }}>{(["team", "roles", "members"] as const).map(id => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: section === id }} onPress={() => setSection(id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 7, backgroundColor: section === id ? c.surface2 : "transparent" }}><Text style={{ color: section === id ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : "research.members")}</Text>{id !== "team" && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{id === "roles" ? draft.roles.length : draft.members.length}</Text>}</Pressable>)}</View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignSelf: "flex-start", padding: 3, gap: 3, borderRadius: 10, backgroundColor: c.surface1 }}>{tabs.map(id => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: visibleSection === id }} onPress={() => setSection(id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 7, backgroundColor: visibleSection === id ? c.surface2 : "transparent" }}><Text style={{ color: visibleSection === id ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : id === "members" ? "research.members" : "proposals.title")}</Text>{(id === "roles" || id === "members") && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{id === "roles" ? draft.roles.length : draft.members.length}</Text>}</Pressable>)}</View>
     </View>
     <ScrollView contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
-    {section !== "members" && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.promptHint")}</Text>}
+    {(visibleSection === "team" || visibleSection === "roles") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")}</Text>}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
-    {section === "team" && <View style={card}>
-      {field(t("research.teamId"), draft.id, id => changeDraft(current => renameEditorTeam({ ...current, teamIdEditable }, id)), teamIdEditable)}
+    {visibleSection === "proposals" && proposalWorkspace && <SwarmProposals workspaceId={proposalWorkspace} colors={c} />}
+    {visibleSection === "team" && <View style={card}>
+      {field(t("research.teamId"), draft.id, id => changeDraft(current => packageDirectory
+        ? renameEditorTeam({ ...current, teamIdEditable }, id, true)
+        : renameEditorTeam({ ...current, teamIdEditable }, id)), teamIdEditable)}
       {field(t("role.workspace"), draft.workspace, workspace => setDraft({ ...draft, workspace }), !data.workspace && !data.team)}
       {field(t("research.goal"), draft.goal, goal => setDraft({ ...draft, goal }))}
-      <PromptFilesInput target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />
+      <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />
       {storageErrors("commonPromptFiles")}
       {!!draft.recordFiles?.length && <View style={{ gap: 6 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.git.record")}</Text><Text selectable style={{ color: c.foreground, fontSize: 12 }}>{draft.recordFiles.join("\n")}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.git.recordsHint")}</Text></View>}
       {storageErrors("recordFiles")}
       {data.file && <Text selectable style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.teamDefinition")}: {data.file}</Text>}
       {data.file && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.fileHint")}</Text>}
     </View>}
-    {section === "roles" && <>
+    {visibleSection === "roles" && <>
     {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
     {draft.roles.map((role, index) => <View key={role.rowKey} style={card}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: openRole === role.rowKey }} onPress={() => setOpenRole(openRole === role.rowKey ? null : role.rowKey)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -370,14 +383,14 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {openRole === role.rowKey && <View style={{ gap: 10, paddingTop: 6 }}>
       {field(t("research.roleId"), role.id, id => changeDraft(current => updateEditorRole(current, role.rowKey, { id })))}
       {field(t("role.name"), role.name, name => changeDraft(current => updateEditorRole(current, role.rowKey, { name })))}
-      <PromptFilesInput target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />
+      <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />
       {button(t("role.remove"), () => { setOpenRole(null); changeDraft(current => removeEditorRole(current, role.rowKey)); }, false, "Trash2", true, false, true)}
       </View>}
       {storageErrors("roles", index)}
     </View>)}
     {button(t("review.addRole"), () => { setOpenRole(draft.nextRowKey); changeDraft(addEditorRole); })}
     </>}
-    {section === "members" && <>
+    {visibleSection === "members" && <>
     {!draft.members.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Users" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyMembers")}</Text></View>}
     {draft.members.map(member => {
       const mv = draftVisuals.get(member.id, member.name ?? member.id);

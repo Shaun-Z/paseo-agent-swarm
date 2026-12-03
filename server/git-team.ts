@@ -14,6 +14,7 @@ import { teamIgnoreWrite } from "./prompt-storage";
 import { projectFileInfo, projectImportText } from "./project-files";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import type { TeamStorageRoot } from "../shared/team-storage";
+import { swarmPackageDirectory } from "../shared/swarm-paths";
 
 type Target = { workspaceId: string } | { projectId: string };
 type Source = { snapshot: GitSnapshot; root: string; target: string; expires: number; users: number };
@@ -73,6 +74,7 @@ export async function fetchResearchGit(input: RpcInput<typeof researchGitFetchRp
 }
 
 export async function compareResearchGit(input: RpcInput<typeof researchGitCompareRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchGitCompareRpc>> {
+  if (swarmPackageDirectory(input.configFile)) throw new Error("Git import is not supported for Swarm packages.");
   return withGitSource(input.sourceId, input, paseo, async (source, lockedProject) => {
     const { team: remote, prompts: sourcePrompts, records: sourceRecords, source: configSource } = await extractGitTeam(source.snapshot, input.configFile);
     return withProjectWriteLock(source.root, async () => {
@@ -80,6 +82,7 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
       if (listing.errors.length) throw new Error(listing.errors.join("\n"));
       const workspaceName = workspace ? workspaceLabel(workspace) : input.workspaceName || remote.workspace;
       const own = workspaceTeam ?? listing.teams.find(entry => entry.team.workspace.toLowerCase() === workspaceName.toLowerCase());
+      if (own && swarmPackageDirectory(own.file)) throw new Error("Git import is not supported into a Swarm package.");
       const teamId = own?.team.id ?? remote.id;
       const store = await resolveTeamStorageRoot(source.root, teamId);
       const destination = (path: string) => storedPromptPath(teamId, path, store);

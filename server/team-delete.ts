@@ -3,7 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, realpath, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { teamDeletePreviewRpc, teamDeleteRpc } from "../shared/research-rpc";
-import { isManagedDefinition, RUNTIME_ROOTS, runtimeFile } from "../shared/swarm-paths";
+import { isManagedDefinition, RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
 import { buildTeamDeleteScope, workspaceSkipReason } from "../shared/team-delete-plan";
 import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
 import { allPages } from "./pagination";
@@ -104,8 +104,13 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
     const reason = await workspaceCheckoutSkip(root, workspace);
     return reason ? { ...candidate, available: false, reason } : candidate;
   }));
-  const externalPaths = scope.externalPaths.filter(path => path !== file && !runtimes.includes(path));
-  return { root, storagePaths, recursivePaths, configPaths, recordPaths, members: scope.members, externalPaths, workspaces: candidates };
+  const directory = swarmPackageDirectory(file);
+  const externalPaths = directory ? [] : scope.externalPaths.filter(path => path !== file && !runtimes.includes(path));
+  const remainingPackagePaths = directory ? [
+    directory,
+    ...(await readdir(join(root, directory))).sort().map(entry => `${directory}/${entry}`).filter(path => path !== file),
+  ] : undefined;
+  return { root, storagePaths, recursivePaths, configPaths, recordPaths, members: scope.members, externalPaths, remainingPackagePaths, workspaces: candidates };
 }
 
 export async function previewTeamDelete({ projectId, file }: Target, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamDeletePreviewRpc>> {
@@ -114,6 +119,7 @@ export async function previewTeamDelete({ projectId, file }: Target, { paseo }: 
   return {
     sessions: { count: plan.members.length, memberIds: plan.members.map(member => member.memberId) },
     configPaths: plan.configPaths, recordPaths: plan.recordPaths, externalPaths: plan.externalPaths, workspaces: plan.workspaces,
+    ...(plan.remainingPackagePaths && { remainingPackagePaths: plan.remainingPackagePaths }),
   };
 }
 

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { workspaceLabel } from "../shared/apply-plan";
 import { LABEL } from "../shared/cleanup";
 import { providerCatalogEntries } from "../shared/provider-catalog";
-import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
+import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, PackageResearchTeamSchema, ProjectPathSchema, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
 import type { researchApplyRpc, researchExportRpc, researchLoadRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { catalogFrom } from "../shared/validate";
 import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
@@ -18,7 +18,7 @@ import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-c
 import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from "./prompt-storage";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from "../shared/team-storage";
-import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT } from "../shared/swarm-paths";
+import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, writeProjectFile } from "./project-files";
 
@@ -87,11 +87,22 @@ async function compiled(root: string, team: ResearchTeam, file: string, copies?:
   const store = await resolveTeamStorageRoot(canonicalRoot, team.id, [...copies?.keys() ?? []]);
   const env = teamEnvironment(canonicalRoot, team.id, store);
   const runtime = await existingRuntimeFile(canonicalRoot, team.id) ?? runtimeFile(team.id);
-  const prompt = (path: string) => copies?.get(path)?.toString("utf8") ?? readPrompt(root, path);
+  const directory = swarmPackageDirectory(file);
+  const prompt = async (path: string) => {
+    const destination = directory ? `${directory}/${ProjectPathSchema.parse(path)}` : path;
+    if (directory && !await projectFileInfo(canonicalRoot, destination)) throw new Error(`Required package prompt is missing: ${destination}`);
+    return copies?.get(path)?.toString("utf8") ?? readPrompt(root, destination);
+  };
+  let promptTeam = team;
+  if (directory && team.recordFiles) {
+    const records = team.recordFiles.map(path => `${directory}/${ProjectPathSchema.parse(path)}`);
+    await Promise.all(records.map(path => projectFileInfo(canonicalRoot, path)));
+    promptTeam = { ...team, recordFiles: records };
+  }
   const common = (await Promise.all(team.commonPromptFiles.map(prompt))).join("\n\n");
   const roles = new Map(await Promise.all(team.roles.map(async role => [role.id, (await Promise.all(role.promptFiles.map(prompt))).join("\n\n")] as const)));
   return new Map(team.members.map(member => {
-    const systemPrompt = memberPrompt(team, member, file, common, roles.get(member.roleId)!, runtime);
+    const systemPrompt = memberPrompt(promptTeam, member, file, common, roles.get(member.roleId)!, runtime);
     const fingerprint = createHash("sha256").update(canonical({ config: member.launchSnapshot, systemPrompt, env })).digest("hex");
     return [member.id, { systemPrompt, fingerprint }];
   }));
@@ -171,6 +182,8 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const { resetId, storageOriginId } = options;
   if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Team workspace must match the current workspace");
   const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
+  const inPackage = !!(sameWorkspace && swarmPackageDirectory(sameWorkspace.file));
+  team = (inPackage ? PackageResearchTeamSchema : ResearchTeamSchema).parse(team);
   if (listing.teams.some(entry => entry.team.workspace.toLowerCase() !== team.workspace.toLowerCase() && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
   const errors = sameWorkspace ? teamFileErrors(listing, sameWorkspace.file) : listing.errors;
   if (errors.length) throw new Error(errors.join("\n"));
@@ -196,7 +209,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   entries ??= await allAgents(paseo);
   const file = sameWorkspace?.file ?? teamFileFor(team, listing.teams, listing.names);
   const root = await realpath(project.root);
-  const copies = originId && originId.toLowerCase() !== team.id.toLowerCase()
+  const copies = !inPackage && originId && originId.toLowerCase() !== team.id.toLowerCase()
     ? await planStorageMigration(root, team, originId)
     : undefined;
   let prompts = await compiled(root, team, file, copies);
@@ -225,11 +238,11 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   try { const saved = await readResearchRuntimeFile(root, runtime); if (saved?.workspaceId === workspaceId) previous = saved; }
   catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
   const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap(member => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [{ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" }] : []; }) };
-  if ([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.startsWith(`${PROMPT_STORE}/`))) {
+  if (!inPackage && [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.startsWith(`${PROMPT_STORE}/`))) {
     const ignore = await promptIgnoreWrite(project.root);
     if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
   }
-  if (team.recordFiles?.some(path => path.startsWith(`${RECORD_STORE}/`))) {
+  if (!inPackage && team.recordFiles?.some(path => path.startsWith(`${RECORD_STORE}/`))) {
     const ignore = await recordIgnoreWrite(project.root);
     if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
   }
@@ -262,7 +275,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file) };
 }
 export async function applyResearch({ team: input, bindings, storageOriginId, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
-  const team = ResearchTeamSchema.parse(input);
+  const team = PackageResearchTeamSchema.parse(input);
   const origin = ResearchIdSchema.optional().parse(storageOriginId);
   const project = await projectOf(paseo, target);
   return withProjectWriteLock(project.root, async () => applyResearchUnlocked(await researchContext(target, paseo, project), team, bindings, paseo, { storageOriginId: origin }));
@@ -304,14 +317,22 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
   return withProjectWriteLock(project.root, async () => {
     const sourceFile = transferPath(project.root, path);
     const source = await readFile(sourceFile, "utf8");
-    const incoming = ResearchTeamSchema.parse(parseTeamConfig(sourceFile, source));
-    if ("projectId" in target) return { file: sourceFile, team: incoming };
+    const value = parseTeamConfig(sourceFile, source);
+    if ("projectId" in target) return { file: sourceFile, team: ResearchTeamSchema.parse(value) };
     const { workspace, listing, own } = await researchContext(target, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
-    const team = ResearchTeamSchema.parse({ ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) });
+    const directory = own && swarmPackageDirectory(own.file);
+    const schema = directory ? PackageResearchTeamSchema : ResearchTeamSchema;
+    const incoming = schema.parse(value);
+    const team = schema.parse({ ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) });
     if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
     const file = own?.file ?? teamFileFor(team, listing.teams, listing.names);
-    for (const write of await researchDefinitionWrites(project.root, target.workspaceId, file, own?.team ?? null, team, /\.ya?ml$/i.test(sourceFile) ? source : undefined)) await atomic(join(project.root, write.file), write.text);
+    if (directory) {
+      const paths = [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...team.recordFiles ?? []];
+      await Promise.all(paths.map(path => projectFileInfo(project.root, `${directory}/${ProjectPathSchema.parse(path)}`)));
+    }
+    const comments = directory ? await readFile(join(project.root, file), "utf8") : /\.ya?ml$/i.test(sourceFile) ? source : undefined;
+    for (const write of await researchDefinitionWrites(project.root, target.workspaceId, file, own?.team ?? null, team, comments)) await atomic(join(project.root, write.file), write.text);
     return { file: join(project.root, file), team };
   });
 }
@@ -323,6 +344,7 @@ export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<
     const { listing, own } = await researchContext({ workspaceId }, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     if (!own) throw new Error("Save the Workspace team configuration before exporting");
+    if (swarmPackageDirectory(own.file)) throw new Error("Export is not supported for Swarm packages. Copy the package directory manually.");
     const file = transferPath(project.root, path);
     const parent = await resolveExportParent(dirname(file));
     const locations = [relative(project.root, file), relative(await realpath(project.root), join(parent, basename(file)))];

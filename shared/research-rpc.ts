@@ -1,9 +1,10 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { AgentProfileSchema, ResearchIdSchema, ResearchTeamSchema } from "./research-team";
+import { AgentProfileSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "./research-team";
 import { SessionSettingsSchema } from "./member-settings";
 import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
+import { SwarmProposalViewSchema } from "./swarm-proposal";
 const target = z.union([z.object({ workspaceId: z.string() }), z.object({ projectId: z.string() })]);
 export const researchGitFetchRpc = defineRpc({ name: "research.git.fetch", input: target.and(z.object({ repository: z.string().trim().min(1), ref: z.string().trim().default("HEAD") })), output: z.object({
   sourceId: z.string(), commit: z.string(), configFiles: z.array(z.string()),
@@ -24,18 +25,19 @@ export const MemberStateSchema = z.object({
   id: z.string(), agentId: z.string().nullable(), status: z.string(), pending: z.boolean(), error: z.string().nullable(),
   sessionSettings: SessionSettingsSchema.nullable(), settingsChanged: z.boolean(),
 });
+export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({ proposals: z.array(SwarmProposalViewSchema) }) });
 export const researchReadRpc = defineRpc({ name: "research.read", input: target, output: z.object({
   project: z.object({ id: z.string(), name: z.string(), root: z.string() }), workspace: z.string().nullable(),
-  file: z.string().nullable(), team: ResearchTeamSchema.nullable(),
+  file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
   teamIdEditable: z.boolean().optional(),
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),
 }) });
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
-  team: ResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
+  team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
 })), output: z.object({ workspaceId: z.string(), orchestratorAgentId: z.string(), file: z.string() }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });
-export const researchLoadRpc = defineRpc({ name: "research.load", input: target.and(z.object({ path: z.string().trim().min(1) })), output: z.object({ file: z.string(), team: ResearchTeamSchema }) });
+export const researchLoadRpc = defineRpc({ name: "research.load", input: target.and(z.object({ path: z.string().trim().min(1) })), output: z.object({ file: z.string(), team: PackageResearchTeamSchema }) });
 export const researchExportRpc = defineRpc({ name: "research.export", input: z.object({ workspaceId: z.string(), path: z.string().trim().min(1), overwrite: z.boolean().default(false) }), output: z.object({ file: z.string() }) });
 export const researchFeedRpc = defineRpc({
   name: "research.feed",
@@ -54,6 +56,7 @@ const deleteWorkspace = z.object({ id: z.string(), title: z.string() });
 export const teamDeletePreviewRpc = defineRpc({ name: "team.delete-preview", input: teamDeleteTarget, output: z.object({
   sessions: z.object({ count: z.number(), memberIds: z.array(z.string()) }),
   configPaths: z.array(z.string()), recordPaths: z.array(z.string()), externalPaths: z.array(z.string()),
+  remainingPackagePaths: z.array(z.string()).optional(),
   workspaces: z.array(deleteWorkspace.extend({ otherAgentCount: z.number(), available: z.boolean(), reason: z.string().optional() })),
 }) });
 export const teamDeleteRpc = defineRpc({ name: "team.delete", input: teamDeleteTarget.extend({
