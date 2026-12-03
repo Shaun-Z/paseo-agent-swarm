@@ -14,12 +14,13 @@ npx vitest run tests/validate.test.ts            # one file
 npx vitest run -t "returns auto only"            # one test by name
 PASEO_RESEARCH_E2E=1 npx vitest run tests/research-live.e2e.test.ts   # opt-in live models; costs tokens, retain sessions for review
 
-paseo plugin install "$(pwd)"      # local install; then `paseo plugin ls` must show "running"
-paseo plugin reload paseo-agent-swarm
-paseo plugin logs paseo-agent-swarm
+dev_home="$HOME/.paseo-dev"        # development daemon; see README "Development instance"
+paseo --home "$dev_home" plugin install "$(pwd)"   # then `plugin ls` must show "running"
+paseo --home "$dev_home" plugin reload paseo-agent-swarm
+paseo --home "$dev_home" plugin logs paseo-agent-swarm
 ```
 
-There is no TypeScript build or lint step; Paseo bundles the sources itself on install. The manifest preparation command installs production dependencies (`yaml`) with `npm ci --omit=dev --ignore-scripts` for Git installs. Do not restart the daemon to pick up changes; use `paseo plugin reload`.
+There is no TypeScript build or lint step; Paseo bundles the sources itself on install. The manifest preparation command installs production dependencies (`yaml`) with `npm ci --omit=dev --ignore-scripts` for Git installs. Do not restart a daemon to pick up changes; use `paseo --home "$dev_home" plugin reload`. Run integration checks on the development daemon home (`~/.paseo-dev`, loopback port 6768) with a throwaway Project. The production daemon (`~/.paseo`) runs a released tag that the human installs. Never install, reload, update or remove plugins on the production daemon from an agent session.
 
 ## Architecture
 

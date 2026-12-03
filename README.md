@@ -202,9 +202,35 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 npm install
 npm run typecheck
 npm test
-paseo plugin reload paseo-agent-swarm
-paseo plugin logs paseo-agent-swarm
 ```
+
+### Development instance
+
+Keep the production plugin on a released Git tag. Test the working copy on a second daemon home with its own loopback port and throwaway Projects. Never install, reload or remove the working copy on the production daemon home (`~/.paseo`).
+
+One-time setup:
+
+```bash
+dev_home="$HOME/.paseo-dev"
+paseo daemon config set daemon.listen 127.0.0.1:6768 --home "$dev_home"
+paseo daemon config set daemon.relay.enabled false --home "$dev_home"
+paseo daemon config set features.dictation.enabled false --home "$dev_home"
+paseo daemon config set features.voiceMode.enabled false --home "$dev_home"
+paseo daemon config set pluginsEnabled true --home "$dev_home"
+paseo --home "$dev_home" daemon start
+paseo --home "$dev_home" plugin install "$(pwd)"
+paseo --home "$dev_home" plugin ls
+```
+
+After each change:
+
+```bash
+npm run typecheck
+paseo --home "$dev_home" plugin reload paseo-agent-swarm
+paseo --home "$dev_home" plugin logs paseo-agent-swarm
+```
+
+To stop the dev daemon, run `paseo --home "$dev_home" daemon stop`. The dev home finds the built-in providers from the host's tooling, but it has its own Agent Profiles, custom provider plugins and settings. Pass `--home "$dev_home"` to every command that changes something.
 
 `client/` runs in the Paseo app, `server/` runs in the daemon plugin process, and `shared/` contains pure contracts, identity and prompt logic. `server/team-directory.ts` manages supported team definitions and `server/research-team.ts` manages member sessions. The original planner helpers remain unregistered and are outside the current product workflow.
 
