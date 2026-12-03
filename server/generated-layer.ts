@@ -1,0 +1,268 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
+import { z } from "zod";
+import { MemberSelectionSchema } from "../shared/member-proposal-v2";
+import { canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type ResearchTeam } from "../shared/research-team";
+import { utf8Bytes } from "../shared/swarm-proposal";
+import { teamStateDirectory } from "../shared/team-storage";
+import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
+import { resolveTeamStorageRoot } from "./swarm-paths";
+
+export const GENERATED_LABEL = "paseo-agent-swarm.approval";
+export const GENERATED_POLICY = 1;
+export const generatedHash = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+
+const OptionsSchema = z.object({
+  extraArgs: z.object({
+    "strict-mcp-config": z.null(), restricted: z.null(), "no-chrome": z.null(), "disable-slash-commands": z.null(), tools: z.string(),
+  }),
+  disallowedTools: z.array(z.string()),
+  settings: z.object({ permissions: z.object({ allow: z.array(z.string()), deny: z.array(z.string()) }) }),
+});
+const IntentSchema = z.object({
+  projectId: z.string(), teamId: ResearchIdSchema, workspaceId: z.string(), policyRevision: z.literal(GENERATED_POLICY),
+  orchestratorMemberId: ResearchIdSchema,
+  proposalId: z.uuid(), selection: MemberSelectionSchema, selectionHash: z.hash("sha256"),
+  approvedAt: z.iso.datetime(), tier: z.enum(["economy", "balanced", "premium", "custom"]),
+  roles: z.array(ResearchRoleSchema.required({ grants: true }).extend({ promptHash: z.hash("sha256") })),
+  members: z.array(MemberSchema.extend({
+    options: OptionsSchema, env: z.object({ ENABLE_CLAUDEAI_MCP_SERVERS: z.literal("false") }),
+    grants: ResearchRoleSchema.required({ grants: true }).shape.grants,
+  })),
+});
+const ApprovalSchema = z.object({ completedAt: z.iso.datetime() });
+const SessionSchema = z.object({ agentId: z.uuid(), memberId: ResearchIdSchema });
+export type GeneratedIntent = z.infer<typeof IntentSchema>;
+export type GeneratedMember = GeneratedIntent["members"][number];
+type HostStore = { home: string; dir: string; projectId: string; teamId: string };
+type Store = HostStore & { mirror: string };
+type Entry = { key: string; intent: GeneratedIntent; status: "approved" | "failed" | "applying"; removed: string[]; sessions: Map<string, string> };
+
+const intentName = (key: string) => key + ".json";
+const intentFile = /^[0-9a-f-]{36}\.[1-9]\d*\.json$/;
+export const generatedKey = ({ proposalId, selection }: GeneratedIntent) => `${proposalId}.${selection.sequence}`;
+const missing = (error: NodeJS.ErrnoException) => error.code === "ENOENT";
+
+export async function generatedStore(root: string, projectId: string, teamId: string, required: true): Promise<Store>;
+export async function generatedStore(root: string, projectId: string, teamId: string, required?: false): Promise<Store | null>;
+export async function generatedStore(root: string, projectId: string, teamId: string, required = false) {
+  const store = await hostStore(root, projectId, teamId, required);
+  return store && { ...store, mirror: await mirrorDirectory(root, teamId) };
+}
+
+async function mirrorDirectory(root: string, teamId: string) {
+  return `${teamStateDirectory(teamId, await resolveTeamStorageRoot(root, teamId))}/generated`;
+}
+
+async function hostStore(root: string, projectId: string, teamId: string, required = false): Promise<HostStore | null> {
+  const suppliedHome = process.env.PASEO_HOME;
+  if (!suppliedHome || !isAbsolute(suppliedHome)) {
+    if (required) throw new Error("The daemon home is unavailable for storing this approval.");
+    return null;
+  }
+  if ((await lstat(suppliedHome)).isSymbolicLink()) {
+    if (required) throw new Error("The daemon approval store requires a real daemon home directory.");
+    return null;
+  }
+  const home = await realpath(suppliedHome);
+  ResearchIdSchema.parse(teamId);
+  const relativeHome = relative(root, home);
+  if (!relativeHome || (!relativeHome.startsWith("../") && relativeHome !== ".." && !isAbsolute(relativeHome))) {
+    if (required) throw new Error("The daemon approval store must be outside the Project checkout.");
+    return null;
+  }
+  const dir = `plugin-data/paseo-agent-swarm/${generatedHash(projectId)}/approvals/${teamId}`;
+  return { home, dir, projectId, teamId };
+}
+
+async function readJson<S extends z.ZodType>(root: string, file: string, schema: S): Promise<z.output<S> | null> {
+  const source = await projectImportText(root, file);
+  if (source === null) return null;
+  try { return schema.parse(JSON.parse(source)); }
+  catch { throw new Error("A generated member approval file is invalid."); }
+}
+
+async function filesIn(root: string, path: string): Promise<string[]> {
+  await projectFileInfo(root, `${path}/.directory-check`);
+  return readdir(join(root, path)).catch((error: NodeJS.ErrnoException) => {
+    if (missing(error)) return [];
+    throw error;
+  });
+}
+
+function mirrorMatches(source: string | null, intent: GeneratedIntent) {
+  try { return source !== null && canonical(JSON.parse(source)) === canonical(intent); }
+  catch { return false; }
+}
+
+export async function generatedEntries(store: HostStore) {
+  const files = await filesIn(store.home, store.dir);
+  const entries: Entry[] = [];
+  for (const name of files.sort()) {
+    if (!intentFile.test(name)) continue;
+    const intent = await readJson(store.home, `${store.dir}/${name}`, IntentSchema);
+    if (!intent || intentName(generatedKey(intent)) !== name || intent.projectId !== store.projectId || intent.teamId !== store.teamId ||
+      intent.proposalId !== intent.selection.proposalId || intent.selectionHash !== generatedHash(intent.selection)) {
+      throw new Error("A generated member approval does not match its host record.");
+    }
+    const key = generatedKey(intent);
+    if (await readJson(store.home, `${store.dir}/${key}.retired.json`, ApprovalSchema)) continue;
+    const approved = await readJson(store.home, `${store.dir}/${key}.approved.json`, ApprovalSchema);
+    const failed = files.includes(`${key}.failed.json`);
+    const removed = intent.members.filter(member => files.includes(`${key}.removed.${member.id}.json`)).map(member => member.id);
+    const sessions = new Map<string, string>();
+    for (const file of files.filter(name => name.startsWith(`${key}.session.`) && name.endsWith(".json"))) {
+      const session = await readJson(store.home, `${store.dir}/${file}`, SessionSchema);
+      if (!session || file !== `${key}.session.${session.agentId}.json` || !intent.members.some(member => member.id === session.memberId)) {
+        throw new Error("A generated session reservation is invalid.");
+      }
+      sessions.set(session.agentId, session.memberId);
+    }
+    entries.push({ key, intent, status: approved ? "approved" : failed ? "failed" : "applying", removed, sessions });
+  }
+  return entries;
+}
+
+export async function writeGeneratedIntent(store: Store, intent: GeneratedIntent) {
+  const file = `${store.dir}/${intentName(generatedKey(intent))}`;
+  const record = IntentSchema.parse(intent);
+  if (utf8Bytes(JSON.stringify(record, null, 2) + "\n") > 512 * 1024) {
+    throw new Error("The generated approval exceeds 512 KiB. Save a smaller selection.");
+  }
+  await projectFileInfo(store.home, file);
+  await mkdir(join(store.home, store.dir), { recursive: true, mode: 0o700 });
+  if (!await writeProjectFile(store.home, file, JSON.stringify(record) + "\n", false)) {
+    throw new Error("An approval already exists for this selection. Retry approval.");
+  }
+}
+
+export async function reserveGeneratedSession(root: string, projectId: string, teamId: string, key: string, memberId: string) {
+  const store = await hostStore(root, projectId, teamId, true);
+  if (!store) throw new Error("The daemon approval store is unavailable.");
+  const agentId = randomUUID();
+  if (!await writeProjectFile(store.home, `${store.dir}/${key}.session.${agentId}.json`, JSON.stringify({ agentId, memberId }) + "\n", false)) {
+    throw new Error("Could not reserve a generated agent ID.");
+  }
+  return agentId;
+}
+
+export async function reservedGeneratedSessions(root: string, intent: GeneratedIntent) {
+  const store = await hostStore(root, intent.projectId, intent.teamId, true);
+  const entry = store && (await generatedEntries(store)).find(entry => entry.key === generatedKey(intent));
+  if (!entry) throw new Error("The generated session reservation record is unavailable.");
+  return entry.sessions;
+}
+export const generatedPromptFile = (store: Store, roleId: string) => `${store.mirror}/roles/${roleId}.md`;
+
+export async function writeGeneratedMirror(root: string, store: Store, intent: GeneratedIntent, status: Entry["status"], removed: string[] = []) {
+  const key = generatedKey(intent), file = `${store.mirror}/${intentName(key)}`;
+  const source = await projectImportText(root, file);
+  if (source === null) {
+    if (!await writeProjectFile(root, file, JSON.stringify(intent, null, 2) + "\n", false)) throw new Error("The generated manifest already exists.");
+  } else if (!mirrorMatches(source, intent)) {
+    throw new Error("The generated manifest differs from the host approval.");
+  }
+  await writeProjectFile(root, `${store.mirror}/${key}.status.json`, JSON.stringify({ status, removed }, null, 2) + "\n");
+}
+
+export async function finishGeneratedApproval(store: HostStore, key: string, state: "approved" | "failed" | "retired" | `removed.${string}`) {
+  await writeProjectFile(store.home, `${store.dir}/${key}.${state}.json`, JSON.stringify({ completedAt: new Date().toISOString() }) + "\n", false);
+}
+
+export async function retireGeneratedApprovals(root: string, projectId: string, teamId: string) {
+  const store = await hostStore(root, projectId, teamId);
+  if (!store) return;
+  for (const entry of await generatedEntries(store)) await finishGeneratedApproval(store, entry.key, "retired");
+}
+
+export async function activeGenerated(root: string, projectId: string, team: ResearchTeam, workspaceId: string) {
+  const store = await hostStore(root, projectId, team.id);
+  const mirror = await mirrorDirectory(root, team.id);
+  for (const name of await filesIn(root, mirror)) {
+    if (intentFile.test(name) && (!store || !await projectFileInfo(store.home, `${store.dir}/${name}`))) {
+      throw new Error("The generated manifest has no matching host approval.");
+    }
+  }
+  if (!store) return [];
+  const entries = (await generatedEntries(store)).filter(entry => entry.status === "approved" && entry.intent.workspaceId === workspaceId);
+  for (const { key, intent } of entries) {
+    if (!mirrorMatches(await projectImportText(root, `${mirror}/${intentName(key)}`), intent)) {
+      throw new Error("The generated manifest differs from the host approval.");
+    }
+    for (const role of intent.roles) {
+      const file = `${mirror}/roles/${role.id}.md`;
+      if (role.promptFiles.length !== 1 || role.promptFiles[0] !== file || generatedHash(await projectImportText(root, file)) !== role.promptHash) {
+        throw new Error(`The generated prompt for ${role.id} differs from the host approval.`);
+      }
+    }
+  }
+  return entries;
+}
+
+export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]) {
+  const roles = new Set(team.roles.map(role => role.id.toLowerCase()));
+  const members = new Set(team.members.map(member => member.id.toLowerCase()));
+  const launch = new Map<string, { key: string; member: GeneratedMember; orchestratorMemberId: string; sessions: ReadonlyMap<string, string> }>();
+  const addedRoles: ResearchTeam["roles"] = [];
+  const addedMembers: ResearchTeam["members"] = [];
+  const promptHashes = new Map<string, string>();
+  for (const { intent } of entries) {
+    for (const { promptHash, ...role } of intent.roles) {
+      if (roles.has(role.id.toLowerCase())) throw new Error(`Generated Role ID ${role.id} already exists.`);
+      roles.add(role.id.toLowerCase());
+      role.promptFiles.forEach(file => promptHashes.set(file, promptHash));
+      addedRoles.push(role);
+    }
+  }
+  const combinedRoles = [...team.roles, ...addedRoles];
+  for (const { key, intent, removed, sessions } of entries) {
+    for (const member of intent.members) {
+      if (removed.includes(member.id)) continue;
+      if (members.has(member.id.toLowerCase())) throw new Error(`Generated member ID ${member.id} already exists.`);
+      const role = combinedRoles.find(role => role.id === member.roleId);
+      if (!role || canonical(role.grants ?? []) !== canonical(member.grants)) {
+        throw new Error(`The Role or grants for generated member ${member.id} changed. Remove the member and submit a new proposal.`);
+      }
+      members.add(member.id.toLowerCase());
+      const { options, env, grants, ...definition } = member;
+      addedMembers.push(definition);
+      launch.set(member.id, { key, member, orchestratorMemberId: intent.orchestratorMemberId, sessions });
+    }
+  }
+  return {
+    team: { ...team, roles: combinedRoles, members: [...team.members, ...addedMembers] },
+    members: addedMembers, launch, promptHashes, roleIds: new Set(addedRoles.map(role => role.id)),
+  };
+}
+
+export function claudeLimits(grants: GeneratedMember["grants"]): Pick<GeneratedMember, "options" | "env"> {
+  const tools = new Set<string>(), allow = new Set<string>();
+  for (const grant of grants) {
+    switch (grant.capability) {
+      case "files.read":
+        tools.add("Read");
+        for (const pattern of grant.scope ?? []) allow.add(`Read(/${pattern})`);
+        break;
+      case "files.write":
+        tools.add("Edit").add("Write");
+        for (const pattern of grant.scope ?? []) allow.add(`Edit(/${pattern})`);
+        break;
+      case "web.search":
+        tools.add("WebSearch");
+        allow.add("WebSearch");
+        break;
+      case "web.fetch":
+        tools.add("WebFetch");
+        for (const host of grant.scope ?? []) allow.add(`WebFetch(domain:${host})`);
+        break;
+      case "shell": tools.add("Bash"); break;
+    }
+  }
+  const deny = ["Agent", "Task", "PowerShell", ...(tools.has("Bash") ? [] : ["Bash"])];
+  return {
+    options: { extraArgs: { "strict-mcp-config": null, restricted: null, "no-chrome": null, "disable-slash-commands": null, tools: [...tools].join(",") },
+      disallowedTools: deny, settings: { permissions: { allow: [...allow], deny } } },
+    env: { ENABLE_CLAUDEAI_MCP_SERVERS: "false" },
+  };
+}

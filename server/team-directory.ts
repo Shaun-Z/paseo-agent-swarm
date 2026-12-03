@@ -10,6 +10,7 @@ import { allPages } from "./pagination";
 import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock } from "./research-team";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { projectImportText } from "./project-files";
+import { activeGenerated, effectiveGenerated } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -104,9 +105,18 @@ export async function projectTeamsList(_input: RpcInput<typeof teamProjectsRpc>,
   return Promise.all(allProjects.map(async project => {
     const { teams, errors } = await projectTeams(project);
     const own = entries.filter(entry => entry.projectId === project.id && !entry.archivingAt);
-    return { ...project, workspaces: own.map(entry => ({ id: entry.id, title: workspaceLabel(entry) })), errors,
-      teams: teams.map(({ file, team }) => ({ file, goal: team.goal, orchestratorWorkspace: team.workspace,
-        workspaceId: own.find(entry => key(workspaceLabel(entry)) === key(team.workspace))?.id ?? null, roles: team.roles.length, members: team.members.length })) };
+    const rows = await Promise.all(teams.map(async ({ file, team }) => {
+      const workspaceId = own.find(entry => key(workspaceLabel(entry)) === key(team.workspace))?.id ?? null;
+      try {
+        if (workspaceId) ({ team } = effectiveGenerated(team, await activeGenerated(await realpath(project.root), project.id, team, workspaceId)));
+        return { file, goal: team.goal, orchestratorWorkspace: team.workspace, workspaceId, roles: team.roles.length, members: team.members.length };
+      } catch (error) {
+        return { file, goal: team.goal, orchestratorWorkspace: team.workspace, workspaceId, roles: team.roles.length, members: team.members.length,
+          error: `${file}: ${String(error)}` };
+      }
+    }));
+    return { ...project, workspaces: own.map(entry => ({ id: entry.id, title: workspaceLabel(entry) })),
+      errors: [...errors, ...rows.flatMap(row => row.error ? [row.error] : [])], teams: rows.map(({ error, ...row }) => row) };
   }));
 }
 export { deleteTeam, previewTeamDelete } from "./team-delete";

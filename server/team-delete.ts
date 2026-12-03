@@ -9,6 +9,7 @@ import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory } from "..
 import { allPages } from "./pagination";
 import { readResearchRuntimeFile, withProjectWriteLock } from "./research-team";
 import { projectOf, projectTeams, teamFileErrors, type Project } from "./team-directory";
+import { retireGeneratedApprovals } from "./generated-layer";
 
 type Target = RpcInput<typeof teamDeletePreviewRpc>;
 type DeleteOptions = Partial<Pick<RpcInput<typeof teamDeleteRpc>, "keepRecords" | "archiveWorkspace">>;
@@ -110,7 +111,7 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
     directory,
     ...(await readdir(join(root, directory))).sort().map(entry => `${directory}/${entry}`).filter(path => path !== file),
   ] : undefined;
-  return { root, storagePaths, recursivePaths, configPaths, recordPaths, members: scope.members, externalPaths, remainingPackagePaths, workspaces: candidates };
+  return { root, teamId: team.id, storagePaths, recursivePaths, configPaths, recordPaths, members: scope.members, externalPaths, remainingPackagePaths, workspaces: candidates };
 }
 
 export async function previewTeamDelete({ projectId, file }: Target, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamDeletePreviewRpc>> {
@@ -135,6 +136,11 @@ export async function deleteTeam({ projectId, file, keepRecords = true, archiveW
       catch (error) { result.failures.push(`agent ${agentId}: ${String(error)}`); }
     }
     if (result.failures.length) return result;
+    try { await retireGeneratedApprovals(plan.root, projectId, plan.teamId); }
+    catch (error) {
+      result.fileFailures.push(`Could not retire generated member approvals: ${String(error)}`);
+      return result;
+    }
 
     // Keep the definition available for another attempt if cleanup fails.
     const paths = plan.configPaths.filter(path => path !== file);

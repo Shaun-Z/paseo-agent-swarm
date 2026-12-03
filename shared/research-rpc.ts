@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { AgentProfileSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "./research-team";
+import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "./research-team";
 import { SessionSettingsSchema } from "./member-settings";
 import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
@@ -33,12 +33,19 @@ export const researchProposalsRpc = defineRpc({ name: "research.proposals", inpu
 export const researchMemberSelectionRpc = defineRpc({ name: "research.member-proposal.select", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), compositionId: ResearchIdSchema, overrides: z.record(ResearchIdSchema, SelectionOverrideSchema).default({}),
 }), output: MemberSelectionSchema });
+export const researchMemberApprovalRpc = defineRpc({ name: "research.member-proposal.approve", input: z.object({
+  workspaceId: z.string(), proposalId: z.uuid(), sequence: z.number().int().positive(), selectionHash: z.hash("sha256"),
+}), output: z.object({ status: z.literal("approved"), memberIds: z.array(ResearchIdSchema), reopenFailed: z.array(ResearchIdSchema).optional() }) });
+export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-member.remove", input: z.object({
+  workspaceId: z.string(), memberId: ResearchIdSchema,
+}), output: z.object({ memberId: ResearchIdSchema }) });
 export const researchModelGuideReviewRpc = defineRpc({ name: "research.model-guide.review", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), decision: z.enum(["approve", "reject"]),
 }), output: z.object({ status: z.enum(["approved", "rejected"]) }) });
 export const researchReadRpc = defineRpc({ name: "research.read", input: target, output: z.object({
   project: z.object({ id: z.string(), name: z.string(), root: z.string() }), workspace: z.string().nullable(),
   file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
+  generatedMembers: z.array(MemberSchema).optional(),
   teamIdEditable: z.boolean().optional(),
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),

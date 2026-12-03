@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { reviewModelGuideProposal } from "../server/model-guide";
 import { applyResearch, readResearch } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
-import { serializeTeamConfig } from "../server/team-config";
+import { serializeCommentedConfig, serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import {
@@ -15,6 +15,7 @@ import {
   ModelGuideEntrySchema,
   ModelGuideSchema,
   TaskTagSchema,
+  modelGuideConfidence,
   modelGuideForCatalog,
   validateModelGuideUpdate,
 } from "../shared/model-guide";
@@ -77,45 +78,52 @@ function sampleEntry(overrides: Record<string, unknown> = {}) {
     displayName: "Model M",
     strengths: ["coding", "code-review"],
     weaknesses: ["low-latency"],
-    contextWindowTokens: 200_000,
-    costTier: 3,
-    speedTier: 4,
+    contextWindowTokens: { value: 200_000, basis: "cited", sourceIndexes: [0] },
+    costTier: { value: 3, basis: "cited", sourceIndexes: [0] },
+    speedTier: { value: 4, basis: "cited", sourceIndexes: [0] },
     thinkingNotes: "Supports medium and high.",
     notes: "Balanced general model.",
     sources: [{ title: "Model card", url: "https://example.com/model-card", publishedAt: "2026-10-01" }],
     verifiedAt: "2026-11-15",
-    confidence: "verified",
     ...overrides,
   };
 }
 
 describe("TASK-018 1. Model guide schema (.agents/swarm-knowledge/models.yaml)", () => {
-  it("validates version, fixed TaskTag vocabulary, tiers 1-5, https sources without credentials, and verified source rule", () => {
+  it("validates version, fixed TaskTag vocabulary, tiers 1-5, https sources without credentials, and cited source index rules", () => {
     expect(MODEL_GUIDE_FILE).toBe(".agents/swarm-knowledge/models.yaml");
     expect(TaskTagSchema.options).toEqual([
       "coding", "code-review", "long-context", "research-synthesis", "fact-checking",
       "math-reasoning", "tool-use", "planning", "writing", "multimodal", "low-latency",
     ]);
 
-    const parsed = ModelGuideSchema.parse({ version: 1, entries: [sampleEntry()] });
+    const parsed = ModelGuideSchema.parse({ version: 2, entries: [sampleEntry()] });
     expect(parsed.staleAfterDays).toBe(90);
+    expect(modelGuideConfidence(parsed.entries[0]!)).toBe("verified");
 
-    // Inferred allows empty sources; verified without source is rejected.
-    expect(ModelGuideEntrySchema.safeParse(sampleEntry({ confidence: "inferred", sources: [] })).success).toBe(true);
-    const missingSource = ModelGuideEntrySchema.safeParse(sampleEntry({ confidence: "verified", sources: [] }));
+    // Inferred allows empty sources; cited without valid source index is rejected.
+    const inferredEntry = ModelGuideEntrySchema.safeParse(sampleEntry({
+      contextWindowTokens: { value: 200_000, basis: "inferred" },
+      costTier: { value: 3, basis: "inferred" },
+      speedTier: { value: 4, basis: "inferred" },
+      sources: [],
+    }));
+    expect(inferredEntry.success).toBe(true);
+    if (inferredEntry.success) expect(modelGuideConfidence(inferredEntry.data)).toBe("inferred");
+    const missingSource = ModelGuideEntrySchema.safeParse(sampleEntry({ sources: [] }));
     expect(missingSource.success).toBe(false);
 
     // Invalid version, unknown TaskTag, out-of-range tiers, insecure or credentialed URLs, bad date, duplicate key
-    expect(ModelGuideSchema.safeParse({ version: 2, entries: [] }).success).toBe(false);
-    expect(ModelGuideSchema.safeParse({ version: 1, staleAfterDays: 0, entries: [] }).success).toBe(false);
+    expect(ModelGuideSchema.safeParse({ version: 3, entries: [] }).success).toBe(false);
+    expect(ModelGuideSchema.safeParse({ version: 2, staleAfterDays: 0, entries: [] }).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ strengths: ["made-up-tag"] })).success).toBe(false);
-    expect(ModelGuideEntrySchema.safeParse(sampleEntry({ costTier: 0 })).success).toBe(false);
-    expect(ModelGuideEntrySchema.safeParse(sampleEntry({ speedTier: 6 })).success).toBe(false);
+    expect(ModelGuideEntrySchema.safeParse(sampleEntry({ costTier: { value: 0, basis: "cited", sourceIndexes: [0] } })).success).toBe(false);
+    expect(ModelGuideEntrySchema.safeParse(sampleEntry({ speedTier: { value: 6, basis: "cited", sourceIndexes: [0] } })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ sources: [{ title: "Insecure", url: "http://example.com/doc" }] })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ sources: [{ title: "Creds", url: "https://user:pass@example.com/doc" }] })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ sources: [{ title: "QueryToken", url: "https://example.com/doc?token=secretValue" }] })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ verifiedAt: "2026/11/15" })).success).toBe(false);
-    expect(ModelGuideSchema.safeParse({ version: 1, entries: [sampleEntry(), sampleEntry()] }).success).toBe(false);
+    expect(ModelGuideSchema.safeParse({ version: 2, entries: [sampleEntry(), sampleEntry()] }).success).toBe(false);
   });
 });
 
@@ -182,6 +190,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
         },
       ],
       knowledgeNotOnHost: 0,
+      coverage: { availableWithoutKnowledge: 2, stale: 0 },
     });
     // Reading missing models.yaml does not materialize it on disk.
     await expect(readFile(join(f.root, MODEL_GUIDE_FILE), "utf8")).rejects.toThrow();
@@ -244,7 +253,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
 
   it("flags stale entries accurately at the staleAfterDays boundary (day N fresh, day N+1 stale)", () => {
     const guide90 = ModelGuideSchema.parse({
-      version: 1,
+      version: 2,
       staleAfterDays: 90,
       entries: [
         sampleEntry({ model: "day-90", verifiedAt: "2026-09-04" }),
@@ -264,7 +273,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
     expect(res.available.find(e => e.model === "day-91")?.stale).toBe(true);
 
     const guide7 = ModelGuideSchema.parse({
-      version: 1,
+      version: 2,
       staleAfterDays: 7,
       entries: [
         sampleEntry({ model: "day-7", verifiedAt: "2026-11-26" }),
@@ -382,8 +391,8 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
   it("allows upserts for models absent from the host catalog, enforces schema rules, and stores baseline + diff", async () => {
     const { f, lead, proposeGuideTool, toolCtx } = await setupTeam();
 
-    // Missing source on verified entry is rejected
-    const bad = await proposeGuideTool.execute({ upserts: [sampleEntry({ confidence: "verified", sources: [] })] }, toolCtx(lead.id));
+    // Missing source on cited entry is rejected
+    const bad = await proposeGuideTool.execute({ upserts: [sampleEntry({ sources: [] })] }, toolCtx(lead.id));
     expect(bad.isError).toBe(true);
 
     // Duplicate/conflicting keys across upserts and removals rejected
@@ -666,32 +675,10 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
     const submit = await proposeGuideTool.execute({ upserts: [sampleEntry()] }, toolCtx(lead.id));
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
 
-    const approvedBytes = [
-      "version: 1",
-      "staleAfterDays: 90",
-      "entries:",
-      "  - provider: test",
-      "    model: m",
-      "    vendor: Anthropic",
-      "    displayName: Model M",
-      "    strengths:",
-      "      - coding",
-      "      - code-review",
-      "    weaknesses:",
-      "      - low-latency",
-      "    contextWindowTokens: 200000",
-      "    costTier: 3",
-      "    speedTier: 4",
-      "    thinkingNotes: Supports medium and high.",
-      "    notes: Balanced general model.",
-      "    sources:",
-      "      - title: Model card",
-      "        url: https://example.com/model-card",
-      "        publishedAt: 2026-10-01",
-      "    verifiedAt: 2026-11-15",
-      "    confidence: verified",
-      "",
-    ].join("\n");
+    const approvedBytes = serializeCommentedConfig(
+      MODEL_GUIDE_FILE,
+      ModelGuideSchema.parse({ version: 2, entries: [sampleEntry()] }),
+    );
     const resultHash = createHash("sha256").update(approvedBytes).digest("hex");
     const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
     await mkdir(join(f.root, ".agents/swarm-knowledge"), { recursive: true });

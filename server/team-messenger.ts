@@ -16,6 +16,7 @@ import { projectFileInfo } from "./project-files";
 import { exclusive, researchContext } from "./research-team";
 import { projectTeams, resolveProjectTeam } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -90,7 +91,7 @@ export async function readTeamFeed(
   };
 }
 
-export function teamMessengerPrompt(team: ResearchTeam, memberId: string): string {
+export function teamMessengerPrompt(team: ResearchTeam, memberId: string, allowNativeFallback = true): string {
   const teammates = team.members
     .filter(member => member.id !== memberId)
     .map(member => `${member.id} (${member.roleId})`)
@@ -99,7 +100,9 @@ export function teamMessengerPrompt(team: ResearchTeam, memberId: string): strin
     "## Structured team messaging",
     `Prefer the \`team_send_message\` tool when contacting teammates${teammates ? ` (${teammates})` : ""}.`,
     "Include `toMemberId`, `threadId` (reuse the incoming `[#N | thread: <slug>]` when replying, or pick a short kebab-case slug for a new topic), `replyTo` (`#N` when citing an earlier message), a concise 1-sentence `summary`, and `body`.",
-    "Fall back to `send_agent_prompt` with `notifyOnFinish: false` only if `team_send_message` is unavailable in your harness.",
+    allowNativeFallback
+      ? "Fall back to `send_agent_prompt` with `notifyOnFinish: false` only if `team_send_message` is unavailable in your harness."
+      : "Use only `team_send_message` for team communication within your saved grants. Respect a denial and ask the user if you need a different recipient.",
   ].join("\n");
 }
 
@@ -139,8 +142,18 @@ export function createTeamSendMessageTool(params: {
         if (!own) {
           return { isError: true, text: `Team ${params.teamId} is no longer configured in this Project.` };
         }
-        const role = memberRole(own.team, params.senderMemberId);
-        if (!allowsSwarmTool(role, "team.message", input.toMemberId)) {
+        let generated: ReturnType<typeof effectiveGenerated>;
+        try {
+          generated = effectiveGenerated(own.team, await activeGenerated(root, params.projectId, own.team, params.workspaceId));
+        } catch {
+          return { isError: true, text: "The generated Swarm members do not match their approvals." };
+        }
+        const team = generated.team;
+        const senderApproval = generated.launch.get(params.senderMemberId);
+        const role = senderApproval ? { grants: senderApproval.member.grants } : memberRole(team, params.senderMemberId);
+        const parent = memberRole(team, team.orchestratorMemberId);
+        if (!allowsSwarmTool(role, "team.message", input.toMemberId) ||
+          (senderApproval && (senderApproval.orchestratorMemberId !== team.orchestratorMemberId || !allowsSwarmTool(parent, "team.message", input.toMemberId)))) {
           return { isError: true, text: "The current Role requires a team.message grant for this recipient." };
         }
         if (role?.grants) {
@@ -151,12 +164,14 @@ export function createTeamSendMessageTool(params: {
           const active = agentResult?.agent;
           if (actor.id !== params.senderAgentId || actor.workspaceId !== params.workspaceId || !active || active.archivedAt ||
             active.workspaceId !== params.workspaceId || active.labels[TEAM_LABEL] !== params.teamId || active.labels[MEMBER_LABEL] !== params.senderMemberId ||
+            active.labels[GENERATED_LABEL] !== senderApproval?.key ||
+            (senderApproval && senderApproval.sessions.get(active.id) !== params.senderMemberId) ||
             !workspace || workspace.archivingAt || workspace.projectId !== params.projectId || await realpath(workspace.projectRootPath).catch(() => null) !== root) {
             return { isError: true, text: "The team.message grant could not be verified for this session." };
           }
         }
 
-        const validRecipients = own.team.members.filter(member => member.id !== params.senderMemberId).map(member => member.id);
+        const validRecipients = team.members.filter(member => member.id !== params.senderMemberId).map(member => member.id);
         if (input.toMemberId === params.senderMemberId) {
           return { isError: true, text: `Cannot send a team message to yourself (${params.senderMemberId}). Valid teammates: ${validRecipients.join(", ") || "none"}.` };
         }
@@ -188,9 +203,12 @@ export function createTeamSendMessageTool(params: {
         }
 
         const entries = await allPages(cursor => params.paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
+        const targetApproval = generated.launch.get(input.toMemberId);
         const targets = entries
           .map(entry => entry.agent)
-          .filter(agent => !agent.archivedAt && agent.workspaceId === params.workspaceId && agent.labels[TEAM_LABEL] === params.teamId && agent.labels[MEMBER_LABEL] === input.toMemberId);
+          .filter(agent => !agent.archivedAt && agent.workspaceId === params.workspaceId && agent.labels[TEAM_LABEL] === params.teamId &&
+            agent.labels[MEMBER_LABEL] === input.toMemberId && agent.labels[GENERATED_LABEL] === targetApproval?.key &&
+            (!targetApproval || targetApproval.sessions.get(agent.id) === input.toMemberId));
         if (targets.length === 0) {
           return { isError: true, text: `Teammate "${input.toMemberId}" has no active session. Ask the user to Apply or reset that member.` };
         }

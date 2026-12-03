@@ -30,7 +30,7 @@ function guideHash(source: string | null) {
 
 function parseGuide(source: string | null) {
   try {
-    const raw = source === null ? { version: 1, entries: [] } : parseTeamConfig(MODEL_GUIDE_FILE, source);
+    const raw = source === null ? { version: 2, entries: [] } : parseTeamConfig(MODEL_GUIDE_FILE, source);
     if (!proposalSecretIssues(raw).length) {
       const parsed = ModelGuideSchema.safeParse(raw);
       if (parsed.success) return parsed.data;
@@ -77,7 +77,7 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
   return defineAgentTool({
     name: PROPOSE_MODEL_GUIDE_TOOL,
     title: "Propose a model guide update",
-    description: "Save provider/model upserts and removals for human review. Use public HTTPS sources and a YYYY-MM-DD review date. Cost tier 1 is least expensive, speed tier 1 is slowest. Omit credentials.",
+    description: "Save v2 provider/model upserts and removals for human review. Give cost tier, speed tier, and optional context their own cited or inferred basis. Use zero-based source indexes, public HTTPS URLs, and a YYYY-MM-DD review date. Cost tier 1 is least expensive, speed tier 1 is slowest. Omit credentials.",
     input: ModelGuideToolSchema,
     async execute(input, context) {
       try {
@@ -96,7 +96,7 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
           if (!changes.length) return { isError: true, text: "The proposal does not change the current model guide." };
           const id = randomUUID();
           const record: ModelGuideRecord = {
-            kind: "model-guide", id, createdAt: new Date().toISOString(), fromMemberId: scope.senderMemberId,
+            kind: "model-guide", schemaVersion: 2, id, createdAt: new Date().toISOString(), fromMemberId: scope.senderMemberId,
             fromAgentId: scope.senderAgentId, baseline: guideHash(source), proposal, changes,
           };
           const text = JSON.stringify(record) + "\n";
@@ -125,10 +125,11 @@ async function readRecord<S extends z.ZodType>(root: string, path: string, schem
   return schema.parse(JSON.parse(source));
 }
 
-export async function modelGuideProposalStatus(root: string, dir: string, record: ModelGuideRecord, baseline: string | null): Promise<"pending" | "stale" | "approved" | "rejected" | "unavailable"> {
+export async function modelGuideProposalStatus(root: string, dir: string, record: ModelGuideRecord, baseline: string | null): Promise<"pending" | "stale" | "approved" | "rejected" | "unavailable" | "needs-resubmission"> {
   try {
     const decision = await readRecord(root, reviewPath(dir, record.id), ReviewSchema);
     if (decision) return decision.status;
+    if (record.schemaVersion === 1) return "needs-resubmission";
     if (baseline === null) return "unavailable";
     const approval = await readRecord(root, approvalPath(dir, record.id), ApprovalSchema);
     if (approval && baseline === approval.result) return "pending";
@@ -155,6 +156,7 @@ export async function reviewModelGuideProposal(
     const dir = await proposalDirectory(root, own.team.id);
     const record = await readRecord(root, `${dir}/${id}.json`, ModelGuideRecordSchema).catch(() => null);
     if (!record || record.id !== id || proposalSecretIssues([record.proposal, record.changes]).length) throw new Error("Model guide proposal not found.");
+    if (decision === "approve" && record.schemaVersion === 1) throw new Error("This model guide proposal uses v1. Ask the Orchestrator to re-propose (v2).");
     const status = decision === "approve" ? "approved" : "rejected";
     const previous = await readRecord(root, reviewPath(dir, id), ReviewSchema).catch(() => { throw new Error("The proposal review record is invalid."); });
     if (previous) {

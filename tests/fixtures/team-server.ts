@@ -121,9 +121,9 @@ export async function createServerFixture(): Promise<ServerFixture> {
     agent.archivedAt = "now";
     return { archivedAt: "now" };
   };
-  const create = async (workspaceId: string, options: { config: { provider: string }; labels?: Record<string, string> }) => {
+  const create = async (workspaceId: string, options: { config: { provider: string }; labels?: Record<string, string>; agentId?: string }) => {
     const selected = options.config.provider, slash = selected.indexOf("/");
-    const agent = addAgent({ id: `agent-${agents.length + 1}`, workspaceId, labels: options.labels ?? {} });
+    const agent = addAgent({ id: options.agentId ?? `agent-${agents.length + 1}`, workspaceId, labels: options.labels ?? {} });
     agent.provider = selected.slice(0, slash);
     agent.model = selected.slice(slash + 1);
     creates.push({ labels: { ...(options.labels ?? {}) }, config: options.config as unknown as Record<string, unknown>, workspaceId });
@@ -140,7 +140,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
       },
       ref: (id: string) => ({
         refresh: async () => { await wait("workspaceRefresh"); return workspaces.find(entry => entry.id === id) ?? null; },
-        agents: { create: (options: { config: { provider: string }; labels?: Record<string, string> }) => create(id, options) },
+        agents: { create: (options: { config: { provider: string }; labels?: Record<string, string>; agentId?: string }) => create(id, options) },
         archive: async () => {
           await wait("archive");
           if (workspaceArchiveFailure === id) { workspaceArchiveFailure = null; throw new Error("workspace is busy"); }

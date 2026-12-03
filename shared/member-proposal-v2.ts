@@ -49,6 +49,8 @@ export const SelectionOverrideSchema = z.strictObject({
 });
 export const MemberSelectionSchema = z.object({
   proposalId: z.uuid(), sequence: z.number().int().positive(), compositionId: id,
+  proposalHash: z.hash("sha256").optional(),
+  modelGuideHash: z.hash("sha256").optional(),
   overrides: z.record(id, SelectionOverrideSchema), createdAt: z.iso.datetime(),
 });
 export const StoredMemberProposalV2Schema = z.object({
@@ -58,6 +60,8 @@ export const StoredMemberProposalV2Schema = z.object({
 export const MemberProposalV2ViewSchema = StoredMemberProposalV2Schema.extend({
   status: z.enum(["valid", "stale", "unavailable"]), issues: z.array(issueSchema),
   selection: MemberSelectionSchema.nullable(),
+  selectionHash: z.hash("sha256").optional(),
+  approval: z.enum(["approved", "failed"]).optional(),
 });
 
 export type MemberProposalV2 = z.infer<typeof MemberProposalV2Schema>;
@@ -75,7 +79,7 @@ export function estimateCompositions(proposal: MemberProposalV2, guide: ModelGui
     const missingMemberIds = [];
     for (const entry of composition.members) {
       const model = lookup.get(modelGuideKey(entry.launchSnapshot));
-      if (model) knownSum += model.costTier;
+      if (model) knownSum += model.costTier.value;
       else missingMemberIds.push(entry.id);
     }
     const knowledge = [...new Set(composition.members.flatMap(entry => entry.knowledgeRefs))].map(ref => {
@@ -107,7 +111,7 @@ function disallowedGrantIssues(input: unknown): Issue[] {
   }) : []);
 }
 
-function withinSwarmGrant(child: SwarmGrant, parent: readonly SwarmGrant[] | undefined) {
+export function withinSwarmGrant(child: SwarmGrant, parent: readonly SwarmGrant[] | undefined) {
   if (!parent || !["team.message", "swarm.propose", "paseo.read"].includes(child.capability)) return true;
   if (child.capability === "team.message") {
     const grants = parent.filter(entry => entry.capability === "team.message");

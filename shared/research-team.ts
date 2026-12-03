@@ -127,17 +127,18 @@ export function validateResearch(team: ResearchTeam, entries: readonly ProviderE
     return catalog.find(entry => entry.id === provider)?.models.some(choice => choice.id === model) ? [] : [`${member.id}: model ${model} is not available`];
   });
 }
-export function memberPrompt(team: ResearchTeam, member: Member, file: string, common: string, role: string, directory = runtimeFile(team.id)): string {
+export function memberPrompt(team: ResearchTeam, member: Member, file: string, common: string, role: string, directory = runtimeFile(team.id), generated = false): string {
   return [common, role, "## Paseo team coordination",
     `Team: ${team.id}. Your member ID: ${member.id}. Your role: ${member.roleId}.`,
     `Team definition: ${file}. Current member directory: ${directory}. Paths are relative to the Project root.`,
     "Before contacting anyone, read the current directory and use the recipient member's agentId. Never infer identity from a role or an old agent ID.",
-    "Use Paseo's native send_agent_prompt with notifyOnFinish: false for tasks, questions and replies. Send proactively; do not wait for automatic completion callbacks or poll continuously.",
+    generated ? "Use team_send_message only within your saved grants for tasks, questions and replies. Ask the user if a needed recipient is outside your grant."
+      : "Use Paseo's native send_agent_prompt with notifyOnFinish: false for tasks, questions and replies. Send proactively; do not wait for automatic completion callbacks or poll continuously.",
     "Do not create additional agents, change another member's launch settings, or substitute a provider/model/mode. Only the user configures members.",
     `The coordinator member is ${team.orchestratorMemberId}.`,
     member.id === team.orchestratorMemberId
       ? "You are the Orchestrator. Talk with the user, guide the research, and wake the configured members you need by sending them tasks. Reuse their existing sessions. Read the latest team definition before delegating."
-      : "Collaborate directly with other members. Before reporting to the coordinator, compose a concise report of key findings or blockers, supporting evidence/file references, implications and decisions needed. Send it yourself using send_agent_prompt. Do not forward raw logs or copy ordinary discussion to the coordinator.",
+      : `Collaborate directly with other members. Before reporting to the coordinator, compose a concise report of key findings or blockers, supporting evidence/file references, implications and decisions needed. Send it yourself using ${generated ? "team_send_message" : "send_agent_prompt"}. Do not forward raw logs or copy ordinary discussion to the coordinator.`,
     "All members share files but have separate conversations. Coordinate overlapping edits. Read the relevant research state files when starting a task.",
     "The user can intervene in any member's conversation. Incorporate the user's latest direction; if it affects collaborators, compose and send an update to those concerned.",
     "## Team storage environment",

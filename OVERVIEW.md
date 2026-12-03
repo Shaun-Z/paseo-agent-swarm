@@ -14,9 +14,11 @@ There is one team workflow. Earlier version 1 definitions are ignored and remain
 
 ## Orchestrator proposals
 
-Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. Version 2 member proposals include canonical Role grants and two to four compositions. The server validates launch settings against the current catalog and computes relative costs from the Project's model guide. In **Proposals**, users compare compositions, choose one, and fine-tune launch settings using host catalog choices. Each selection is an append-only State record. Earlier member proposals remain readable and require resubmission before selection.
+Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. Version 2 member proposals include canonical Role grants and two to four compositions. The server validates launch settings against the current catalog and computes relative costs from the Project's model guide. In **Proposals**, users compare compositions, fine-tune launch settings using host catalog choices, and approve the latest saved selection to create Claude members. Earlier member proposals remain readable and require resubmission before selection.
 
-The Orchestrator's `swarm_model_guide` tool compares selectable host models with sourced, dated entries in the Project's versionable `.agents/swarm-knowledge/models.yaml`. Its companion `swarm_propose_model_guide` tool proposes updates, including entries for models outside the host catalog. The Proposals view shows the diff and lets a reviewer approve or reject. Approval saves the YAML only while its submission baseline still matches. Review decisions are stored separately from the submitted proposal.
+Approval adds Roles and members in the team's generated layer, with prompts and provenance separate from the saved definition. An authoritative receipt lives in the daemon home. On a partial failure, sessions created by that approval are archived and the failed record is kept for retry. Removing a generated member archives its session and preserves its provenance.
+
+The Orchestrator's `swarm_model_guide` tool compares selectable host models with sourced, dated entries in the Project's versionable `.agents/swarm-knowledge/models.yaml`. It counts missing and stale host knowledge, and the Orchestrator reports remaining gaps when research reaches its limit. Its companion `swarm_propose_model_guide` tool proposes updates, including entries for models outside the host catalog. The review shows separate citations or inference for cost, speed and context. Approval saves version 2 YAML only while the submission baseline still matches. Version 1 guide metrics read as inferred, and older proposals need resubmission before approval. Review decisions are stored separately from the submitted proposal.
 
 ## Configuration and activity
 
@@ -93,7 +95,7 @@ The plugin reads Project, Workspace, provider, Profile and agent metadata; local
 
 ## Limitations
 
-- Optional Role grants govern the plugin's own messaging, model guide, and proposal tools. The `paseo.read` scope lists Paseo provider tools. The guide only checks that the Role has the capability. Native file, shell and web grants are recorded for review and require qualified launch profiles for enforcement. Saving a member composition does not apply it or spawn agents.
+- Optional Role grants govern the plugin's own messaging, model guide, and proposal tools. The `paseo.read` scope lists Paseo provider tools. The guide checks the capability. Phase 1 native tool restrictions are best effort and come with no guarantee. An unrestricted host shell is outside the approval-store boundary. Only human approval can create generated members in this phase.
 
 - Model guide cost and speed tiers are relative estimates. Entries become stale after 90 days by default, and updates require review. A separate research member can gather evidence for the Orchestrator, who receives the guide tools.
 - Model guide approval governs the plugin workflow and records the review decision. Members with file-write or shell access can edit the guide directly in the shared checkout. Restricting that access for spawned members requires a qualified launch profile.

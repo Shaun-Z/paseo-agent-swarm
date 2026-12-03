@@ -57,7 +57,8 @@ export function TeamHeaderIcon({
   const c = props.theme.colors;
   const query = useResearch({ workspaceId: props.workspaceId });
   const data = query.data;
-  const team = data?.team ?? null;
+  const team = useMemo(() => data?.team ? { ...data.team, members: [...data.team.members, ...data.generatedMembers ?? []] } : null,
+    [data?.team, data?.generatedMembers]);
   const [focused] = useComposers({ focused: true });
   const providerIcons = useProviderIcons();
 
@@ -152,7 +153,8 @@ export function TeamHeaderPopover({
   const c = props.theme.colors;
   const query = useResearch({ workspaceId: props.workspaceId });
   const data = query.data;
-  const team = data?.team ?? null;
+  const team = useMemo(() => data?.team ? { ...data.team, members: [...data.team.members, ...data.generatedMembers ?? []] } : null,
+    [data?.team, data?.generatedMembers]);
   const [focused] = useComposers({ focused: true });
   const providerIcons = useProviderIcons();
 

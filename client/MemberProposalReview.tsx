@@ -1,14 +1,15 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Linking, Pressable, ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
 import { applySelectionOverride, diffLaunch, type MemberProposalV2ViewSchema } from "../shared/member-proposal-v2";
-import { researchMemberSelectionRpc } from "../shared/research-rpc";
-import type { Member } from "../shared/research-team";
+import { researchMemberApprovalRpc, researchMemberSelectionRpc } from "../shared/research-rpc";
+import { canonical, type Member } from "../shared/research-team";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { messages } from "./i18n";
+import { invalidateTeamQueries } from "./team-cache";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type ViewRecord = z.infer<typeof MemberProposalV2ViewSchema>;
@@ -34,6 +35,8 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
 }) {
   const { t } = useTranslation(messages);
   const select = useRpc(researchMemberSelectionRpc);
+  const approve = useRpc(researchMemberApprovalRpc);
+  const cache = useQueryClient();
   const { proposal } = record;
   const [selected, setSelected] = useState(() => record.selection?.compositionId ?? proposal.recommendedCompositionId);
   const [drafts, setDrafts] = useState<Map<string, Launch>>(() => {
@@ -53,6 +56,19 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
     onSuccess: refresh,
   });
   const choice = proposal.compositions.find(entry => entry.id === selected);
+  const [confirmation, setConfirmation] = useState<{ sequence: number; selectionHash: string; label: string } | null>(null);
+  const approval = useMutation({
+    mutationFn: ({ sequence, selectionHash }: NonNullable<typeof confirmation>) => approve({ workspaceId, proposalId: record.id, sequence, selectionHash }),
+    onSuccess: async () => { setConfirmation(null); await invalidateTeamQueries(cache); },
+    onSettled: refresh,
+  });
+  const receipt = record.selection;
+  const approvalDone = record.approval === "approved" || approval.isSuccess;
+  const hasLocalChanges = choice?.members.some(member =>
+    canonical(drafts.get(`${choice.id}:${member.id}`) ?? member.launchSnapshot) !==
+    canonical(applySelectionOverride(member.launchSnapshot, receipt?.overrides[member.id])));
+  const canApprove = !approvalDone && !approval.isPending && !mutation.isPending && record.status === "valid" &&
+    !!receipt?.proposalHash && !!record.selectionHash && receipt.compositionId === choice?.id && !hasLocalChanges;
   const status = record.status === "valid" ? "proposals.valid" : record.status === "stale" ? "proposals.stale" : "proposals.unavailable";
   const saveDisabled = mutation.isPending || record.status !== "valid" || !choice || choice.members.some(member => !(drafts.get(`${choice.id}:${member.id}`) ?? member.launchSnapshot).model);
   return <View style={{ gap: 10, borderWidth: 1, borderRadius: 10, borderColor: colors.border, padding: 12 }}>
@@ -85,7 +101,7 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
         </View>;
       })}
     </ScrollView>
-    {choice && <View style={{ gap: 10 }}>
+    {choice && !approvalDone && <View style={{ gap: 10 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("memberProposal.fineTune", { label: choice.label })}</Text>
       {choice.members.map(member => <View key={`${choice.id}:${member.id}`} style={{ gap: 6 }}>
         <Text style={{ color: colors.foreground }}>{member.name ?? member.id}</Text>
@@ -95,9 +111,32 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
     </View>}
     {mutation.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{t("memberProposal.saveError")}</Text>}
     {(mutation.data ?? record.selection)?.compositionId === selected && <Text style={{ color: colors.statusSuccess }}>{t("memberProposal.saved")}</Text>}
-    <Pressable accessibilityRole="button" accessibilityState={{ disabled: saveDisabled }} disabled={saveDisabled} onPress={() => mutation.mutate()}
+    {!approvalDone && <Pressable accessibilityRole="button" accessibilityState={{ disabled: saveDisabled || approval.isPending }} disabled={saveDisabled || approval.isPending} onPress={() => { setConfirmation(null); mutation.mutate(); }}
       style={{ alignSelf: "flex-start", padding: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }}>
       <Text style={{ color: saveDisabled ? colors.foregroundMuted : colors.accent }}>{t("memberProposal.save")}</Text>
-    </Pressable>
+    </Pressable>}
+    {approvalDone && <Text style={{ color: colors.statusSuccess }}>{t("generatedMembers.approved")}</Text>}
+    {!!approval.data?.reopenFailed?.length && <Text style={{ color: colors.statusWarning }}>
+      {t("generatedMembers.reopen", { members: approval.data.reopenFailed.join(", ") })}
+    </Text>}
+    {!approvalDone && receipt && <View style={{ gap: 8 }}>
+      <Text style={{ color: colors.statusWarning }}>{t("generatedMembers.bestEffort")}</Text>
+      {record.approval === "failed" && <Text style={{ color: colors.statusDanger }}>{t("generatedMembers.failed")}</Text>}
+      {confirmation ? <View style={{ gap: 8 }}>
+        <Text style={{ color: colors.foreground }}>{t("generatedMembers.confirmApproval", { label: confirmation.label })}</Text>
+        <Pressable accessibilityRole="button" disabled={approval.isPending} onPress={() => approval.mutate(confirmation)}>
+          <Text style={{ color: colors.accent }}>{t("generatedMembers.approve")}</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" disabled={approval.isPending} onPress={() => setConfirmation(null)}>
+          <Text style={{ color: colors.foregroundMuted }}>{t("review.cancel")}</Text>
+        </Pressable>
+      </View> : <Pressable accessibilityRole="button" accessibilityState={{ disabled: !canApprove }} disabled={!canApprove}
+        onPress={() => setConfirmation({ sequence: receipt.sequence, selectionHash: record.selectionHash!, label: choice!.label })}>
+        <Text style={{ color: canApprove ? colors.accent : colors.foregroundMuted }}>{t("generatedMembers.reviewApproval")}</Text>
+      </Pressable>}
+      {approval.error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
+        {t("generatedMembers.approvalError")} {String(approval.error)}
+      </Text>}
+    </View>}
   </View>;
 }

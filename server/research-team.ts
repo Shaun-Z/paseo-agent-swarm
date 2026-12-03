@@ -20,7 +20,8 @@ import { ensureTeamStorage, teamEnvironment } from "./team-environment";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from "../shared/team-storage";
 import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
-import { projectFileInfo, writeProjectFile } from "./project-files";
+import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -82,13 +83,19 @@ export async function readPrompt(root: string, path: string): Promise<string> {
   if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) throw new Error(`Prompt is outside the project: ${path}`);
   return readFile(file, "utf8");
 }
-async function compiled(root: string, team: ResearchTeam, file: string, copies?: ReadonlyMap<string, Buffer>) {
+async function compiled(root: string, team: ResearchTeam, file: string, copies?: ReadonlyMap<string, Buffer>, generated?: ReturnType<typeof effectiveGenerated>) {
   const canonicalRoot = await realpath(root);
   const store = await resolveTeamStorageRoot(canonicalRoot, team.id, [...copies?.keys() ?? []]);
   const env = teamEnvironment(canonicalRoot, team.id, store);
   const runtime = await existingRuntimeFile(canonicalRoot, team.id) ?? runtimeFile(team.id);
   const directory = swarmPackageDirectory(file);
-  const prompt = async (path: string) => {
+  const prompt = async (path: string, generatedRole = false) => {
+    const hash = generatedRole ? generated?.promptHashes.get(path) : undefined;
+    if (hash) {
+      const contents = await projectImportText(canonicalRoot, path);
+      if (contents === null || generatedHash(contents) !== hash) throw new Error(`The generated prompt differs from the host approval: ${path}`);
+      return contents;
+    }
     const destination = directory ? `${directory}/${ProjectPathSchema.parse(path)}` : path;
     if (directory && !await projectFileInfo(canonicalRoot, destination)) throw new Error(`Required package prompt is missing: ${destination}`);
     return copies?.get(path)?.toString("utf8") ?? readPrompt(root, destination);
@@ -99,11 +106,16 @@ async function compiled(root: string, team: ResearchTeam, file: string, copies?:
     await Promise.all(records.map(path => projectFileInfo(canonicalRoot, path)));
     promptTeam = { ...team, recordFiles: records };
   }
-  const common = (await Promise.all(team.commonPromptFiles.map(prompt))).join("\n\n");
-  const roles = new Map(await Promise.all(team.roles.map(async role => [role.id, (await Promise.all(role.promptFiles.map(prompt))).join("\n\n")] as const)));
+  const common = (await Promise.all(team.commonPromptFiles.map(path => prompt(path)))).join("\n\n");
+  const roles = new Map(await Promise.all(team.roles.map(async role => [
+    role.id, (await Promise.all(role.promptFiles.map(path => prompt(path, generated?.roleIds.has(role.id))))).join("\n\n"),
+  ] as const)));
   return new Map(team.members.map(member => {
-    const systemPrompt = memberPrompt(promptTeam, member, file, common, roles.get(member.roleId)!, runtime);
-    const fingerprint = createHash("sha256").update(canonical({ config: member.launchSnapshot, systemPrompt, env })).digest("hex");
+    const provenance = generated?.launch.get(member.id);
+    const systemPrompt = memberPrompt(promptTeam, member, file, common, roles.get(member.roleId)!, runtime, !!provenance);
+    const fingerprint = createHash("sha256").update(canonical({
+      config: member.launchSnapshot, systemPrompt, env, ...(provenance ? { generated: { key: provenance.key, member: provenance.member } } : {}),
+    })).digest("hex");
     return [member.id, { systemPrompt, fingerprint }];
   }));
 }
@@ -156,17 +168,32 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   const bindings: Record<string, string> = {};
   const identities: Record<string, string> = {};
   const members: RpcOutput<typeof researchReadRpc>["members"] = [];
+  let generatedMembers: ResearchTeam["members"] = [];
   let teamIdEditable = false;
   if (team && workspace && own) {
     const entries = await allAgents(paseo);
     try { teamIdEditable = !await hasAppliedTeam(project, team.id, workspaces, entries); }
     catch (error) { errors.push(`Could not verify whether the team has been applied: ${String(error)}`); }
-    for (const { agent } of entries) if (agent.workspaceId === workspace.id && agent.labels[TEAM_LABEL] === team.id && team.members.some(member => member.id === agent.labels[MEMBER_LABEL])) identities[agent.id] = agent.labels[MEMBER_LABEL]!;
+    let effective = team;
+    let generated: ReturnType<typeof effectiveGenerated> | undefined;
+    try {
+      generated = effectiveGenerated(team, await activeGenerated(await realpath(project.root), project.id, team, workspace.id));
+      effective = generated.team;
+      generatedMembers = generated.members;
+    } catch (error) { errors.push(String(error)); }
+    const belongs = (agent: Awaited<ReturnType<typeof allAgents>>[number]["agent"]) => {
+      const memberId = agent.labels[MEMBER_LABEL];
+      if (!memberId) return false;
+      const approval = generated?.launch.get(memberId);
+      return agent.labels[GENERATED_LABEL] === approval?.key && (!approval || approval.sessions.get(agent.id) === memberId);
+    };
+    for (const { agent } of entries) if (agent.workspaceId === workspace.id && agent.labels[TEAM_LABEL] === team.id &&
+      effective.members.some(member => member.id === agent.labels[MEMBER_LABEL]) && belongs(agent)) identities[agent.id] = agent.labels[MEMBER_LABEL]!;
     let prompts: Awaited<ReturnType<typeof compiled>> | undefined;
-    try { prompts = await compiled(project.root, team, own.file); } catch (error) { errors.push(String(error)); }
+    try { prompts = await compiled(project.root, effective, own.file, undefined, generated); } catch (error) { errors.push(String(error)); }
     try { const saved = await readResearchRuntime(project.root, team.id); if (saved?.workspaceId === workspace.id) Object.assign(bindings, saved.bindings); } catch (error) { errors.push(`Member directory: ${String(error)}`); }
-    for (const member of team.members) {
-      const agents = candidates(entries, workspace.id, team.id, member.id);
+    for (const member of effective.members) {
+      const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
       const agent = agents[0];
       const orchestratorLabelMismatch = (agent?.labels[LABEL] === "orchestrator") !== (member.id === team.orchestratorMemberId);
       const pending = !!agent && (orchestratorLabelMismatch || !prompts || agent.labels[CONFIG_LABEL] !== prompts.get(member.id)?.fingerprint);
@@ -175,11 +202,11 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
         error: agents.length > 1 ? "Multiple active sessions for this member; resolve them before applying." : null });
     }
   }
-  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, teamIdEditable, profiles, bindings, identities, members, errors };
+  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors };
 }
 /** Apply using a context read under the caller's Project write lock. */
-export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string } = {}) {
-  const { resetId, storageOriginId } = options;
+export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent } = {}) {
+  const { resetId, storageOriginId, approval } = options;
   if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Team workspace must match the current workspace");
   const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
   const inPackage = !!(sameWorkspace && swarmPackageDirectory(sameWorkspace.file));
@@ -196,6 +223,12 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     originId = sameWorkspace.team.id;
   }
   const root = await realpath(project.root);
+  const spec = team;
+  const activeWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
+  const approved = activeWorkspace ? await activeGenerated(root, project.id, team, activeWorkspace.id) : [];
+  const generated = effectiveGenerated(team, approval
+    ? [...approved, { key: generatedKey(approval), intent: approval, status: "applying", removed: [], sessions: new Map() }] : approved);
+  team = generated.team;
   const snapshot = await launchCatalog(paseo.providers, root, team.members.map(member => member.launchSnapshot.provider));
   const problems = validateResearch(team, providerCatalogEntries(snapshot));
   if (problems.length) throw new Error(problems.join("\n"));
@@ -212,10 +245,18 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const copies = !inPackage && originId && originId.toLowerCase() !== team.id.toLowerCase()
     ? await planStorageMigration(root, team, originId)
     : undefined;
-  let prompts = await compiled(root, team, file, copies);
-  let leadWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
+  let prompts = await compiled(root, team, file, copies, generated);
+  let leadWorkspace = activeWorkspace;
   if (leadWorkspace) {
-    for (const member of team.members) if (candidates(entries, leadWorkspace.id, team.id, member.id).length > 1) throw new Error(`Multiple sessions for member ${member.id}`);
+    for (const member of team.members) {
+      const current = candidates(entries, leadWorkspace.id, team.id, member.id);
+      const expected = generated.launch.get(member.id);
+      if (current.length > 1) throw new Error(`Multiple sessions for member ${member.id}`);
+      if (current.some(agent => agent.labels[GENERATED_LABEL] !== expected?.key || (expected && expected.sessions.get(agent.id) !== member.id))) {
+        throw new Error(`Conflicting sessions for member ${member.id}`);
+      }
+    }
+    if (approval && !candidates(entries, leadWorkspace.id, team.id, team.orchestratorMemberId).length) throw new Error("Apply the saved configuration before approving generated members.");
   }
   if (!leadWorkspace) {
     const created = await paseo.workspaces.create({ title: team.workspace, source: { kind: "directory", path: project.root, projectId: project.id } });
@@ -231,7 +272,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   for (const [path, contents] of copies ?? []) {
     if (!await writeProjectFile(root, path, contents, false)) destinationAppeared = true;
   }
-  if (destinationAppeared) prompts = await compiled(root, team, file);
+  if (destinationAppeared) prompts = await compiled(root, team, file, undefined, generated);
   const env = await ensureTeamStorage(project.root, team.id);
   const runtime = await existingRuntimeFile(root, team.id) ?? runtimeFile(team.id);
   let previous: z.infer<typeof RuntimeSchema> | null = null;
@@ -247,26 +288,35 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
   }
   await ignoreRuntime(project.root);
-  const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
-  await atomic(join(project.root, file), serializeTeamConfig(file, team, source));
+  if (!approval) {
+    const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
+    await atomic(join(project.root, file), serializeTeamConfig(file, spec, source));
+  }
   await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
-  for (const { agent } of entries) if (!agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === team.id && !team.members.some(member => member.id === agent.labels[MEMBER_LABEL])) await paseo.agents.ref(agent.id).archive();
+  if (!approval) for (const { agent } of entries) if (!agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === team.id && !team.members.some(member => member.id === agent.labels[MEMBER_LABEL])) await paseo.agents.ref(agent.id).archive();
   // Save routing after each successful create so partial failure is recoverable.
   for (const member of team.members) {
+    if (approval && !approval.members.some(entry => entry.id === member.id)) continue;
     const prompt = prompts.get(member.id)!;
     directory.members = directory.members.filter(entry => entry.id !== member.id);
     let agent: ReturnType<typeof candidates>[number] | undefined = candidates(entries, workspaceId, team.id, member.id)[0];
     if (member.id === resetId && agent) { await paseo.agents.ref(agent.id).archive(); agent = undefined; }
     if (!agent) {
       const { provider, model, ...settings } = member.launchSnapshot;
+      const extra = generated.launch.get(member.id);
+      const agentId = extra ? await reserveGeneratedSession(root, project.id, team.id, extra.key, member.id) : undefined;
       const handle = await paseo.workspaces.ref(workspaceId).agents.create({
-        config: { provider: `${provider}/${model}`, ...settings, systemPrompt: prompt.systemPrompt },
-        env,
-        idempotencyKey: resetId === member.id ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`,
+        config: { provider: `${provider}/${model}`, ...settings, systemPrompt: prompt.systemPrompt,
+          ...(extra ? { modeId: settings.modeId ?? "default", options: extra.member.options, mcpServers: {} } : {}) },
+        env: extra ? { ...env, ...extra.member.env } : env,
+        ...(agentId ? { agentId } : {}),
+        idempotencyKey: agentId ?? (resetId === member.id ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`),
         title: member.name ?? member.id,
         labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: member.id, [CONFIG_LABEL]: prompt.fingerprint, role: member.roleId,
+          ...(extra ? { [GENERATED_LABEL]: extra.key } : {}),
           ...(member.id === team.orchestratorMemberId ? { [LABEL]: "orchestrator" } : {}) },
       });
+      if (agentId && handle.id !== agentId) throw new Error("The host did not honor the generated session reservation.");
       directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint });
     } else directory.members.push({ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" });
     await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
@@ -297,7 +347,8 @@ async function resolveExportParent(directory: string): Promise<string> {
 }
 
 /** Shared by file and Git imports; source bindings survive only unchanged launch snapshots. */
-export async function researchDefinitionWrites(root: string, workspaceId: string | undefined, file: string, before: ResearchTeam | null, team: ResearchTeam, source?: string) {
+export async function researchDefinitionWrites(root: string, projectId: string, workspaceId: string | undefined, file: string, before: ResearchTeam | null, team: ResearchTeam, source?: string) {
+  if (workspaceId) effectiveGenerated(team, await activeGenerated(await realpath(root), projectId, team, workspaceId));
   const writes = [{ file, text: serializeTeamConfig(file, team, source) }];
   const runtime = await existingRuntimeFile(root, team.id);
   const saved = runtime ? await readResearchRuntimeFile(root, runtime) : null;
@@ -332,7 +383,7 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
       await Promise.all(paths.map(path => projectFileInfo(project.root, `${directory}/${ProjectPathSchema.parse(path)}`)));
     }
     const comments = directory ? await readFile(join(project.root, file), "utf8") : /\.ya?ml$/i.test(sourceFile) ? source : undefined;
-    for (const write of await researchDefinitionWrites(project.root, target.workspaceId, file, own?.team ?? null, team, comments)) await atomic(join(project.root, write.file), write.text);
+    for (const write of await researchDefinitionWrites(project.root, project.id, target.workspaceId, file, own?.team ?? null, team, comments)) await atomic(join(project.root, write.file), write.text);
     return { file: join(project.root, file), team };
   });
 }
@@ -365,7 +416,9 @@ export async function resetResearchMember({ workspaceId, memberId }: RpcInput<ty
   return withProjectWriteLock(project.root, async () => {
     const context = await researchContext({ workspaceId }, paseo, project);
     const { own } = context;
-    if (!own?.team.members.some(member => member.id === memberId)) throw new Error("Unknown team member");
+    if (!own) throw new Error("Unknown team member");
+    const generated = await activeGenerated(await realpath(project.root), project.id, own.team, workspaceId);
+    if (!effectiveGenerated(own.team, generated).team.members.some(member => member.id === memberId)) throw new Error("Unknown team member");
     await applyResearchUnlocked(context, own.team, {}, paseo, { resetId: memberId });
     const directory = await readResearchRuntime(project.root, own.team.id);
     return { agentId: directory!.members.find(member => member.id === memberId)!.agentId };

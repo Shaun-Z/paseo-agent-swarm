@@ -652,7 +652,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect((await proposeGuideTool.execute({
       upserts: [{
         provider: "test", model: "m", vendor: "V", strengths: ["coding"], weaknesses: [],
-        costTier: 2, speedTier: 4, sources: [], verifiedAt: "2026-12-03", confidence: "inferred",
+        costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
       }],
     }, toolCtx(lead.id))).isError).toBe(true);
 
@@ -672,7 +672,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect((await proposeGuideTool.execute({
       upserts: [{
         provider: "test", model: "m", vendor: "V", strengths: ["coding"], weaknesses: [],
-        costTier: 2, speedTier: 4, sources: [], verifiedAt: "2026-12-03", confidence: "inferred",
+        costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
       }],
     }, toolCtx(lead.id))).isError).toBeUndefined();
 
@@ -686,7 +686,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect((await proposeGuideTool.execute({
       upserts: [{
         provider: "test", model: "m", vendor: "V", strengths: ["coding"], weaknesses: [],
-        costTier: 2, speedTier: 4, sources: [], verifiedAt: "2026-12-03", confidence: "inferred",
+        costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
       }],
     }, toolCtx(lead.id))).isError).toBe(true);
   });

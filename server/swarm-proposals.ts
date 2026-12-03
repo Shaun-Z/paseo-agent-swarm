@@ -13,12 +13,13 @@ import { projectFileInfo, projectImportText, writeProjectFile } from "./project-
 import { researchContext, withProjectWriteLock } from "./research-team";
 import { teamFileErrors } from "./team-directory";
 import { launchCatalog } from "./launch-catalog";
+import { activeGenerated, effectiveGenerated, generatedEntries, generatedHash, generatedStore } from "./generated-layer";
 
 import { currentModelGuideBaseline, modelGuideProposalStatus, readProjectModelGuide } from "./model-guide";
 import { currentOrchestrator, proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 
 export const SWARM_PROPOSAL_TOOL = "swarm_propose_members";
-export const swarmProposalPrompt = "Consult swarm_model_guide before proposing members. Use swarm_propose_members to submit two to four compositions, with canonical Role grants, cited provider/model knowledge references, and distinct launch choices. Recommend the lowest-cost adequate composition. Explain any higher-cost recommendation, and flag stale or missing knowledge. The server calculates relative costs. Omit credentials and raw provider options. A human reviews the proposal; it does not apply or spawn members.";
+export const swarmProposalPrompt = "Consult swarm_model_guide before proposing members. When researching the guide, keep working until availableWithoutKnowledge is empty or the budget or research limit is reached, then state what remains uncovered and which entries are stale. Use swarm_propose_members to submit two to four compositions, with canonical Role grants, cited provider/model knowledge references, and distinct launch choices. Recommend the lowest-cost adequate composition. Explain any higher-cost recommendation, and flag stale or missing knowledge. The server calculates relative costs. Omit credentials and raw provider options. A human reviews the proposal; it does not apply or spawn members.";
 
 export function createSwarmProposeMembersTool(params: OrchestratorToolScope) {
   return defineAgentTool({
@@ -33,8 +34,9 @@ export function createSwarmProposeMembersTool(params: OrchestratorToolScope) {
         if (!project) return denied;
         const { root } = project;
         return await withProjectWriteLock(root, async () => {
-          const team = await currentOrchestrator(params, project);
-          if (!team) return denied;
+          const spec = await currentOrchestrator(params, project);
+          if (!spec) return denied;
+          const { team } = effectiveGenerated(spec, await activeGenerated(root, project.id, spec, params.workspaceId));
 
           const role = memberRole(team, params.senderMemberId);
           if (!allowsSwarmTool(role, "swarm.propose")) {
@@ -100,9 +102,13 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   }
   const validDefinition = !teamFileErrors(listing, own.file).length;
+  const generated = members.length ? await activeGenerated(root, project.id, own.team, input.workspaceId)
+    .then(entries => effectiveGenerated(own.team, entries)).catch(() => undefined) : undefined;
+  const store = members.length ? await generatedStore(root, project.id, own.team.id).catch(() => null) : null;
+  const approvals = store ? await generatedEntries(store).catch(() => []) : [];
   const requested = members.flatMap(record => record.proposal.compositions.flatMap(choice => choice.members.map(member => member.launchSnapshot.provider)));
   const [catalog, knowledge] = await Promise.all([
-    validDefinition && members.length ? launchCatalog(paseo.providers, root, requested).catch(() => undefined) : undefined,
+    validDefinition && generated ? launchCatalog(paseo.providers, root, requested).catch(() => undefined) : undefined,
     members.length ? readProjectModelGuide(root).catch(() => undefined) : undefined,
   ]);
   const proposals: RpcOutput<typeof researchProposalsRpc>["proposals"] = legacy.map(record => ({
@@ -110,13 +116,18 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
   }));
   for (const record of members) {
     const role = memberRole(own.team, record.fromMemberId);
-    const issues = catalog ? validateMemberProposalV2(record.proposal, own.team, catalog, knowledge, new Date(), role?.grants).issues : [];
+    const matching = approvals.filter(entry => entry.intent.workspaceId === input.workspaceId && entry.intent.proposalId === record.id);
+    const selection = await latestMemberSelection(root, directory, record.id, files);
+    const approved = matching.some(entry => entry.status === "approved");
+    const failed = matching.some(entry => entry.status === "failed" && entry.intent.selection.sequence === selection?.sequence);
+    const issues = catalog && generated && !approved ? validateMemberProposalV2(record.proposal, generated.team, catalog, knowledge, new Date(), role?.grants).issues : [];
     if (catalog && (own.team.orchestratorMemberId !== record.fromMemberId || !allowsSwarmTool(role, "swarm.propose"))) {
       issues.unshift({ path: "roles", message: "The proposal no longer belongs to the authorized Orchestrator Role" });
     }
     proposals.push({ ...record, estimates: estimateCompositions(record.proposal, knowledge, new Date()),
       status: !catalog ? "unavailable" : issues.length ? "stale" : "valid", issues,
-      selection: await latestMemberSelection(root, directory, record.id, files),
+      selection, selectionHash: selection ? generatedHash(selection) : undefined,
+      approval: approved ? "approved" : failed ? "failed" : undefined,
     });
   }
   if (guides.length) {

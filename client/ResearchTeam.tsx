@@ -7,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { z } from "zod";
-import { researchApplyRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
+import { researchApplyRpc, researchGeneratedRemoveRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { buildMemberVisuals } from "../shared/member-identity";
 import { canonical, launchFromProfile, messageEdges, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
@@ -90,8 +90,8 @@ export function ResearchGraph({
   const history = useTeamHistory(sources);
   const providerIcons = useProviderIcons();
   const pages = history.pages.filter(page => activeIds.has(page.recipient));
-  const team = data.team;
-  if (!team) return null;
+  if (!data.team) return null;
+  const team = { ...data.team, members: [...data.team.members, ...data.generatedMembers ?? []] };
   const events = teamHistory(history.pages, new Map(Object.entries(data.identities)));
   const edges = messageEdges(pages, new Map(Object.entries(data.identities)));
   const selectedEdge = (from: string, to: string) => !edgeFilter || (edgeFilter.from === from && edgeFilter.to === to);
@@ -253,16 +253,25 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const providerIcons = useProviderIcons();
   const apply = useRpc(researchApplyRpc);
   const reset = useRpc(researchResetRpc);
+  const removeGenerated = useRpc(researchGeneratedRemoveRpc);
   const cache = useQueryClient();
   const [draft, setDraft] = useState<TeamEditorDraft | null>(null);
   const [profilePicker, setProfilePicker] = useState<number | null>(null);
   const [resetRow, setResetRow] = useState<number | null>(null);
+  const [removeId, setRemoveId] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [section, setSection] = useState<"team" | "roles" | "members" | "proposals">("team");
   const [openRole, setOpenRole] = useState<number | null>(null);
   const [openMember, setOpenMember] = useState<number | null>(null);
   const [transferring, setTransferring] = useState(false);
   const data = query.data;
+  const remove = useMutation({
+    mutationFn: (memberId: string) => {
+      if (!("workspaceId" in target)) throw new Error("A Workspace is required.");
+      return removeGenerated({ workspaceId: target.workspaceId, memberId });
+    },
+    onSuccess: async () => { setRemoveId(null); await invalidateTeamQueries(cache); },
+  });
   useEffect(() => setSaved(false), [draft]);
   useEffect(() => {
     if (!data?.team || draft) return;
@@ -460,6 +469,20 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     </View>;
     })}
     {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
+    {!!data.generatedMembers?.length && <View style={card}>
+      <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
+      {data.generatedMembers.map(member => <View key={member.id} style={{ gap: 6 }}>
+        <Text style={{ color: c.foreground }}>{member.name ?? member.id} · {member.roleId}</Text>
+        <SettingsLine settings={member.launchSnapshot} saved colors={c} />
+        <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} colors={c} />
+        {removeId === member.id ? <>
+          <Text style={{ color: c.statusWarning }}>{t("generatedMembers.confirmRemoval", { member: member.name ?? member.id })}</Text>
+          {button(t("generatedMembers.remove"), () => remove.mutate(member.id), remove.isPending, "Trash2", false, false, true)}
+          {button(t("review.cancel"), () => setRemoveId(null), remove.isPending, "X", true)}
+        </> : button(t("generatedMembers.remove"), () => { remove.reset(); setRemoveId(member.id); }, remove.isPending, "Trash2", false, false, true)}
+      </View>)}
+      {remove.error && <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>{t("generatedMembers.removeError")} {String(remove.error)}</Text>}
+    </View>}
     </>}
     {duplicateRoleId && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{t("research.ui.duplicateRoleId")}</Text>}
     {!parsed.success && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(needsLaunchSettings ? "research.ui.chooseProfiles" : "research.ui.requiredSettings")}</Text>}

@@ -153,7 +153,7 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
   if (!plan) throw new Error("Git comparison expired. Compare again before importing.");
   return withGitSource(plan.sourceId, input, paseo, (source, project) => withProjectWriteLock(source.root, async () => {
     if (plans.get(input.planId) !== plan) throw new Error("Git comparison expired. Compare again before importing.");
-    const { listing, workspace } = await researchContext(input, paseo, project);
+    const { listing, workspace, workspaces } = await researchContext(input, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const own = listing.teams.find(entry => entry.file === plan.file);
     if (canonical(own?.team ?? null) !== canonical(plan.before) || await projectImportText(source.root, plan.file) !== plan.fileSource || workspace && workspaceLabel(workspace) !== plan.incoming.workspace) throw new Error("The local team changed after comparison. Compare again before importing.");
@@ -172,7 +172,9 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     }
     const selectedRecords = new Set(recordWrites.map(write => write.file));
     for (const path of (team.recordFiles ?? []).map(promptImportPath)) if (!selectedRecords.has(path) && !await projectFileInfo(source.root, path)) throw new Error(`Required shared record is missing: ${path}. Select its import or keep the local record list.`);
-    const writes = [...promptWrites, ...recordWrites, ...await researchDefinitionWrites(source.root, plan.workspaceId, plan.file, plan.before, team, plan.fileSource ?? (plan.configSource || undefined))];
+    const workspaceId = plan.workspaceId ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt &&
+      workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase())?.id;
+    const writes = [...promptWrites, ...recordWrites, ...await researchDefinitionWrites(source.root, project.id, workspaceId, plan.file, plan.before, team, plan.fileSource ?? (plan.configSource || undefined))];
     const ignore = await teamIgnoreWrite(source.root, plan.store);
     if (ignore) writes.unshift(ignore);
     await writeTransaction(source.root, writes);

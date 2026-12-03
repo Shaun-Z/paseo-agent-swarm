@@ -9,6 +9,7 @@ import { projectOf, projectTeams, resolveProjectTeam } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
 import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamStorageRoot } from "./swarm-paths";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL } from "./generated-layer";
 
 import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
@@ -50,8 +51,14 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     if (await realpath(request.cwd) !== root || await realpath(workspace.workspaceDirectory) !== root) return;
     const { own, errors } = resolveProjectTeam(await projectTeams(project), teamId);
     if (errors.length) throw new Error(errors.join("\n"));
-    if (!own?.team.members.some(member => member.id === memberId)) throw new Error("The team or member is no longer configured.");
-    const { team, file } = own;
+    if (!own) throw new Error("The team or member is no longer configured.");
+    const { file } = own;
+    const generated = effectiveGenerated(own.team, await activeGenerated(root, project.id, own.team, request.workspaceId));
+    const team = generated.team, approved = generated.launch.get(memberId);
+    if (labels?.[GENERATED_LABEL] && (!approved || approved.sessions.get(request.agentId) !== memberId)) return;
+    if (!team.members.some(member => member.id === memberId) || labels?.[GENERATED_LABEL] !== approved?.key) {
+      throw new Error("The team or member is no longer configured.");
+    }
     if (workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The team definition does not match the Workspace title.");
     // Apply can open a session while holding the Project write lock, so this hook must stay outside it.
     const env = await ensureTeamStorage(project.root, team.id);
@@ -78,9 +85,9 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL];
     return {
       ...request,
-      env: { ...request.env, ...env },
+      env: { ...request.env, ...env, ...approved?.member.env },
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), tool, ...orchestratorTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId, !approved), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
     };
   } catch (error) {
     console.warn(`Could not initialize team tools for agent ${request.agentId}: ${String(error)}`);
