@@ -1,0 +1,48 @@
+import { z } from "zod";
+import { TEAM_ID_PATTERN } from "./team-storage";
+
+export const PASEO_READ_TOOLS = ["list_providers", "list_models", "inspect_provider"] as const;
+const memberId = z.string().trim().regex(TEAM_ID_PATTERN);
+const projectGlob = z.string().trim().min(1).refine(value =>
+  !value.startsWith("/") && !/^[a-z]:/i.test(value) && !/[\\\x00-\x1f]/.test(value) &&
+  value.split("/").every(segment => !!segment && segment !== "." && segment !== ".."),
+"Use a Project-relative glob without traversal");
+const httpsHost = z.string().trim().regex(/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/, "Use an HTTPS hostname without scheme, port or path")
+  .refine(value => !value.includes(".."), "Use an HTTPS hostname").transform(value => value.toLowerCase());
+
+export const SwarmGrantSchema = z.discriminatedUnion("capability", [
+  z.strictObject({ capability: z.literal("files.read"), scope: z.array(projectGlob).min(1).optional() }),
+  z.strictObject({ capability: z.literal("files.write"), scope: z.array(projectGlob).min(1).optional() }),
+  z.strictObject({ capability: z.literal("shell") }),
+  z.strictObject({ capability: z.literal("web.search") }),
+  z.strictObject({ capability: z.literal("web.fetch"), scope: z.array(httpsHost).min(1).optional() }),
+  z.strictObject({ capability: z.literal("team.message"), scope: z.union([z.literal("*"), z.array(memberId).min(1)]).optional() }),
+  z.strictObject({ capability: z.literal("swarm.propose") }),
+  z.strictObject({ capability: z.literal("paseo.read"), scope: z.array(z.enum(PASEO_READ_TOOLS)).min(1).optional() }),
+]);
+export const SwarmGrantsSchema = z.array(SwarmGrantSchema).max(32);
+
+export type SwarmGrant = z.infer<typeof SwarmGrantSchema>;
+type RoleGrantSource = { grants?: readonly SwarmGrant[] };
+
+export function memberRole(team: {
+  roles: readonly (RoleGrantSource & { id: string })[];
+  members: readonly { id: string; roleId: string }[];
+}, memberId: string) {
+  const member = team.members.find(entry => entry.id === memberId);
+  return member && team.roles.find(role => role.id === member.roleId);
+}
+
+/** A missing policy keeps the established defaults for a configured Role. */
+export function allowsSwarmTool(role: RoleGrantSource | undefined, capability: "team.message" | "swarm.propose" | "paseo.read", recipient?: string) {
+  if (!role) return false;
+  if (!role.grants) return true;
+  return role.grants.some(grant => grant.capability === capability &&
+    (grant.capability !== "team.message" || grant.scope === undefined || grant.scope === "*" || (!!recipient && grant.scope.includes(recipient))));
+}
+
+export function deniedCapabilityIssue(value: unknown) {
+  if (typeof value !== "object" || value === null || !("capability" in value)) return;
+  if (value.capability === "swarm.spawn") return "Swarm spawning is not available yet";
+  if (value.capability === "paseo.manage" || value.capability === "connectors.cloud") return "This capability is denied";
+}

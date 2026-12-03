@@ -7,8 +7,8 @@ import { createSwarmProposeMembersTool, readSwarmProposals } from "../server/swa
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { providerCatalogEntries } from "../shared/provider-catalog";
+import { validateMemberProposalV2 } from "../shared/member-proposal-v2";
 import { MEMBER_LABEL, TEAM_LABEL, validateResearch } from "../shared/research-team";
-import { validateSwarmProposal } from "../shared/swarm-proposal";
 import codexTrial from "./fixtures/codex-trial-catalog.json";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
@@ -219,12 +219,34 @@ function codexProposal(overrides: Record<string, unknown> = {}) {
     title: "Add Codex specialist",
     rationale: "Need Codex session with real host catalog entry.",
     references: [{ title: "Spec", url: "https://example.com/spec", note: "Baseline" }],
-    roles: [{ id: "qa", name: "QA", promptBody: "Verify edge cases." }],
-    members: [{
-      id: "codex-qa",
-      roleId: "qa",
-      launchSnapshot: { provider: "codex", model: "gpt-6.2-sol", modeId: "auto", thinkingOptionId: "medium" },
-    }],
+    recommendedCompositionId: "economy",
+    roles: [{ id: "qa", name: "QA", promptBody: "Verify edge cases.", grants: [{ capability: "files.read" }] }],
+    compositions: [
+      {
+        id: "economy",
+        label: "Economy",
+        tier: "economy",
+        rationale: "Low thinking.",
+        members: [{
+          id: "codex-qa",
+          roleId: "qa",
+          knowledgeRefs: ["codex/gpt-6.2-sol"],
+          launchSnapshot: { provider: "codex", model: "gpt-6.2-sol", modeId: "auto", thinkingOptionId: "low" },
+        }],
+      },
+      {
+        id: "balanced",
+        label: "Balanced",
+        tier: "balanced",
+        rationale: "Medium thinking.",
+        members: [{
+          id: "codex-qa",
+          roleId: "qa",
+          knowledgeRefs: ["codex/gpt-6.2-sol"],
+          launchSnapshot: { provider: "codex", model: "gpt-6.2-sol", modeId: "auto", thinkingOptionId: "medium" },
+        }],
+      },
+    ],
     ...overrides,
   };
 }
@@ -347,7 +369,22 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     await expect(applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, ctx)).resolves.toMatchObject({ workspaceId: "wks" });
     const submit = await tool.execute(
       codexProposal({
-        members: [{ id: "test-qa", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } }],
+        compositions: [
+          {
+            id: "economy",
+            label: "Economy",
+            tier: "economy",
+            rationale: "Plan mode.",
+            members: [{ id: "test-qa", roleId: "qa", knowledgeRefs: ["test/m"], launchSnapshot: { provider: "test", model: "m", modeId: "plan" } }],
+          },
+          {
+            id: "balanced",
+            label: "Balanced",
+            tier: "balanced",
+            rationale: "Ask mode.",
+            members: [{ id: "test-qa", roleId: "qa", knowledgeRefs: ["test/m"], launchSnapshot: { provider: "test", model: "m", modeId: "ask" } }],
+          },
+        ],
       }),
       toolCtx,
     );
@@ -472,7 +509,7 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
       expect(submit.text, scenario.name).toMatch(scenario.expected);
       expect(submit.text, scenario.name).not.toMatch(scenario.forbidden);
 
-      const validated = validateSwarmProposal(proposal, baseTeam, scenario.snapshot as never);
+      const validated = validateMemberProposalV2(proposal, baseTeam, scenario.snapshot as never);
       expect(validated.proposal, scenario.name).toBeUndefined();
       const validatedText = validated.issues.map(issue => issue.message).join("\n");
       expect(validatedText, scenario.name).toMatch(scenario.expected);

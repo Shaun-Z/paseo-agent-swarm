@@ -9,6 +9,7 @@ import type { researchFeedRpc } from "../shared/research-rpc";
 import { THREAD_ID_PATTERN } from "../shared/message-digest";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
 import { FeedTagSchema, StructuredFeedMessageSchema, type StructuredFeedMessage } from "../shared/team-feed";
+import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { teamFeedFile } from "../shared/team-storage";
 import { allPages } from "./pagination";
 import { projectFileInfo } from "./project-files";
@@ -126,7 +127,7 @@ export function createTeamSendMessageTool(params: {
     title: "Send structured team message",
     description: "Send a tracked message to another configured member of this Paseo team with mandatory threadId and concise summary.",
     input: ToolInputSchema,
-    async execute(input) {
+    async execute(input, context) {
       let root: string;
       try { root = await realpath(params.projectRoot); }
       catch (error) { return { isError: true, text: `Could not read the Project checkout: ${String(error)}` }; }
@@ -137,6 +138,22 @@ export function createTeamSendMessageTool(params: {
         }
         if (!own) {
           return { isError: true, text: `Team ${params.teamId} is no longer configured in this Project.` };
+        }
+        const role = memberRole(own.team, params.senderMemberId);
+        if (!allowsSwarmTool(role, "team.message", input.toMemberId)) {
+          return { isError: true, text: "The current Role requires a team.message grant for this recipient." };
+        }
+        if (role?.grants) {
+          const actor = context.agent;
+          const [agentResult, workspace] = await Promise.all([
+            params.paseo.agents.ref(params.senderAgentId).refresh(), params.paseo.workspaces.ref(params.workspaceId).refresh(),
+          ]).catch(() => [null, null] as const);
+          const active = agentResult?.agent;
+          if (actor.id !== params.senderAgentId || actor.workspaceId !== params.workspaceId || !active || active.archivedAt ||
+            active.workspaceId !== params.workspaceId || active.labels[TEAM_LABEL] !== params.teamId || active.labels[MEMBER_LABEL] !== params.senderMemberId ||
+            !workspace || workspace.archivingAt || workspace.projectId !== params.projectId || await realpath(workspace.projectRootPath).catch(() => null) !== root) {
+            return { isError: true, text: "The team.message grant could not be verified for this session." };
+          }
         }
 
         const validRecipients = own.team.members.filter(member => member.id !== params.senderMemberId).map(member => member.id);

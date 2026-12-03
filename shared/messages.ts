@@ -6,6 +6,12 @@ export const en = {
     outside: "Choose a file inside this Swarm package.",
     remains: "Package paths that remain. Remove them manually if needed.",
   },
+  memberProposal: {
+    legacy: "Needs resubmission (v1)", economy: "Economy", balanced: "Balanced", premium: "Premium", custom: "Custom",
+    recommended: "Recommended", relativeCost: "Relative cost · {{cost}}", partialCost: "Partially unknown cost · Known subtotal {{cost}}",
+    current: "Current knowledge", stale: "Stale knowledge", missing: "Missing knowledge",
+    fineTune: "Fine-tune {{label}}", save: "Save selection", saved: "Selection saved", saveError: "Could not save the selection. Check the current choices and try again.",
+  },
   modelGuide: {
     title: "Model guide update", pending: "Awaiting review", stale: "The guide changed. Request a new proposal before approving.", unavailable: "Current guide unavailable",
     approved: "Approved", rejected: "Rejected", approve: "Approve model guide update", reject: "Reject model guide update", reviewError: "Could not review this update.",
@@ -44,6 +50,7 @@ export const en = {
       clearFeatures: "Clear provider feature overrides",
       choicesError: "Could not load choices. You can still type a value.",
       noChoices: "No choices available. Type a value instead.",
+      noCatalogChoices: "No catalog choices available.",
       noMatchingChoices: "No matching choices.",
       profileHint: "A Profile is an optional template. Selecting one replaces these launch settings; you can edit them afterward without changing the Profile.",
       customized: "Customized from Profile",
@@ -339,6 +346,12 @@ export const ko: Shape<typeof en> = {
     outside: "이 Swarm 패키지 안의 파일을 선택하세요.",
     remains: "패키지 경로가 남습니다. 필요한 경우 직접 삭제하세요.",
   },
+  memberProposal: {
+    legacy: "재제출 필요 (v1)", economy: "절약형", balanced: "균형형", premium: "고성능형", custom: "사용자 지정",
+    recommended: "추천", relativeCost: "상대 비용 · {{cost}}", partialCost: "일부 비용 미확인 · 확인된 비용 합계 {{cost}}",
+    current: "최신 정보", stale: "오래된 정보", missing: "정보 없음",
+    fineTune: "{{label}} 세부 조정", save: "선택 저장", saved: "선택을 저장했습니다", saveError: "선택을 저장할 수 없습니다. 현재 옵션을 확인하고 다시 시도하세요.",
+  },
   modelGuide: {
     title: "모델 가이드 업데이트", pending: "검토 대기 중", stale: "가이드가 변경되었습니다. 승인하려면 새 제안을 요청하세요.", unavailable: "현재 가이드를 확인할 수 없음",
     approved: "승인됨", rejected: "거절됨", approve: "모델 가이드 업데이트 승인", reject: "모델 가이드 업데이트 거절", reviewError: "이 업데이트를 검토할 수 없습니다.",
@@ -377,6 +390,7 @@ export const ko: Shape<typeof en> = {
       clearFeatures: "Provider 기능 재정의 지우기",
       choicesError: "선택지를 불러올 수 없습니다. 값을 직접 입력할 수 있습니다.",
       noChoices: "사용 가능한 선택지가 없습니다. 값을 직접 입력하세요.",
+      noCatalogChoices: "카탈로그에 사용 가능한 선택지가 없습니다.",
       noMatchingChoices: "일치하는 선택지가 없습니다.",
       profileHint: "Profile은 선택적인 템플릿입니다. 선택하면 시작 설정을 대체하며, 이후 Profile을 변경하지 않고 이 팀원의 설정을 수정할 수 있습니다.",
       customized: "Profile에서 개별 수정됨",
@@ -670,6 +684,12 @@ export const ja: Shape<typeof en> = {
     outside: "この Swarm パッケージ内のファイルを選択してください。",
     remains: "残るパッケージのパスです。必要に応じて手動で削除してください。",
   },
+  memberProposal: {
+    legacy: "再提出が必要 (v1)", economy: "エコノミー", balanced: "バランス", premium: "プレミアム", custom: "カスタム",
+    recommended: "推奨", relativeCost: "相対コスト · {{cost}}", partialCost: "一部のコストが不明 · 判明分の合計 {{cost}}",
+    current: "現在の情報", stale: "古い情報", missing: "情報なし",
+    fineTune: "{{label}} を微調整", save: "選択を保存", saved: "選択を保存しました", saveError: "選択を保存できませんでした。現在の選択肢を確認して再試行してください。",
+  },
   modelGuide: {
     title: "モデルガイドの更新", pending: "レビュー待ち", stale: "ガイドが変更されました。承認するには新しい提案を依頼してください。", unavailable: "現在のガイドを確認できません",
     approved: "承認済み", rejected: "却下済み", approve: "モデルガイドの更新を承認", reject: "モデルガイドの更新を却下", reviewError: "この更新をレビューできませんでした。",
@@ -708,6 +728,7 @@ export const ja: Shape<typeof en> = {
       clearFeatures: "Provider 機能の上書きをクリア",
       choicesError: "候補を読み込めませんでした。値を直接入力できます。",
       noChoices: "利用できる候補がありません。値を直接入力してください。",
+      noCatalogChoices: "カタログに利用できる候補がありません。",
       noMatchingChoices: "一致する候補がありません。",
       profileHint: "Profile は任意のテンプレートです。選択すると起動設定を置き換えます。その後、Profile を変更せずにこのメンバーの設定を編集できます。",
       customized: "Profile から個別に変更済み",
@@ -1001,6 +1022,12 @@ export const zh: Shape<typeof en> = {
     outside: "请选择此 Swarm 包内的文件。",
     remains: "以下包路径将保留。如有需要，请手动移除。",
   },
+  memberProposal: {
+    legacy: "需要重新提交 (v1)", economy: "经济型", balanced: "均衡型", premium: "高配型", custom: "自定义",
+    recommended: "推荐", relativeCost: "相对成本 · {{cost}}", partialCost: "部分成本未知 · 已知小计 {{cost}}",
+    current: "知识有效", stale: "知识已过期", missing: "知识缺失",
+    fineTune: "微调 {{label}}", save: "保存选择", saved: "选择已保存", saveError: "无法保存选择。请检查当前选项后重试。",
+  },
   modelGuide: {
     title: "模型指南更新", pending: "等待审核", stale: "指南已更改。请先请求新的提案，再批准更新。", unavailable: "当前指南不可用",
     approved: "已批准", rejected: "已拒绝", approve: "批准模型指南更新", reject: "拒绝模型指南更新", reviewError: "无法审核此更新。",
@@ -1039,6 +1066,7 @@ export const zh: Shape<typeof en> = {
       clearFeatures: "清除 Provider 功能覆盖",
       choicesError: "无法加载选项。你仍可手动输入值。",
       noChoices: "没有可用选项。请手动输入值。",
+      noCatalogChoices: "目录中没有可用选项。",
       noMatchingChoices: "没有匹配的选项。",
       profileHint: "Profile 是可选模板。选择后会填入一套启动参数，之后仍可修改该成员的设置，不影响原始 Profile。",
       customized: "已在 Profile 基础上自定义",

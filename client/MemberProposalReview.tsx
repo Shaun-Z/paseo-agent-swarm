@@ -1,0 +1,103 @@
+import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { useMutation } from "@tanstack/react-query";
+import { useState } from "react";
+import { Linking, Pressable, ScrollView, Text, View } from "react-native";
+import type { z } from "zod";
+import { applySelectionOverride, diffLaunch, type MemberProposalV2ViewSchema } from "../shared/member-proposal-v2";
+import { researchMemberSelectionRpc } from "../shared/research-rpc";
+import type { Member } from "../shared/research-team";
+import { MemberLaunchEditor } from "./MemberLaunchEditor";
+import { messages } from "./i18n";
+
+type Colors = PluginWorkspacePanelProps["theme"]["colors"];
+type ViewRecord = z.infer<typeof MemberProposalV2ViewSchema>;
+type Launch = Member["launchSnapshot"];
+
+function ProposedRole({ role, colors }: { role: ViewRecord["proposal"]["roles"][number]; colors: Colors }) {
+  const { t } = useTranslation(messages);
+  const [expanded, setExpanded] = useState(false);
+  return <View style={{ gap: 4 }}>
+    <Text style={{ color: colors.foreground }}>{role.name} ({role.id})</Text>
+    {role.grants.map((grant, i) => <Text key={i} selectable style={{ color: colors.foregroundMuted }}>
+      {grant.capability}{"scope" in grant && grant.scope ? ` · ${Array.isArray(grant.scope) ? grant.scope.join(", ") : grant.scope}` : ""}
+    </Text>)}
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)}>
+      <Text style={{ color: colors.accent }}>{t(expanded ? "proposals.hidePrompt" : "proposals.showPrompt")}</Text>
+    </Pressable>
+    {expanded && <Text selectable style={{ color: colors.foregroundMuted }}>{role.promptBody}</Text>}
+  </View>;
+}
+
+export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh }: {
+  record: ViewRecord; workspaceId: string; cwd: string; colors: Colors; refresh(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const select = useRpc(researchMemberSelectionRpc);
+  const { proposal } = record;
+  const [selected, setSelected] = useState(() => record.selection?.compositionId ?? proposal.recommendedCompositionId);
+  const [drafts, setDrafts] = useState<Map<string, Launch>>(() => {
+    const choice = proposal.compositions.find(entry => entry.id === record.selection?.compositionId);
+    return new Map(choice?.members.map(member => [
+      `${choice.id}:${member.id}`, applySelectionOverride(member.launchSnapshot, record.selection?.overrides[member.id]),
+    ]));
+  });
+  const mutation = useMutation({
+    mutationFn: () => {
+      if (!choice) throw new Error("Composition not found.");
+      const overrides = Object.fromEntries(choice.members.map(member => [
+        member.id, diffLaunch(member.launchSnapshot, drafts.get(`${choice.id}:${member.id}`) ?? member.launchSnapshot),
+      ]));
+      return select({ workspaceId, proposalId: record.id, compositionId: choice.id, overrides });
+    },
+    onSuccess: refresh,
+  });
+  const choice = proposal.compositions.find(entry => entry.id === selected);
+  const status = record.status === "valid" ? "proposals.valid" : record.status === "stale" ? "proposals.stale" : "proposals.unavailable";
+  const saveDisabled = mutation.isPending || record.status !== "valid" || !choice || choice.members.some(member => !(drafts.get(`${choice.id}:${member.id}`) ?? member.launchSnapshot).model);
+  return <View style={{ gap: 10, borderWidth: 1, borderRadius: 10, borderColor: colors.border, padding: 12 }}>
+    <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{proposal.title}</Text>
+    <Text style={{ color: record.status === "valid" ? colors.statusSuccess : colors.statusWarning }}>{t(status)}</Text>
+    {[...new Set(record.issues.map(issue => issue.path))].map(path => <Text key={path} selectable style={{ color: colors.foregroundMuted }}>{path}</Text>)}
+    <Text selectable style={{ color: colors.foreground }}>{proposal.rationale}</Text>
+    {!!proposal.recommendationRationale && <Text selectable style={{ color: colors.foregroundMuted }}>{proposal.recommendationRationale}</Text>}
+    {proposal.references?.map((reference, i) => <View key={i}>
+      {reference.url ? <Pressable accessibilityRole="link" onPress={() => { if (reference.url) void Linking.openURL(reference.url).catch(() => {}); }}>
+        <Text style={{ color: colors.accent }}>{reference.title}</Text>
+      </Pressable> : <Text style={{ color: colors.foreground }}>{reference.title}</Text>}
+      {reference.note && <Text selectable style={{ color: colors.foregroundMuted }}>{reference.note}</Text>}
+    </View>)}
+    {proposal.roles.map(role => <ProposedRole key={role.id} role={role} colors={colors} />)}
+    <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10 }}>
+      {proposal.compositions.map(entry => {
+        const estimate = record.estimates.find(item => item.id === entry.id);
+        return <View key={entry.id} style={{ width: 245, gap: 6, padding: 10, borderWidth: 1, borderRadius: 8, borderColor: entry.id === selected ? colors.accent : colors.border }}>
+          <Pressable accessibilityRole="radio" accessibilityState={{ checked: selected === entry.id }} onPress={() => { setSelected(entry.id); mutation.reset(); }}>
+            <Text style={{ color: selected === entry.id ? colors.accent : colors.foreground, fontWeight: "600" }}>{entry.label} · {t(`memberProposal.${entry.tier}`)}</Text>
+          </Pressable>
+          {entry.id === proposal.recommendedCompositionId && <Text style={{ color: colors.accent }}>{t("memberProposal.recommended")}</Text>}
+          {estimate && <Text style={{ color: colors.foregroundMuted }}>{t(estimate.missingMemberIds.length ? "memberProposal.partialCost" : "memberProposal.relativeCost", { cost: estimate.knownSum })}</Text>}
+          <Text selectable style={{ color: colors.foreground }}>{entry.rationale}</Text>
+          {entry.members.map(member => <Text key={member.id} selectable style={{ color: colors.foregroundMuted }}>{[member.name ?? member.id, `${member.launchSnapshot.provider}/${member.launchSnapshot.model}`, member.launchSnapshot.thinkingOptionId, member.launchSnapshot.modeId].filter(Boolean).join(" · ")}</Text>)}
+          {estimate?.knowledge.map(ref => <Text key={ref.reference} selectable style={{ color: ref.status === "current" ? colors.foregroundMuted : colors.statusWarning }}>
+            {ref.reference} · {t(`memberProposal.${ref.status}`)}
+          </Text>)}
+        </View>;
+      })}
+    </ScrollView>
+    {choice && <View style={{ gap: 10 }}>
+      <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("memberProposal.fineTune", { label: choice.label })}</Text>
+      {choice.members.map(member => <View key={`${choice.id}:${member.id}`} style={{ gap: 6 }}>
+        <Text style={{ color: colors.foreground }}>{member.name ?? member.id}</Text>
+        <MemberLaunchEditor cwd={cwd} colors={colors} catalogOnly value={drafts.get(`${choice.id}:${member.id}`) ?? member.launchSnapshot}
+          onChange={value => setDrafts(previous => new Map(previous).set(`${choice.id}:${member.id}`, value))} />
+      </View>)}
+    </View>}
+    {mutation.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{t("memberProposal.saveError")}</Text>}
+    {(mutation.data ?? record.selection)?.compositionId === selected && <Text style={{ color: colors.statusSuccess }}>{t("memberProposal.saved")}</Text>}
+    <Pressable accessibilityRole="button" accessibilityState={{ disabled: saveDisabled }} disabled={saveDisabled} onPress={() => mutation.mutate()}
+      style={{ alignSelf: "flex-start", padding: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }}>
+      <Text style={{ color: saveDisabled ? colors.foregroundMuted : colors.accent }}>{t("memberProposal.save")}</Text>
+    </Pressable>
+  </View>;
+}

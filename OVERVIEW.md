@@ -14,7 +14,7 @@ There is one team workflow. Earlier version 1 definitions are ignored and remain
 
 ## Orchestrator proposals
 
-Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. The tool validates suggested Roles, members, and launch settings against the saved definition and the provider catalog for that checkout, rejects secret-like values, and saves submissions for review in `$PASEO_TEAM_STATE_DIR/proposals/`. Apply and proposal validation briefly wait for requested providers that are still loading. **Proposals** revalidates member proposals against the current definition and catalog and presents them for read-only review.
+Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. Version 2 member proposals include canonical Role grants and two to four compositions. The server validates launch settings against the current catalog and computes relative costs from the Project's model guide. In **Proposals**, users compare compositions, choose one, and fine-tune launch settings using host catalog choices. Each selection is an append-only State record. Earlier member proposals remain readable and require resubmission before selection.
 
 The Orchestrator's `swarm_model_guide` tool compares selectable host models with sourced, dated entries in the Project's versionable `.agents/swarm-knowledge/models.yaml`. Its companion `swarm_propose_model_guide` tool proposes updates, including entries for models outside the host catalog. The Proposals view shows the diff and lets a reviewer approve or reject. Approval saves the YAML only while its submission baseline still matches. Review decisions are stored separately from the submitted proposal.
 
@@ -92,6 +92,8 @@ English, Korean, Japanese and Simplified Chinese UI text are included. Daemon-si
 The plugin reads Project, Workspace, provider, Profile and agent metadata; local prompt files; and member conversation histories. It writes team definitions and a local member directory. Member prompts and task content are processed by the selected model providers under their normal behavior. Model turns consume provider usage. The plugin runs no separate external service.
 
 ## Limitations
+
+- Optional Role grants govern the plugin's own messaging, model guide, and proposal tools. The `paseo.read` scope lists Paseo provider tools. The guide only checks that the Role has the capability. Native file, shell and web grants are recorded for review and require qualified launch profiles for enforcement. Saving a member composition does not apply it or spawn agents.
 
 - Model guide cost and speed tiers are relative estimates. Entries become stale after 90 days by default, and updates require review. A separate research member can gather evidence for the Orchestrator, who receives the guide tools.
 - Model guide approval governs the plugin workflow and records the review decision. Members with file-write or shell access can edit the guide directly in the shared checkout. Restricting that access for spawned members requires a qualified launch profile.

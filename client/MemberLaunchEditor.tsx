@@ -24,7 +24,7 @@ function LaunchField({ label, value, options, onChange, colors: c, optional, sel
   const hint = status === "loading" ? t("loading")
     : status === "error" ? t("research.launch.choicesError")
     : status === "noMatches" ? t("research.launch.noMatchingChoices")
-    : status === "empty" && !optional ? t("research.launch.noChoices") : null;
+    : status === "empty" && !optional ? t(selectionOnly ? "research.launch.noCatalogChoices" : "research.launch.noChoices") : null;
   const choose = (id: string) => { onChange(id); setOpen(false); setSearch(""); };
   return <View style={{ flexGrow: 1, flexBasis: 220, minWidth: 0, gap: 6 }}>
     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{label}</Text>
@@ -47,14 +47,14 @@ function LaunchField({ label, value, options, onChange, colors: c, optional, sel
   </View>;
 }
 
-export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
-  value: Launch; onChange(value: Launch): void; cwd: string; colors: Colors;
+export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnly = false }: {
+  value: Launch; onChange(value: Launch): void; cwd: string; colors: Colors; catalogOnly?: boolean;
 }) {
   const { t } = useTranslation(messages), paseo = usePaseo(), cache = useQueryClient();
   const [showFeatures, setShowFeatures] = useState(false);
   const catalog = useQuery({ queryKey: ["research-launch-providers", cwd], queryFn: () => paseo.providers.snapshot({ cwd }), staleTime: 30_000 });
   useEffect(() => paseo.providers.subscribe(() => { void cache.invalidateQueries({ queryKey: ["research-launch-providers", cwd] }); }), [paseo, cache, cwd]);
-  const { providers, provider, models, model, modes, thinkingOptions } = launchCatalogChoices(catalog.data, value.provider, value.model);
+  const { providers, provider, models, model, modes, thinkingOptions } = launchCatalogChoices(catalog.data, value.provider, value.model, catalogOnly);
   const catalogField = { catalogStatus: catalog.status, retryCatalog: () => { void catalog.refetch(); } };
   // Discovery supplies choices only. Never copy defaults or resolved feature values into the draft.
   const features = useQuery({ queryKey: ["research-launch-features", cwd, value],
@@ -75,12 +75,15 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c }: {
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} onChange={text => onChange(changeLaunchProvider(value, text))} colors={c} {...catalogField} />
-      <LaunchField label={t("role.model")} value={value.model} options={models} onChange={text => setField("model", text)} colors={c} {...catalogField} />
+      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => onChange(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} colors={c} {...catalogField} />
+      <LaunchField label={t("role.model")} value={value.model} options={models} selectionOnly={catalogOnly} onChange={text => {
+        if (catalogOnly && text !== value.model) onChange({ provider: value.provider, model: text, modeId: value.modeId });
+        else setField("model", text);
+      }} colors={c} {...catalogField} />
     </View>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("research.launch.mode")} value={value.modeId ?? ""} options={modes} optional onChange={text => setField("modeId", text)} colors={c} />
-      <LaunchField label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={thinkingOptions} optional onChange={text => setField("thinkingOptionId", text)} colors={c} />
+      <LaunchField label={t("research.launch.mode")} value={value.modeId ?? ""} options={modes} optional selectionOnly={catalogOnly} onChange={text => setField("modeId", text)} colors={c} />
+      <LaunchField label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={thinkingOptions} optional selectionOnly={catalogOnly} onChange={text => setField("thinkingOptionId", text)} colors={c} />
     </View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: showFeatures }} onPress={() => setShowFeatures(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}><Icon name={showFeatures ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.launch.features")}</Text></Pressable>
     {showFeatures && <View style={{ gap: 10 }}>

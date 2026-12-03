@@ -10,6 +10,7 @@ import {
 import { canonical } from "../shared/research-team";
 import type { researchModelGuideReviewRpc } from "../shared/research-rpc";
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
+import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { launchCatalog } from "./launch-catalog";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";
@@ -38,6 +39,10 @@ function parseGuide(source: string | null) {
   throw new Error("The Project model guide is invalid. Check models.yaml for invalid fields or possible secrets.");
 }
 
+export async function readProjectModelGuide(root: string) {
+  return parseGuide(await projectImportText(root, MODEL_GUIDE_FILE));
+}
+
 function yamlEntryIdentity(value: unknown) {
   if (typeof value !== "object" || !value || !("provider" in value) || !("model" in value)) return;
   if (typeof value.provider === "string" && typeof value.model === "string") return modelGuideKey({ provider: value.provider.trim(), model: value.model.trim() });
@@ -52,8 +57,13 @@ export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
     async execute(input, context) {
       try {
         const project = await toolProject(scope, context);
-        if (!project || !await currentOrchestrator(scope, project)) return denied;
-        const guide = parseGuide(await projectImportText(project.root, MODEL_GUIDE_FILE));
+        if (!project) return denied;
+        const team = await currentOrchestrator(scope, project);
+        if (!team) return denied;
+        if (!allowsSwarmTool(memberRole(team, scope.senderMemberId), "paseo.read")) {
+          return { isError: true, text: "The current Role requires the paseo.read grant to read the model guide." };
+        }
+        const guide = await readProjectModelGuide(project.root);
         const catalog = await launchCatalog(scope.paseo.providers, project.root);
         return { structuredContent: modelGuideForCatalog(guide, catalog, input?.tags ?? [], new Date()) };
       } catch {
@@ -74,7 +84,11 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
         const project = await toolProject(scope, context);
         if (!project) return denied;
         return await withProjectWriteLock(project.root, async () => {
-          if (!await currentOrchestrator(scope, project)) return denied;
+          const team = await currentOrchestrator(scope, project);
+          if (!team) return denied;
+          if (!allowsSwarmTool(memberRole(team, scope.senderMemberId), "swarm.propose")) {
+            return { isError: true, text: "The current Role requires the swarm.propose grant to propose a model guide update." };
+          }
           const { proposal, issues } = validateModelGuideUpdate(input);
           if (!proposal) return { isError: true, text: issues.map(issue => `${issue.path}: ${issue.message}`).join("\n"), structuredContent: { issues } };
           const source = await projectImportText(project.root, MODEL_GUIDE_FILE);

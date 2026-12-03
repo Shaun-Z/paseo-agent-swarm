@@ -440,7 +440,8 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
     const legacy = list.proposals.find(p => p.id === legacyId)!;
     const guide = list.proposals.find(p => p.kind === "model-guide")!;
     expect(legacy.kind).toBe("members");
-    expect(legacy.status).toBe("valid");
+    if (legacy.kind === "members") expect(legacy.schemaVersion).toBe(1);
+    expect(legacy.status).toBe("needs-resubmission");
     expect(guide.kind).toBe("model-guide");
     expect(guide.status).toBe("pending");
   });
@@ -625,9 +626,26 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
     const submitted = await memberTool.execute({
       title: "Member proposal",
       rationale: "Add QA.",
-      roles: [{ id: "qa", name: "QA", promptBody: "Test carefully." }],
-      members: [{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } }],
+      recommendedCompositionId: "economy",
+      roles: [{ id: "qa", name: "QA", promptBody: "Test carefully.", grants: [{ capability: "files.read" }] }],
+      compositions: [
+        {
+          id: "economy",
+          label: "Economy",
+          tier: "economy",
+          rationale: "Single tester.",
+          members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["test/m"], launchSnapshot: { provider: "test", model: "m" } }],
+        },
+        {
+          id: "balanced",
+          label: "Balanced",
+          tier: "balanced",
+          rationale: "Alternative model.",
+          members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["test/alternative"], launchSnapshot: { provider: "test", model: "alternative" } }],
+        },
+      ],
     }, { agent: { id: lead.id, workspaceId: "wks" } } as never);
+    expect(submitted.isError).toBeUndefined();
     const memberProposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
 
     await expect(reviewModelGuideProposal({ workspaceId: "wks", proposalId: memberProposalId, decision: "approve" }, f.ctx)).rejects.toThrow(/not found/i);

@@ -173,13 +173,14 @@ describe("#2 the editor renders the explicit states (static, layout assumed not 
     expect(source).toContain("optional && <Pressable");
   });
 
-  it("keeps the provider and model fields as typed inputs so new drafts are unaffected", () => {
+  it("keeps the provider and model fields as typed inputs by default so new drafts are unaffected", () => {
     const source = editor();
+    expect(source).toContain("catalogOnly = false");
     for (const label of ["role.provider", "role.model"]) {
       const start = source.indexOf(`label={t("${label}")}`);
       expect(start).toBeGreaterThan(-1);
       const segment = source.slice(start, source.indexOf("colors={c}", start));
-      expect(segment).not.toContain("selectionOnly");
+      expect(segment).toContain("selectionOnly={catalogOnly}");
       expect(segment).toContain("options=");
     }
     // Feature dropdowns stay selection-only.

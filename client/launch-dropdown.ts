@@ -3,8 +3,8 @@ import { providerCatalogEntries, type ProviderCatalogSnapshot } from "../shared/
 export type CatalogStatus = "pending" | "error" | "success";
 export type LaunchOption = { id: string; label: string };
 
-export function launchCatalogChoices(snapshot: ProviderCatalogSnapshot | undefined, providerId: string, modelId: string) {
-  const providers = providerCatalogEntries(snapshot).filter(entry => entry.enabled);
+export function launchCatalogChoices(snapshot: ProviderCatalogSnapshot | undefined, providerId: string, modelId: string, readyOnly = false) {
+  const providers = providerCatalogEntries(snapshot).filter(entry => entry.enabled && (!readyOnly || entry.status === "ready"));
   const provider = providers.find(entry => entry.provider === providerId);
   const models = provider?.models?.filter(model => model.isSelectable !== false) ?? [];
   const model = models.find(model => model.id === modelId);

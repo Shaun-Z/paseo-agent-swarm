@@ -3,6 +3,7 @@ import { MEMBER_HUE_NAMES } from "./member-identity";
 import type { Team } from "./team";
 import { catalogFrom, providerReadinessError, type ProviderEntry } from "./validate";
 import { TEAM_ID_PATTERN, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, TEAM_STORAGE_ROOT, teamStoragePathParts } from "./team-storage";
+import { SwarmGrantsSchema } from "./swarm-grants";
 import { runtimeFile } from "./swarm-paths";
 export { runtimeFile } from "./swarm-paths";
 
@@ -38,7 +39,7 @@ export const AgentProfileSchema = z.object({
   featureValues: z.record(z.string(), z.unknown()).optional(), notes: z.string().optional(),
 });
 export type AgentProfile = z.infer<typeof AgentProfileSchema>;
-export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(ProjectPathSchema).min(1) });
+export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(ProjectPathSchema).min(1), grants: SwarmGrantsSchema.optional() });
 export const MemberColorSchema = z.enum(MEMBER_HUE_NAMES);
 export const MemberSchema = z.object({ id, roleId: id, name: text.optional(), color: MemberColorSchema.optional(), launchSnapshot: LaunchSchema });
 const PackagePathSchema = z.string().superRefine((path, ctx) => {

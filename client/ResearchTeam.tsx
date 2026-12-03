@@ -360,7 +360,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     <ScrollView contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
     {(visibleSection === "team" || visibleSection === "roles") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")}</Text>}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
-    {visibleSection === "proposals" && proposalWorkspace && <SwarmProposals workspaceId={proposalWorkspace} colors={c} />}
+    {visibleSection === "proposals" && proposalWorkspace && <SwarmProposals workspaceId={proposalWorkspace} cwd={data.project.root} colors={c} />}
     {visibleSection === "team" && <View style={card}>
       {field(t("research.teamId"), draft.id, id => changeDraft(current => packageDirectory
         ? renameEditorTeam({ ...current, teamIdEditable }, id, true)

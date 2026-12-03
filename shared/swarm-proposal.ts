@@ -29,12 +29,13 @@ export const SwarmProposalToolSchema = proposalSchema(true);
 export type SwarmProposal = z.infer<typeof SwarmProposalSchema>;
 export const StoredSwarmProposalSchema = z.object({
   kind: z.literal("members").default("members"),
+  schemaVersion: z.literal(1).default(1),
   id: z.uuid(), createdAt: z.iso.datetime(), fromMemberId: ResearchIdSchema, fromAgentId: text,
   proposal: SwarmProposalSchema,
   validation: z.object({ checkedAt: z.iso.datetime(), issues: issuePaths, canSpawnRoleIds: z.array(ResearchIdSchema) }),
 });
 export const SwarmProposalViewSchema = StoredSwarmProposalSchema.extend({
-  kind: z.literal("members"), status: z.enum(["valid", "stale", "unavailable"]), issues: issuePaths,
+  kind: z.literal("members"), schemaVersion: z.literal(1), status: z.literal("needs-resubmission"), issues: issuePaths,
 });
 type Issue = z.infer<typeof issuePaths>[number];
 
