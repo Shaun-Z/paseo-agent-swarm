@@ -65,7 +65,7 @@ Editing a Paseo Profile does not silently change a member. Reselect the Profile,
 
 Teams match Workspaces by the team definition's `workspace` title. After renaming a Workspace, use **Reconnect** from the sidebar's team row. A Project can contain several teams, each in its own Workspace. **Start in a new workspace** restores a saved team when its Workspace is missing.
 
-**Delete team** archives the team's labelled member sessions and removes its team file and local member directory. Archive failures keep the team definition for retry. Files in the research project are not deleted.
+**Delete team** previews the member sessions, configuration paths, development records and references outside the team’s storage. Confirming archives the team’s labelled member sessions, removes the local member directory and team-owned `prompts/` folder, and removes the definition once file cleanup succeeds. **Keep development records** is on by default. Turn it off to remove the entire team storage directory, including the working state, feed and member-written files. External references stay in place for manual cleanup. **Also archive Workspace** is off by default and runs after file deletion. Managed worktrees and separate checkouts are skipped. A Workspace archive failure leaves deleted files deleted.
 
 ## Team definition
 
@@ -160,6 +160,8 @@ Comparisons use the fetched commit even if the remote branch moves. If local con
 The UI follows Paseo's app language. English, Korean, Japanese and Simplified Chinese are included. Daemon-side errors are English.
 
 ## Limitations
+
+- **Also archive Workspace** is off by default. It applies only to the team’s title-matched or runtime Workspace candidates that use the Project root checkout. Paseo also archives any other active agents in those Workspaces. A failed member archive prevents file deletion. Workspace archiving runs after file deletion, and a Workspace archive failure leaves the files deleted. Managed worktrees and separate checkouts are skipped.
 
 - Managed prompts and state are local and ignored under `.agents/paseo-agent-team/`; team definitions remain separately versionable. Existing files are not automatically moved or untracked. YAML prompt paths remain Project-relative; environment variables are supplied to members for working-file access. Apply/reset is still required to update session instructions.
 - Git import requires host Git access and a version 2 team definition with explicit prompt paths. It does not infer Roles from prompt directories, merge arbitrary repository files, or synchronize future repository updates automatically. Preview compares saved files and importing replaces the editor draft. At the ten-source limit, a fetch evicts the oldest idle source. If all ten are in use, wait for a comparison or import to finish before fetching again.

@@ -47,10 +47,18 @@ export interface ServerFixture {
   agents: FixtureAgent[];
   sends: FixtureSend[];
   creates: FixtureCreate[];
+  /** Workspace ids archived through the host API, in call order. */
+  workspaceArchives: string[];
   ctx: PluginHandlerContext & { signal: AbortSignal };
   addProject(id: string): Promise<string>;
   addWorkspace(input: { id: string; projectId?: string; title: string; rootPath?: string; directory?: string; archivingAt?: string | null }): FixtureWorkspace;
   addAgent(input: { id: string; workspaceId: string | null; labels?: Record<string, string>; archivedAt?: string | null }): FixtureAgent;
+  /** Make the next workspace archive fail, like a host that refuses it. */
+  failWorkspaceArchive(id: string | null): void;
+  /** Make the next workspace archive resolve with an error payload instead of throwing. */
+  failWorkspaceArchiveResult(id: string | null, error?: string): void;
+  /** Replace the provider snapshot payload, e.g. with a compact-only shape. */
+  setProvidersSnapshot(payload: unknown): void;
   /** Make the next archive of this agent fail, like a busy or offline session. */
   failArchiveFor(agentId: string | null): void;
   /**
@@ -71,7 +79,10 @@ export async function createServerFixture(): Promise<ServerFixture> {
   const agents: FixtureAgent[] = [];
   const sends: FixtureSend[] = [];
   const creates: FixtureCreate[] = [];
-  let archiveFailure: string | null = null;
+  const workspaceArchives: string[] = [];
+  let archiveFailure: string | null = null, workspaceArchiveFailure: string | null = null;
+  let providersSnapshot: unknown;
+  let workspaceArchiveResult: { id: string; error: string } | null = null;
   const gates: Partial<Record<GateName, Hold>> = {};
   const wait = async (name: GateName) => {
     const gate = gates[name];
@@ -130,7 +141,16 @@ export async function createServerFixture(): Promise<ServerFixture> {
       ref: (id: string) => ({
         refresh: async () => { await wait("workspaceRefresh"); return workspaces.find(entry => entry.id === id) ?? null; },
         agents: { create: (options: { config: { provider: string }; labels?: Record<string, string> }) => create(id, options) },
-        archive: () => archive(workspaces.find(entry => entry.id === id)?.id ?? id),
+        archive: async () => {
+          await wait("archive");
+          if (workspaceArchiveFailure === id) { workspaceArchiveFailure = null; throw new Error("workspace is busy"); }
+          if (workspaceArchiveResult?.id === id) { const error = workspaceArchiveResult.error; workspaceArchiveResult = null; return { error }; }
+          const workspace = workspaces.find(entry => entry.id === id);
+          if (!workspace) throw new Error(`Unknown workspace ${id}`);
+          workspaceArchives.push(id);
+          workspace.archivingAt = "now";
+          return { archivedAt: "now" };
+        },
       }),
     },
     agents: {
@@ -144,6 +164,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
     providers: {
       snapshot: async () => {
         await wait("providersSnapshot");
+        if (providersSnapshot) return providersSnapshot;
         return { entries: ["test", "other"].map(provider => ({
           provider, enabled: true, status: "ready",
           models: [{ id: "m", label: "M" }, { id: "alternative", label: "Alternative" }],
@@ -156,7 +177,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
   };
 
   return {
-    root: owner, projects, workspaces, agents, sends, creates,
+    root: owner, projects, workspaces, agents, sends, creates, workspaceArchives,
     ctx: { paseo, signal: new AbortController().signal } as unknown as PluginHandlerContext & { signal: AbortSignal },
     async addProject(id: string) {
       const root = await realpath(await mkdtemp(join(tmpdir(), `paseo-${id}-`)));
@@ -167,6 +188,9 @@ export async function createServerFixture(): Promise<ServerFixture> {
     addWorkspace,
     addAgent,
     failArchiveFor(agentId) { archiveFailure = agentId; },
+    setProvidersSnapshot(payload) { providersSnapshot = payload; },
+    failWorkspaceArchive(id) { workspaceArchiveFailure = id; },
+    failWorkspaceArchiveResult(id, error = "native archive refused") { workspaceArchiveResult = id ? { id, error } : null; },
     hold(name) { const gate = hold(); gates[name] = gate; return gate; },
     addProjectAt(id, root) { const project = { id, name: id, root }; projects.push(project); return project; },
     cleanup: async () => { await Promise.all(cleanupRoots.splice(0).map(root => rm(root, { recursive: true, force: true }))); },

@@ -98,7 +98,7 @@ describe("#1 an unrelated broken team file does not affect a healthy team", () =
     const deleting = await setup();
     await writeUnrelatedErrors(deleting.f);
     const deleted = await deleteTeam({ projectId: "prj_1", file: HEALTHY }, deleting.f.ctx);
-    expect(deleted).toEqual({ files: [HEALTHY], archived: 3, failures: [], fileFailures: [] });
+    expect(deleted).toMatchObject({ files: [HEALTHY], archived: 3, failures: [], fileFailures: [] });
     expect(existsSync(join(deleting.f.root, HEALTHY))).toBe(false);
 
     const restoring = await setup({ agents: false });

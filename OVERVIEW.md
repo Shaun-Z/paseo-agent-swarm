@@ -58,7 +58,7 @@ Reapplying reuses sessions by team and member identity. Prompt or launch-setting
 
 After applying an Orchestrator change, reset the former and new Orchestrator's pending sessions to update their Paseo Orchestrator labels.
 
-Teams match Workspaces by the definition's `workspace` title. Reconnect attaches a saved team to an available Workspace after a rename. Restoring a team can recreate its missing Workspace. Deleting a team archives its labelled member sessions and removes the definition and local member directory. Archive failures preserve the definition for retry. Existing unrelated files and sessions are outside these operations.
+Teams match Workspaces by the definition's `workspace` title. Reconnect attaches a saved team to an available Workspace after a rename. Restoring a team can recreate its missing Workspace. Deleting a team first previews its member sessions, configuration paths, development records and external references. It archives the labelled member sessions, removes the local member directory and team-owned prompts, and removes the definition once file cleanup succeeds. Development records are kept by default. Turning off that option removes the team storage directory. Files referenced outside the team’s storage stay in place for manual cleanup. Optional Workspace archiving defaults to off and runs after file deletion. Managed worktrees and separate checkouts are skipped, and a Workspace archive failure leaves deleted files deleted.
 
 The Workspace panel includes Load and Export with a directory browser on the **current agent host**, and Project-level team creation also includes Load to populate the editor draft. For remote Workspaces this lists remote files, including readable locations outside the Project. It starts at the Project root and offers Project, Home and parent shortcuts, directory path entry, current-folder filtering and refresh. It lists directories and JSON/YAML/YML files, with at most 300 entries. It does not open the client device's system file chooser.
 
@@ -84,6 +84,8 @@ English, Korean, Japanese and Simplified Chinese UI text are included. Daemon-si
 The plugin reads Project, Workspace, provider, Profile and agent metadata; local prompt files; and member conversation histories. It writes team definitions and a local member directory. Member prompts and task content are processed by the selected model providers under their normal behavior. Model turns consume provider usage. The plugin runs no separate external service.
 
 ## Limitations
+
+- Workspace archiving is optional and defaults to off. It applies to title-matched or runtime Workspace candidates that use the Project root checkout, and archives any other active agents in them. Managed worktrees and separate checkouts are skipped. A failed member archive prevents file deletion. A Workspace archive failure occurs after file deletion and leaves the files deleted.
 
 - Load/Export browses the agent host, subject to filesystem permissions and a 300-entry directory limit. It does not upload/download client-device files or open system file dialogs. Prompt file dropdowns remain Project-only, omit symlinks and list at most 300 entries per folder.
 - External JSON/YAML edits require reloading the editor before Apply. Reload discards unsaved editor changes. Changed prompts or launch parameters require an explicit member reset. YAML alias-dependent rewrites may reformat comments.

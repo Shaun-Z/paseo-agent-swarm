@@ -57,7 +57,7 @@ describe("#1/#2 the Project write lock covers every writer", () => {
 
     gate.release();
     await applying.promise;
-    await expect(deleting.promise).resolves.toEqual({ files: [FILE], archived: 3, failures: [], fileFailures: [] });
+    await expect(deleting.promise).resolves.toMatchObject({ files: [FILE], archived: 3, failures: [], fileFailures: [] });
     expect(existsSync(join(f.root, FILE))).toBe(false);
     expect(f.agents.filter(agent => !agent.archivedAt && agent.labels[TEAM_LABEL] === team.id)).toEqual([]);
   }, 15000);

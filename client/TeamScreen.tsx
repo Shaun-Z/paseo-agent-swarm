@@ -4,11 +4,11 @@ import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, Switch, Text, View } from "react-native";
 import { withAlpha } from "../shared/color";
 import { activityCounts, filterForest, forestActivityCounts, type ActivityFilter, type AgentForest, type AgentNode } from "../shared/agent-tree";
 import { messages } from "./i18n";
-import { teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
+import { teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { AgentDashboardView, ClosedControls, DEFAULT_STATE, DensityToggle, useDashboardData, type DashboardState } from "./AgentDashboard";
 import { TeamEditor } from "./TeamPanel";
 import { invalidateTeamQueries, PROJECT_TEAMS_KEY } from "./team-cache";
@@ -76,17 +76,28 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
   const closedIds = useMemo(() => [...new Set(Object.values(closedByProject).flat())], [closedByProject]);
   const queryClient = useQueryClient();
   const remove = useRpc(teamDeleteRpc);
+  const readDeletePreview = useRpc(teamDeletePreviewRpc);
   const reconnect = useRpc(teamReconnectRpc);
   const restore = useRpc(teamRestoreRpc);
-  // The team row waiting for a second press, keyed by project and file.
-  const [confirming, setConfirming] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<{ projectId: string; file: string } | null>(null);
+  const [keepRecords, setKeepRecords] = useState(true);
+  const [archiveWorkspace, setArchiveWorkspace] = useState(false);
+  const deletePreview = useQuery({
+    queryKey: ["workspace-agents", "delete-preview", confirming],
+    queryFn: () => readDeletePreview(confirming!),
+    enabled: confirming !== null,
+  });
   const [reconnecting, setReconnecting] = useState<string | null>(null);
   const invalidateTeams = () => { void invalidateTeamQueries(queryClient); };
   const deleted = useMutation({
-    mutationFn: (team: { projectId: string; file: string }) => remove(team),
+    mutationFn: (team: { projectId: string; file: string; keepRecords: boolean; archiveWorkspace: boolean }) => remove(team),
     onSuccess: (result) => {
       if (result.failures.length) toast.error(t("screen.deleteFailed", { failure: result.failures.join("; ") }));
       if (result.fileFailures.length) toast.error(t("screen.deleteFileFailed", { failure: result.fileFailures.join("; ") }));
+      for (const workspace of result.workspaceResults) {
+        if (workspace.status === "failed") toast.error(t("screen.deleteWorkspaceFailed", { workspace: workspace.title, reason: workspace.reason ?? "" }));
+        if (workspace.status === "skipped") toast.show(t("screen.deleteWorkspaceSkipped", { workspace: workspace.title }));
+      }
       setConfirming(null);
       invalidateTeams();
     },
@@ -187,7 +198,9 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
               ) : (
                 <Button s={s} label={t("screen.reconnect")} disabled={reconnectBusy} onPress={() => { restored.reset(); setReconnecting(`${project.id}:${team.file}`); }} />
               )}
-              <Pressable accessibilityRole="button" accessibilityLabel={t("screen.deleteTeam")} disabled={deleted.isPending} hitSlop={8} onPress={() => setConfirming(`${project.id}:${team.file}`)} style={{ marginLeft: "auto", opacity: deleted.isPending ? 0.5 : 1 }}>
+              <Pressable accessibilityRole="button" accessibilityLabel={t("screen.deleteTeam")} disabled={deleted.isPending} hitSlop={8} onPress={() => {
+                setKeepRecords(true); setArchiveWorkspace(false); setConfirming({ projectId: project.id, file: team.file });
+              }} style={{ marginLeft: "auto", opacity: deleted.isPending ? 0.5 : 1 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("screen.deleteTeam")}</Text>
               </Pressable>
             </View>
@@ -208,11 +221,37 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
                 </> : null}
               </View>
             ) : null}
-            {confirming === `${project.id}:${team.file}` ? (
+            {confirming?.projectId === project.id && confirming.file === team.file ? (
               <View style={insetPanel}>
                 <Text style={s.text}>{t("screen.deleteConfirm", { file: team.file })}</Text>
+                {deletePreview.isFetching ? <View style={s.row}><ActivityIndicator color={theme.colors.accent} /><Text style={s.muted}>{t("loading")}</Text></View> : null}
+                {deletePreview.error ? <Text style={s.danger}>{String(deletePreview.error)}</Text> : null}
+                {deletePreview.data ? <>
+                  <Text style={s.text}>{t("screen.deleteSessions", { count: deletePreview.data.sessions.count })}</Text>
+                  <Text style={s.text}>{t("screen.deleteConfigs")}</Text>
+                  {deletePreview.data.configPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
+                  <View style={s.row}>
+                    <Switch accessibilityLabel={t("screen.deleteKeepRecords")} value={keepRecords} onValueChange={setKeepRecords} disabled={deleted.isPending} />
+                    <Text style={s.text}>{t("screen.deleteKeepRecords")}</Text>
+                  </View>
+                  {deletePreview.data.recordPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
+                  {deletePreview.data.externalPaths.length ? <>
+                    <Text style={s.text}>{t("screen.deleteExternalFiles")}</Text>
+                    {deletePreview.data.externalPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
+                  </> : null}
+                  <View style={s.row}>
+                    <Switch accessibilityLabel={t("screen.deleteArchiveWorkspace")} value={archiveWorkspace} onValueChange={setArchiveWorkspace} disabled={deleted.isPending || !deletePreview.data.workspaces.length} />
+                    <Text style={s.text}>{t("screen.deleteArchiveWorkspace")}</Text>
+                  </View>
+                  {deletePreview.data.workspaces.map(workspace => <View key={workspace.id}>
+                    <Text style={s.muted}>{workspace.available ? workspace.title : t("screen.deleteWorkspaceSkipped", { workspace: workspace.title })}</Text>
+                    {!workspace.available && workspace.reason ? <Text style={s.muted}>{workspace.reason}</Text> : null}
+                    {workspace.available && workspace.otherAgentCount > 0 ? <Text style={s.danger}>{t("screen.deleteWorkspaceWarning", { workspace: workspace.title, count: workspace.otherAgentCount })}</Text> : null}
+                  </View>)}
+                  {archiveWorkspace ? <Text style={s.muted}>{t("screen.deleteWorkspaceNoRollback")}</Text> : null}
+                </> : null}
                 <View style={s.row}>
-                  <Button s={s} label={t("screen.deleteYes")} disabled={deleted.isPending} onPress={() => deleted.mutate({ projectId: project.id, file: team.file })} />
+                  <Button s={s} label={t("screen.deleteYes")} disabled={deleted.isPending || deletePreview.isFetching || deletePreview.isError || !deletePreview.data} onPress={() => deleted.mutate({ ...confirming, keepRecords, archiveWorkspace })} />
                   <Button s={s} secondary label={t("review.cancel")} disabled={deleted.isPending} onPress={() => setConfirming(null)} />
                 </View>
               </View>

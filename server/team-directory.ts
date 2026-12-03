@@ -1,12 +1,12 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { workspaceLabel } from "../shared/apply-plan";
-import { MEMBER_LABEL, ResearchTeamSchema, runtimeFile, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
-import type { teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
+import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import type { teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { allPages } from "./pagination";
-import { applyResearchUnlocked, atomic, readResearchRuntime, researchContext, withProjectWriteLock } from "./research-team";
+import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock } from "./research-team";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 
 type Api = PluginHandlerContext["paseo"];
@@ -93,40 +93,7 @@ export async function projectTeamsList(_input: RpcInput<typeof teamProjectsRpc>,
         workspaceId: own.find(entry => key(workspaceLabel(entry)) === key(team.workspace))?.id ?? null, roles: team.roles.length, members: team.members.length })) };
   }));
 }
-export async function deleteTeam({ projectId, file }: RpcInput<typeof teamDeleteRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamDeleteRpc>> {
-  const project = await projectOf(paseo, { projectId });
-  return withProjectWriteLock(project.root, async () => {
-    const listing = await projectTeams(project);
-    const errors = teamFileErrors(listing, file);
-    if (errors.length) throw new Error(errors.join("\n"));
-    const own = listing.teams.find(entry => entry.file === file);
-    if (!own) throw new Error(`${file} is not a team file of ${project.name}.`);
-    const [entries, agents, runtime] = await Promise.all([
-      workspaces(paseo),
-      allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } })),
-      readResearchRuntime(project.root, own.team.id).catch(error => {
-        console.warn(`Could not read the member directory for team ${own.team.id}: ${String(error)}`);
-        return null;
-      }),
-    ]);
-    const projectWorkspaces = entries.filter(entry => entry.projectId === projectId);
-    const projectWorkspaceIds = new Set(projectWorkspaces.map(entry => entry.id));
-    const scope = new Set(projectWorkspaces.filter(entry => entry.id === runtime?.workspaceId || key(workspaceLabel(entry)) === key(own.team.workspace)).map(entry => entry.id));
-    const labelled = agents.map(entry => entry.agent).filter(agent => !agent.archivedAt && agent.labels[TEAM_LABEL] === own.team.id && !!agent.labels[MEMBER_LABEL]);
-    // Use the title and runtime Workspace as candidates, then extend the scope to every
-    // Project Workspace with a matching labelled session so stale routing leaves no orphans.
-    for (const agent of labelled) if (agent.workspaceId && projectWorkspaceIds.has(agent.workspaceId)) scope.add(agent.workspaceId);
-    const members = labelled.filter(agent => agent.workspaceId && scope.has(agent.workspaceId));
-    const failures: string[] = [], fileFailures: string[] = [], files: string[] = [];
-    for (const agent of members) { try { await paseo.agents.ref(agent.id).archive(); } catch (error) { failures.push(`agent ${agent.id}: ${String(error)}`); } }
-    if (failures.length) return { files, archived: members.length - failures.length, failures, fileFailures };
-    for (const path of [file, runtimeFile(own.team.id)]) {
-      try { await unlink(join(project.root, path)); if (path === file) files.push(file); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") fileFailures.push(`${path}: ${String(error)}`); }
-    }
-    return { files, archived: members.length, failures, fileFailures };
-  });
-}
+export { deleteTeam, previewTeamDelete } from "./team-delete";
 export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<typeof teamReconnectRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamReconnectRpc>> {
   const project = await projectOf(paseo, { projectId });
   return withProjectWriteLock(project.root, async () => {

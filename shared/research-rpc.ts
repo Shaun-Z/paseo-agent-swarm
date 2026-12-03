@@ -49,8 +49,19 @@ export const teamProjectsRpc = defineRpc({ name: "team.projects", input: z.objec
   teams: z.array(z.object({ file: z.string(), goal: z.string(), orchestratorWorkspace: z.string(), workspaceId: z.string().nullable(), roles: z.number(), members: z.number() })),
   errors: z.array(z.string()),
 })) });
-export const teamDeleteRpc = defineRpc({ name: "team.delete", input: z.object({ projectId: z.string(), file: z.string() }), output: z.object({
+const teamDeleteTarget = z.object({ projectId: z.string(), file: z.string() });
+const deleteWorkspace = z.object({ id: z.string(), title: z.string() });
+export const teamDeletePreviewRpc = defineRpc({ name: "team.delete-preview", input: teamDeleteTarget, output: z.object({
+  sessions: z.object({ count: z.number(), memberIds: z.array(z.string()) }),
+  configPaths: z.array(z.string()), recordPaths: z.array(z.string()), externalPaths: z.array(z.string()),
+  workspaces: z.array(deleteWorkspace.extend({ otherAgentCount: z.number(), available: z.boolean(), reason: z.string().optional() })),
+}) });
+export const teamDeleteRpc = defineRpc({ name: "team.delete", input: teamDeleteTarget.extend({
+  keepRecords: z.boolean().default(true), archiveWorkspace: z.boolean().default(false),
+}), output: z.object({
   files: z.array(z.string()), archived: z.number(), failures: z.array(z.string()), fileFailures: z.array(z.string()),
+  deletedPaths: z.array(z.string()).default([]), keptRecordPaths: z.array(z.string()).default([]),
+  workspaceResults: z.array(deleteWorkspace.extend({ status: z.enum(["archived", "skipped", "failed"]), reason: z.string().optional() })).default([]),
 }) });
 export const teamReconnectRpc = defineRpc({ name: "team.reconnect", input: z.object({ projectId: z.string(), file: z.string(), workspaceId: z.string() }), output: z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(false), errors: z.array(z.string()) }), z.object({ ok: z.literal(true), files: z.array(z.string()) }),
