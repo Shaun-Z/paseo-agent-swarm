@@ -51,7 +51,7 @@ describe("#1 server Apply validates against a compact-only provider snapshot", (
     f.setProvidersSnapshot(compactSnapshot());
     const team = withMember(next => { next.members[0]!.launchSnapshot.provider = "unknown"; });
 
-    await expect(apply(f, team)).rejects.toThrow(/provider unknown is not ready/i);
+    await expect(apply(f, team)).rejects.toThrow(/provider unknown is unknown on this host/i);
   });
 
   it("still rejects an unknown model of a known provider", async () => {
@@ -105,6 +105,6 @@ describe("#1 server Apply validates against a compact-only provider snapshot", (
     f.setProvidersSnapshot(compactSnapshot());
     const team = withMember(next => { next.members[0]!.launchSnapshot.provider = "disabled"; });
 
-    await expect(apply(f, team)).rejects.toThrow(/provider disabled is not ready/i);
+    await expect(apply(f, team)).rejects.toThrow(/provider disabled is disabled/i);
   });
 });

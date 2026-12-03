@@ -10,7 +10,7 @@ import { LABEL } from "../shared/cleanup";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, PackageResearchTeamSchema, ProjectPathSchema, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
 import type { researchApplyRpc, researchExportRpc, researchLoadRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
-import { catalogFrom } from "../shared/validate";
+import { launchCatalog } from "./launch-catalog";
 import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
 import { allPages } from "./pagination";
 import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-settings";
@@ -195,8 +195,9 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     if (await hasAppliedTeam(project, sameWorkspace.team.id, workspaces, entries)) throw new Error(`Cannot rename Team ID ${sameWorkspace.team.id} after the team has been applied.`);
     originId = sameWorkspace.team.id;
   }
-  const catalog = catalogFrom(providerCatalogEntries(await paseo.providers.snapshot()));
-  const problems = validateResearch(team, catalog);
+  const root = await realpath(project.root);
+  const snapshot = await launchCatalog(paseo.providers, root, team.members.map(member => member.launchSnapshot.provider));
+  const problems = validateResearch(team, providerCatalogEntries(snapshot));
   if (problems.length) throw new Error(problems.join("\n"));
   const featureErrors = await Promise.all(team.members.map(async member => {
     const { provider, model, modeId, thinkingOptionId, featureValues } = member.launchSnapshot;
@@ -208,7 +209,6 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   if (invalidFeatures.length) throw new Error(invalidFeatures.join("\n"));
   entries ??= await allAgents(paseo);
   const file = sameWorkspace?.file ?? teamFileFor(team, listing.teams, listing.names);
-  const root = await realpath(project.root);
   const copies = !inPackage && originId && originId.toLowerCase() !== team.id.toLowerCase()
     ? await planStorageMigration(root, team, originId)
     : undefined;

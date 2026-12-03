@@ -5,6 +5,7 @@ type Provider = {
   provider: string;
   enabled: boolean;
   status?: string;
+  error?: string;
   label?: string;
   iconSvg?: string;
   modes?: readonly Mode[];
@@ -54,6 +55,7 @@ export function providerCatalogEntries(snapshot: ProviderCatalogSnapshot | undef
     .map((entry: CompactProvider) => ({
       ...entry,
       status: typeof entry.status === "string" ? entry.status : "unknown",
+      error: typeof entry.error === "string" ? entry.error : undefined,
       label: typeof entry.label === "string" ? entry.label : undefined,
       iconSvg: typeof entry.iconSvg === "string" ? entry.iconSvg : undefined,
       modes: Array.isArray(entry.modes) ? entry.modes.filter(isMode) : undefined,

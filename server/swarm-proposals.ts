@@ -11,6 +11,7 @@ import { projectFileInfo, projectImportText, writeProjectFile } from "./project-
 import { researchContext, withProjectWriteLock } from "./research-team";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { projectOf, teamFileErrors } from "./team-directory";
+import { launchCatalog } from "./launch-catalog";
 
 type Api = PluginHandlerContext["paseo"];
 export const SWARM_PROPOSAL_TOOL = "swarm_propose_members";
@@ -43,7 +44,10 @@ export function createSwarmProposeMembersTool(params: {
             agent.workspaceId !== params.workspaceId || agent.labels[TEAM_LABEL] !== params.teamId ||
             agent.labels[MEMBER_LABEL] !== params.senderMemberId) return denied;
 
-          const catalog = await params.paseo.providers.snapshot({ cwd: root });
+          const requested = Array.isArray(input?.members)
+            ? input.members.flatMap(member => typeof member?.launchSnapshot?.provider === "string" ? [member.launchSnapshot.provider] : [])
+            : [];
+          const catalog = await launchCatalog(params.paseo.providers, root, requested);
           const { proposal, issues } = validateSwarmProposal(input, own.team, catalog);
           if (!proposal) {
             return { isError: true, text: issues.map(issue => `${issue.path}: ${issue.message}`).join("\n"), structuredContent: { issues } };
@@ -90,7 +94,8 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
   }
   if (!records.length) return { proposals: [] };
   const validDefinition = !teamFileErrors(listing, own.file).length;
-  const catalog = validDefinition ? await paseo.providers.snapshot({ cwd: root }).catch(() => undefined) : undefined;
+  const requested = records.flatMap(record => record.proposal.members.map(member => member.launchSnapshot.provider));
+  const catalog = validDefinition ? await launchCatalog(paseo.providers, root, requested).catch(() => undefined) : undefined;
   const proposals: RpcOutput<typeof researchProposalsRpc>["proposals"] = [];
   for (const record of records) {
     const { issues } = validateSwarmProposal(record.proposal, own.team, catalog);

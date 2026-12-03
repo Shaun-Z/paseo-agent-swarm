@@ -16,7 +16,7 @@ async function fixture() {
   const team = teamFixture();
   await mkdir(join(root, ".agents"));
   await writeFile(join(root, ".agents/team.yaml"), serializeTeamConfig("team.yaml", team));
-  const workspace = { id: "w", projectId: "p", projectRootPath: root, projectDisplayName: "P", name: team.workspace };
+  const workspace = { id: "w", projectId: "p", projectRootPath: root, workspaceDirectory: root, projectDisplayName: "P", name: team.workspace };
   const agent = { id: "a", workspaceId: "w", archivedAt: null, labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: "coder-a" } };
   const refresh = vi.fn(async () => ({ agent }));
   const context = { paseo: { agents: { ref: () => ({ refresh }) }, workspaces: { ref: () => ({ refresh: async () => workspace }) } }, signal: new AbortController().signal } as unknown as PluginHookContext;
@@ -82,6 +82,9 @@ describe("team environment storage contract", () => {
     f.agent.labels[MEMBER_LABEL] = "removed-member";
     expect(await teamSessionEnvironment({ request: f.request }, f.context)).toBeUndefined();
     f.agent.labels[MEMBER_LABEL] = "coder-a"; f.workspace.name = "Another Workspace";
+    expect(await teamSessionEnvironment({ request: f.request }, f.context)).toBeUndefined();
+    f.workspace.name = f.team.workspace;
+    (f.workspace as { workspaceDirectory?: string }).workspaceDirectory = undefined;
     expect(await teamSessionEnvironment({ request: f.request }, f.context)).toBeUndefined();
   });
 

@@ -5,6 +5,7 @@ export interface ProviderEntry {
   provider: string;
   enabled: boolean;
   status: string;
+  error?: string;
   models?: readonly { id: string; label: string; isSelectable?: boolean }[];
   modes?: readonly { id: string; label?: string; isUnattended?: boolean; colorTier?: string }[];
 }
@@ -63,6 +64,18 @@ export function catalogFrom(entries: readonly ProviderEntry[]): ProviderInfo[] {
       status: entry.status,
       models: (entry.models ?? []).filter((model) => model.isSelectable !== false).map(({ id, label }) => ({ id, label })),
     }));
+}
+
+export function providerReadinessError(entry: ProviderEntry | undefined): string | undefined {
+  if (!entry) return "is unknown on this host";
+  if (!entry.enabled) return "is disabled";
+  if (entry.status === "ready") return undefined;
+  if (entry.status === "loading") return "is still loading; try again";
+  if (entry.error && /\b(?:unauthenticated|unauthorized|not (?:authenticated|logged in|signed in)|(?:authentication|login|sign-in) (?:is )?required|(?:log|sign) in (?:to|first)|401 unauthorized)\b/i.test(entry.error)) {
+    return "is not authenticated; sign in on the host and try again";
+  }
+  if (entry.status === "error") return "catalog discovery failed on the host";
+  return "is unavailable on this host";
 }
 
 function check(target: string, provider: string, model: string, catalog: readonly ProviderInfo[]): TeamError | null {

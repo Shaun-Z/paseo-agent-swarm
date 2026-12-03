@@ -227,10 +227,13 @@ paseo daemon config set daemon.relay.enabled false --home "$dev_home"
 paseo daemon config set features.dictation.enabled false --home "$dev_home"
 paseo daemon config set features.voiceMode.enabled false --home "$dev_home"
 paseo daemon config set pluginsEnabled true --home "$dev_home"
+paseo daemon config set daemon.mcp.injectIntoAgents true --home "$dev_home"
 paseo --home "$dev_home" daemon start
 paseo --home "$dev_home" plugin install "$(pwd)"
 paseo --home "$dev_home" plugin ls
 ```
+
+For restricted Claude tool trials, set `ENABLE_CLAUDEAI_MCP_SERVERS=false` in the dev Claude provider's environment. Merge `"ENABLE_CLAUDEAI_MCP_SERVERS": "false"` into its `env` under `agents.providers`, preserving the other provider settings. This disables cloud connectors that Claude Code fetches from the signed-in account. Check the agent's tool inventory before sending a trial prompt. [Claude Code connector settings](https://code.claude.com/docs/en/mcp#disable-claude-ai-connectors)
 
 After each change:
 

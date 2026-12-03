@@ -15,6 +15,7 @@ npx vitest run -t "returns auto only"            # one test by name
 PASEO_RESEARCH_E2E=1 npx vitest run tests/research-live.e2e.test.ts   # opt-in live models; costs tokens, retain sessions for review
 
 dev_home="$HOME/.paseo-dev"        # development daemon; see README "Development instance"
+paseo daemon config set daemon.mcp.injectIntoAgents true --home "$dev_home"  # before the first start
 paseo --home "$dev_home" plugin install "$(pwd)"   # then `plugin ls` must show "running"
 paseo --home "$dev_home" plugin reload paseo-agent-swarm
 paseo --home "$dev_home" plugin logs paseo-agent-swarm

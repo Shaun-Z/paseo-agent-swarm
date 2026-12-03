@@ -1,0 +1,116 @@
+{
+  "hostTool": {
+    "id": "codex",
+    "enabled": true,
+    "status": "available"
+  },
+  "host": {
+    "entries": [
+      {
+        "provider": "codex",
+        "enabled": true,
+        "status": "ready",
+        "models": [
+          {
+            "provider": "codex",
+            "id": "gpt-6.2-sol",
+            "label": "GPT-6.2-Sol",
+            "defaultThinkingOptionId": "medium",
+            "thinkingOptions": [
+              {
+                "id": "low",
+                "label": "low"
+              },
+              {
+                "id": "medium",
+                "label": "medium"
+              },
+              {
+                "id": "high",
+                "label": "high"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh"
+              },
+              {
+                "id": "max",
+                "label": "max"
+              },
+              {
+                "id": "ultra",
+                "label": "ultra"
+              }
+            ]
+          }
+        ],
+        "modes": [
+          {
+            "id": "auto",
+            "label": "Default Permissions"
+          }
+        ]
+      }
+    ]
+  },
+  "checkoutLoading": {
+    "cwd": "/tmp/throwaway-project",
+    "entries": [
+      {
+        "provider": "codex",
+        "enabled": true,
+        "status": "loading"
+      }
+    ]
+  },
+  "checkoutReady": {
+    "cwd": "/tmp/throwaway-project",
+    "entries": [
+      {
+        "provider": "codex",
+        "enabled": true,
+        "status": "ready",
+        "models": [
+          {
+            "provider": "codex",
+            "id": "gpt-6.2-sol",
+            "label": "GPT-6.2-Sol",
+            "defaultThinkingOptionId": "medium",
+            "thinkingOptions": [
+              {
+                "id": "low",
+                "label": "low"
+              },
+              {
+                "id": "medium",
+                "label": "medium"
+              },
+              {
+                "id": "high",
+                "label": "high"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh"
+              },
+              {
+                "id": "max",
+                "label": "max"
+              },
+              {
+                "id": "ultra",
+                "label": "ultra"
+              }
+            ]
+          }
+        ],
+        "modes": [
+          {
+            "id": "auto",
+            "label": "Default Permissions"
+          }
+        ]
+      }
+    ]
+  }
+}

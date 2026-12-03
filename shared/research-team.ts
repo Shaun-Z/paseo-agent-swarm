@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { MEMBER_HUE_NAMES } from "./member-identity";
 import type { Team } from "./team";
-import type { ProviderInfo } from "./validate";
+import { catalogFrom, providerReadinessError, type ProviderEntry } from "./validate";
 import { TEAM_ID_PATTERN, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, TEAM_STORAGE_ROOT, teamStoragePathParts } from "./team-storage";
 import { runtimeFile } from "./swarm-paths";
 export { runtimeFile } from "./swarm-paths";
@@ -117,11 +117,13 @@ export function legacyView(team: ResearchTeam): Team {
   return { version: 1, goal: team.goal, orchestrator: { workspace: team.workspace, provider: lead.launchSnapshot.provider, model: lead.launchSnapshot.model },
     roles: team.members.map(member => ({ name: member.id, ...member.launchSnapshot, folders: [], instructions: "" })) };
 }
-export function validateResearch(team: ResearchTeam, catalog: readonly ProviderInfo[]): string[] {
+export function validateResearch(team: ResearchTeam, entries: readonly ProviderEntry[]): string[] {
+  const catalog = catalogFrom(entries);
   return team.members.flatMap(member => {
-    const provider = catalog.find(entry => entry.id === member.launchSnapshot.provider);
-    if (!provider?.ready) return [`${member.id}: provider ${member.launchSnapshot.provider} is not ready`];
-    return provider.models.some(model => model.id === member.launchSnapshot.model) ? [] : [`${member.id}: model ${member.launchSnapshot.model} is not available`];
+    const { provider, model } = member.launchSnapshot;
+    const error = providerReadinessError(entries.find(entry => entry.provider === provider));
+    if (error) return [`${member.id}: provider ${provider} ${error}`];
+    return catalog.find(entry => entry.id === provider)?.models.some(choice => choice.id === model) ? [] : [`${member.id}: model ${model} is not available`];
   });
 }
 export function memberPrompt(team: ResearchTeam, member: Member, file: string, common: string, role: string, directory = runtimeFile(team.id)): string {

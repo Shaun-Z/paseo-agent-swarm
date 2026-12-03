@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { providerCatalogEntries, type ProviderCatalogSnapshot } from "./provider-catalog";
 import { LaunchSchema, ResearchIdSchema, type ResearchTeam } from "./research-team";
-import { catalogFrom } from "./validate";
+import { catalogFrom, providerReadinessError } from "./validate";
 
 const text = z.string().trim().min(1);
 const issuePaths = z.array(z.object({ path: z.string(), message: z.string() }));
@@ -103,12 +103,14 @@ export function validateSwarmProposal(input: unknown, team: Pick<ResearchTeam, "
     if (memberIds.has(id.toLowerCase())) add(`${path}.id`, "Member ID already exists");
     memberIds.add(id.toLowerCase());
     if (!roleReferences.has(roleId)) add(`${path}.roleId`, "Role ID is unknown");
-    if (!catalog.find(provider => provider.id === launch.provider)?.ready) {
-      add(`${path}.launchSnapshot.provider`, "Provider is disabled or unavailable");
+    const provider = providers.find(entry => entry.provider === launch.provider);
+    const error = providerReadinessError(provider);
+    if (error) {
+      add(`${path}.launchSnapshot.provider`, `Provider ${error}`);
       return;
     }
-    const provider = providers.find(provider => provider.provider === launch.provider && provider.enabled && provider.status === "ready");
-    const model = provider?.models?.find(model => model.id === launch.model && model.isSelectable !== false);
+    const selectable = catalog.find(entry => entry.id === launch.provider)?.models.some(model => model.id === launch.model);
+    const model = selectable ? provider?.models?.find(model => model.id === launch.model && model.isSelectable !== false) : undefined;
     if (!model) add(`${path}.launchSnapshot.model`, "Model is unavailable or not selectable");
     if (launch.modeId !== undefined && !provider?.modes?.some(mode => mode.id === launch.modeId)) add(`${path}.launchSnapshot.modeId`, "Mode is not available for this provider");
     if (launch.thinkingOptionId !== undefined && model && !model.thinkingOptions?.some(option => option.id === launch.thinkingOptionId)) add(`${path}.launchSnapshot.thinkingOptionId`, "Thinking option is not available for this model");

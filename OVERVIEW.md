@@ -14,7 +14,7 @@ There is one team workflow. Earlier version 1 definitions are ignored and remain
 
 ## Orchestrator proposals
 
-Interactive sessions for the configured Orchestrator receive `swarm_propose_members`. The tool validates suggested Roles, members, and launch settings against the saved definition and host catalog, rejects secret-like values, and saves submissions for review in `$PASEO_TEAM_STATE_DIR/proposals/`. The read-only **Proposals** view revalidates against the current definition and catalog when read and marks stale proposals. It has no Apply action.
+Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. The tool validates suggested Roles, members, and launch settings against the saved definition and the provider catalog for that checkout, rejects secret-like values, and saves submissions for review in `$PASEO_TEAM_STATE_DIR/proposals/`. Apply and proposal validation briefly wait for requested providers that are still loading. The read-only **Proposals** view revalidates against the current definition and catalog when read and marks stale proposals. It has no Apply action.
 
 ## Configuration and activity
 
