@@ -14,6 +14,7 @@ import { allPages } from "./pagination";
 import { projectFileInfo } from "./project-files";
 import { exclusive, researchContext } from "./research-team";
 import { projectTeams, resolveProjectTeam } from "./team-directory";
+import { resolveTeamStorageRoot } from "./swarm-paths";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -32,8 +33,7 @@ const ToolInputSchema = z.object({
 type DeliveryStatus = "delivered" | "failed";
 const deliveryKey = (seq: number, deliveryId: string) => JSON.stringify([seq, deliveryId]);
 
-async function readLedger(root: string, teamId: string) {
-  const rel = teamFeedFile(teamId);
+async function readLedger(root: string, rel: string) {
   const info = await projectFileInfo(root, rel);
   const raw = info ? await readFile(join(root, rel), "utf8") : "";
   const records = new Map<number, { message: StructuredFeedMessage; pending: boolean }>();
@@ -72,7 +72,9 @@ async function readLedger(root: string, teamId: string) {
 }
 
 export async function readFeedLedger(projectRoot: string, teamId: string): Promise<StructuredFeedMessage[]> {
-  return (await readLedger(await realpath(projectRoot), teamId)).messages;
+  const root = await realpath(projectRoot);
+  const file = teamFeedFile(teamId, await resolveTeamStorageRoot(root, teamId));
+  return (await readLedger(root, file)).messages;
 }
 
 export async function readTeamFeed(
@@ -146,7 +148,11 @@ export function createTeamSendMessageTool(params: {
         }
 
         let ledger: Awaited<ReturnType<typeof readLedger>>;
-        try { ledger = await readLedger(root, params.teamId); }
+        let rel: string;
+        try {
+          rel = teamFeedFile(params.teamId, await resolveTeamStorageRoot(root, params.teamId));
+          ledger = await readLedger(root, rel);
+        }
         catch (error) { return { isError: true, text: `Could not read the team feed. The message was not delivered. ${String(error)}` }; }
         const existing = ledger.messages;
         let replyToSeq: number | undefined;
@@ -195,7 +201,6 @@ export function createTeamSendMessageTool(params: {
           timestamp: Date.now(),
         };
 
-        const rel = teamFeedFile(params.teamId);
         const append = (entry: object, leadingNewline = false) => appendFile(join(root, rel), `${leadingNewline ? "\n" : ""}${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
         try {
           await params.ensureStorage(root, params.teamId);

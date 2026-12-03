@@ -1,4 +1,4 @@
-# Optional example, not a default team. Copy to .agents/team.yaml in your Project.
+# Optional example, not a default team. Copy to .agents/swarm.yaml in your Project.
 # Fill launchSnapshot manually or from an optional Paseo Profile.
 version: 2
 id: research-team
@@ -6,22 +6,22 @@ workspace: Research # Must match the intended Workspace title.
 goal: |
   Investigate the method, verify the theory and run reproducible experiments.
 commonPromptFiles:
-  - .agents/paseo-agent-team/research-team/prompts/research-team-common.md
+  - .agents/paseo-agent-swarm/research-team/prompts/research-team-common.md
 orchestratorMemberId: anchor-main
 
 roles:
   - id: anchor
     name: Anchor
     promptFiles:
-      - .agents/paseo-agent-team/research-team/prompts/anchor.md
+      - .agents/paseo-agent-swarm/research-team/prompts/anchor.md
   - id: programmer
     name: Programmer
     promptFiles:
-      - .agents/paseo-agent-team/research-team/prompts/programmer.md
+      - .agents/paseo-agent-swarm/research-team/prompts/programmer.md
   - id: mathematician
     name: Mathematician
     promptFiles:
-      - .agents/paseo-agent-team/research-team/prompts/mathematician.md
+      - .agents/paseo-agent-swarm/research-team/prompts/mathematician.md
 
 members:
   - id: anchor-main

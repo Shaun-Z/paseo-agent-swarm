@@ -1,7 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { createHash, randomUUID } from "node:crypto";
-import { link, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { z } from "zod";
@@ -17,7 +17,9 @@ import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-setti
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from "./prompt-storage";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
-import { rebaseTeamStoragePath } from "../shared/team-storage";
+import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from "../shared/team-storage";
+import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT } from "../shared/swarm-paths";
+import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, writeProjectFile } from "./project-files";
 
 type Api = PluginHandlerContext["paseo"];
@@ -41,11 +43,14 @@ const allWorkspaces = (paseo: Api) => allPages(cursor => paseo.workspaces.list({
 async function hasAppliedTeam(project: Project, teamId: string, workspaces: Awaited<ReturnType<typeof allWorkspaces>>, entries: Awaited<ReturnType<typeof allAgents>>): Promise<boolean> {
   const workspaceIds = new Set(workspaces.filter(workspace => workspace.projectId === project.id).map(workspace => workspace.id));
   if (entries.some(({ agent }) => !agent.archivedAt && agent.workspaceId && workspaceIds.has(agent.workspaceId) && agent.labels[TEAM_LABEL] === teamId)) return true;
-  try { await lstat(join(project.root, runtimeFile(teamId))); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  return !!await existingRuntimeFile(project.root, teamId);
 }
 export async function readResearchRuntime(root: string, teamId: string) {
-  try { return RuntimeSchema.parse(JSON.parse(await readFile(join(root, runtimeFile(teamId)), "utf8"))); }
+  const file = await existingRuntimeFile(root, teamId);
+  return file ? readResearchRuntimeFile(root, file) : null;
+}
+export async function readResearchRuntimeFile(root: string, file: string) {
+  try { return RuntimeSchema.parse(JSON.parse(await readFile(join(root, file), "utf8"))); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
 export async function atomic(file: string, text: string, overwrite = true) {
@@ -67,7 +72,7 @@ export async function atomic(file: string, text: string, overwrite = true) {
 async function ignoreRuntime(root: string) {
   const file = join(root, ".gitignore");
   const text = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
-  const rule = "/.agents/.runtime/paseo-agent-team/";
+  const rule = `/${SWARM_RUNTIME_ROOT}/`;
   if (!text.split(/\r?\n/).includes(rule)) await atomic(file, `${text}${text && !text.endsWith("\n") ? "\n" : ""}${rule}\n`);
 }
 export async function readPrompt(root: string, path: string): Promise<string> {
@@ -78,12 +83,15 @@ export async function readPrompt(root: string, path: string): Promise<string> {
   return readFile(file, "utf8");
 }
 async function compiled(root: string, team: ResearchTeam, file: string, copies?: ReadonlyMap<string, Buffer>) {
-  const env = teamEnvironment(await realpath(root), team.id);
+  const canonicalRoot = await realpath(root);
+  const store = await resolveTeamStorageRoot(canonicalRoot, team.id, [...copies?.keys() ?? []]);
+  const env = teamEnvironment(canonicalRoot, team.id, store);
+  const runtime = await existingRuntimeFile(canonicalRoot, team.id) ?? runtimeFile(team.id);
   const prompt = (path: string) => copies?.get(path)?.toString("utf8") ?? readPrompt(root, path);
   const common = (await Promise.all(team.commonPromptFiles.map(prompt))).join("\n\n");
   const roles = new Map(await Promise.all(team.roles.map(async role => [role.id, (await Promise.all(role.promptFiles.map(prompt))).join("\n\n")] as const)));
   return new Map(team.members.map(member => {
-    const systemPrompt = memberPrompt(team, member, file, common, roles.get(member.roleId)!);
+    const systemPrompt = memberPrompt(team, member, file, common, roles.get(member.roleId)!, runtime);
     const fingerprint = createHash("sha256").update(canonical({ config: member.launchSnapshot, systemPrompt, env })).digest("hex");
     return [member.id, { systemPrompt, fingerprint }];
   }));
@@ -94,9 +102,14 @@ async function planStorageMigration(root: string, team: ResearchTeam, originId: 
   const records = new Set(team.recordFiles);
   const files = new Set([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...records]);
   for (const file of files) {
-    const source = rebaseTeamStoragePath(file, team.id, originId);
-    if (source === file || await projectFileInfo(root, file)) continue;
-    if (!await projectFileInfo(root, source)) {
+    const owner = teamStoragePathParts(file);
+    if (owner?.teamId.toLowerCase() !== team.id.toLowerCase() || await projectFileInfo(root, file)) continue;
+    let source: string | undefined;
+    for (const store of [owner.root, ...TEAM_STORAGE_ROOTS.filter(root => root !== owner.root)]) {
+      const candidate = rebaseTeamStoragePath(file, team.id, originId, store);
+      if (await projectFileInfo(root, candidate)) { source = candidate; break; }
+    }
+    if (!source) {
       // Records are optional at Apply time. Storage bootstrap can seed PROJECT_STATE.md.
       if (records.has(file)) continue;
       throw new Error(`Required prompt is missing: ${file}`);
@@ -207,8 +220,9 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   }
   if (destinationAppeared) prompts = await compiled(root, team, file);
   const env = await ensureTeamStorage(project.root, team.id);
+  const runtime = await existingRuntimeFile(root, team.id) ?? runtimeFile(team.id);
   let previous: z.infer<typeof RuntimeSchema> | null = null;
-  try { const saved = await readResearchRuntime(project.root, team.id); if (saved?.workspaceId === workspaceId) previous = saved; }
+  try { const saved = await readResearchRuntimeFile(root, runtime); if (saved?.workspaceId === workspaceId) previous = saved; }
   catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
   const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap(member => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [{ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" }] : []; }) };
   if ([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.startsWith(`${PROMPT_STORE}/`))) {
@@ -222,7 +236,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   await ignoreRuntime(project.root);
   const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
   await atomic(join(project.root, file), serializeTeamConfig(file, team, source));
-  await atomic(join(project.root, runtimeFile(team.id)), JSON.stringify(directory, null, 2) + "\n");
+  await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
   for (const { agent } of entries) if (!agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === team.id && !team.members.some(member => member.id === agent.labels[MEMBER_LABEL])) await paseo.agents.ref(agent.id).archive();
   // Save routing after each successful create so partial failure is recoverable.
   for (const member of team.members) {
@@ -242,7 +256,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
       });
       directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint });
     } else directory.members.push({ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" });
-    await atomic(join(project.root, runtimeFile(team.id)), JSON.stringify(directory, null, 2) + "\n");
+    await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
   return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file) };
@@ -260,16 +274,26 @@ function transferPath(root: string, path: string) {
   return file;
 }
 
+async function resolveExportParent(directory: string): Promise<string> {
+  try { return await realpath(directory); }
+  catch (error) {
+    const parent = dirname(directory);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+    return join(await resolveExportParent(parent), basename(directory));
+  }
+}
+
 /** Shared by file and Git imports; source bindings survive only unchanged launch snapshots. */
 export async function researchDefinitionWrites(root: string, workspaceId: string | undefined, file: string, before: ResearchTeam | null, team: ResearchTeam, source?: string) {
   const writes = [{ file, text: serializeTeamConfig(file, team, source) }];
-  const saved = await readResearchRuntime(root, team.id);
-  if (workspaceId && saved?.workspaceId === workspaceId) {
+  const runtime = await existingRuntimeFile(root, team.id);
+  const saved = runtime ? await readResearchRuntimeFile(root, runtime) : null;
+  if (runtime && workspaceId && saved?.workspaceId === workspaceId) {
     const bindings = Object.fromEntries(Object.entries(saved.bindings).filter(([id]) => {
       const old = before?.members.find(member => member.id === id), next = team.members.find(member => member.id === id);
       return old && next && canonical(old.launchSnapshot) === canonical(next.launchSnapshot);
     }));
-    if (canonical(bindings) !== canonical(saved.bindings)) writes.unshift({ file: runtimeFile(team.id), text: JSON.stringify({ ...saved, bindings }, null, 2) + "\n" });
+    if (canonical(bindings) !== canonical(saved.bindings)) writes.unshift({ file: runtime, text: JSON.stringify({ ...saved, bindings }, null, 2) + "\n" });
   }
   return writes;
 }
@@ -284,7 +308,7 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
     if ("projectId" in target) return { file: sourceFile, team: incoming };
     const { workspace, listing, own } = await researchContext(target, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
-    const team = { ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) };
+    const team = ResearchTeamSchema.parse({ ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) });
     if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
     const file = own?.file ?? teamFileFor(team, listing.teams, listing.names);
     for (const write of await researchDefinitionWrites(project.root, target.workspaceId, file, own?.team ?? null, team, /\.ya?ml$/i.test(sourceFile) ? source : undefined)) await atomic(join(project.root, write.file), write.text);
@@ -300,11 +324,11 @@ export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     if (!own) throw new Error("Save the Workspace team configuration before exporting");
     const file = transferPath(project.root, path);
-    const parent = await realpath(dirname(file)).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return dirname(file); throw error; });
+    const parent = await resolveExportParent(dirname(file));
     const locations = [relative(project.root, file), relative(await realpath(project.root), join(parent, basename(file)))];
     if (locations.some(location => {
       const rel = location.replace(/\\/g, "/").toLowerCase();
-      return /^\.agents\/team\.(json|ya?ml)$/.test(rel) || /^\.agents\/teams\/[^/]+\.(json|ya?ml)$/.test(rel) || rel.startsWith(".agents/.runtime/paseo-agent-team/");
+      return isManagedDefinition(rel) || RUNTIME_ROOTS.some(root => rel.startsWith(`${root}/`));
     })) throw new Error("Choose an export destination outside this Project's active team configuration and runtime locations");
     const source = await readFile(join(project.root, own.file), "utf8");
     const team = ResearchTeamSchema.parse(parseTeamConfig(own.file, source));

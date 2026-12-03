@@ -1,5 +1,5 @@
 import { ProjectPathSchema, ResearchIdSchema, type Member, type ResearchTeam } from "../shared/research-team";
-import { rebaseTeamStoragePath } from "../shared/team-storage";
+import { rebaseTeamStoragePath, TEAM_STORAGE_ROOT } from "../shared/team-storage";
 
 type Role = ResearchTeam["roles"][number];
 type RoleRow = Role & { rowKey: number; promptSources: string[] };
@@ -46,10 +46,11 @@ export function serializeTeamEditorDraft(draft: TeamEditorDraft): { team: Resear
 }
 
 function projectPaths(paths: string[], originId: string, id: string): string[] {
+  if (id === originId) return paths;
   return paths.map(path => {
     const normalized = ProjectPathSchema.safeParse(path);
     if (!normalized.success) return path;
-    const rebased = rebaseTeamStoragePath(normalized.data, originId, id);
+    const rebased = rebaseTeamStoragePath(normalized.data, originId, id, TEAM_STORAGE_ROOT);
     return rebased === normalized.data ? path : rebased;
   });
 }

@@ -3,6 +3,8 @@ import { MEMBER_HUE_NAMES } from "./member-identity";
 import type { Team } from "./team";
 import type { ProviderInfo } from "./validate";
 import { TEAM_ID_PATTERN, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, TEAM_STORAGE_ROOT, teamStoragePathParts } from "./team-storage";
+import { runtimeFile } from "./swarm-paths";
+export { runtimeFile } from "./swarm-paths";
 
 export const ResearchIdSchema = z.string().trim().regex(TEAM_ID_PATTERN, "use letters, digits, underscores or hyphens");
 const id = ResearchIdSchema;
@@ -77,7 +79,6 @@ export type Member = ResearchTeam["members"][number];
 export const TEAM_LABEL = "paseo-agent-team.team";
 export const MEMBER_LABEL = "paseo-agent-team.member";
 export const CONFIG_LABEL = "paseo-agent-team.config";
-export const runtimeFile = (teamId: string) => `.agents/.runtime/paseo-agent-team/${teamId}.json`;
 
 export function launchFromProfile(profile: AgentProfile) {
   return { provider: profile.provider, model: profile.model ?? "", ...(profile.modeId ? { modeId: profile.modeId } : {}),
@@ -103,10 +104,10 @@ export function validateResearch(team: ResearchTeam, catalog: readonly ProviderI
     return provider.models.some(model => model.id === member.launchSnapshot.model) ? [] : [`${member.id}: model ${member.launchSnapshot.model} is not available`];
   });
 }
-export function memberPrompt(team: ResearchTeam, member: Member, file: string, common: string, role: string): string {
+export function memberPrompt(team: ResearchTeam, member: Member, file: string, common: string, role: string, directory = runtimeFile(team.id)): string {
   return [common, role, "## Paseo team coordination",
     `Team: ${team.id}. Your member ID: ${member.id}. Your role: ${member.roleId}.`,
-    `Team definition: ${file}. Current member directory: ${runtimeFile(team.id)}. Paths are relative to the Project root.`,
+    `Team definition: ${file}. Current member directory: ${directory}. Paths are relative to the Project root.`,
     "Before contacting anyone, read the current directory and use the recipient member's agentId. Never infer identity from a role or an old agent ID.",
     "Use Paseo's native send_agent_prompt with notifyOnFinish: false for tasks, questions and replies. Send proactively; do not wait for automatic completion callbacks or poll continuously.",
     "Do not create additional agents, change another member's launch settings, or substitute a provider/model/mode. Only the user configures members.",

@@ -1,6 +1,6 @@
 import { workspaceLabel } from "./apply-plan";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "./research-team";
-import { teamStateDirectory } from "./team-storage";
+import { TEAM_STORAGE_ROOTS, teamStateDirectory } from "./team-storage";
 
 type Workspace = Parameters<typeof workspaceLabel>[0] & {
   projectId: string;
@@ -24,7 +24,7 @@ export function buildTeamDeleteScope(
   team: ResearchTeam,
   workspaces: readonly Workspace[],
   agents: readonly Agent[],
-  runtimeWorkspaceId?: string,
+  runtimeWorkspaceIds: string | readonly string[] = [],
 ) {
   const titleKey = (title: string) => title.trim().toLowerCase();
   const projectWorkspaces = workspaces.filter(workspace => workspace.projectId === projectId);
@@ -35,7 +35,8 @@ export function buildTeamDeleteScope(
     return agent.labels[TEAM_LABEL] === team.id && memberId ? [{ agentId: agent.id, memberId }] : [];
   });
   const memberAgents = new Set(members.map(member => member.agentId));
-  const candidates = projectWorkspaces.filter(workspace => workspace.id === runtimeWorkspaceId || titleKey(workspaceLabel(workspace)) === titleKey(team.workspace))
+  const runtimeIds = new Set(typeof runtimeWorkspaceIds === "string" ? [runtimeWorkspaceIds] : runtimeWorkspaceIds);
+  const candidates = projectWorkspaces.filter(workspace => runtimeIds.has(workspace.id) || titleKey(workspaceLabel(workspace)) === titleKey(team.workspace))
     .map(workspace => {
       const reason = workspaceSkipReason(workspace);
       return {
@@ -43,12 +44,14 @@ export function buildTeamDeleteScope(
         otherAgentCount: live.filter(agent => agent.workspaceId === workspace.id && !memberAgents.has(agent.id)).length,
       };
     });
-  if (runtimeWorkspaceId && !workspaces.some(workspace => workspace.id === runtimeWorkspaceId)) {
-    candidates.push({ id: runtimeWorkspaceId, title: team.workspace, available: false, reason: "Workspace is missing or already archived.", otherAgentCount: 0 });
+  for (const id of runtimeIds) {
+    if (!workspaces.some(workspace => workspace.id === id)) {
+      candidates.push({ id, title: team.workspace, available: false, reason: "Workspace is missing or already archived.", otherAgentCount: 0 });
+    }
   }
 
-  const namespace = `${teamStateDirectory(team.id)}/`;
+  const namespaces = TEAM_STORAGE_ROOTS.map(root => `${teamStateDirectory(team.id, root)}/`);
   const references = [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...(team.recordFiles ?? [])];
-  const externalPaths = [...new Set(references.filter(path => !path.startsWith(namespace)))].sort();
+  const externalPaths = [...new Set(references.filter(path => !namespaces.some(namespace => path.startsWith(namespace))))].sort();
   return { members, workspaces: candidates, externalPaths };
 }

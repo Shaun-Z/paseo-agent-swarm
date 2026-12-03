@@ -6,7 +6,7 @@ import { applyResearch } from "../server/research-team";
 import { parseTeamConfig, serializeTeamConfig } from "../server/team-config";
 import { researchApplyRpc } from "../shared/research-rpc";
 import { runtimeFile, type ResearchTeam } from "../shared/research-team";
-import { teamProjectState } from "../shared/team-storage";
+import { LEGACY_TEAM_STORAGE_ROOT, TEAM_STORAGE_ROOT, teamProjectState } from "../shared/team-storage";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture, type ServerFixture } from "./fixtures/team-server";
 
@@ -88,7 +88,7 @@ describe("#2 Apply copies missing template files from the storage origin", () =>
 
     await apply(f, team, ORIGIN);
 
-    expect(await readFile(join(f.root, teamProjectState(CURRENT)), "utf8")).toBe("# Imported template\n");
+    expect(await readFile(join(f.root, teamProjectState(CURRENT, LEGACY_TEAM_STORAGE_ROOT)), "utf8")).toBe("# Imported template\n");
     expect(await readFile(join(f.root, originPath("PROJECT_STATE.md")), "utf8")).toBe("# Imported template\n");
   });
 
@@ -104,7 +104,29 @@ describe("#2 Apply copies missing template files from the storage origin", () =>
     const result = await apply(f, team, ORIGIN);
 
     expect(result.workspaceId).toBe("wks");
+    expect(await readFile(join(f.root, teamProjectState(CURRENT, LEGACY_TEAM_STORAGE_ROOT)), "utf8")).toBe("# Generic project template\n");
+    expect(f.creates).toHaveLength(3);
+  });
+
+  it("migrates from a legacy origin into swarm storage and seeds PROJECT_STATE in swarm", async () => {
+    const f = await createServerFixture();
+    fixtures.push(f);
+    await seedOrigin(f);
+    await put(f, "templates/PROJECT_STATE.md", "# Generic project template\n");
+    const swarmCurrent = (rest: string) => `${TEAM_STORAGE_ROOT}/${CURRENT}/${rest}`;
+    const team: ResearchTeam = {
+      ...teamFixture(),
+      id: CURRENT,
+      commonPromptFiles: [swarmCurrent("prompts/common.md")],
+      roles: teamFixture().roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(path => swarmCurrent(path)) })),
+      recordFiles: [swarmCurrent("PROJECT_STATE.md")],
+    };
+
+    const result = await apply(f, team, ORIGIN);
+
+    expect(result.workspaceId).toBe("wks");
     expect(await readFile(join(f.root, teamProjectState(CURRENT)), "utf8")).toBe("# Generic project template\n");
+    expect(await readFile(join(f.root, swarmCurrent("prompts/common.md")), "utf8")).toBe(`${ORIGIN} common instructions`);
     expect(f.creates).toHaveLength(3);
   });
 

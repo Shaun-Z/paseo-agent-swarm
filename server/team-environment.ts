@@ -2,29 +2,32 @@ import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plug
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
-import { PROJECT_STATE_TEMPLATE, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, teamProjectState, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
+import { PROJECT_STATE_TEMPLATE, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, teamProjectState, teamPromptsDirectory, teamStateDirectory, type TeamStorageRoot } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamIgnoreWrite } from "./prompt-storage";
 import { projectOf, projectTeams, resolveProjectTeam } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
 import { workspaceLabel } from "../shared/apply-plan";
+import { resolveTeamStorageRoot } from "./swarm-paths";
 
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
-export function teamEnvironment(root: string, teamId: string) {
-  return { [TEAM_STATE_ENV]: resolve(root, teamStateDirectory(teamId)), [TEAM_PROMPTS_ENV]: resolve(root, teamPromptsDirectory(teamId)) };
+export function teamEnvironment(root: string, teamId: string, store: TeamStorageRoot) {
+  return { [TEAM_STATE_ENV]: resolve(root, teamStateDirectory(teamId, store)), [TEAM_PROMPTS_ENV]: resolve(root, teamPromptsDirectory(teamId, store)) };
 }
 /** Seed only a missing working copy. Templates and existing progress are never modified. */
 export async function ensureTeamStorage(projectRoot: string, teamId: string) {
-  const root = await realpath(projectRoot), state = teamProjectState(teamId);
-  await projectFileInfo(root, `${teamPromptsDirectory(teamId)}/.directory-check`);
-  await mkdir(join(root, teamPromptsDirectory(teamId)), { recursive: true });
-  const ignore = await teamIgnoreWrite(root);
+  const root = await realpath(projectRoot);
+  const store = await resolveTeamStorageRoot(root, teamId);
+  const state = teamProjectState(teamId, store), prompts = teamPromptsDirectory(teamId, store);
+  await projectFileInfo(root, `${prompts}/.directory-check`);
+  await mkdir(join(root, prompts), { recursive: true });
+  const ignore = await teamIgnoreWrite(root, store);
   if (ignore) await writeProjectFile(root, ignore.file, ignore.text);
   if (!await projectFileInfo(root, state)) {
     const template = await projectImportText(root, PROJECT_STATE_TEMPLATE) ?? emptyState;
     await writeProjectFile(root, state, template, false);
   }
-  return teamEnvironment(root, teamId);
+  return teamEnvironment(root, teamId, store);
 }
 
 /** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */

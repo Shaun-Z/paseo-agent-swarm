@@ -36,9 +36,9 @@ Paseo bundles the TypeScript sources. Use `paseo plugin reload paseo-agent-swarm
 
 ## Configure a team
 
-1. Create common and Role prompt files under `.agents/paseo-agent-team/<teamId>/prompts/` in your Project. Their paths are explicitly configured; no prompt directories are scanned. Apply creates a self-ignored `.agents/paseo-agent-team/.gitignore` to keep local prompts and state out of Git without changing root ignore rules for these files.
+1. Create common and Role prompt files under `.agents/paseo-agent-swarm/<teamId>/prompts/` in your Project. Their paths are explicitly configured; no prompt directories are scanned. Apply creates a self-ignored `.agents/paseo-agent-swarm/.gitignore` to keep local prompts and state out of Git without changing root ignore rules for these files.
 2. Open the Workspace's **Agent team** panel and choose **Create configuration**, or choose **Agent teams → New team** and then **Create configuration**. Start with empty Roles and members, fill the goal and prompt paths, add members, configure launch settings manually or copy a Profile, and choose the Orchestrator.
-3. Alternatively, write `.agents/team.yaml` or a `.yaml`, `.yml` or `.json` file under `.agents/teams/`, optionally adapting [`templates/research/team.yaml`](templates/research/team.yaml). The single-team names `.agents/team.yml` and `.agents/team.json` are also supported. Set `workspace` to the intended Paseo Workspace title, then **Reload from file**. A team without an active Workspace appears in **Agent teams**, where **Start new workspace** applies it.
+3. Alternatively, write `.agents/swarm.yaml` or a `.yaml`, `.yml` or `.json` file under `.agents/swarms/`, optionally adapting [`templates/research/team.yaml`](templates/research/team.yaml). The single-team names `.agents/swarm.yml` and `.agents/swarm.json` are also supported. Set `workspace` to the intended Paseo Workspace title, then **Reload from file**. A team without an active Workspace appears in **Agent teams**, where **Start new workspace** applies it.
 4. Press **Apply**. Both configuration methods use the same editor. UI creation writes a YAML team definition; existing files retain their format. Apply creates or reuses independent idle member sessions without sending model tasks. Before Apply, Create configuration only opens a draft and does not write files or create sessions.
 5. Open the Orchestrator's conversation and give it a task. It can wake any configured member by sending a native Paseo message. Members can discuss directly with one another and proactively send curated findings or blockers to the Orchestrator.
 
@@ -58,7 +58,7 @@ Opposite message directions use separate paths and count badges. Filled arrowhea
 
 The Dashboard's **Timeline** merges current and archived sessions of configured members. It defaults to member messages, newest first. **All activity** adds user instructions, local replies, tools and events. Search stays visible; participant, activity and date/time controls expand through **Filters**. Select a graph arrow's message count to view that exchange. Expand a record for full text, tool details and native conversation links. Matching records are displayed 20 at a time. History is observed for the user; it is not forwarded to the Orchestrator.
 
-The **Team feed** panel opens in the right Explorer sidebar (and optionally as a Workspace tab) to present team conversations as a chronological Discord/Slack-style feed. Interactive member sessions receive a launch-only `team_send_message` tool that requires `toMemberId`, `threadId`, a concise `summary`, and optional `replyTo` (`#N`) references, persisting structured records in `.agents/paseo-agent-team/<teamId>/feed.jsonl` while delivering via queued native messages. The feed fuses those structured records with causal timeline reconstruction for historical sessions and native `send_agent_prompt` calls, displaying one- or two-line previews (expandable to Markdown), clickable cite links that scroll to and highlight the referenced message, and grouped peer threads.
+The **Team feed** panel opens in the right Explorer sidebar (and optionally as a Workspace tab) to present team conversations as a chronological Discord/Slack-style feed. Interactive member sessions receive a launch-only `team_send_message` tool that requires `toMemberId`, `threadId`, a concise `summary`, and optional `replyTo` (`#N`) references, persisting structured records in `.agents/paseo-agent-swarm/<teamId>/feed.jsonl` while delivering via queued native messages. The feed fuses those structured records with causal timeline reconstruction for historical sessions and native `send_agent_prompt` calls, displaying one- or two-line previews (expandable to Markdown), clickable cite links that scroll to and highlight the referenced message, and grouped peer threads.
 
 The tool appends the full message with `status: "pending"` before requesting delivery. It then appends a marker with the same `seq` and `deliveryId`, using `status: "delivered"` for an accepted send or `status: "failed"` and an `error` for a failed send. The feed displays confirmed ledger messages and older records without a status. Hidden attempts still reserve their message numbers. Replies can cite confirmed, legacy, and pending numbers.
 
@@ -78,11 +78,11 @@ Editing a Paseo Profile does not silently change a member. Reselect the Profile,
 
 Teams match Workspaces by the team definition's `workspace` title. After renaming a Workspace, use **Reconnect** from the sidebar's team row. A Project can contain several teams, each in its own Workspace. **Start in a new workspace** restores a saved team when its Workspace is missing.
 
-**Delete team** previews the member sessions, configuration paths, development records and references outside the team’s storage. Confirming archives the team’s labelled member sessions, removes the local member directory and team-owned `prompts/` folder, and removes the definition once file cleanup succeeds. **Keep development records** is on by default. Turn it off to remove the entire team storage directory, including the working state, feed and member-written files. External references stay in place for manual cleanup. **Also archive Workspace** is off by default and runs after file deletion. Managed worktrees and separate checkouts are skipped. A Workspace archive failure leaves deleted files deleted.
+**Delete team** previews the member sessions, configuration paths, development records and references outside the team’s storage. Confirming archives the team’s labelled member sessions, removes local member directory files and team-owned `prompts/` folders from both layouts, and removes the definition once file cleanup succeeds. **Keep development records** is on by default. Turn it off to remove all storage directories for the team, including the working state, feed and member-written files. External references stay in place for manual cleanup. **Also archive Workspace** is off by default and runs after file deletion. Managed worktrees and separate checkouts are skipped. A Workspace archive failure leaves deleted files deleted.
 
 ## Team definition
 
-One team file configures the whole team in one Workspace: goal, common prompt files, Roles, members, launch parameters and Orchestrator. New configurations default to `.agents/teams/<workspace>.yaml`. The loader accepts `.json`, `.yaml` and `.yml` in `.agents/teams/`, and `.agents/team.json`, `.agents/team.yaml` or `.agents/team.yml`. Existing files retain their path and format. Use exactly one definition per Workspace; duplicate definitions are reported instead of picking a format by priority.
+One team file configures the whole team in one Workspace: goal, common prompt files, Roles, members, launch parameters and Orchestrator. New configurations default to `.agents/swarms/<workspace>.yaml`. The loader accepts `.json`, `.yaml` and `.yml` in `.agents/swarms/`, and `.agents/swarm.json`, `.agents/swarm.yaml` or `.agents/swarm.yml`. Existing files retain their path and format. The plugin also reads legacy `.agents/teams/` and `.agents/team.{json,yaml,yml}` definitions and legacy `paseo-agent-team` storage and runtime paths. When both storage or runtime locations exist for an ID, the swarm location is used. Use exactly one definition per Workspace; duplicate definitions are reported instead of picking a format by priority.
 
 You can create the configuration through the editor or write the file directly. Match `workspace` to the intended Paseo Workspace title and fill the launch snapshots from the Profiles you selected. Open **Agent team**, use **Reload from file** if the editor was already open, review, then **Apply**. Reload discards unsaved form edits and does not create sessions. A definition with no active Workspace is listed under **Agent teams**, where **Start new workspace** applies it. Saving a file alone does not create or restart sessions. Existing sessions are reused; changed prompts or launch settings require an explicit member reset.
 
@@ -95,17 +95,17 @@ workspace: Research # Match the Paseo Workspace title.
 goal: |
   Investigate and validate a method.
 commonPromptFiles:
-  - .agents/paseo-agent-team/research-team/prompts/research-team-common.md
+  - .agents/paseo-agent-swarm/research-team/prompts/research-team-common.md
 orchestratorMemberId: anchor-main
 roles:
   - id: anchor
     name: Anchor
     promptFiles:
-      - .agents/paseo-agent-team/research-team/prompts/anchor.md
+      - .agents/paseo-agent-swarm/research-team/prompts/anchor.md
   - id: programmer
     name: Programmer
     promptFiles:
-      - .agents/paseo-agent-team/research-team/prompts/programmer.md
+      - .agents/paseo-agent-swarm/research-team/prompts/programmer.md
 members:
   - id: anchor-main
     roleId: anchor
@@ -119,7 +119,7 @@ members:
       model: YOUR_MODEL
 ```
 
-An optional three-Role example is available in [`templates/research/team.yaml`](templates/research/team.yaml). It is not automatically loaded. The provider and model placeholders must be filled from user-selected Profiles; preserve `modeId`, `thinkingOptionId` and `featureValues` when set. Files store launch snapshots rather than Profile names, so sharing a team does not depend on another host's Profile IDs. Team definitions are intended for git. Host-local Profile bindings and agent IDs remain JSON in `.agents/.runtime/paseo-agent-team/`, which Apply excludes through the Project's `.gitignore`.
+An optional three-Role example is available in [`templates/research/team.yaml`](templates/research/team.yaml). It is not automatically loaded. The provider and model placeholders must be filled from user-selected Profiles; preserve `modeId`, `thinkingOptionId` and `featureValues` when set. Files store launch snapshots rather than Profile names, so sharing a team does not depend on another host's Profile IDs. Team definitions are intended for git. Host-local Profile bindings and agent IDs remain JSON in `.agents/.runtime/paseo-agent-swarm/`, which Apply excludes through the Project's `.gitignore`.
 
 YAML supports comments and multiline text. Editor saves retain unchanged nodes and their comments where possible; edits involving aliases may rebuild the document to preserve launch settings. JSON and YAML use the same version 2 schema. Syntax errors, duplicate YAML keys and conflicting team ownership are reported with the filename. Version 1 definitions remain ignored.
 
@@ -143,13 +143,13 @@ Common prompts and each Role's prompt paths include a **Choose prompt files** dr
 
 ## Import and compare a Git repository
 
-The **Import from Git** icon is available before and after configuring a team, including the project-level creation editor. Enter an HTTPS or SSH Git URL and a branch, tag or commit (default `HEAD`). Git must be installed and authenticated on the current agent host. Fetch resolves one commit without checking out files or running repository scripts, hooks, filters or submodules. Select a JSON/YAML version 2 team definition, such as root `team.yaml` or `.agents/team.yaml`; conventional paths are listed, and other tracked configuration paths can be entered explicitly. Referenced prompt paths are relative to the repository root. For example, [Multi-Agent Scientific Research Framework](https://github.com/Shaun-Z/Multi-Agent-Scientific-Research-Framework) provides `team.yaml` and its Role/common prompts.
+The **Import from Git** icon is available before and after configuring a team, including the project-level creation editor. Enter an HTTPS or SSH Git URL and a branch, tag or commit (default `HEAD`). Git must be installed and authenticated on the current agent host. Fetch resolves one commit without checking out files or running repository scripts, hooks, filters or submodules. Select a JSON/YAML version 2 team definition, such as root `swarm.yaml` or `.agents/swarm.yaml`; conventional paths are listed, and other tracked configuration paths can be entered explicitly. Referenced prompt paths are relative to the repository root. For example, [Multi-Agent Scientific Research Framework](https://github.com/Shaun-Z/Multi-Agent-Scientific-Research-Framework) provides `team.yaml` and its Role/common prompts.
 
 **Compare configuration** reads the saved local definition and referenced prompt contents. For a new team, creation items are selected for review. For an existing team, all updates start unselected. Select Role names or prompt paths, member names or Role assignments, individual launch fields (provider, model, mode, thinking, features), common prompt paths, goal, Orchestrator, and prompt contents independently. Expand each item to see its full local and repository values. Local-only Roles and members can be removed explicitly; unselected entries and local-only prompt files are retained. Dependent Role/member selections must form a valid team, and every final prompt reference must exist locally or be selected for import.
 
 **Import selected** saves only selected prompt files and the merged team definition, then reloads the editor draft. Existing Team ID, Workspace title, definition path and format are retained. New teams save YAML. Unchanged member launch snapshots keep source Profile bindings; importing different launch parameters removes that member's binding without selecting another Profile. No sessions are started, archived or reset. Review launch settings and use Apply and explicit member reset afterward.
 
-Imported prompts go under `.agents/paseo-agent-team/<teamId>/prompts/`. A leading repository `prompts/` prefix is removed; other source subdirectories are retained and conflicting destinations are rejected. Common and Role references are rewritten before comparison. For example, `prompts/anchor.md` becomes `.agents/paseo-agent-team/research-team/prompts/anchor.md`. The store's self-ignored `.gitignore` excludes its contents without modifying root ignore rules. Existing custom files and unselected references elsewhere are retained.
+Imported prompts go into the resolved prompt directory, which defaults to `.agents/paseo-agent-swarm/<teamId>/prompts/`. A leading repository `prompts/` prefix is removed; other source subdirectories are retained and conflicting destinations are rejected. Common and Role references are rewritten before comparison. For example, `prompts/anchor.md` becomes `.agents/paseo-agent-swarm/research-team/prompts/anchor.md`. The store's self-ignored `.gitignore` excludes its contents without modifying root ignore rules. Existing custom files and unselected references elsewhere are retained.
 
 ## Team storage environment
 
@@ -157,12 +157,12 @@ All configured members receive absolute paths on the current agent host:
 
 | Environment variable | Default directory |
 | --- | --- |
-| `PASEO_TEAM_STATE_DIR` | `<Project>/.agents/paseo-agent-team/<teamId>/` |
+| `PASEO_TEAM_STATE_DIR` | `<Project>/.agents/paseo-agent-swarm/<teamId>/` |
 | `PASEO_TEAM_PROMPTS_DIR` | `$PASEO_TEAM_STATE_DIR/prompts/` |
 
 The canonical working record is `$PASEO_TEAM_STATE_DIR/PROJECT_STATE.md`. A Git template may contain `templates/PROJECT_STATE.md`; the import preview offers it only when the working copy is absent. Import never overwrites existing progress, even if the file is created after preview. Prompt bodies and their environment-variable references are copied unchanged. The plugin neither scans `docs/` for records nor rewrites `docs/` strings. Agents use the working copy and do not modify the source template.
 
-When editing a Team ID before the first Apply, the editor rewrites team-owned prompt and record paths to the new ID. This includes imported definitions that have no runtime file or active labelled sessions. Apply verifies the prompts, copies available files without replacing existing files, and updates an imported definition in place. The original storage directory stays in place for manual cleanup. Validation rejects references into another team's storage directory.
+When editing a Team ID before the first Apply, the editor rewrites team-owned prompt and record paths to the new ID under the swarm storage root. This includes imported definitions that have no runtime file or active labelled sessions. Apply verifies the prompts, copies available files without replacing existing files, and updates an imported definition in place. The original storage directory stays in place for manual cleanup. Validation rejects references into another team's storage directory.
 
 On Apply or an interactive reopen, the plugin creates any missing storage directories and state file. Initialization uses the Project's own `templates/PROJECT_STATE.md` when present, otherwise a minimal empty state. It never reads existing progress into system prompts or fingerprints. A session-open hook restores the two variables on create, resume and refresh for labelled, configured members, preserves unrelated environment variables, and skips history reads and unrelated agents. Existing running conversations adopt new prompt instructions through the normal explicit reset workflow; no model tasks or automatic resets are sent.
 
@@ -176,7 +176,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 
 - **Also archive Workspace** is off by default. It applies only to the team’s title-matched or runtime Workspace candidates that use the Project root checkout. Paseo also archives any other active agents in those Workspaces. A failed member archive prevents file deletion. Workspace archiving runs after file deletion, and a Workspace archive failure leaves the files deleted. Managed worktrees and separate checkouts are skipped.
 
-- Managed prompts and state are local and ignored under `.agents/paseo-agent-team/`; team definitions remain separately versionable. Existing files are not automatically moved or untracked. YAML prompt paths remain Project-relative; environment variables are supplied to members for working-file access. Apply/reset is still required to update session instructions.
+- Managed prompts and state are local and ignored under `.agents/paseo-agent-swarm/`; team definitions remain separately versionable. Existing files are not automatically moved or untracked. YAML prompt paths remain Project-relative; environment variables are supplied to members for working-file access. Apply/reset is still required to update session instructions.
 - Git import requires host Git access and a version 2 team definition with explicit prompt paths. It does not infer Roles from prompt directories, merge arbitrary repository files, or synchronize future repository updates automatically. Preview compares saved files and importing replaces the editor draft. At the ten-source limit, a fetch evicts the oldest idle source. If all ten are in use, wait for a comparison or import to finish before fetching again.
 - Launch settings are stored per member. Manually switching providers clears feature overrides from the previous provider. If feature loading fails with overrides present, the editor lets you clear them from the draft. Apply checks provider/model availability and validates feature overrides with the host. Existing sessions require explicit reset to adopt saved changes.
 - Secondary actions use icons with hover/focus hints and accessibility labels. Compact clients present Load/Export in a Paseo sheet; modal size and gestures follow the host client.

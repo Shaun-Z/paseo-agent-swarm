@@ -4,6 +4,7 @@ import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { workspaceLabel } from "../shared/apply-plan";
 import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { DEFINITION_DIRECTORIES, SINGLE_DEFINITIONS, SWARMS_DIR } from "../shared/swarm-paths";
 import type { teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { allPages } from "./pagination";
 import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock } from "./research-team";
@@ -34,16 +35,18 @@ export async function projectOf(paseo: Api, target: Target): Promise<Project> {
 
 /** Only member/Profile team definitions participate in the current workflow. */
 export async function projectTeams(project: Project): Promise<TeamListing> {
-  const single = (await Promise.all(["json", "yaml", "yml"].map(ext => {
-    const file = `.agents/team.${ext}`;
+  const single = (await Promise.all(SINGLE_DEFINITIONS.map(file => {
     return lstat(join(project.root, file)).then(() => [file], (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? [] : [file]);
   }))).flat();
   const issues: TeamConfigIssue[] = [];
-  const entries = await readdir(join(project.root, ".agents/teams")).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") issues.push({ files: [".agents/teams"], message: `.agents/teams: ${String(error)}` });
-    return [];
-  });
-  const names = [...single, ...entries.filter(isTeamConfigFile).sort().map(name => `.agents/teams/${name}`)];
+  const names = [...single];
+  for (const directory of DEFINITION_DIRECTORIES) {
+    const entries = await readdir(join(project.root, directory)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") issues.push({ files: [directory], message: `${directory}: ${String(error)}` });
+      return [];
+    });
+    names.push(...entries.filter(isTeamConfigFile).sort().map(name => `${directory}/${name}`));
+  }
   const teams: TeamFile[] = [];
   for (const file of names) {
     try {
@@ -77,10 +80,10 @@ export function resolveProjectTeam(listing: TeamListing, teamId: string, knownFi
 export function teamFileFor(team: ResearchTeam, files: readonly TeamFile[], names: readonly string[]): string {
   const existing = files.find(entry => key(entry.team.workspace) === key(team.workspace));
   if (existing) return existing.file;
-  const base = key(team.workspace).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "team";
+  const base = key(team.workspace).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "swarm";
   const taken = new Set(names.map(key));
-  let file = `.agents/teams/${base}.yaml`;
-  for (let n = 2; taken.has(key(file)); n++) file = `.agents/teams/${base}-${n}.yaml`;
+  let file = `${SWARMS_DIR}/${base}.yaml`;
+  for (let n = 2; taken.has(key(file)); n++) file = `${SWARMS_DIR}/${base}-${n}.yaml`;
   return file;
 }
 export async function projectTeamsList(_input: RpcInput<typeof teamProjectsRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamProjectsRpc>> {

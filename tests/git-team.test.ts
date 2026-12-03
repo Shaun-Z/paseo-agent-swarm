@@ -112,7 +112,7 @@ describe("selective Git team import", () => {
     expect(plan.before).toBeNull(); expect(plan.incoming.workspace).toBe("Local");
     expect(await readdir(f.root)).toEqual([]);
     const result = await importResearchGit({ ...target, planId: plan.planId, selected: plan.changes.map(change => change.id) }, f.ctx);
-    expect(result.file).toBe(join(f.root, ".agents/teams/local.yaml"));
+    expect(result.file).toBe(join(f.root, ".agents/swarms/local.yaml"));
     expect(await readFile(result.file, "utf8")).toContain("# Repository team");
     const saved = ResearchTeamSchema.parse(result.team);
     expect(parse(await readFile(result.file, "utf8"))).toEqual({ ...storedTeam(teamFixture()), workspace: "Local" });
@@ -120,8 +120,8 @@ describe("selective Git team import", () => {
     expect(await readdir(f.root)).toEqual([".agents"]);
     await exec("git", ["init", "-q", "--template=", f.root]);
     const status = (await exec("git", ["-C", f.root, "status", "--porcelain", "--untracked-files=all"])).stdout;
-    expect(status).not.toContain(".agents/paseo-agent-team");
-    expect(status).toContain(".agents/teams/local.yaml");
+    expect(status).not.toContain(".agents/paseo-agent-swarm");
+    expect(status).toContain(".agents/swarms/local.yaml");
     expect((await exec("git", ["-C", f.root, "check-ignore", "--", saved.commonPromptFiles[0], PROMPT_STORE_IGNORE])).stdout.trim().split("\n")).toHaveLength(2);
     expect((await f.compare()).changes).toEqual([]);
     expect(result.changedFiles).not.toContain("README.md"); expect(result.changedFiles).not.toContain("research/RESEARCH_STATE.md");
@@ -237,7 +237,7 @@ describe("selective Git team import", () => {
     const plan = await compareResearchGit({ ...project, sourceId: source.sourceId, configFile: "team.yaml", workspaceName: "Project research" }, f.ctx);
     const result = await importResearchGit({ ...project, planId: plan.planId, selected: plan.changes.map(change => change.id) }, f.ctx);
     expect(result.team.workspace).toBe("Project research");
-    expect(result.file).toBe(join(f.root, ".agents/teams/project-research.yaml"));
+    expect(result.file).toBe(join(f.root, ".agents/swarms/project-research.yaml"));
     expect(f.create).not.toHaveBeenCalled();
   });
 
@@ -251,9 +251,16 @@ describe("selective Git team import", () => {
 
   it("refuses symlink ancestors before preview can read or overwrite external files", async () => {
     const f = await fixture(), outside = await temp("git-team-outside-");
-    await put(outside, "common.md", "external"); await mkdir(join(f.root, ".agents")); await symlink(outside, join(f.root, ".agents/paseo-agent-team"));
+    await put(outside, "common.md", "external"); await mkdir(join(f.root, ".agents")); await symlink(outside, join(f.root, ".agents/paseo-agent-swarm"));
     await expect(f.compare()).rejects.toThrow("regular Project path");
     expect(await readFile(join(outside, "common.md"), "utf8")).toBe("external");
+
+    const legacy = await fixture(), legacyOutside = await temp("git-team-legacy-outside-");
+    await put(legacyOutside, "research/prompts/common.md", "legacy external");
+    await mkdir(join(legacy.root, ".agents"));
+    await symlink(legacyOutside, join(legacy.root, ".agents/paseo-agent-team"));
+    await expect(legacy.compare()).rejects.toThrow("regular Project path");
+    expect(await readFile(join(legacyOutside, "research/prompts/common.md"), "utf8")).toBe("legacy external");
   });
 
   it("rejects another Workspace's source and unknown change IDs", async () => {

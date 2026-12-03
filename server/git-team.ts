@@ -10,12 +10,14 @@ import { workspaceLabel } from "../shared/apply-plan";
 import { researchContext, researchDefinitionWrites, withProjectWriteLock } from "./research-team";
 import { projectOf, teamFileFor, type Project } from "./team-directory";
 import { extractGitTeam, fetchGitSnapshot, gitConfigFiles, promptImportPath, storedPromptPath, storedRecordPath, type GitSnapshot } from "./git-source";
-import { TEAM_STORE_IGNORE, teamIgnoreWrite } from "./prompt-storage";
+import { teamIgnoreWrite } from "./prompt-storage";
 import { projectFileInfo, projectImportText } from "./project-files";
+import { resolveTeamStorageRoot } from "./swarm-paths";
+import type { TeamStorageRoot } from "../shared/team-storage";
 
 type Target = { workspaceId: string } | { projectId: string };
 type Source = { snapshot: GitSnapshot; root: string; target: string; expires: number; users: number };
-type Plan = { sourceId: string; file: string; fileSource: string | null; configSource: string; before: ResearchTeam | null; incoming: ResearchTeam; changes: GitChange[]; prompts: Map<string, string>; records: Map<string, string>; baseline: Map<string, string | null>; workspaceId?: string };
+type Plan = { sourceId: string; file: string; fileSource: string | null; configSource: string; before: ResearchTeam | null; incoming: ResearchTeam; changes: GitChange[]; prompts: Map<string, string>; records: Map<string, string>; baseline: Map<string, string | null>; workspaceId?: string; store: TeamStorageRoot };
 const sources = new Map<string, Source>(), plans = new Map<string, Plan>();
 const MAX_SOURCES = 10;
 const scope = (target: Target) => "workspaceId" in target ? `workspace:${target.workspaceId}` : `project:${target.projectId}`;
@@ -79,8 +81,9 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
       const workspaceName = workspace ? workspaceLabel(workspace) : input.workspaceName || remote.workspace;
       const own = workspaceTeam ?? listing.teams.find(entry => entry.team.workspace.toLowerCase() === workspaceName.toLowerCase());
       const teamId = own?.team.id ?? remote.id;
-      const destination = (path: string) => storedPromptPath(teamId, path);
-      const records = new Map([...sourceRecords].map(([path, text]) => [storedRecordPath(teamId, path), text]));
+      const store = await resolveTeamStorageRoot(source.root, teamId);
+      const destination = (path: string) => storedPromptPath(teamId, path, store);
+      const records = new Map([...sourceRecords].map(([path, text]) => [storedRecordPath(teamId, path, store), text]));
       const recordFiles = [...new Set([...(own?.team.recordFiles ?? []), ...records.keys()])];
       const incoming = { ...remote, workspace: workspaceName, id: teamId,
         recordFiles: recordFiles.length ? recordFiles : undefined,
@@ -101,11 +104,12 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
         const change = gitChange(records.has(path) ? "record" : "prompt", path, old ?? undefined, text);
         if (change) { change.before = old; change.after = text; changes.push(change); }
       }
-      baseline.set(TEAM_STORE_IGNORE, await projectImportText(source.root, TEAM_STORE_IGNORE));
+      const ignore = `${store}/.gitignore`;
+      baseline.set(ignore, await projectImportText(source.root, ignore));
       const planId = randomUUID();
       // Replacing a comparison bounds retained prompt contents without discarding its fetched commit.
       for (const [id, plan] of plans) if (plan.sourceId === input.sourceId) plans.delete(id);
-      plans.set(planId, { sourceId: input.sourceId, file, fileSource, configSource: /\.ya?ml$/i.test(input.configFile) ? configSource : "", before, incoming, changes, prompts, records, baseline, workspaceId: workspace?.id ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === workspaceName.toLowerCase())?.id });
+      plans.set(planId, { sourceId: input.sourceId, file, fileSource, configSource: /\.ya?ml$/i.test(input.configFile) ? configSource : "", before, incoming, changes, prompts, records, baseline, store, workspaceId: workspace?.id ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === workspaceName.toLowerCase())?.id });
       return { planId, commit: source.snapshot.commit, configFile: input.configFile, before, incoming, changes };
     });
   });
@@ -151,6 +155,7 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     const own = listing.teams.find(entry => entry.file === plan.file);
     if (canonical(own?.team ?? null) !== canonical(plan.before) || await projectImportText(source.root, plan.file) !== plan.fileSource || workspace && workspaceLabel(workspace) !== plan.incoming.workspace) throw new Error("The local team changed after comparison. Compare again before importing.");
     if (listing.teams.some(entry => entry.file !== plan.file && (entry.team.id.toLowerCase() === plan.incoming.id.toLowerCase() || entry.team.workspace.toLowerCase() === plan.incoming.workspace.toLowerCase()))) throw new Error("Another team now uses this Team ID or Workspace. Compare again.");
+    if (await resolveTeamStorageRoot(source.root, plan.incoming.id) !== plan.store) throw new Error("Team storage changed after comparison. Compare again before importing.");
     for (const [path, before] of plan.baseline) if (!plan.records.has(path) && await projectImportText(source.root, path) !== before) throw new Error(`Local file changed after comparison: ${path}. Compare again.`);
     if (input.selected.some(id => !plan.changes.some(change => change.id === id))) throw new Error("Unknown Git change selection");
     const team = mergeGitTeam(plan.before, plan.incoming, plan.changes, input.selected);
@@ -165,7 +170,7 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     const selectedRecords = new Set(recordWrites.map(write => write.file));
     for (const path of (team.recordFiles ?? []).map(promptImportPath)) if (!selectedRecords.has(path) && !await projectFileInfo(source.root, path)) throw new Error(`Required shared record is missing: ${path}. Select its import or keep the local record list.`);
     const writes = [...promptWrites, ...recordWrites, ...await researchDefinitionWrites(source.root, plan.workspaceId, plan.file, plan.before, team, plan.fileSource ?? (plan.configSource || undefined))];
-    const ignore = await teamIgnoreWrite(source.root);
+    const ignore = await teamIgnoreWrite(source.root, plan.store);
     if (ignore) writes.unshift(ignore);
     await writeTransaction(source.root, writes);
     plans.delete(input.planId);

@@ -75,9 +75,10 @@ describe("JSON and YAML team definitions", () => {
     const team = teamFixture();
     expect(serializeTeamConfig("team.json", team)).toBe(JSON.stringify(team, null, 2) + "\n");
     expect(parse(serializeTeamConfig("team.yaml", team))).toEqual(team);
-    expect(teamFileFor(team, [], [])).toBe(".agents/teams/research.yaml");
-    expect(teamFileFor(team, [], [".agents/teams/research.yaml"])).toBe(".agents/teams/research-2.yaml");
+    expect(teamFileFor(team, [], [])).toBe(".agents/swarms/research.yaml");
+    expect(teamFileFor(team, [], [".agents/swarms/research.yaml"])).toBe(".agents/swarms/research-2.yaml");
     expect(teamFileFor(team, [{ file: ".agents/team.json", team }], [])).toBe(".agents/team.json");
+    expect(teamFileFor(team, [{ file: ".agents/teams/research.yaml", team }], [])).toBe(".agents/teams/research.yaml");
   });
 
   it("preserves YAML comments when setting and clearing optional member colors without writing null", () => {

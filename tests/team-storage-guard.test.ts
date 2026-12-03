@@ -3,6 +3,7 @@ import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 
 const STORAGE = ".agents/paseo-agent-team";
+const SWARM_STORAGE = ".agents/paseo-agent-swarm";
 
 function teamWith(paths: { id?: string; common?: string[]; role?: string[]; records?: string[] }): ResearchTeam {
   const team = teamFixture();
@@ -22,7 +23,7 @@ describe("#3 storage-namespace guard", () => {
     const issues = issuesOf(teamWith({ id: "raspi-team", common: [`${STORAGE}/sde-team/prompts/common.md`] }));
 
     expect(issues.map(issue => issue.path)).toEqual([["commonPromptFiles", 0]]);
-    expect(issues[0]?.message).toMatch(/\.agents\/paseo-agent-team/);
+    expect(issues[0]?.message).toMatch(/\.agents\/paseo-agent-swarm/);
     expect(issues[0]?.message).toMatch(/[a-z]/i);
     expect(issues[0]?.message.split(/\s+/).length).toBeGreaterThan(2);
   });
@@ -31,14 +32,26 @@ describe("#3 storage-namespace guard", () => {
     const issues = issuesOf(teamWith({ id: "raspi-team", role: [`${STORAGE}/sde-team/prompts/anchor.md`] }));
 
     expect(issues.map(issue => issue.path)).toEqual([["roles", 0, "promptFiles", 0]]);
-    expect(issues[0]?.message).toMatch(/\.agents\/paseo-agent-team/);
+    expect(issues[0]?.message).toMatch(/\.agents\/paseo-agent-swarm/);
   });
 
   it("rejects a record file under another team's storage namespace", () => {
     const issues = issuesOf(teamWith({ id: "raspi-team", records: [`${STORAGE}/sde-team/PROJECT_STATE.md`] }));
 
     expect(issues.map(issue => issue.path)).toEqual([["recordFiles", 0]]);
-    expect(issues[0]?.message).toMatch(/\.agents\/paseo-agent-team/);
+    expect(issues[0]?.message).toMatch(/\.agents\/paseo-agent-swarm/);
+  });
+
+  it("rejects another team's swarm storage namespace and accepts own paths in both roots", () => {
+    const bad = issuesOf(teamWith({ id: "raspi-team", common: [`${SWARM_STORAGE}/sde-team/prompts/common.md`] }));
+    expect(bad.map(issue => issue.path)).toEqual([["commonPromptFiles", 0]]);
+    expect(bad[0]?.message).toMatch(/\.agents\/paseo-agent-swarm/);
+
+    expect(issuesOf(teamWith({
+      id: "Raspi-Team",
+      common: [`${STORAGE}/raspi-team/prompts/common.md`, `${SWARM_STORAGE}/raspi-team/prompts/extra.md`],
+      records: [`${STORAGE}/RASPI-TEAM/PROJECT_STATE.md`, `${SWARM_STORAGE}/RASPI-TEAM/notes.md`],
+    }))).toEqual([]);
   });
 
   it("rejects a namespace that only starts with the Team ID", () => {

@@ -5,7 +5,8 @@ import { join, posix } from "node:path";
 import { promisify } from "node:util";
 import { ResearchTeamSchema } from "../shared/research-team";
 import { isTeamConfigFile, parseTeamConfig } from "./team-config";
-import { PROJECT_STATE_TEMPLATE, teamProjectState, teamPromptsDirectory } from "../shared/team-storage";
+import { PROJECT_STATE_TEMPLATE, teamProjectState, teamPromptsDirectory, type TeamStorageRoot } from "../shared/team-storage";
+import { isManagedDefinition } from "../shared/swarm-paths";
 
 const exec = promisify(execFile);
 export type GitSnapshot = { directory: string; commit: string; files: Map<string, { mode: string; oid: string }> };
@@ -30,7 +31,7 @@ export function repositoryRef(input: string): string {
 /** Fetch objects only: no checkout, repository scripts, hooks, filters or submodules are run. */
 export async function fetchGitSnapshot(repository: string, ref: string): Promise<GitSnapshot> {
   const url = repositoryUrl(repository), revision = repositoryRef(ref);
-  const directory = await mkdtemp(join(tmpdir(), "paseo-team-git-"));
+  const directory = await mkdtemp(join(tmpdir(), "paseo-swarm-git-"));
   try {
     await git(["init", "--bare", "--template=", directory]);
     await git(["--git-dir", directory, "fetch", "--depth=1", "--no-tags", "--", url, revision]);
@@ -51,22 +52,22 @@ export async function readGitSnapshot(directory: string, revision: string): Prom
   }
   return { directory, commit, files };
 }
-export const gitConfigFiles = (snapshot: GitSnapshot) => [...snapshot.files].filter(([file, entry]) => /^100(644|755)$/.test(entry.mode) && (/(^|\/)team\.(json|ya?ml)$/i.test(file) || /^\.agents\/teams\/[^/]+\.(json|ya?ml)$/i.test(file))).map(([file]) => file).sort();
+export const gitConfigFiles = (snapshot: GitSnapshot) => [...snapshot.files].filter(([file, entry]) => /^100(644|755)$/.test(entry.mode) && (/(^|\/)(swarm|team)\.(json|ya?ml)$/i.test(file) || isManagedDefinition(file))).map(([file]) => file).sort();
 
 export function promptImportPath(path: string): string {
   if (!path || path.includes("\\") || path.startsWith("/") || /^[a-z]:/i.test(path) || path.split("/").includes("..") || /[\x00-\x1f]/.test(path)) throw new Error(`Invalid Project-relative prompt path: ${path}`);
   const normalized = posix.normalize(path);
-  if (normalized === "." || normalized.split("/").some(segment => segment.toLowerCase() === ".git") || /^\.agents\/(\.runtime(?:\/|$)|teams(?:\/|$)|team\.(json|ya?ml)$)/i.test(normalized)) throw new Error(`Reserved prompt destination: ${path}`);
+  if (normalized === "." || normalized.split("/").some(segment => segment.toLowerCase() === ".git") || /^\.agents\/(\.runtime|swarms|teams)(?:\/|$)/i.test(normalized) || isManagedDefinition(normalized)) throw new Error(`Reserved prompt destination: ${path}`);
   return normalized;
 }
 /** Keep the source hierarchy and isolate teams. Re-importing the same repository stays at the same destination. */
-export function storedPromptPath(teamId: string, sourcePath: string): string {
+export function storedPromptPath(teamId: string, sourcePath: string, store?: TeamStorageRoot): string {
   const path = promptImportPath(sourcePath).replace(/^prompts\//, "");
-  return `${teamPromptsDirectory(teamId)}/${path}`;
+  return `${teamPromptsDirectory(teamId, store)}/${path}`;
 }
-export function storedRecordPath(teamId: string, sourcePath: string): string {
+export function storedRecordPath(teamId: string, sourcePath: string, store?: TeamStorageRoot): string {
   if (promptImportPath(sourcePath) !== PROJECT_STATE_TEMPLATE) throw new Error(`Unsupported state template: ${sourcePath}`);
-  return teamProjectState(teamId);
+  return teamProjectState(teamId, store);
 }
 export async function gitBlob(snapshot: GitSnapshot, path: string): Promise<string> {
   const entry = snapshot.files.get(path);

@@ -3,12 +3,11 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, realpath, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { teamDeletePreviewRpc, teamDeleteRpc } from "../shared/research-rpc";
-import { runtimeFile } from "../shared/research-team";
+import { isManagedDefinition, RUNTIME_ROOTS, runtimeFile } from "../shared/swarm-paths";
 import { buildTeamDeleteScope, workspaceSkipReason } from "../shared/team-delete-plan";
-import { teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
+import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
 import { allPages } from "./pagination";
-import { readResearchRuntime, withProjectWriteLock } from "./research-team";
-import { isTeamConfigFile } from "./team-config";
+import { readResearchRuntimeFile, withProjectWriteLock } from "./research-team";
 import { projectOf, projectTeams, teamFileErrors, type Project } from "./team-directory";
 
 type Target = RpcInput<typeof teamDeletePreviewRpc>;
@@ -45,7 +44,7 @@ async function ownedEntry(root: string, file: string) {
 
 async function deletionPlan(project: Project, file: string, paseo: Api) {
   const root = await realpath(project.root);
-  if (!/^\.agents\/(?:team\.(?:json|ya?ml)|teams\/[^/]+)$/i.test(file) || !isTeamConfigFile(file)) throw new Error(`${file} is not a team file of ${project.name}.`);
+  if (!isManagedDefinition(file)) throw new Error(`${file} is not a team file of ${project.name}.`);
   const definition = await ownedEntry(root, file);
   if (!definition) throw new Error(`${file} is not a team file of ${project.name}.`);
   if (!definition.isFile()) throw new Error(`Team definition is not a regular Project file: ${file}`);
@@ -56,32 +55,48 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
   if (!own) throw new Error(`${file} is not a team file of ${project.name}.`);
 
   const { team } = own;
-  const storage = teamStateDirectory(team.id);
-  const prompts = teamPromptsDirectory(team.id);
-  const runtimePath = runtimeFile(team.id);
-  const [runtimeEntry, storageEntry, workspaces, agents] = await Promise.all([
-    ownedEntry(root, runtimePath),
-    ownedEntry(root, storage),
+  const runtimes = RUNTIME_ROOTS.map(store => runtimeFile(team.id, store));
+  const [runtimeEntries, storageEntries, workspaces, agents] = await Promise.all([
+    Promise.all(runtimes.map(async path => ({ path, entry: await ownedEntry(root, path) }))),
+    Promise.all(TEAM_STORAGE_ROOTS.map(async store => {
+      const storage = teamStateDirectory(team.id, store);
+      return { storage, prompts: teamPromptsDirectory(team.id, store), entry: await ownedEntry(root, storage) };
+    })),
     allPages(cursor => paseo.workspaces.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } })),
     allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } })),
   ]);
-  const runtime = runtimeEntry?.isFile() ? await readResearchRuntime(root, team.id).catch(error => {
-    console.warn(`Could not read the member directory for team ${team.id}: ${String(error)}`);
-    return null;
-  }) : null;
-
   const configPaths: string[] = [];
-  if (runtimeEntry) configPaths.push(runtimePath);
-  let recordPaths: string[] = [];
-  if (storageEntry?.isSymbolicLink()) configPaths.push(storage);
-  else if (storageEntry) {
-    if (!storageEntry.isDirectory()) throw new Error(`Team storage is not a directory: ${storage}`);
+  const runtimeWorkspaceIds: string[] = [];
+  for (const { path, entry } of runtimeEntries) {
+    if (!entry) continue;
+    configPaths.push(path);
+    if (entry.isFile()) {
+      const runtime = await readResearchRuntimeFile(root, path).catch(error => {
+        console.warn(`Could not read the member directory for team ${team.id}: ${String(error)}`);
+        return null;
+      });
+      if (runtime) runtimeWorkspaceIds.push(runtime.workspaceId);
+    }
+  }
+  const recordPaths: string[] = [], storagePaths: string[] = [], recursivePaths = new Set<string>();
+  for (const { storage, prompts, entry } of storageEntries) {
+    if (!entry) continue;
+    if (entry.isSymbolicLink()) {
+      configPaths.push(storage);
+      continue;
+    }
+    if (!entry.isDirectory()) throw new Error(`Team storage is not a directory: ${storage}`);
+    storagePaths.push(storage);
+    recursivePaths.add(storage);
     const entries = await readdir(join(root, storage));
-    if (entries.includes("prompts")) configPaths.push(prompts);
-    recordPaths = entries.filter(name => name !== "prompts").sort().map(name => `${storage}/${name}`);
+    if (entries.includes("prompts")) {
+      configPaths.push(prompts);
+      recursivePaths.add(prompts);
+    }
+    recordPaths.push(...entries.filter(name => name !== "prompts").sort().map(name => `${storage}/${name}`));
   }
   configPaths.push(file);
-  const scope = buildTeamDeleteScope(project.id, team, workspaces, agents.map(entry => entry.agent), runtime?.workspaceId);
+  const scope = buildTeamDeleteScope(project.id, team, workspaces, agents.map(entry => entry.agent), runtimeWorkspaceIds);
   const byId = new Map(workspaces.map(workspace => [workspace.id, workspace]));
   const candidates = await Promise.all(scope.workspaces.map(async candidate => {
     const workspace = byId.get(candidate.id);
@@ -89,8 +104,8 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
     const reason = await workspaceCheckoutSkip(root, workspace);
     return reason ? { ...candidate, available: false, reason } : candidate;
   }));
-  const externalPaths = scope.externalPaths.filter(path => path !== file && path !== runtimePath);
-  return { root, storage, prompts, hasStorageDirectory: storageEntry?.isDirectory() ?? false, configPaths, recordPaths, members: scope.members, externalPaths, workspaces: candidates };
+  const externalPaths = scope.externalPaths.filter(path => path !== file && !runtimes.includes(path));
+  return { root, storagePaths, recursivePaths, configPaths, recordPaths, members: scope.members, externalPaths, workspaces: candidates };
 }
 
 export async function previewTeamDelete({ projectId, file }: Target, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamDeletePreviewRpc>> {
@@ -117,20 +132,22 @@ export async function deleteTeam({ projectId, file, keepRecords = true, archiveW
 
     // Keep the definition available for another attempt if cleanup fails.
     const paths = plan.configPaths.filter(path => path !== file);
-    if (!keepRecords && plan.hasStorageDirectory) paths.push(plan.storage);
+    if (!keepRecords) paths.push(...plan.storagePaths);
     paths.push(file);
     for (const path of paths) {
       try {
         const info = await ownedEntry(plan.root, path);
         if (info) {
           const absolute = join(plan.root, path);
-          if (info.isDirectory() && (path === plan.storage || path === plan.prompts)) {
+          if (info.isDirectory() && plan.recursivePaths.has(path)) {
             await rm(absolute, { recursive: true, force: true });
           } else await unlink(absolute);
           result.deletedPaths.push(path);
           if (path === file) result.files.push(file);
         }
-        if (path === plan.storage) result.keptRecordPaths = [];
+        if (plan.storagePaths.includes(path)) {
+          result.keptRecordPaths = result.keptRecordPaths.filter(record => !record.startsWith(`${path}/`));
+        }
       } catch (error) {
         if (!missing(error)) {
           result.fileFailures.push(`${path}: ${String(error)}`);

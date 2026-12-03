@@ -6,8 +6,10 @@ import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 
 const STORAGE = ".agents/paseo-agent-team";
+const SWARM_STORAGE = ".agents/paseo-agent-swarm";
 const ORIGIN = "sde-team";
 const own = (id: string, rest: string) => `${STORAGE}/${id}/${rest}`;
+const swarmOwn = (id: string, rest: string) => `${SWARM_STORAGE}/${id}/${rest}`;
 
 /** A Git-imported template: every storage path lives under the origin namespace. */
 function templateTeam(): ResearchTeam {
@@ -43,15 +45,15 @@ describe("#1 the draft remembers its storage origin", () => {
 });
 
 describe("#1 editing the Team ID rewrites only the origin namespace", () => {
-  it("rewrites common, Role and record paths under the origin and leaves every other location alone", () => {
+  it("rewrites common, Role and record paths under the origin into swarm storage and leaves every other location alone", () => {
     const renamed = rename(draftOf(templateTeam()), "raspi-team");
 
-    expect(renamed.commonPromptFiles).toEqual([own("raspi-team", "prompts/common.md"), ".agents/prompts/extra.md", "docs/notes.md"]);
+    expect(renamed.commonPromptFiles).toEqual([swarmOwn("raspi-team", "prompts/common.md"), ".agents/prompts/extra.md", "docs/notes.md"]);
     expect(renamed.roles.map(role => role.promptFiles)).toEqual([
-      [own("raspi-team", "prompts/anchor.md")],
-      [own("raspi-team", "prompts/programmer.md")],
+      [swarmOwn("raspi-team", "prompts/anchor.md")],
+      [swarmOwn("raspi-team", "prompts/programmer.md")],
     ]);
-    expect(renamed.recordFiles).toEqual([own("raspi-team", "PROJECT_STATE.md"), own("raspi-team", "prompts/sde-team-log.md")]);
+    expect(renamed.recordFiles).toEqual([swarmOwn("raspi-team", "PROJECT_STATE.md"), swarmOwn("raspi-team", "prompts/sde-team-log.md")]);
     expect(renamed.id).toBe("raspi-team");
     expect(serializeTeamEditorDraft(renamed).bindings).toEqual({});
     expect(ResearchTeamSchema.safeParse(serializeTeamEditorDraft(renamed).team).success).toBe(true);
@@ -64,18 +66,18 @@ describe("#1 editing the Team ID rewrites only the origin namespace", () => {
 
     const renamed = rename(draftOf(team), "Raspi-Team");
 
-    expect(renamed.commonPromptFiles).toEqual([`.agents/paseo-agent-team/Raspi-Team/prompts/common.md`]);
-    expect(renamed.recordFiles).toEqual([own("Raspi-Team", "prompts/sde-team-notes.md")]);
+    expect(renamed.commonPromptFiles).toEqual([`.agents/paseo-agent-swarm/Raspi-Team/prompts/common.md`]);
+    expect(renamed.recordFiles).toEqual([swarmOwn("Raspi-Team", "prompts/sde-team-notes.md")]);
   });
 
   it("does not touch paths under another team's namespace", () => {
     const team = templateTeam();
     team.commonPromptFiles = [own("other-team", "prompts/common.md"), own(ORIGIN, "prompts/common.md")];
 
-    expect(rename(draftOf(team), "raspi-team").commonPromptFiles).toEqual([own("other-team", "prompts/common.md"), own("raspi-team", "prompts/common.md")]);
+    expect(rename(draftOf(team), "raspi-team").commonPromptFiles).toEqual([own("other-team", "prompts/common.md"), swarmOwn("raspi-team", "prompts/common.md")]);
   });
 
-  it("restores the original paths when the ID is changed back", () => {
+  it("restores the original legacy paths when the ID is changed back", () => {
     const original = templateTeam();
     const back = rename(draftOf(original), "raspi-team", ORIGIN);
 
@@ -87,34 +89,34 @@ describe("#1 editing the Team ID rewrites only the origin namespace", () => {
   it("yields origin to current for per-keystroke typing, never a chained rewrite", () => {
     const draft = rename(draftOf(templateTeam()), "s", "sd", "sde-team-2", "raspi-team");
 
-    expect(draft.commonPromptFiles[0]).toBe(own("raspi-team", "prompts/common.md"));
-    expect(draft.roles[0]?.promptFiles[0]).toBe(own("raspi-team", "prompts/anchor.md"));
-    expect(draft.recordFiles?.[0]).toBe(own("raspi-team", "PROJECT_STATE.md"));
+    expect(draft.commonPromptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/common.md"));
+    expect(draft.roles[0]?.promptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/anchor.md"));
+    expect(draft.recordFiles?.[0]).toBe(swarmOwn("raspi-team", "PROJECT_STATE.md"));
   });
 
   it("yields origin to current when typing through another team's ID", () => {
     const draft = rename(draftOf(templateTeam()), "other-team", "raspi-team");
 
-    expect(draft.commonPromptFiles[0]).toBe(own("raspi-team", "prompts/common.md"));
-    expect(draft.roles[0]?.promptFiles[0]).toBe(own("raspi-team", "prompts/anchor.md"));
-    expect(draft.recordFiles?.[0]).toBe(own("raspi-team", "PROJECT_STATE.md"));
-    expect(allPaths(draft).some(path => path.startsWith(own("other-team", "")))).toBe(false);
+    expect(draft.commonPromptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/common.md"));
+    expect(draft.roles[0]?.promptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/anchor.md"));
+    expect(draft.recordFiles?.[0]).toBe(swarmOwn("raspi-team", "PROJECT_STATE.md"));
+    expect(allPaths(draft).some(path => path.startsWith(own("other-team", "")) || path.startsWith(swarmOwn("other-team", "")))).toBe(false);
   });
 
   it("keeps a namespace whose id extends the origin from being rewritten as a prefix", () => {
     // "sde-team" is a prefix of "sde-team-2": a naïve prefix rewrite would corrupt the second id.
     const draft = rename(draftOf(templateTeam()), "sde-team-2", "raspi-team");
 
-    expect(draft.commonPromptFiles[0]).toBe(own("raspi-team", "prompts/common.md"));
-    expect(draft.recordFiles?.[0]).toBe(own("raspi-team", "PROJECT_STATE.md"));
+    expect(draft.commonPromptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/common.md"));
+    expect(draft.recordFiles?.[0]).toBe(swarmOwn("raspi-team", "PROJECT_STATE.md"));
   });
 
   it("rewrites the same way for a new (unsaved) draft", () => {
     const draft = renameEditorTeam(createTeamEditorDraft(templateTeam(), {}, false), "raspi-team");
 
     expect(draft.id).toBe("raspi-team");
-    expect(draft.commonPromptFiles[0]).toBe(own("raspi-team", "prompts/common.md"));
-    expect(draft.roles[0]?.promptFiles[0]).toBe(own("raspi-team", "prompts/anchor.md"));
+    expect(draft.commonPromptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/common.md"));
+    expect(draft.roles[0]?.promptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/anchor.md"));
     expect(draft.storageOriginId).toBe(ORIGIN);
   });
 
@@ -160,7 +162,7 @@ describe("#1 an applied team keeps its ID and paths", () => {
   it("rewrites a saved definition only when the read hint says it is editable", () => {
     const editable = renameEditorTeam(createTeamEditorDraft(templateTeam(), {}, true, true), "raspi-team");
     expect(editable.id).toBe("raspi-team");
-    expect(editable.commonPromptFiles[0]).toBe(own("raspi-team", "prompts/common.md"));
+    expect(editable.commonPromptFiles[0]).toBe(swarmOwn("raspi-team", "prompts/common.md"));
   });
 });
 

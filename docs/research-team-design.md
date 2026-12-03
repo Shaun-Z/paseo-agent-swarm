@@ -28,7 +28,7 @@
 
 ## 本地 Team definition
 
-采用每个 Workspace 一个团队文件的约定，将 Role 定义与成员启动配置分开；同一结构也可以存放在 `.agents/team.json`。以下 JSON 用于说明结构；模型占位值需由用户选择的 Profile 填充，不能直接用于启动。
+采用每个 Workspace 一个团队文件的约定，将 Role 定义与成员启动配置分开；同一结构也可以存放在 `.agents/swarm.json`。以下 JSON 用于说明结构；模型占位值需由用户选择的 Profile 填充，不能直接用于启动。
 
 ```json
 {
@@ -98,7 +98,7 @@ Apply 为预配置成员创建或复用长期会话。新建普通成员时不�
 
 成员带有团队、成员标签，并保留 `role` 标签。负责人带 `workspace-agents=orchestrator`，方便 Paseo 识别负责人身份。成员之间的业务调度关系独立于 Paseo 的父子生命周期，重置负责人不应连带归档其他成员。
 
-运行态建议存放于不进入版本控制的 `.agents/.runtime/paseo-agent-team/`，记录 Host、Workspace、团队、成员到 `agentId` 的映射，以及来源 Profile 绑定和实际配置摘要。它不包含会话正文。每次发送前读取最新目录，避免重置成员后继续使用旧 `agentId`。
+运行态建议存放于不进入版本控制的 `.agents/.runtime/paseo-agent-swarm/`，记录 Host、Workspace、团队、成员到 `agentId` 的映射，以及来源 Profile 绑定和实际配置摘要。它不包含会话正文。每次发送前读取最新目录，避免重置成员后继续使用旧 `agentId`。
 
 修改 prompt 或 Profile 后，界面显示配置待应用。当前实现提供显式重置该成员会话的方式；普通任务、查看会话、刷新关系图都不触发重置。旧会话历史保留，新会话更新同一成员的运行态映射。
 
@@ -209,7 +209,7 @@ Agent dashboard 页签展示团队运行情况：“概览”包含紧凑成员�
 
 - `npm run typecheck` 通过。
 - 合并上游 v0.2.16 后，`npm test` 共 457 项通过，9 项 live E2E 默认跳过。其中包括 16 项历史投影、身份、筛选、游标补拉与重连验证，以及上游活动筛选测试和混合 v1/v2 团队的 Dashboard 兼容回归；en、ko、ja、zh 的键与占位符检查通过。
-- 本地目录安装后，`paseo-agent-team` 显示 `running`。实际 daemon 的 `research.read` RPC 能读取当前 Project 和 Workspace，返回空错误列表。
+- 本地目录安装后，`paseo-agent-swarm` 显示 `running`。实际 daemon 的 `research.read` RPC 能读取当前 Project 和 Workspace，返回空错误列表。
 - `tests/research-live.e2e.test.ts` 通过：创建临时 Project 和 Workspace，按下表保留已配置的 Profile 参数；重复 Apply 复用三个成员会话；原生消息完成 Anchor → Programmer → Mathematician → Programmer → Anchor，求和结果为 55。Programmer 主动整理 Conclusion、Evidence、Impact、Decision needed 后上报；三位成员各自的 prompt 标记均出现，未使用自动完成回调，也未由测试程序代转消息。
 - 单独重置 Programmer 后，Anchor 和 Mathematician 的会话 ID 保持不变。测试结束取消临时成员并归档测试 Workspace，证据写入临时 Project 的 `smoke-report.json`；用户的开发团队配置未改写。
 - Paseo 桌面界面已用此前的归档测试会话验证团队时间线：显示 24 条记录，成员消息筛选为 4 条，Programmer → Anchor 筛选为 1 条整理后的报告；展开原文、指定起始时间排除记录、清除筛选及跳转发送者原生会话均通过。只临时恢复测试 Workspace，成员仍保持归档，没有发送模型任务；结束后 Workspace 已重新归档，界面回到开发会话。
@@ -238,7 +238,7 @@ Agent team 保留两种配置方式：点击“创建配置”打开空白编辑
 
 ### JSON / YAML 文件配置
 
-团队定义是整个团队的声明式配置，支持 `.agents/team.json`、`.agents/team.yaml`、`.agents/team.yml` 和 `.agents/teams/` 下三种扩展名。新建默认 YAML；已存在文件保持路径和格式，不迁移。不同格式共用 v2 校验，重复团队或 Workspace 归属时报错，不按扩展名隐式选择。
+团队定义是整个团队的声明式配置，支持 `.agents/swarm.json`、`.agents/swarm.yaml`、`.agents/swarm.yml` 和 `.agents/swarms/` 下三种扩展名。新建默认使用 `.agents/swarms/<workspace>.yaml`；已存在文件保持路径和格式，不迁移。旧版 `.agents/teams/`、`.agents/team.{json,yaml,yml}` 及 `paseo-agent-team` 存储和运行目录仍可读取；同一团队同时存在两种存储或运行目录时优先使用 swarm 路径。不同格式共用 v2 校验，重复团队或 Workspace 归属时报错，不按扩展名隐式选择。
 
 用户可以在外部编辑 Role、common prompt、成员、`launchSnapshot` 和 Orchestrator。工作区编辑器提供“从文件重新加载”，显式替换未保存草稿，再由 Apply 准备空闲会话；已有会话保留，启动参数或 Prompt 变化仍需逐成员显式重置。仅保存配置文件不会执行调度。Host-local Profile 绑定与会话 ID 仍写入运行时 JSON。
 
@@ -274,7 +274,7 @@ Profile 是可选模板。未选择 Profile 时也能手动配置 Provider、模
 
 ### Team 存储环境变量
 
-`PASEO_TEAM_STATE_DIR` 为当前 agent 主机上 `.agents/paseo-agent-team/<teamId>/` 的绝对路径，`PASEO_TEAM_PROMPTS_DIR` 指向其 `prompts/` 子目录。创建成员时传入环境变量，会话 interactive open 的 create、resume、refresh 均通过限定到已配置成员的钩子重新注入；保留其他环境变量，不影响 history 读取和非 Team agent。运行中的会话不自动重置。
+`PASEO_TEAM_STATE_DIR` 为当前 agent 主机上 `.agents/paseo-agent-swarm/<teamId>/` 的绝对路径，`PASEO_TEAM_PROMPTS_DIR` 指向其 `prompts/` 子目录。创建成员时传入环境变量，会话 interactive open 的 create、resume、refresh 均通过限定到已配置成员的钩子重新注入；保留其他环境变量，不影响 history 读取和非 Team agent。运行中的会话不自动重置。
 
 Git 导入将来源 `prompts/` 前缀去掉后保留子目录，配置引用指向本地副本，prompt 正文和 `$PASEO_TEAM_STATE_DIR` 等引用不做字符串改写。根目录 `templates/PROJECT_STATE.md` 是唯一约定状态初始化模板，工作副本为 `$PASEO_TEAM_STATE_DIR/PROJECT_STATE.md`。只在文件不存在时初始化，已有进展和并发生成的状态文件均不覆盖；模板自身不写入目标 Project，也不修改源模板。不再扫描 `docs/` 或改写其中引用。
 

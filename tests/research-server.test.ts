@@ -112,7 +112,7 @@ describe("research sessions", () => {
     const f = await fixture(), team = { ...teamFixture(), workspace: "Portable Workspace" };
     await writeFile(join(f.root, "portable.yml"), "# Portable team\n" + serializeTeamConfig("portable.yml", team));
     const result = await loadResearch({ workspaceId: "wks", path: "portable.yml" }, f.ctx);
-    expect(result.file).toBe(join(f.root, ".agents/teams/research.yaml"));
+    expect(result.file).toBe(join(f.root, ".agents/swarms/research.yaml"));
     expect(parse(await readFile(result.file, "utf8"))).toEqual({ ...team, workspace: "research" });
     expect(await readFile(result.file, "utf8")).toContain("# Portable team");
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).team?.id).toBe(team.id);
@@ -275,9 +275,17 @@ describe("research sessions", () => {
   it("protects active export locations reached through a symlink", async () => {
     const f = await fixture();
     const applied = await applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, f.ctx);
-    await symlink(join(f.root, ".agents/teams"), join(f.root, "alias"));
+    await symlink(join(f.root, ".agents/swarms"), join(f.root, "alias"));
     await expect(exportResearch({ workspaceId: "wks", path: "alias/research.yaml", overwrite: true }, f.ctx)).rejects.toThrow("outside this Project");
     expect(parse(await readFile(applied.file, "utf8")).id).toBe("research");
+
+    const legacy = await fixture(), team = teamFixture();
+    await mkdir(join(legacy.root, ".agents/teams"), { recursive: true });
+    await writeFile(join(legacy.root, ".agents/teams/research.yaml"), serializeTeamConfig("research.yaml", team));
+    const legacyApplied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, legacy.ctx);
+    await symlink(join(legacy.root, ".agents/teams"), join(legacy.root, "legacy-alias"));
+    await expect(exportResearch({ workspaceId: "wks", path: "legacy-alias/research.yaml", overwrite: true }, legacy.ctx)).rejects.toThrow("outside this Project");
+    expect(parse(await readFile(legacyApplied.file, "utf8")).id).toBe("research");
   });
   it.each([".agents/team.json", ".agents/team.yaml", ".agents/team.yml", ".agents/teams/manual.json", ".agents/teams/manual.yaml", ".agents/teams/manual.yml"])("configures members directly from %s and retains its format on Apply", async file => {
     const f = await fixture(), team = teamFixture();
@@ -304,7 +312,9 @@ describe("research sessions", () => {
   it("keeps research members visible in All agents without legacy waiting duplicates", async () => {
     const f = await fixture();
     await applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, f.ctx);
-    await writeFile(join(f.root, ".agents/teams/legacy.json"), JSON.stringify({ version: 1, goal: "Legacy team", orchestrator: { workspace: "legacy", provider: "test", model: "m" }, roles: [{ name: "legacy-coder", provider: "test", model: "m", folders: [], instructions: "Implement" }] }));
+    await writeFile(join(f.root, ".agents/swarms/legacy.json"), JSON.stringify({ version: 1, goal: "Legacy team", orchestrator: { workspace: "legacy", provider: "test", model: "m" }, roles: [{ name: "legacy-coder", provider: "test", model: "m", folders: [], instructions: "Implement" }] }));
+    await mkdir(join(f.root, ".agents/teams"), { recursive: true });
+    await writeFile(join(f.root, ".agents/teams/legacy-team.json"), JSON.stringify({ version: 1, goal: "Legacy team", orchestrator: { workspace: "legacy-team", provider: "test", model: "m" }, roles: [{ name: "legacy-coder", provider: "test", model: "m", folders: [], instructions: "Implement" }] }));
     const [project] = await projectTeamsList({}, f.ctx);
     expect(project!.errors).toEqual([]);
     expect(project!.teams).toHaveLength(1);
@@ -328,7 +338,15 @@ describe("research sessions", () => {
     const directory = JSON.parse(await readFile(join(f.root, runtimeFile(team.id)), "utf8"));
     expect(new Set(directory.members.map((m: {agentId: string}) => m.agentId)).size).toBe(3);
     expect(directory.bindings["coder-a"]).toBe("profile");
-    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toContain("/.agents/.runtime/paseo-agent-team/");
+    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toContain("/.agents/.runtime/paseo-agent-swarm/");
+  });
+  it("preserves an existing legacy runtime .gitignore rule alongside the swarm rule", async () => {
+    const f = await fixture(), team = teamFixture();
+    await writeFile(join(f.root, ".gitignore"), "/.agents/.runtime/paseo-agent-team/\n");
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    const lines = (await readFile(join(f.root, ".gitignore"), "utf8")).split(/\r?\n/);
+    expect(lines).toContain("/.agents/.runtime/paseo-agent-team/");
+    expect(lines).toContain("/.agents/.runtime/paseo-agent-swarm/");
   });
   it("uses member overrides instead of its source Profile and saves manual changes without resetting sessions", async () => {
     const f = await fixture(), team = teamFixture();
@@ -446,7 +464,7 @@ describe("research sessions", () => {
     expect(empty.file).toBeNull();
     expect(empty.errors).toEqual([]);
     const created = await applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, f.ctx);
-    expect(created.file).toBe(join(f.root, ".agents/teams/research.yaml"));
+    expect(created.file).toBe(join(f.root, ".agents/swarms/research.yaml"));
     expect(await readFile(oldFile, "utf8")).toBe(original);
     expect(f.archive).not.toHaveBeenCalled();
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).team?.members).toHaveLength(3);
@@ -456,6 +474,11 @@ describe("research sessions", () => {
   it("refuses duplicate definitions instead of silently choosing a team", async () => {
     const f = await fixture(), team = teamFixture();
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    await writeFile(join(f.root, ".agents/swarms/duplicate.json"), JSON.stringify({ ...team, id: "different" }));
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).errors.join(" ")).toContain("multiple teams");
+    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("multiple teams");
+    await rm(join(f.root, ".agents/swarms/duplicate.json"));
+    await mkdir(join(f.root, ".agents/teams"), { recursive: true });
     await writeFile(join(f.root, ".agents/teams/duplicate.json"), JSON.stringify({ ...team, id: "different" }));
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).errors.join(" ")).toContain("multiple teams");
     await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("multiple teams");
@@ -489,7 +512,22 @@ describe("research sessions", () => {
   it("retains the definition after an archive failure so deletion can be retried", async () => {
     const f = await fixture();
     const applied = await applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, f.ctx);
+    const file = ".agents/swarms/research.yaml";
+    f.archive.mockRejectedValueOnce(new Error("offline"));
+    const failed = await deleteTeam({ projectId: "prj", file }, f.ctx);
+    expect(failed.files).toEqual([]);
+    expect(failed.failures).toHaveLength(1);
+    expect(parse(await readFile(applied.file, "utf8")).version).toBe(2);
+    const retried = await deleteTeam({ projectId: "prj", file }, f.ctx);
+    expect(retried.failures).toEqual([]);
+    expect(retried.files).toEqual([file]);
+  });
+  it("retains a legacy team definition after an archive failure so deletion can be retried", async () => {
+    const f = await fixture();
     const file = ".agents/teams/research.yaml";
+    await mkdir(join(f.root, ".agents/teams"), { recursive: true });
+    await writeFile(join(f.root, file), serializeTeamConfig(file, teamFixture()));
+    const applied = await applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, f.ctx);
     f.archive.mockRejectedValueOnce(new Error("offline"));
     const failed = await deleteTeam({ projectId: "prj", file }, f.ctx);
     expect(failed.files).toEqual([]);
@@ -502,10 +540,17 @@ describe("research sessions", () => {
   it("refuses reconnecting to another team's Workspace", async () => {
     const f = await fixture(), team = teamFixture();
     const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
-    await writeFile(join(f.root, ".agents/teams/other.json"), JSON.stringify({ ...team, id: "other", workspace: "occupied" }));
+    await writeFile(join(f.root, ".agents/swarms/other.json"), JSON.stringify({ ...team, id: "other", workspace: "occupied" }));
     f.workspace.title = "occupied";
-    const result = await reconnectTeam({ projectId: "prj", file: ".agents/teams/research.yaml", workspaceId: "wks" }, f.ctx);
+    const result = await reconnectTeam({ projectId: "prj", file: ".agents/swarms/research.yaml", workspaceId: "wks" }, f.ctx);
     expect(result.ok).toBe(false);
+    expect(parse(await readFile(applied.file, "utf8")).workspace).toBe("research");
+
+    await rm(join(f.root, ".agents/swarms/other.json"));
+    await mkdir(join(f.root, ".agents/teams"), { recursive: true });
+    await writeFile(join(f.root, ".agents/teams/other.json"), JSON.stringify({ ...team, id: "other", workspace: "occupied" }));
+    const crossResult = await reconnectTeam({ projectId: "prj", file: ".agents/swarms/research.yaml", workspaceId: "wks" }, f.ctx);
+    expect(crossResult.ok).toBe(false);
     expect(parse(await readFile(applied.file, "utf8")).workspace).toBe("research");
   });
   it("rejects prompt traversal and symlinks outside the project", async () => {

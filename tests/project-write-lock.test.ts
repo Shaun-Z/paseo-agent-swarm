@@ -15,7 +15,8 @@ import { flush, track } from "./fixtures/async";
 const fixtures: ServerFixture[] = [];
 afterEach(async () => { await Promise.all(fixtures.splice(0).map(fixture => fixture.cleanup())); });
 
-const FILE = ".agents/teams/research.yaml";
+const FILE = ".agents/swarms/research.yaml";
+const LEGACY_FILE = ".agents/teams/research.yaml";
 
 async function setup() {
   const f = await createServerFixture();
@@ -60,6 +61,23 @@ describe("#1/#2 the Project write lock covers every writer", () => {
     await expect(deleting.promise).resolves.toMatchObject({ files: [FILE], archived: 3, failures: [], fileFailures: [] });
     expect(existsSync(join(f.root, FILE))).toBe(false);
     expect(f.agents.filter(agent => !agent.archivedAt && agent.labels[TEAM_LABEL] === team.id)).toEqual([]);
+  }, 15000);
+
+  it("serialises an Apply and delete for an existing legacy team file", async () => {
+    const { f, team } = await setup();
+    await mkdir(join(f.root, ".agents/teams"), { recursive: true });
+    await writeFile(join(f.root, LEGACY_FILE), serializeTeamConfig("research.yaml", team), "utf8");
+    await aliasWorkspace(f);
+    const { gate, applying } = await holdApply(f, team, { workspaceId: "wks_alias" });
+
+    const deleting = track(deleteTeam({ projectId: "prj_1", file: LEGACY_FILE }, f.ctx));
+    await flush();
+    expect(deleting.state.done).toBe(false);
+
+    gate.release();
+    await applying.promise;
+    await expect(deleting.promise).resolves.toMatchObject({ files: [LEGACY_FILE], archived: 3, failures: [], fileFailures: [] });
+    expect(existsSync(join(f.root, LEGACY_FILE))).toBe(false);
   }, 15000);
 
   it("serialises reconnectTeam on the canonical root behind an Apply through the symlinked root", async () => {

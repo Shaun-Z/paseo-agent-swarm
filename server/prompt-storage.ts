@@ -1,5 +1,5 @@
 import { projectImportText } from "./project-files";
-import { TEAM_STORAGE_ROOT } from "../shared/team-storage";
+import { TEAM_STORAGE_ROOT, type TeamStorageRoot } from "../shared/team-storage";
 
 export const PROMPT_STORE = ".agents/prompts";
 export const PROMPT_STORE_IGNORE = `${PROMPT_STORE}/.gitignore`;
@@ -14,8 +14,8 @@ export async function promptIgnoreWrite(root: string) {
 export async function recordIgnoreWrite(root: string) {
   return storeIgnoreWrite(root, RECORD_STORE_IGNORE, "Local Paseo team records");
 }
-export async function teamIgnoreWrite(root: string) {
-  return storeIgnoreWrite(root, TEAM_STORE_IGNORE, "Local Paseo team state and prompts");
+export async function teamIgnoreWrite(root: string, store: TeamStorageRoot = TEAM_STORAGE_ROOT) {
+  return storeIgnoreWrite(root, `${store}/.gitignore`, "Local Paseo team state and prompts");
 }
 async function storeIgnoreWrite(root: string, file: string, description: string) {
   const existing = await projectImportText(root, file) ?? "";

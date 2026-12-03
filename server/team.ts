@@ -1,5 +1,6 @@
 import { allPages } from "./pagination";
 import { ResearchTeamSchema, legacyView, MEMBER_LABEL, TEAM_LABEL, runtimeFile } from "../shared/research-team";
+import { LEGACY_RUNTIME_ROOT } from "../shared/swarm-paths";
 import { applyResearch, resetResearchMember } from "./research-team";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -123,7 +124,7 @@ export async function deleteTeam({ projectId, file }: RpcInput<typeof teamDelete
     files.push(entry.file);
   }
   if (!fileFailures.length) for (const team of researchTeams) {
-    await unlink(join(project.root, runtimeFile(team.id))).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") fileFailures.push(`member directory: ${String(error)}`); });
+    await unlink(join(project.root, runtimeFile(team.id, LEGACY_RUNTIME_ROOT))).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") fileFailures.push(`member directory: ${String(error)}`); });
   }
   return { files, archived: ids.length, failures, fileFailures };
 }

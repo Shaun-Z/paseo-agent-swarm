@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deleteTeam } from "../server/team-directory";
 import { serializeTeamConfig } from "../server/team-config";
 import { TEAM_LABEL, runtimeFile } from "../shared/research-team";
+import { LEGACY_RUNTIME_ROOT, SWARM_RUNTIME_ROOT } from "../shared/swarm-paths";
 import { TEAM_STORAGE_ROOT } from "../shared/team-storage";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture, teamLabels, type ServerFixture } from "./fixtures/team-server";
@@ -348,10 +349,13 @@ describe("#3 deleteTeam safety boundaries", () => {
   it("leaves the runtime file of another team in place", async () => {
     const { f } = await setup();
     await put(f, runtimeFile("other-team"), JSON.stringify({ workspaceId: "wks", bindings: {}, members: [] }));
+    await put(f, runtimeFile("legacy-other", LEGACY_RUNTIME_ROOT), JSON.stringify({ workspaceId: "wks", bindings: {}, members: [] }));
 
     await destroy(f, { keepRecords: false });
 
     expect(exists(f, runtimeFile("other-team"))).toBe(true);
-    expect(await readdir(join(f.root, ".agents/.runtime/paseo-agent-team"))).toEqual(["other-team.json"]);
+    expect(exists(f, runtimeFile("legacy-other", LEGACY_RUNTIME_ROOT))).toBe(true);
+    expect(await readdir(join(f.root, SWARM_RUNTIME_ROOT))).toEqual(["other-team.json"]);
+    expect(await readdir(join(f.root, LEGACY_RUNTIME_ROOT))).toEqual(["legacy-other.json"]);
   });
 });
