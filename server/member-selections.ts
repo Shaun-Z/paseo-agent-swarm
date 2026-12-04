@@ -53,6 +53,19 @@ export async function readMemberProposal(root: string, directory: string, id: st
   return record.data;
 }
 
+export async function validateSelectedLaunch(root: string, paseo: PluginHandlerContext["paseo"],
+  catalog: Awaited<ReturnType<typeof launchCatalog>>, memberId: string, settings: ResearchTeam["members"][number]["launchSnapshot"]) {
+  if (proposalLaunchIssues(settings, catalog, memberId).length) throw new Error(`Choose available launch settings for member ${memberId}.`);
+  const { featureValues, provider, model } = settings;
+  if (!featureValues || !Object.keys(featureValues).length) return;
+  const controls = await paseo.providers.listFeatures({ ...settings, provider: `${provider}/${model}`, cwd: root });
+  const invalid = Object.entries(featureValues).some(([id, value]) => {
+    const feature = controls.features?.find(entry => entry.id === id);
+    return !feature || (feature.type === "toggle" ? typeof value !== "boolean" : !feature.options.some(option => option.id === value));
+  });
+  if (controls.error || invalid) throw new Error(`Choose available provider features for member ${memberId}.`);
+}
+
 export async function validateSelectionLaunches(root: string, paseo: PluginHandlerContext["paseo"], team: ResearchTeam,
   record: z.infer<typeof StoredMemberProposalV2Schema>, compositionId: string, overrides: Record<string, SelectionOverride>) {
   const { proposal, fromMemberId } = record;
@@ -70,15 +83,7 @@ export async function validateSelectionLaunches(root: string, paseo: PluginHandl
   const validation = validateMemberProposalV2(proposal, team, catalog, guide, new Date(), role?.grants);
   if (!validation.proposal) throw new Error("Member proposal is no longer valid. Ask the Orchestrator to submit a new proposal.");
   for (const { member, settings } of launches) {
-    if (proposalLaunchIssues(settings, catalog, member.id).length) throw new Error(`Choose available launch settings for member ${member.id}.`);
-    const { featureValues, provider, model } = settings;
-    if (!featureValues || !Object.keys(featureValues).length) continue;
-    const controls = await paseo.providers.listFeatures({ ...settings, provider: `${provider}/${model}`, cwd: root });
-    const invalid = Object.entries(featureValues).some(([id, value]) => {
-      const feature = controls.features?.find(entry => entry.id === id);
-      return !feature || (feature.type === "toggle" ? typeof value !== "boolean" : !feature.options.some(option => option.id === value));
-    });
-    if (controls.error || invalid) throw new Error(`Choose available provider features for member ${member.id}.`);
+    await validateSelectedLaunch(root, paseo, catalog, member.id, settings);
   }
   return { choice, launches, estimates: validation.estimates, parentGrants: role?.grants, modelGuideHash: generatedHash(guide) };
 }

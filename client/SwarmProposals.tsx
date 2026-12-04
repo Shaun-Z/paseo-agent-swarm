@@ -1,3 +1,4 @@
+import { SpawnProposal } from "./SpawnControls";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
@@ -36,6 +37,7 @@ export function SwarmProposals({ workspaceId, cwd, colors }: { workspaceId: stri
   return <View style={{ gap: 12 }}>
     <ModelGuideConflicts conflicts={conflicts} colors={colors} />
     {proposals.map(record => {
+      if (record.kind === "spawn") return <SpawnProposal key={record.id} record={record} workspaceId={workspaceId} colors={colors} />;
       if (record.kind === "model-guide") return <ModelGuideProposal key={record.id} record={record} workspaceId={workspaceId} colors={colors} refresh={() => { void query.refetch(); }} />;
       if (record.schemaVersion === 2) return <MemberProposalReview key={record.id} record={record} workspaceId={workspaceId} cwd={cwd} colors={colors} refresh={() => { void query.refetch(); }} />;
       const { id, proposal } = record;

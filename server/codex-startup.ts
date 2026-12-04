@@ -1,3 +1,4 @@
+import { GENERATED_CODEX_PASEO_TOOLS, type GeneratedCodexTool } from "../shared/swarm-spawn";
 import type { PluginLaunchWrap } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { TEAM_SEND_MESSAGE_TOOL } from "../shared/team-feed";
@@ -8,7 +9,10 @@ export const CodexStartupSchema = z.strictObject({
   approvalPolicy: z.literal("never"),
 });
 export const CodexObservationSchema = CodexStartupSchema.extend({
-  paseoTools: z.tuple([]).or(z.tuple([z.literal(TEAM_SEND_MESSAGE_TOOL)])),
+  paseoTools: z.array(z.enum(GENERATED_CODEX_PASEO_TOOLS)).max(3).refine(tools => {
+    const spawning = tools.includes("swarm_spawn_member");
+    return spawning === tools.includes("swarm_terminate_member") && tools.every((tool, i) => i === 0 || tools[i - 1]! < tool);
+  }),
 });
 export type CodexStartup = z.infer<typeof CodexObservationSchema>;
 
@@ -24,12 +28,12 @@ const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
-const [expected, messageTool, senderId, observationFile, command, ...args] = process.argv.slice(1);
+const [expected, toolList, senderId, observationFile, command, ...args] = process.argv.slice(1);
 const child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"] });
 const policyRequests = new Set();
 const inventoryRequests = new Map();
 const verifiedThreads = new Set();
-const expectedTools = senderId ? [messageTool] : [];
+const expectedTools = senderId ? toolList.split(",") : [];
 const inventoryError = "Codex Paseo tool inventory could not be verified.";
 let failed = false;
 let recorded = false;
@@ -66,7 +70,7 @@ function restrictPaseoTools(params) {
     http_headers: server.http_headers,
     enabled_tools: expectedTools,
     default_tools_approval_mode: "prompt",
-    tools: { [messageTool]: { approval_mode: "approve" } },
+    tools: Object.fromEntries(expectedTools.map(tool => [tool, { approval_mode: "approve" }])),
   } : { ...server, enabled: false };
   if (table) config.mcp_servers = { ...table, paseo: restricted };
   else config[dotted] = restricted;
@@ -173,7 +177,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => child.kill(
 `;
 
 export function codexLaunchWrap(
-  expected: CodexStartup["sandbox"], observationFile = "", messagingAgentId = "",
+  expected: CodexStartup["sandbox"], observationFile = "", messagingAgentId = "", tools: readonly GeneratedCodexTool[] = [TEAM_SEND_MESSAGE_TOOL],
 ): PluginLaunchWrap {
-  return [process.execPath, "-e", verifyCodexLaunch, "--", expected, TEAM_SEND_MESSAGE_TOOL, messagingAgentId, observationFile];
+  return [process.execPath, "-e", verifyCodexLaunch, "--", expected, tools.join(","), messagingAgentId, observationFile];
 }

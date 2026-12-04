@@ -116,6 +116,7 @@ function disallowedGrantIssues(input: unknown): Issue[] {
 }
 
 export function withinSwarmGrant(child: SwarmGrant, parent: readonly SwarmGrant[] | undefined) {
+  if (child.capability === "swarm.spawn") return parent?.some(grant => grant.capability === "swarm.spawn") ?? false;
   if (!parent || !["team.message", "swarm.propose", "paseo.read"].includes(child.capability)) return true;
   if (child.capability === "team.message") {
     const grants = parent.filter(entry => entry.capability === "team.message");

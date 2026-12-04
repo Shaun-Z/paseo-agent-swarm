@@ -216,11 +216,12 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
       { capability: "team.message", scope: "*" },
       { capability: "team.message", scope: ["coder-a", "lead"] },
       { capability: "swarm.propose" },
+      { capability: "swarm.spawn" },
       { capability: "paseo.read", scope: ["list_providers", "list_models", "inspect_provider"] },
     ]).success).toBe(true);
 
-    // Denied capabilities give distinct reasons.
-    expect(deniedCapabilityIssue({ capability: "swarm.spawn" })).toMatch(/not available yet/i);
+    // Denied capabilities give distinct reasons; spawn is now a canonical capability.
+    expect(deniedCapabilityIssue({ capability: "swarm.spawn" })).toBeUndefined();
     expect(deniedCapabilityIssue({ capability: "paseo.manage" })).toMatch(/denied/i);
     expect(deniedCapabilityIssue({ capability: "connectors.cloud" })).toMatch(/denied/i);
 
@@ -228,7 +229,6 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
     for (const bad of [
       { capability: "read_file" },
       { capability: "bash" },
-      { capability: "swarm.spawn" },
       { capability: "paseo.manage" },
       { capability: "connectors.cloud" },
       { capability: "shell", scope: ["ls"] },
@@ -275,9 +275,15 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
     expect(exceedPaseo.isError).toBe(true);
     expect(exceedPaseo.text).toContain("roles.0.grants.0");
 
+    // A parent Role without swarm.spawn cannot delegate it.
+    const noSpawn = await proposeTool.execute(makeV2Proposal({
+      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] }],
+    }), toolCtx(lead.id));
+    expect(noSpawn.isError).toBe(true);
+    expect(noSpawn.text).toMatch(/roles\.0\.grants\.0.*exceeds the Orchestrator/i);
+
     // Denied capabilities reported cleanly even in tool execute.
     for (const [cap, expected] of [
-      ["swarm.spawn", /not available yet/i],
       ["paseo.manage", /denied/i],
       ["connectors.cloud", /denied/i],
     ] as const) {
@@ -304,6 +310,23 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
     }), toolCtx(lead.id));
     expect(ok.isError).toBeUndefined();
     expect(f.agents.some(a => a.labels[MEMBER_LABEL] === "qa-1")).toBe(false);
+  });
+
+  it("allows a parent Role with swarm.spawn to delegate it to a child Role", async () => {
+    const { proposeTool, lead, toolCtx } = await setupTeam(team => ({
+      ...team,
+      roles: team.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [{ capability: "swarm.propose" }, { capability: "swarm.spawn" }] }
+        : role),
+    }));
+    const spawn = await proposeTool.execute(makeV2Proposal({
+      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] }],
+    }), toolCtx(lead.id));
+    expect(spawn.isError, spawn.text).toBeUndefined();
+    const plain = await proposeTool.execute(makeV2Proposal({
+      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [] }],
+    }), toolCtx(lead.id));
+    expect(plain.isError, plain.text).toBeUndefined();
   });
 });
 

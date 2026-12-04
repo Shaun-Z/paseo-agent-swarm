@@ -1,8 +1,9 @@
+import { generatedCodexPaseoTools } from "../shared/swarm-spawn";
 import { readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { researchGeneratedRemoveRpc, researchMemberApprovalRpc } from "../shared/research-rpc";
+import type { researchMemberApprovalRpc } from "../shared/research-rpc";
 import { codexSandbox, type CodexStartup } from "./codex-startup";
 import { requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
 import { withinSwarmGrant } from "../shared/member-proposal-v2";
@@ -24,7 +25,7 @@ const currentAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({
   filter: { includeArchived: true, includeBackground: true }, page: { limit: 100, cursor },
 }));
 
-async function generatedAgents(paseo: Api, root: string, intent: GeneratedIntent) {
+export async function generatedAgents(paseo: Api, root: string, intent: GeneratedIntent) {
   const key = generatedKey(intent);
   const sessions = await reservedGeneratedSessions(root, intent);
   return (await currentAgents(paseo)).map(({ agent }) => agent).filter(agent =>
@@ -32,7 +33,7 @@ async function generatedAgents(paseo: Api, root: string, intent: GeneratedIntent
     agent.labels[GENERATED_LABEL] === key && sessions.has(agent.id) && sessions.get(agent.id) === agent.labels[MEMBER_LABEL]);
 }
 
-async function archiveGenerated(paseo: Api, root: string, intent: GeneratedIntent, memberId?: string) {
+export async function archiveGenerated(paseo: Api, root: string, intent: GeneratedIntent, memberId?: string) {
   const agents = (await generatedAgents(paseo, root, intent)).filter(agent => !memberId || agent.labels[MEMBER_LABEL] === memberId);
   const failures = await Promise.allSettled(agents.filter(agent => !agent.archivedAt).map(agent => paseo.agents.ref(agent.id).archive()));
   if (failures.some(outcome => outcome.status === "rejected")) throw new Error("Some generated sessions could not be archived. Retry after they are available.");
@@ -47,7 +48,7 @@ async function archiveGenerated(paseo: Api, root: string, intent: GeneratedInten
   }
 }
 
-function requireAcknowledgements(members: readonly { id: string; provider: string }[],
+export function requireAcknowledgements(members: readonly { id: string; provider: string }[],
   acknowledgements: Record<string, true>, piAcknowledgements: Record<string, true>) {
   if (Object.keys(piAcknowledgements).some(id => !members.some(member => member.id === id && member.provider === "pi"))) {
     throw new Error("Pi acknowledgements must refer to Pi members in the latest selection.");
@@ -129,132 +130,135 @@ export async function approveMemberProposal(
     requireAcknowledgements(launches.map(({ member, settings }) => ({ id: member.id, provider: settings.provider })), acknowledgements, piAcknowledgements);
 
     const versions = new Map<string, Promise<string>>();
-    const members = await Promise.all(launches.map(async ({ member, settings }): Promise<GeneratedMember> => {
-      const modeId = generatedMode(settings);
+    const members = await Promise.all(launches.map(({ member, settings }) => {
       const grants = proposed.get(member.roleId)?.grants ?? team.roles.find(role => role.id === member.roleId)?.grants ?? [];
       if (grants.some(grant => !withinSwarmGrant(grant, parentGrants))) throw new Error("A selected Role exceeds the current Orchestrator Swarm grants.");
-      const base = { id: member.id, name: member.name, roleId: member.roleId, launchSnapshot: { ...settings, modeId }, grants };
-      const provider = settings.provider;
-      if (provider === "claude") {
-        return { ...base, ...(!prior || prior.intent.members.find(entry => entry.id === member.id)?.profile
-          ? { profile: { provider: "claude", policy: "best-effort" } } as const : {}), ...claudeLimits(grants) };
-      }
-      if (Object.keys(settings.featureValues ?? {}).some(key => provider !== "opencode" || key !== "auto_accept" || settings.featureValues?.[key] !== false)) {
-        throw new Error(`Unsupported provider feature for generated member ${member.id}.`);
-      }
-      if (provider !== "opencode" && provider !== "pi" && provider !== "codex" && !isAgy(provider)) {
-        throw new Error("This provider is unavailable for generated members.");
-      }
-      const openCodeOptions = provider === "opencode" ? openCodeLimits(grants) : undefined;
-      const codexOptions = provider === "codex" ? codexLimits(grants) : undefined;
-      const check = versions.get(provider) ?? generatedHarnessVersion(paseo, provider);
-      versions.set(provider, check);
-      const version = await check;
-      if (openCodeOptions) return { ...base, profile: { provider: "opencode", policy: "best-effort", version }, options: openCodeOptions, env: {} };
-      if (codexOptions) return { ...base, profile: { provider: "codex", policy: "sandboxed-acknowledged", version, acknowledged: true }, options: codexOptions, env: {} };
-      if (provider === "pi" || isAgy(provider)) {
-        return { ...base, profile: { provider, policy: "unrestricted", version, acknowledged: true }, options: {}, env: {} };
-      }
-      throw new Error("The generated provider profile could not be resolved.");
+      return generatedMemberProfile(paseo, member, settings, grants, versions,
+        !!prior && !prior.intent.members.find(entry => entry.id === member.id)?.profile);
     }));
     const intent: GeneratedIntent = {
       projectId: project.id, workspaceId, teamId: own.team.id, policyRevision: GENERATED_POLICY, proposalId, selection, selectionHash,
       approvedAt: prior?.intent.approvedAt ?? new Date().toISOString(), tier: choice.tier, roles, members,
       orchestratorMemberId: record.fromMemberId,
     };
-    const key = generatedKey(intent);
-    if (prior && canonical(prior.intent) !== canonical(intent)) throw new Error("Approval inputs changed. Ask the Orchestrator to re-propose.");
+    return applyGeneratedIntent(context, paseo, store, intent, new Map([...proposed].map(([id, role]) => [id, role.promptBody])), history);
+  });
+}
 
-    // If a process stopped mid-apply, clear only its own sessions before another attempt.
-    for (const entry of history.filter(entry => entry.status !== "approved" && entry.intent.workspaceId === workspaceId)) {
-      await archiveGenerated(paseo, root, entry.intent);
+export async function generatedMemberProfile(paseo: Api, member: Pick<GeneratedMember, "id" | "name" | "roleId">,
+  settings: GeneratedMember["launchSnapshot"], grants: GeneratedMember["grants"], versions = new Map<string, Promise<string>>(),
+  legacyClaude = false): Promise<GeneratedMember> {
+  const modeId = generatedMode(settings);
+  const base = { id: member.id, name: member.name, roleId: member.roleId, launchSnapshot: { ...settings, modeId }, grants };
+  const provider = settings.provider;
+  if (provider === "claude") {
+    return { ...base, ...(!legacyClaude
+      ? { profile: { provider: "claude", policy: "best-effort" } } as const : {}), ...claudeLimits(grants) };
+  }
+  if (Object.keys(settings.featureValues ?? {}).some(key => provider !== "opencode" || key !== "auto_accept" || settings.featureValues?.[key] !== false)) {
+    throw new Error(`Unsupported provider feature for generated member ${member.id}.`);
+  }
+  if (provider !== "opencode" && provider !== "pi" && provider !== "codex" && !isAgy(provider)) {
+    throw new Error("This provider is unavailable for generated members.");
+  }
+  const openCodeOptions = provider === "opencode" ? openCodeLimits(grants) : undefined;
+  const codexOptions = provider === "codex" ? codexLimits(grants) : undefined;
+  const check = versions.get(provider) ?? generatedHarnessVersion(paseo, provider);
+  versions.set(provider, check);
+  const version = await check;
+  if (openCodeOptions) return { ...base, profile: { provider: "opencode", policy: "best-effort", version }, options: openCodeOptions, env: {} };
+  if (codexOptions) return { ...base, profile: { provider: "codex", policy: "sandboxed-acknowledged", version, acknowledged: true }, options: codexOptions, env: {} };
+  if (provider === "pi" || isAgy(provider)) {
+    return { ...base, profile: { provider, policy: "unrestricted", version, acknowledged: true }, options: {}, env: {} };
+  }
+  throw new Error("The generated provider profile could not be resolved.");
+}
+
+export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof researchContext>>, paseo: Api,
+  store: NonNullable<Awaited<ReturnType<typeof generatedStore>>>, intent: GeneratedIntent,
+  prompts: ReadonlyMap<string, string>, history: Awaited<ReturnType<typeof generatedEntries>>) {
+  const { own, project: { root } } = context;
+  if (!own) throw new Error("The Workspace has no valid Swarm definition.");
+  const { workspaceId, selection, roles, members } = intent;
+  const prior = history.find(entry => entry.intent.selection.sequence === selection.sequence);
+  const key = generatedKey(intent);
+  if (prior && canonical(prior.intent) !== canonical(intent)) throw new Error("Approval inputs changed. Ask the Orchestrator to re-propose.");
+
+  // If a process stopped mid-apply, clear only its own sessions before another attempt.
+  for (const entry of history.filter(entry => entry.status !== "approved" && entry.intent.workspaceId === workspaceId)) {
+    await archiveGenerated(paseo, root, entry.intent);
+  }
+  const targetIds = new Set(members.map(member => member.id.toLowerCase()));
+  if ((await currentAgents(paseo)).some(({ agent }) => !agent.archivedAt && agent.workspaceId === workspaceId &&
+    agent.labels[TEAM_LABEL] === own.team.id && targetIds.has(agent.labels[MEMBER_LABEL]?.toLowerCase() ?? ""))) {
+    throw new Error("An active session already uses a proposed member ID.");
+  }
+  if (!prior) {
+    await writeGeneratedIntent(store, intent);
+    await generatedEntries(store);
+  }
+  let stage = "Could not publish the generated manifest.";
+  try {
+    await writeGeneratedMirror(root, store, intent, "applying");
+    stage = "Could not prepare the generated Role prompts.";
+    for (const role of roles) {
+      const file = role.promptFiles[0]!, body = prompts.get(role.id)!;
+      const present = await projectImportText(root, file);
+      if (present === null) {
+        if (!await writeProjectFile(root, file, body, false)) throw new Error(`The generated prompt for ${role.id} already exists.`);
+      } else if (generatedHash(present) !== role.promptHash) {
+        throw new Error(`The generated prompt for ${role.id} differs from the host approval.`);
+      }
     }
-    const targetIds = new Set(members.map(member => member.id.toLowerCase()));
-    if ((await currentAgents(paseo)).some(({ agent }) => !agent.archivedAt && agent.workspaceId === workspaceId &&
-      agent.labels[TEAM_LABEL] === own.team.id && targetIds.has(agent.labels[MEMBER_LABEL]?.toLowerCase() ?? ""))) {
-      throw new Error("An active session already uses a proposed member ID.");
+    stage = "Apply could not create the generated sessions.";
+    await applyResearchUnlocked(context, own.team, {}, paseo, { approval: intent });
+    stage = "The generated sessions could not finish idle startup.";
+    const agents = await generatedAgents(paseo, root, intent);
+    const observed: Record<string, CodexStartup> = {};
+    for (const member of members) {
+      const agent = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === member.id);
+      if (!agent) throw new GeneratedStartupError(member.id, generatedHarnessName(member.profile?.provider), null);
+      // Pi create already requires an idle get_state response. Other adapters use commands as a process-readiness check.
+      if (member.profile?.provider !== "pi") await startIdle(paseo, agent.id, member);
+      if (member.profile?.provider === "codex" && "sandbox_mode" in member.options && member.options.sandbox_mode) {
+        const policy = await readGeneratedCodexStartup(store, key, agent.id).catch(() => null);
+        if (!policy || policy.sandbox !== codexSandbox(member.options.sandbox_mode)) {
+          throw new GeneratedStartupError(member.id, "Codex", "sandbox policy could not be verified");
+        }
+        if (canonical(policy.paseoTools) !== canonical(generatedCodexPaseoTools(member.grants))) {
+          throw new GeneratedStartupError(member.id, "Codex", "Codex Paseo tool inventory could not be verified");
+        }
+        observed[member.id] = policy;
+      }
     }
-    if (!prior) await writeGeneratedIntent(store, intent);
+    stage = "Could not commit the host approval receipt.";
+    await finishGeneratedApproval(store, key, "approved", observed);
+  } catch (error) {
+    const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent), finishGeneratedApproval(store, key, "failed")]);
+    await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
+    const reason = ` ${error instanceof GeneratedStartupError ? error.message : stage}`;
+    if (cleanup.some(outcome => outcome.status === "rejected")) throw new Error(`Approval failed and cleanup is incomplete.${reason} Retry to finish cleanup.`);
+    throw new Error(`Approval failed.${reason} Generated sessions were archived. Retry approval after checking the Project and provider.`);
+  }
+  // The host receipt commits admission. A later retry can repair display files without creating again.
+  await writeGeneratedMirror(root, store, intent, "approved");
+  const memberIds = members.map(member => member.id);
+  // The create hook could not admit these members before approval committed.
+  const agents = await generatedAgents(paseo, root, intent).catch(() => []);
+  const reopenFailed = (await Promise.all(members.map(async member => {
+    const { id } = member;
+    // Pi and Codex attach dormant messaging on create. Their idle sessions cannot be reloaded safely.
+    if (member.profile?.provider === "pi" || member.profile?.provider === "codex") return null;
+    const current = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === id);
+    if (!current) return id;
     try {
-      await writeGeneratedMirror(root, store, intent, "applying");
-      for (const role of roles) {
-        const file = role.promptFiles[0]!, body = proposed.get(role.id)!.promptBody;
-        const present = await projectImportText(root, file);
-        if (present === null) {
-          if (!await writeProjectFile(root, file, body, false)) throw new Error(`The generated prompt for ${role.id} already exists.`);
-        } else if (generatedHash(present) !== role.promptHash) {
-          throw new Error(`The generated prompt for ${role.id} differs from the host approval.`);
-        }
-      }
-      await applyResearchUnlocked(context, own.team, {}, paseo, { approval: intent });
-      const agents = await generatedAgents(paseo, root, intent);
-      const observed: Record<string, CodexStartup> = {};
-      for (const member of members) {
-        const agent = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === member.id);
-        if (!agent) throw new GeneratedStartupError(member.id, generatedHarnessName(member.profile?.provider), null);
-        // Pi create already requires an idle get_state response. Other adapters use commands as a process-readiness check.
-        if (member.profile?.provider !== "pi") await startIdle(paseo, agent.id, member);
-        if (member.profile?.provider === "codex" && "sandbox_mode" in member.options && member.options.sandbox_mode) {
-          const policy = await readGeneratedCodexStartup(store, key, agent.id).catch(() => null);
-          if (!policy || policy.sandbox !== codexSandbox(member.options.sandbox_mode)) {
-            throw new GeneratedStartupError(member.id, "Codex", "sandbox policy could not be verified");
-          }
-          const messengerGranted = member.grants.some(grant => grant.capability === "team.message");
-          if (Boolean(policy.paseoTools.length) !== messengerGranted) {
-            throw new GeneratedStartupError(member.id, "Codex", "Codex Paseo tool inventory could not be verified");
-          }
-          observed[member.id] = policy;
-        }
-      }
-      await finishGeneratedApproval(store, key, "approved", observed);
-    } catch (error) {
-      const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent), finishGeneratedApproval(store, key, "failed")]);
-      await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
-      const reason = error instanceof GeneratedStartupError ? ` ${error.message}` : "";
-      if (cleanup.some(outcome => outcome.status === "rejected")) throw new Error(`Approval failed and cleanup is incomplete.${reason} Retry to finish cleanup.`);
-      throw new Error(`Approval failed.${reason} Generated sessions were archived. Retry approval after checking the Project and provider.`);
+      await paseo.agents.ref(current.id).reload();
+      await startIdle(paseo, current.id, member);
     }
-    // The host receipt commits admission. A later retry can repair display files without creating again.
-    await writeGeneratedMirror(root, store, intent, "approved");
-    const memberIds = members.map(member => member.id);
-    // The create hook could not admit these members before approval committed.
-    const agents = await generatedAgents(paseo, root, intent).catch(() => []);
-    const reopenFailed = (await Promise.all(members.map(async member => {
-      const { id } = member;
-      // Pi and Codex attach dormant messaging on create. Their idle sessions cannot be reloaded safely.
-      if (member.profile?.provider === "pi" || member.profile?.provider === "codex") return null;
-      const current = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === id);
-      if (!current) return id;
-      try {
-        await paseo.agents.ref(current.id).reload();
-        await startIdle(paseo, current.id, member);
-      }
-      catch { return id; }
-      return null;
-    }))).filter(id => id !== null);
-    return { status: "approved", memberIds, ...(reopenFailed.length ? { reopenFailed } : {}) };
-  });
+    catch { return id; }
+    return null;
+  }))).filter(id => id !== null);
+  return { status: "approved" as const, memberIds, ...(reopenFailed.length ? { reopenFailed } : {}) };
 }
 
-export async function removeGeneratedMember(
-  { workspaceId, memberId }: RpcInput<typeof researchGeneratedRemoveRpc>,
-  { paseo }: PluginHandlerContext,
-): Promise<RpcOutput<typeof researchGeneratedRemoveRpc>> {
-  const project = await projectOf(paseo, { workspaceId });
-  const root = await realpath(project.root);
-  return withProjectWriteLock(root, async () => {
-    const { own, listing } = await researchContext({ workspaceId }, paseo, { ...project, root });
-    if (!own || teamFileErrors(listing, own.file).length) throw new Error("The Workspace has no valid Swarm definition.");
-    const store = await generatedStore(root, project.id, own.team.id, true);
-    const matching = (await generatedEntries(store)).filter(entry => entry.status === "approved" && entry.intent.workspaceId === workspaceId &&
-      entry.intent.members.some(member => member.id === memberId));
-    const entry = matching.find(entry => !entry.removed.includes(memberId)) ?? matching.at(-1);
-    if (!entry) throw new Error("Unknown generated member.");
-    if (!entry.removed.includes(memberId)) {
-      await archiveGenerated(paseo, root, entry.intent, memberId);
-      await finishGeneratedApproval(store, entry.key, `removed.${memberId}`);
-    }
-    await writeGeneratedMirror(root, store, entry.intent, "approved", [...new Set([...entry.removed, memberId])]);
-    return { memberId };
-  });
-}
+export { removeGeneratedMember } from "./swarm-spawn";

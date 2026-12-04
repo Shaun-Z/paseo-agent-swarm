@@ -1,3 +1,5 @@
+import { mayMessageSpawnedMember } from "./swarm-spawn";
+import { readGeneratedEvents } from "./generated-events";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
@@ -85,10 +87,8 @@ export async function readTeamFeed(
 ): Promise<RpcOutput<typeof researchFeedRpc>> {
   const { project, own } = await researchContext(target, paseo);
   if (!own) return { teamId: null, messages: [] };
-  return {
-    teamId: own.team.id,
-    messages: await readFeedLedger(project.root, own.team.id),
-  };
+  const [messages, events] = await Promise.all([readFeedLedger(project.root, own.team.id), readGeneratedEvents(await realpath(project.root), own.team.id)]);
+  return { teamId: own.team.id, messages, ...(events.length ? { events } : {}) };
 }
 
 export function teamMessengerPrompt(team: ResearchTeam, memberId: string, allowNativeFallback = true): string {
@@ -157,10 +157,15 @@ export function createTeamSendMessageTool(params: {
         }
         const role = senderApproval ? { grants: senderApproval.member.grants } : memberRole(team, params.senderMemberId);
         const parent = memberRole(team, team.orchestratorMemberId);
-        if (!allowsSwarmTool(role, "team.message", input.toMemberId) ||
-          (senderApproval && (senderApproval.orchestratorMemberId !== team.orchestratorMemberId || !allowsSwarmTool(parent, "team.message", input.toMemberId)))) {
+        const authorized = senderApproval?.parent
+          ? await mayMessageSpawnedMember({ paseo: params.paseo, own, effective: generated, workspaceId: params.workspaceId },
+            params.senderMemberId, params.senderAgentId, input.toMemberId)
+          : allowsSwarmTool(role, "team.message", input.toMemberId) &&
+            (!senderApproval || (senderApproval.orchestratorMemberId === team.orchestratorMemberId && allowsSwarmTool(parent, "team.message", input.toMemberId)));
+        if (!authorized) {
           return { isError: true, text: "The current Role requires a team.message grant for this recipient." };
         }
+
         if (role?.grants) {
           const actor = context.agent;
           const [agentResult, workspace] = await Promise.all([

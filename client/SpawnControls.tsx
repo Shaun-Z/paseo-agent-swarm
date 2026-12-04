@@ -1,0 +1,123 @@
+import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { Pressable, Switch, Text, TextInput, View } from "react-native";
+import type { z } from "zod";
+import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
+import { generatedLimit, requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
+import { SpawnPolicySchema, SpawnProviderSchema, type SpawnPolicy } from "../shared/spawn-policy";
+import type { SpawnProposalViewSchema } from "../shared/swarm-spawn";
+import { messages } from "./i18n";
+import { invalidateTeamQueries } from "./team-cache";
+import { TeamAction } from "./TeamControls";
+
+type Colors = PluginWorkspacePanelProps["theme"]["colors"];
+const limitKeys = {
+  claude: "generatedMembers.limitClaude", opencode: "generatedMembers.limitOpencode",
+  pi: "generatedMembers.limitPi", codex: "generatedMembers.limitCodex", agy: "generatedMembers.limitAgy",
+  unsupported: "generatedMembers.limitUnsupported",
+} as const;
+
+export function SpawnControls({ workspaceId, saved, hasMembers, colors }: {
+  workspaceId: string; saved?: SpawnPolicy; hasMembers: boolean; colors: Colors;
+}) {
+  const { t } = useTranslation(messages);
+  const update = useRpc(researchSpawnPolicyRpc);
+  const stop = useRpc(researchStopGeneratedRpc);
+  const cache = useQueryClient();
+  const policy = saved ?? SpawnPolicySchema.parse({});
+  const [draft, setDraft] = useState<SpawnPolicy | null>(null);
+  const [confirmingProvider, setConfirmingProvider] = useState<SpawnPolicy["allowedProviders"][number]>();
+  const current = draft ?? policy;
+  const save = useMutation({
+    mutationFn: () => update({ workspaceId, policy: current }),
+    onSuccess: async () => { await invalidateTeamQueries(cache); setDraft(null); },
+  });
+  const stopAll = useMutation({
+    mutationFn: () => stop({ workspaceId }),
+    onSuccess: async () => { setDraft(null); setConfirmingProvider(undefined); await invalidateTeamQueries(cache); },
+  });
+  const busy = save.isPending || stopAll.isPending;
+  return <View style={{ padding: 14, gap: 10, borderColor: colors.border, borderWidth: 1, borderRadius: 10 }}>
+    <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("spawn.policy")}</Text>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <Switch accessibilityLabel={t("spawn.auto")} disabled={busy} value={current.autoApprove} onValueChange={autoApprove => setDraft({ ...current, autoApprove })} />
+      <Text style={{ color: colors.foreground }}>{t("spawn.auto")}</Text>
+    </View>
+    {(["maxGeneratedMembers", "maxDepth"] as const).map(key => <View key={key} style={{ gap: 4 }}>
+      <Text style={{ color: colors.foreground }}>{t(`spawn.${key}`)}</Text>
+      <TextInput accessibilityLabel={t(`spawn.${key}`)} keyboardType="number-pad" editable={!busy}
+        value={String(current[key])} onChangeText={text => {
+          if (/^\d{0,6}$/.test(text)) setDraft({ ...current, [key]: Number(text) });
+        }} style={{ color: colors.foreground, borderColor: colors.border, borderWidth: 1, borderRadius: 6, padding: 8 }} />
+    </View>)}
+    <Text style={{ color: colors.foreground }}>{t("spawn.providers")}</Text>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+      {SpawnProviderSchema.options.map(provider => {
+        const checked = current.allowedProviders.includes(provider);
+        return <Pressable key={provider} accessibilityRole="checkbox" accessibilityState={{ checked, disabled: busy }} disabled={busy} onPress={() => {
+          if (checked) setDraft({ ...current, allowedProviders: current.allowedProviders.filter(entry => entry !== provider) });
+          else setConfirmingProvider(provider);
+        }} style={{ borderWidth: 1, borderColor: checked ? colors.accent : colors.border, borderRadius: 6, padding: 8 }}>
+          <Text style={{ color: checked ? colors.accent : colors.foreground }}>{provider}</Text>
+        </Pressable>;
+      })}
+    </View>
+    {confirmingProvider && <View style={{ gap: 6 }}>
+      <Text style={{ color: colors.statusWarning }}>{t("spawn.warning")} {t(limitKeys[generatedLimit(confirmingProvider)])}</Text>
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        <TeamAction colors={colors} label={t("review.cancel")} icon="X" onPress={() => setConfirmingProvider(undefined)} />
+        <TeamAction colors={colors} label={t("spawn.enable", { provider: confirmingProvider })} icon="Check" onPress={() => {
+          setDraft({ ...current, allowedProviders: [...current.allowedProviders, confirmingProvider] });
+          setConfirmingProvider(undefined);
+        }} />
+      </View>
+    </View>}
+    <View style={{ flexDirection: "row", gap: 8 }}>
+      <TeamAction colors={colors} label={t("spawn.save")} icon="Check" disabled={busy || !draft || !!confirmingProvider} onPress={() => save.mutate()} />
+      <TeamAction colors={colors} label={t("spawn.stopAll")} icon="Square" danger disabled={busy || (!hasMembers && !policy.autoApprove)} onPress={() => stopAll.mutate()} />
+    </View>
+    {!!stopAll.data?.failed.length && <Text style={{ color: colors.statusDanger }}>{t("spawn.stopFailed", { members: stopAll.data.failed.join(", ") })}</Text>}
+    {(save.error || stopAll.error) && <Text style={{ color: colors.statusDanger }}>{String(save.error ?? stopAll.error)}</Text>}
+  </View>;
+}
+
+export function SpawnProposal({ record, workspaceId, colors }: {
+  record: z.infer<typeof SpawnProposalViewSchema>; workspaceId: string; colors: Colors;
+}) {
+  const { t } = useTranslation(messages);
+  const approve = useRpc(researchSpawnApprovalRpc);
+  const cache = useQueryClient();
+  const [acknowledged, setAcknowledged] = useState(false);
+  const { request, parent, status } = record;
+  const { provider, model } = request.launchSnapshot;
+  const requiresAck = requiresGeneratedAcknowledgement(provider);
+  const review = useMutation({
+    mutationFn: () => approve({ workspaceId, proposalId: record.proposalId, proposalHash: record.proposalHash,
+      ...(requiresAck && acknowledged ? { acknowledgements: { [request.memberId]: true } } : {}) }),
+    onSuccess: () => invalidateTeamQueries(cache),
+  });
+  return <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 12, gap: 8 }}>
+    <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("spawn.proposal", { member: request.name ?? request.memberId })}</Text>
+    <Text style={{ color: colors.foregroundMuted }}>{t("spawn.parent", { parent: parent.memberId, depth: parent.depth })}</Text>
+    <Text selectable style={{ color: colors.foreground }}>{[ `${provider}/${model}`, request.launchSnapshot.modeId, request.launchSnapshot.thinkingOptionId ].filter(Boolean).join(" · ")}</Text>
+    <Text selectable style={{ color: colors.foreground }}>{request.role.name} ({request.role.id})</Text>
+    <Text selectable style={{ color: colors.foregroundMuted }}>{request.role.promptBody}</Text>
+    {request.role.grants.map((grant, index) => <Text key={index} selectable style={{ color: colors.foregroundMuted }}>
+      {grant.capability}{"scope" in grant && grant.scope ? ` · ${Array.isArray(grant.scope) ? grant.scope.join(", ") : grant.scope}` : ""}
+    </Text>)}
+    {record.reasons.map(reason => <Text key={reason} style={{ color: colors.statusWarning }}>{t(`spawn.${reason}Reason`)}</Text>)}
+    <Text style={{ color: colors.foregroundMuted }}>{t(limitKeys[generatedLimit(provider)])}</Text>
+    {status === "pending" && <>
+      {requiresAck && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <Switch accessibilityLabel={t("spawn.acknowledge")} value={acknowledged} onValueChange={setAcknowledged} />
+        <Text style={{ color: colors.foreground }}>{t("spawn.acknowledge")}</Text>
+      </View>}
+      <TeamAction colors={colors} label={t("generatedMembers.approve")} icon="Check" disabled={review.isPending || (requiresAck && !acknowledged)} onPress={() => review.mutate()} />
+    </>}
+    {status === "approved" && <Text style={{ color: colors.foreground }}>{t("generatedMembers.approved")}</Text>}
+    {status === "unavailable" && <Text style={{ color: colors.statusWarning }}>{t("spawn.unavailable")}</Text>}
+    {review.error && <Text style={{ color: colors.statusDanger }}>{String(review.error)}</Text>}
+  </View>;
+}

@@ -340,7 +340,13 @@ export async function applyResearch({ team: input, bindings, storageOriginId, ..
   const team = PackageResearchTeamSchema.parse(input);
   const origin = ResearchIdSchema.optional().parse(storageOriginId);
   const project = await projectOf(paseo, target);
-  return withProjectWriteLock(project.root, async () => applyResearchUnlocked(await researchContext(target, paseo, project), team, bindings, paseo, { storageOriginId: origin }));
+  return withProjectWriteLock(project.root, async () => {
+    const context = await researchContext(target, paseo, project);
+    const existing = context.own?.team;
+    // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
+    const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy } : team;
+    return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin });
+  });
 }
 
 function transferPath(root: string, path: string) {

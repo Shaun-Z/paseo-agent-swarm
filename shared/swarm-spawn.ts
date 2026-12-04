@@ -1,0 +1,47 @@
+import { SpawnPolicyReasonSchema } from "./spawn-policy";
+import { TEAM_SEND_MESSAGE_TOOL } from "./team-feed";
+import { z } from "zod";
+import { LaunchSchema, ResearchIdSchema } from "./research-team";
+import { SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
+
+const text = z.string().trim().min(1);
+export const SWARM_SPAWN_TOOL = "swarm_spawn_member";
+export const SWARM_TERMINATE_TOOL = "swarm_terminate_member";
+export const SpawnMemberInputSchema = z.strictObject({
+  memberId: ResearchIdSchema,
+  name: text.optional(),
+  role: z.strictObject({ id: ResearchIdSchema, name: text, promptBody: text.max(64_000), grants: SwarmGrantsSchema }),
+  launchSnapshot: LaunchSchema,
+});
+export type SpawnMemberInput = z.infer<typeof SpawnMemberInputSchema>;
+export const SpawnParentSchema = z.strictObject({
+  memberId: ResearchIdSchema, agentId: z.string().min(1), depth: z.number().int().positive(),
+});
+export const SpawnProposalSchema = z.strictObject({
+  kind: z.literal("spawn"), proposalId: z.uuid(), workspaceId: z.string(), createdAt: z.iso.datetime(),
+  parent: SpawnParentSchema, request: SpawnMemberInputSchema, reasons: z.array(SpawnPolicyReasonSchema).min(1),
+});
+export const SpawnProposalViewSchema = SpawnProposalSchema.extend({
+  id: z.uuid(), issues: z.array(z.object({ path: z.string(), message: z.string() })),
+  status: z.enum(["pending", "approved", "unavailable"]),
+  proposalHash: z.hash("sha256"),
+});
+
+export const GeneratedFeedEventSchema = z.object({
+  eventId: z.string(), at: z.iso.datetime(), memberId: ResearchIdSchema, agentId: z.string(),
+  byMemberId: ResearchIdSchema.optional(),
+}).and(z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("generated-member-spawned"), parentMemberId: ResearchIdSchema, parentAgentId: z.string(), depth: z.number().int().positive() }),
+  z.object({ kind: z.literal("generated-member-terminated"), cause: z.enum(["tool", "stop-all"]) }),
+]));
+export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;
+
+
+export const GENERATED_CODEX_PASEO_TOOLS = [SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, TEAM_SEND_MESSAGE_TOOL] as const;
+export type GeneratedCodexTool = typeof GENERATED_CODEX_PASEO_TOOLS[number];
+export function generatedCodexPaseoTools(grants: readonly SwarmGrant[]): GeneratedCodexTool[] {
+  return [
+    ...(grants.some(grant => grant.capability === "swarm.spawn") ? [SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL] as const : []),
+    ...(grants.some(grant => grant.capability === "team.message") ? [TEAM_SEND_MESSAGE_TOOL] as const : []),
+  ];
+}

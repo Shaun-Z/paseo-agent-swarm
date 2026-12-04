@@ -300,6 +300,7 @@ function asString(value: unknown): string | undefined {
 export function buildTeamFeed(input: {
   pages: readonly HistoryPage[];
   structured?: readonly StructuredFeedMessage[];
+  events?: readonly FeedMessage[];
   identities: ReadonlyMap<string, string>;
   orchestratorMemberId: string;
   options?: TeamFeedOptions;
@@ -550,6 +551,7 @@ export function buildTeamFeed(input: {
     };
   });
 
+  messages.push(...(input.events ?? []));
   const byId = new Map(messages.map(msg => [msg.id, msg]));
   const bySeq = new Map<number, FeedMessage>();
   const threadTitles = new Map<string, string>();

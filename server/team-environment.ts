@@ -1,3 +1,6 @@
+import { createSpawnMemberTool, createTerminateMemberTool } from "./swarm-spawn";
+import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
+import { generatedCodexPaseoTools, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL } from "../shared/swarm-spawn";
 import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -93,7 +96,12 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const orchestratorTools = isOrchestrator ? [
       createSwarmProposeMembersTool(scope), createSwarmModelGuideTool(scope), createSwarmProposeModelGuideTool(scope),
     ] : [];
-    const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL];
+    const maySpawn = allowsSwarmTool(memberRole(team, memberId), "swarm.spawn");
+    const lifecycleTools = [
+      ...(maySpawn ? [createSpawnMemberTool(scope)] : []),
+      ...(maySpawn || isOrchestrator ? [createTerminateMemberTool(scope)] : []),
+    ];
+    const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL];
     let wrap = request.wrap;
     let messaging = true;
     if (request.provider === "codex" && approved && approved.member.profile?.provider === "codex" &&
@@ -104,14 +112,17 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       if (store && receipt) await projectFileInfo(store.home, receipt);
       const observation = store && receipt ? join(store.home, receipt) : undefined;
       messaging = approved.member.grants.some(grant => grant.capability === "team.message");
-      wrap = codexLaunchWrap(codexSandbox(approved.member.options.sandbox_mode), observation, messaging ? request.agentId : undefined);
+      const enabled = generatedCodexPaseoTools(approved.member.grants);
+      wrap = codexLaunchWrap(codexSandbox(approved.member.options.sandbox_mode), observation, enabled.length ? request.agentId : undefined,
+        enabled.length ? enabled : undefined);
     }
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
-      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...orchestratorTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
+      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...orchestratorTools, ...lifecycleTools],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []), ...(isOrchestrator ? [swarmProposalPrompt] : []),
+        ...(maySpawn ? ["To add a Swarm member, call swarm_spawn_member. Use swarm_terminate_member to stop a generated descendant. Native Agent and Task run in the provider’s own subagent system. For a member the Swarm can message or terminate, call swarm_spawn_member directly."] : [])],
     };
   } catch (error) {
     if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");

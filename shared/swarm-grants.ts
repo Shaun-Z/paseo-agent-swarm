@@ -18,6 +18,7 @@ export const SwarmGrantSchema = z.discriminatedUnion("capability", [
   z.strictObject({ capability: z.literal("web.fetch"), scope: z.array(httpsHost).min(1).optional() }),
   z.strictObject({ capability: z.literal("team.message"), scope: z.union([z.literal("*"), z.array(memberId).min(1)]).optional() }),
   z.strictObject({ capability: z.literal("swarm.propose") }),
+  z.strictObject({ capability: z.literal("swarm.spawn") }),
   z.strictObject({ capability: z.literal("paseo.read"), scope: z.array(z.enum(PASEO_READ_TOOLS)).min(1).optional() }),
 ]);
 export const SwarmGrantsSchema = z.array(SwarmGrantSchema).max(32);
@@ -34,15 +35,14 @@ export function memberRole(team: {
 }
 
 /** A missing policy keeps the established defaults for a configured Role. */
-export function allowsSwarmTool(role: RoleGrantSource | undefined, capability: "team.message" | "swarm.propose" | "paseo.read", recipient?: string) {
+export function allowsSwarmTool(role: RoleGrantSource | undefined, capability: "team.message" | "swarm.propose" | "swarm.spawn" | "paseo.read", recipient?: string) {
   if (!role) return false;
-  if (!role.grants) return true;
+  if (!role.grants) return capability !== "swarm.spawn";
   return role.grants.some(grant => grant.capability === capability &&
     (grant.capability !== "team.message" || grant.scope === undefined || grant.scope === "*" || (!!recipient && grant.scope.includes(recipient))));
 }
 
 export function deniedCapabilityIssue(value: unknown) {
   if (typeof value !== "object" || value === null || !("capability" in value)) return;
-  if (value.capability === "swarm.spawn") return "Swarm spawning is not available yet";
   if (value.capability === "paseo.manage" || value.capability === "connectors.cloud") return "This capability is denied";
 }

@@ -1,3 +1,5 @@
+import { SpawnPolicySchema } from "./spawn-policy";
+import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "./research-team";
@@ -28,7 +30,7 @@ export const MemberStateSchema = z.object({
   sessionSettings: SessionSettingsSchema.nullable(), settingsChanged: z.boolean(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
-  proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema])),
+  proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema, SpawnProposalViewSchema])),
   migrationConflicts: ModelGuideMigrationConflictsSchema.optional(),
 }) });
 export const researchMemberSelectionRpc = defineRpc({ name: "research.member-proposal.select", input: z.object({
@@ -39,6 +41,16 @@ export const researchMemberApprovalRpc = defineRpc({ name: "research.member-prop
   acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
   piAcknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
 }), output: z.object({ status: z.literal("approved"), memberIds: z.array(ResearchIdSchema), reopenFailed: z.array(ResearchIdSchema).optional() }) });
+export const researchSpawnPolicyRpc = defineRpc({ name: "research.spawn-policy.set", input: z.object({
+  workspaceId: z.string(), policy: SpawnPolicySchema,
+}), output: SpawnPolicySchema });
+export const researchStopGeneratedRpc = defineRpc({ name: "research.generated.stop-all", input: z.object({
+  workspaceId: z.string(),
+}), output: z.object({ terminated: z.array(ResearchIdSchema), failed: z.array(ResearchIdSchema) }) });
+export const researchSpawnApprovalRpc = defineRpc({ name: "research.spawn-proposal.approve", input: z.object({
+  workspaceId: z.string(), proposalId: z.uuid(), proposalHash: z.hash("sha256"),
+  acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
+}), output: z.object({ status: z.literal("spawned"), memberId: ResearchIdSchema, agentId: z.string() }) });
 export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-member.remove", input: z.object({
   workspaceId: z.string(), memberId: ResearchIdSchema,
 }), output: z.object({ memberId: ResearchIdSchema }) });
@@ -62,7 +74,7 @@ export const researchExportRpc = defineRpc({ name: "research.export", input: z.o
 export const researchFeedRpc = defineRpc({
   name: "research.feed",
   input: target,
-  output: z.object({ teamId: z.string().nullable(), messages: z.array(StructuredFeedMessageSchema) }),
+  output: z.object({ teamId: z.string().nullable(), messages: z.array(StructuredFeedMessageSchema), events: z.array(GeneratedFeedEventSchema).optional() }),
 });
 
 export const teamProjectsRpc = defineRpc({ name: "team.projects", input: z.object({}), output: z.array(z.object({

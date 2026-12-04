@@ -5,6 +5,7 @@ import { z } from "zod";
 import { MemberSelectionSchema } from "../shared/member-proposal-v2";
 import { canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type ResearchTeam } from "../shared/research-team";
 import { utf8Bytes } from "../shared/swarm-proposal";
+import { SpawnParentSchema } from "../shared/swarm-spawn";
 import { teamStateDirectory } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { CodexObservationSchema, CodexStartupSchema, type CodexStartup } from "./codex-startup";
@@ -59,6 +60,7 @@ const GeneratedMemberSchema = z.union([
 const IntentSchema = z.object({
   projectId: z.string(), teamId: ResearchIdSchema, workspaceId: z.string(), policyRevision: z.literal(GENERATED_POLICY),
   orchestratorMemberId: ResearchIdSchema,
+  parent: SpawnParentSchema.optional(),
   proposalId: z.uuid(), selection: MemberSelectionSchema, selectionHash: z.hash("sha256"),
   approvedAt: z.iso.datetime(), tier: z.enum(["economy", "balanced", "premium", "custom"]),
   roles: z.array(ResearchRoleSchema.required({ grants: true }).extend({ promptHash: z.hash("sha256") })),
@@ -261,7 +263,7 @@ export async function pendingGeneratedOpen(root: string, projectId: string, team
 export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]) {
   const roles = new Set(team.roles.map(role => role.id.toLowerCase()));
   const members = new Set(team.members.map(member => member.id.toLowerCase()));
-  const launch = new Map<string, { key: string; member: GeneratedMember; orchestratorMemberId: string; sessions: ReadonlyMap<string, string> }>();
+  const launch = new Map<string, { key: string; member: GeneratedMember; orchestratorMemberId: string; parent?: GeneratedIntent["parent"]; sessions: ReadonlyMap<string, string> }>();
   const addedRoles: ResearchTeam["roles"] = [];
   const addedMembers: ResearchTeam["members"] = [];
   const promptHashes = new Map<string, string>();
@@ -285,7 +287,7 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
       members.add(member.id.toLowerCase());
       const { options, env, grants, profile, ...definition } = member;
       addedMembers.push(definition);
-      launch.set(member.id, { key, member, orchestratorMemberId: intent.orchestratorMemberId, sessions });
+      launch.set(member.id, { key, member, orchestratorMemberId: intent.orchestratorMemberId, parent: intent.parent, sessions });
     }
   }
   return {

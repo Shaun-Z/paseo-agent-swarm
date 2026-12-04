@@ -1,0 +1,372 @@
+import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import type { RpcInput } from "@getpaseo/plugin";
+import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { canonical, MEMBER_LABEL, TEAM_LABEL, ResearchIdSchema } from "../shared/research-team";
+import type { researchGeneratedRemoveRpc, researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
+import { SpawnPolicySchema, spawnPolicyReasons, spawnPolicyReasonText, type SpawnPolicy } from "../shared/spawn-policy";
+import { allowsSwarmTool, memberRole, type SwarmGrant } from "../shared/swarm-grants";
+import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
+import { SpawnMemberInputSchema, SpawnProposalSchema, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, type SpawnMemberInput } from "../shared/swarm-spawn";
+import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
+  generatedEntries, generatedHash, generatedPromptFile, generatedStore, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
+import { recordGeneratedEvent } from "./generated-events";
+import { launchCatalog } from "./launch-catalog";
+import { applyGeneratedIntent, archiveGenerated, generatedAgents, generatedMemberProfile, requireAcknowledgements } from "./member-approvals";
+import { validateSelectedLaunch } from "./member-selections";
+import { allPages } from "./pagination";
+import { projectImportText, writeProjectFile } from "./project-files";
+import { researchContext, withProjectWriteLock } from "./research-team";
+import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
+import { serializeTeamConfig } from "./team-config";
+import { projectOf, teamFileErrors } from "./team-directory";
+
+type Api = PluginHandlerContext["paseo"];
+type Proposal = z.infer<typeof SpawnProposalSchema>;
+
+type PolicyState = { own: NonNullable<Awaited<ReturnType<typeof researchContext>>["own"]>; root: string };
+async function inSwarm<T>(workspaceId: string, paseo: Api, action: (state: SwarmState) => Promise<T>,
+  expected?: { root: string; teamId: string }, beforeLayer?: (state: PolicyState) => Promise<void>) {
+  const project = await projectOf(paseo, { workspaceId });
+  const root = await realpath(project.root);
+  if (expected && root !== expected.root) throw new Error("The caller's Project changed.");
+  return withProjectWriteLock(root, async () => {
+    const context = await researchContext({ workspaceId }, paseo, { ...project, root });
+    const { own, workspace, listing } = context;
+    if (!own || !workspace || teamFileErrors(listing, own.file).length || (expected && own.team.id !== expected.teamId)) {
+      throw new Error("The Workspace has no valid Swarm definition.");
+    }
+    if (await realpath(workspace.workspaceDirectory).catch(() => null) !== root) throw new Error("Manage generated members only in the Project checkout.");
+    await beforeLayer?.({ own, root });
+    const receipts = await activeGenerated(root, project.id, own.team, workspaceId);
+    const effective = effectiveGenerated(own.team, receipts);
+    return action({ paseo, context, own, root, workspaceId, receipts, effective });
+  });
+}
+
+type SwarmState = {
+  paseo: Api; context: Awaited<ReturnType<typeof researchContext>>; own: NonNullable<Awaited<ReturnType<typeof researchContext>>["own"]>;
+  root: string; workspaceId: string; receipts: Awaited<ReturnType<typeof activeGenerated>>; effective: ReturnType<typeof effectiveGenerated>;
+};
+
+function allowsDelegation(grant: SwarmGrant, parent: readonly SwarmGrant[]) {
+  return parent.some(source => {
+    if (source.capability !== grant.capability) return false;
+    const scope = "scope" in source ? source.scope : undefined;
+    if (scope === undefined || scope === "*") return true;
+    const delegated = "scope" in grant ? grant.scope : undefined;
+    return Array.isArray(delegated) && delegated.every(value => (scope as readonly string[]).includes(value));
+  }) || (
+    "scope" in grant && Array.isArray(grant.scope) && grant.scope.every(value =>
+      parent.some(source => source.capability === grant.capability && "scope" in source && Array.isArray(source.scope) &&
+        (source.scope as readonly string[]).includes(value)))
+  );
+}
+
+async function actor(state: Pick<SwarmState, "paseo" | "own" | "effective" | "workspaceId">, memberId: string, agentId: string) {
+  const { paseo, own, effective, workspaceId } = state;
+  const seen = new Set<string>();
+  const chain = [];
+  let current = { memberId, agentId };
+  for (;;) {
+    if (seen.has(current.memberId)) throw new Error("The generated parent chain is invalid.");
+    seen.add(current.memberId);
+    const agent = (await paseo.agents.ref(current.agentId).refresh())?.agent;
+    const launch = effective.launch.get(current.memberId);
+    if (!agent || agent.archivedAt || agent.workspaceId !== workspaceId || agent.labels[TEAM_LABEL] !== own.team.id ||
+      agent.labels[MEMBER_LABEL] !== current.memberId || agent.labels[GENERATED_LABEL] !== launch?.key ||
+      (launch && launch.sessions.get(agent.id) !== current.memberId)) throw new Error("The caller must have an active Swarm session and approval.");
+    const role = memberRole(effective.team, current.memberId);
+    if (!role) throw new Error("The caller's Role is no longer configured.");
+    chain.push(role);
+    if (!launch?.parent) {
+      if (launch) {
+        if (launch.orchestratorMemberId !== own.team.orchestratorMemberId) throw new Error("The generated Orchestrator changed.");
+        const orchestrator = memberRole(own.team, launch.orchestratorMemberId);
+        if (!orchestrator) throw new Error("The generated Orchestrator is no longer configured.");
+        chain.push(orchestrator);
+      }
+      return { chain, depth: effective.launch.get(memberId)?.parent?.depth ?? (effective.launch.has(memberId) ? 1 : 0) };
+    }
+    current = launch.parent;
+  }
+}
+
+/** Topology exceptions permit delivery to the direct parent and current Orchestrator only. */
+export async function mayMessageSpawnedMember(state: Parameters<typeof actor>[0], sender: string, agentId: string, recipient: string) {
+  const parent = state.effective.launch.get(sender)?.parent;
+  if (!parent) return false;
+  const auth = await actor(state, sender, agentId).catch(() => null);
+  if (!auth) return false;
+  if (recipient === parent.memberId || recipient === state.own.team.orchestratorMemberId) {
+    return auth.chain[0]?.grants?.some(grant => grant.capability === "team.message") ?? false;
+  }
+  return auth.chain.every(role => allowsSwarmTool(role, "team.message", recipient));
+}
+
+function proposalInput(raw: unknown) {
+  if (proposalSecretIssues(raw).length) throw new Error("The spawn request contains a possible secret.");
+  const parsed = SpawnMemberInputSchema.safeParse(raw);
+  if (!parsed.success || utf8Bytes(parsed.data.role.promptBody) > 64 * 1024 || utf8Bytes(JSON.stringify(parsed.data)) > 256 * 1024) {
+    throw new Error("Invalid spawn request or prompt size.");
+  }
+  return parsed.data;
+}
+
+async function checkSpawn(state: SwarmState, request: SpawnMemberInput, parentMemberId: string, parentAgentId: string) {
+  const auth = await actor(state, parentMemberId, parentAgentId);
+  if (auth.chain.some(role => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
+  if (request.role.grants.some(grant => auth.chain.some(role => role.grants && !allowsDelegation(grant, role.grants)))) {
+    throw new Error("A child grant exceeds the current parent Swarm grants.");
+  }
+  const { effective: { team }, root, paseo } = state;
+  if (team.members.some(member => member.id.toLowerCase() === request.memberId.toLowerCase())) throw new Error("The requested member ID already exists.");
+  if (team.roles.some(role => role.id.toLowerCase() === request.role.id.toLowerCase())) throw new Error("The requested Role ID already exists.");
+  const catalog = await launchCatalog(paseo.providers, root, [request.launchSnapshot.provider]);
+  await validateSelectedLaunch(root, paseo, catalog, request.memberId, request.launchSnapshot);
+  return { memberId: parentMemberId, agentId: parentAgentId, depth: auth.depth + 1 };
+}
+
+async function activeCount(state: SwarmState) {
+  const agents = await allPages(cursor => state.paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
+  const counted = new Set<string>();
+  for (const { agent } of agents) {
+    const id = agent.labels[MEMBER_LABEL];
+    const generated = id && state.effective.launch.get(id);
+    if (generated && !agent.archivedAt && agent.workspaceId === state.workspaceId && agent.labels[TEAM_LABEL] === state.own.team.id &&
+      agent.labels[GENERATED_LABEL] === generated.key && generated.sessions.get(agent.id) === id) counted.add(id);
+  }
+  return counted.size;
+}
+
+async function admit(state: SwarmState, proposal: Proposal, acknowledgements?: Record<string, true>) {
+  const { paseo, root, own, context, workspaceId } = state;
+  const { proposalId, request, parent } = proposal;
+  const store = await generatedStore(root, context.project.id, own.team.id, true);
+  const history = (await generatedEntries(store)).filter(entry => entry.intent.proposalId === proposalId);
+  const approved = history.find(entry => entry.status === "approved");
+  const prior = history[0]?.intent;
+  if (acknowledgements) requireAcknowledgements([{ id: request.memberId, provider: request.launchSnapshot.provider }], acknowledgements, {});
+  if (prior && prior.selection.proposalHash !== generatedHash(proposal)) throw new Error("The spawn proposal changed. Review a new request.");
+  if (!approved) {
+    const member = await generatedMemberProfile(paseo, { id: request.memberId, name: request.name, roleId: request.role.id },
+      request.launchSnapshot, request.role.grants);
+    const selection = { proposalId, sequence: 1, compositionId: "spawn", overrides: {}, createdAt: proposal.createdAt,
+      proposalHash: generatedHash(proposal) };
+    const intent: GeneratedIntent = {
+      projectId: context.project.id, workspaceId, teamId: own.team.id, policyRevision: GENERATED_POLICY,
+      proposalId, parent, selection, selectionHash: generatedHash(selection), approvedAt: prior?.approvedAt ?? new Date().toISOString(), tier: "custom",
+      orchestratorMemberId: own.team.orchestratorMemberId, roles: [{
+        id: request.role.id, name: request.role.name, grants: request.role.grants,
+        promptFiles: [generatedPromptFile(store, request.role.id)], promptHash: generatedHash(request.role.promptBody),
+      }], members: [member],
+    };
+    await applyGeneratedIntent(context, paseo, store, intent, new Map([[request.role.id, request.role.promptBody]]), history);
+  }
+  const committed = (await generatedEntries(store)).find(entry => entry.intent.proposalId === proposalId && entry.status === "approved");
+  if (!committed || committed.removed.includes(request.memberId)) throw new Error("The generated member is no longer active.");
+  const agent = (await generatedAgents(paseo, root, committed.intent)).find(agent => !agent.archivedAt);
+  if (!agent) throw new Error("The generated member has no active session.");
+  await recordGeneratedEvent(root, own.team.id, {
+    kind: "generated-member-spawned", eventId: generatedHash([committed.key, request.memberId, "spawned"]),
+    at: committed.intent.approvedAt, memberId: request.memberId, agentId: agent.id, byMemberId: parent.memberId,
+    parentMemberId: parent.memberId, parentAgentId: parent.agentId, depth: parent.depth,
+  });
+  return { status: "spawned" as const, memberId: request.memberId, agentId: agent.id };
+}
+
+async function spawn(state: SwarmState, request: SpawnMemberInput, scope: OrchestratorToolScope) {
+  const matching = state.receipts.find(entry => entry.intent.parent?.agentId === scope.senderAgentId &&
+    entry.intent.parent.memberId === scope.senderMemberId && entry.intent.members.some(member => member.id === request.memberId) &&
+    !entry.removed.includes(request.memberId));
+  if (matching?.intent.parent) {
+    const retry: Proposal = { kind: "spawn", proposalId: matching.intent.proposalId, workspaceId: state.workspaceId,
+      createdAt: matching.intent.selection.createdAt, parent: matching.intent.parent, request, reasons: [] };
+    if (matching.intent.selection.proposalHash === generatedHash(retry)) {
+      const auth = await actor(state, scope.senderMemberId, scope.senderAgentId);
+      if (auth.chain.some(role => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
+      return admit(state, retry);
+    }
+  }
+  const parent = await checkSpawn(state, request, scope.senderMemberId, scope.senderAgentId);
+  const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
+  const reasons = spawnPolicyReasons(policy, request.launchSnapshot.provider, parent.depth, await activeCount(state));
+  const proposal: Proposal = {
+    kind: "spawn", proposalId: randomUUID(), workspaceId: state.workspaceId, createdAt: new Date().toISOString(),
+    parent, request, reasons,
+  };
+  if (!reasons.length) return admit(state, proposal);
+  const directory = await proposalDirectory(state.root, state.own.team.id);
+  if (!await writeProjectFile(state.root, `${directory}/${proposal.proposalId}.json`, JSON.stringify(proposal) + "\n", false)) {
+    throw new Error("Could not reserve the spawn proposal.");
+  }
+  return { status: "pending" as const, proposalId: proposal.proposalId, reason: reasons.map(reason => spawnPolicyReasonText[reason]).join(" ") };
+}
+
+export async function approveSpawnProposal(input: RpcInput<typeof researchSpawnApprovalRpc>, { paseo }: PluginHandlerContext) {
+  return inSwarm(input.workspaceId, paseo, async state => {
+    const directory = await proposalDirectory(state.root, state.own.team.id);
+    const text = await projectImportText(state.root, `${directory}/${input.proposalId}.json`);
+    let parsed: unknown;
+    try { parsed = text && JSON.parse(text); } catch { throw new Error("Invalid stored spawn proposal."); }
+    if (proposalSecretIssues(parsed).length) throw new Error("Invalid stored spawn proposal.");
+    const result = SpawnProposalSchema.safeParse(parsed);
+    if (!result.success || result.data.workspaceId !== input.workspaceId || result.data.proposalId !== input.proposalId ||
+      generatedHash(result.data) !== input.proposalHash) throw new Error("The spawn proposal changed. Review it again.");
+    const proposal = result.data;
+    const existing = state.receipts.some(entry => entry.intent.proposalId === input.proposalId);
+    if (!existing) {
+      const parent = await checkSpawn(state, proposal.request, proposal.parent.memberId, proposal.parent.agentId);
+      if (canonical(parent) !== canonical(proposal.parent)) throw new Error("The spawning parent changed. Request a new proposal.");
+    }
+    return admit(state, proposal, input.acknowledgements ?? {});
+  });
+}
+
+async function savePolicy(state: PolicyState, policy: SpawnPolicy) {
+  const { own, root } = state;
+  const source = await projectImportText(root, own.file);
+  if (source === null) throw new Error("The Swarm definition disappeared.");
+  await writeProjectFile(root, own.file, serializeTeamConfig(own.file, { ...own.team, spawnPolicy: policy }, source));
+  return policy;
+}
+
+export function setSpawnPolicy({ workspaceId, policy }: RpcInput<typeof researchSpawnPolicyRpc>, { paseo }: PluginHandlerContext) {
+  return inSwarm(workspaceId, paseo, state => savePolicy(state, policy));
+}
+
+function generatedNodes(state: SwarmState) {
+  const nodes = new Map<string, { receipt: SwarmState["receipts"][number]; depth: number; parent: string }>();
+  for (const receipt of state.receipts) {
+    for (const member of receipt.intent.members) {
+      if (receipt.removed.includes(member.id) && nodes.has(member.id)) continue;
+      nodes.set(member.id, {
+        receipt, depth: receipt.intent.parent?.depth ?? 1,
+        parent: receipt.intent.parent?.memberId ?? receipt.intent.orchestratorMemberId,
+      });
+    }
+  }
+  return nodes;
+}
+
+type Nodes = ReturnType<typeof generatedNodes>;
+function descendsFrom(nodes: Nodes, target: string, ancestor: string, agentId?: string) {
+  const seen = new Set<string>();
+  let id = target;
+  while (!seen.has(id)) {
+    seen.add(id);
+    const node = nodes.get(id);
+    if (!node) return false;
+    if (node.parent === ancestor) {
+      if (!node.receipt.intent.parent) return true;
+      const expectedId = node.receipt.intent.parent.agentId;
+      return agentId ? expectedId === agentId : nodes.get(ancestor)?.receipt.sessions.get(expectedId) === ancestor;
+    }
+    const parent = nodes.get(node.parent);
+    if (!parent || (node.receipt.intent.parent && parent.receipt.sessions.get(node.receipt.intent.parent.agentId) !== node.parent)) return false;
+    id = node.parent;
+  }
+  return false;
+}
+
+async function terminate(state: SwarmState, target: string | undefined, byMemberId?: string, agentId?: string) {
+  const { paseo, root, own, context } = state;
+  const nodes = generatedNodes(state);
+  if (target !== undefined && byMemberId && agentId) {
+    if (target === byMemberId) throw new Error("Cannot terminate yourself.");
+    if (own.team.members.some(member => member.id === target)) throw new Error("Spec members cannot be terminated.");
+    const node = nodes.get(target);
+    if (!node) throw new Error("Unknown generated member in this Swarm.");
+    const caller = await actor(state, byMemberId, agentId);
+    if (byMemberId !== own.team.orchestratorMemberId &&
+      (!caller.chain.every(role => allowsSwarmTool(role, "swarm.spawn")) || !descendsFrom(nodes, target, byMemberId, agentId))) {
+      throw new Error("Only the Orchestrator or an ancestor with swarm.spawn can terminate this member.");
+    }
+  }
+  const store = await generatedStore(root, context.project.id, own.team.id);
+  const { terminated, failed } = { terminated: [] as string[], failed: [] as string[] };
+  if (!store) return { terminated, failed };
+  const removedByReceipt = new Map(state.receipts.map(receipt => [receipt.key, [...receipt.removed]]));
+  const matches = [...nodes].filter(([id, node]) => !node.receipt.removed.includes(id) &&
+    (target === undefined || id === target || descendsFrom(nodes, id, target)));
+  matches.sort(([a, left], [b, right]) => right.depth - left.depth || a.localeCompare(b));
+  for (const [memberId, { receipt }] of matches) {
+    try {
+      const agents = await generatedAgents(paseo, root, receipt.intent);
+      const session = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === memberId) ??
+        agents.findLast(agent => agent.labels[MEMBER_LABEL] === memberId);
+      await archiveGenerated(paseo, root, receipt.intent, memberId);
+      await recordGeneratedEvent(root, own.team.id, {
+        kind: "generated-member-terminated", eventId: generatedHash([receipt.key, memberId, "terminated"]),
+        at: new Date().toISOString(), memberId, agentId: session?.id ?? "", byMemberId, cause: target ? "tool" : "stop-all",
+      });
+      await finishGeneratedApproval(store, receipt.key, `removed.${memberId}`);
+      const removed = removedByReceipt.get(receipt.key)!;
+      removed.push(memberId);
+      await writeGeneratedMirror(root, store, receipt.intent, "approved", removed);
+      terminated.push(memberId);
+    } catch { failed.push(memberId); }
+  }
+  return { terminated, failed };
+}
+
+export function removeGeneratedMember({ workspaceId, memberId }: RpcInput<typeof researchGeneratedRemoveRpc>, { paseo }: PluginHandlerContext) {
+  return inSwarm(workspaceId, paseo, async state => {
+    if (!generatedNodes(state).has(memberId)) throw new Error("Unknown generated member.");
+    const result = await terminate(state, memberId);
+    if (result.failed.length) throw new Error(`Could not terminate: ${result.failed.join(", ")}. Retry to finish cleanup.`);
+    return { memberId };
+  });
+}
+
+export function stopGenerated({ workspaceId }: RpcInput<typeof researchStopGeneratedRpc>, { paseo }: PluginHandlerContext) {
+  return inSwarm(workspaceId, paseo, state => terminate(state, undefined), undefined, async state => {
+    const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
+    if (policy.autoApprove) await savePolicy(state, { ...policy, autoApprove: false });
+  });
+}
+
+// The SDK parses the outer shape before executing. Strict validation follows the redacted scan.
+const spawnToolInput = z.looseObject({
+  memberId: z.string(), name: z.string().optional(),
+  role: z.looseObject({ id: z.string(), name: z.string(), promptBody: z.string(), grants: z.array(z.unknown()) }),
+  launchSnapshot: z.looseObject({ provider: z.string(), model: z.string() }),
+});
+const errorResult = (error: unknown) => ({ isError: true as const, text: error instanceof Error ? error.message : "The Swarm operation failed." });
+
+export function createSpawnMemberTool(scope: OrchestratorToolScope) {
+  return defineAgentTool({
+    name: SWARM_SPAWN_TOOL, title: "Spawn a Swarm member",
+    description: "Request one generated member. Supply a new member and Role ID, a Role prompt and grants within your current grants, and a selectable launch snapshot. If the Swarm policy requires review, the request is saved as a proposal.",
+    input: spawnToolInput,
+    async execute(input, context) {
+      try {
+        const request = proposalInput(input);
+        const project = await toolProject(scope, context);
+        if (!project) throw new Error("The caller's Swarm session could not be verified.");
+        const result = await inSwarm(scope.workspaceId, scope.paseo, state => spawn(state, request, scope), { root: project.root, teamId: scope.teamId });
+        return { text: JSON.stringify(result), structuredContent: result };
+      } catch (error) { return errorResult(error); }
+    },
+  });
+}
+
+export function createTerminateMemberTool(scope: OrchestratorToolScope) {
+  return defineAgentTool({
+    name: SWARM_TERMINATE_TOOL, title: "Terminate a generated Swarm member",
+    description: "Archive a generated descendant and its descendants. The Orchestrator may terminate any generated member.",
+    input: z.object({ memberId: ResearchIdSchema }),
+    async execute({ memberId }, context) {
+      try {
+        const project = await toolProject(scope, context);
+        if (!project) throw new Error("The caller's Swarm session could not be verified.");
+        const outcome = await inSwarm(scope.workspaceId, scope.paseo, state =>
+          terminate(state, memberId, scope.senderMemberId, scope.senderAgentId), { root: project.root, teamId: scope.teamId });
+        if (outcome.failed.length) throw new Error(`Could not terminate: ${outcome.failed.join(", ")}. Retry to finish cleanup.`);
+        const result = { status: outcome.terminated.length ? "terminated" : "already terminated", memberId };
+        return { text: JSON.stringify(result), structuredContent: result };
+      } catch (error) { return errorResult(error); }
+    },
+  });
+}

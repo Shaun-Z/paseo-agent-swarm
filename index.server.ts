@@ -1,3 +1,5 @@
+import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
+import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, exportResearch, loadResearch, readResearch, resetResearchMember } from "./server/research-team";
 import { deleteTeam, previewTeamDelete, projectTeamsList, reconnectTeam, restoreTeam } from "./server/team-directory";
@@ -22,6 +24,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMemberSelectionRpc, selectMemberProposal);
   server.handle(researchMemberApprovalRpc, approveMemberProposal);
   server.handle(researchGeneratedRemoveRpc, removeGeneratedMember);
+  server.handle(researchSpawnApprovalRpc, approveSpawnProposal);
+  server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
+  server.handle(researchStopGeneratedRpc, stopGenerated);
   server.handle(researchFeedRpc, readTeamFeed);
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, resetResearchMember);

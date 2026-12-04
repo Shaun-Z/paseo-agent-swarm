@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SpawnPolicySchema } from "./spawn-policy";
 import { MEMBER_HUE_NAMES } from "./member-identity";
 import type { Team } from "./team";
 import { catalogFrom, providerReadinessError, type ProviderEntry } from "./validate";
@@ -51,7 +52,7 @@ const PackagePathSchema = z.string().superRefine((path, ctx) => {
 function teamSchema(inPackage: boolean) {
   const filePath = inPackage ? PackagePathSchema : ProjectPathSchema;
   return z.object({
-    version: z.literal(2), id, goal: z.string().default(""), workspace: text,
+    version: z.literal(2), id, goal: z.string().default(""), workspace: text, spawnPolicy: SpawnPolicySchema.optional(),
     commonPromptFiles: z.array(filePath).default([]), recordFiles: z.array(filePath).optional(), orchestratorMemberId: id,
     roles: z.array(ResearchRoleSchema.extend({ promptFiles: z.array(filePath).min(1) })).min(1), members: z.array(MemberSchema).min(1),
   }).superRefine((team, ctx) => {

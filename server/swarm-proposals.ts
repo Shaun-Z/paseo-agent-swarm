@@ -1,3 +1,4 @@
+import { SpawnProposalSchema } from "../shared/swarm-spawn";
 import { randomUUID } from "node:crypto";
 import { readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -83,13 +84,18 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     if (error.code === "ENOENT") return [];
     throw error;
   });
-  const legacy = [], members = [], guides = [];
+  const legacy = [], members = [], guides = [], spawns = [];
   for (const file of files) {
     if (!file.isFile() || !/^[\da-f-]{36}\.json$/i.test(file.name)) continue;
     const text = await projectImportText(root, `${directory}/${file.name}`);
     if (text === null) continue;
     try {
       const value: unknown = JSON.parse(text);
+      const spawn = SpawnProposalSchema.safeParse(value);
+      if (spawn.success && spawn.data.workspaceId === input.workspaceId && `${spawn.data.proposalId}.json` === file.name && !proposalSecretIssues(value).length) {
+        spawns.push(spawn.data);
+        continue;
+      }
       const guide = ModelGuideRecordSchema.safeParse(value);
       if (guide.success) {
         const { id, proposal, changes } = guide.data;
@@ -106,7 +112,7 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
   const validDefinition = !teamFileErrors(listing, own.file).length;
   const generated = members.length ? await activeGenerated(root, project.id, own.team, input.workspaceId)
     .then(entries => effectiveGenerated(own.team, entries)).catch(() => undefined) : undefined;
-  const store = members.length ? await generatedStore(root, project.id, own.team.id).catch(() => null) : null;
+  const store = members.length || spawns.length ? await generatedStore(root, project.id, own.team.id).catch(() => null) : null;
   const approvals = store ? await generatedEntries(store).catch(() => []) : [];
   const requested = members.flatMap(record => record.proposal.compositions.flatMap(choice => choice.members.map(member => member.launchSnapshot.provider)));
   const [catalog, guideSnapshot] = await Promise.all([
@@ -144,6 +150,9 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     })));
     proposals.push(...guideViews);
   }
+  for (const record of spawns) proposals.push({ ...record, id: record.proposalId, issues: [], proposalHash: generatedHash(record),
+    status: !validDefinition ? "unavailable" : approvals.some(entry => entry.intent.proposalId === record.proposalId && entry.status === "approved") ? "approved" : "pending",
+  });
   proposals.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   const conflicts = validDefinition && knowledge ? modelGuideMigrationConflicts(knowledge) : [];
   return { proposals, ...(conflicts.length ? { migrationConflicts: conflicts } : {}) };

@@ -131,6 +131,14 @@ export function TeamFeedPanel({
     return buildTeamFeed({
       pages: history.pages,
       structured: ledger.data?.messages ?? [],
+      events: ledger.data?.events?.map(event => {
+        const summary = t(event.kind === "generated-member-spawned" ? "spawn.spawned" : "spawn.terminated", { member: event.memberId });
+        return {
+          id: event.eventId, kind: "event", from: event.byMemberId ?? USER_PARTICIPANT,
+          agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,
+          summary, body: summary, truncated: false, tags: [], fileCount: 0, structured: true,
+        };
+      }),
       identities,
       orchestratorMemberId: team.orchestratorMemberId,
       options: {
@@ -139,7 +147,7 @@ export function TeamFeedPanel({
         showEvents: tabState.showEvents,
       },
     });
-  }, [team, history.pages, ledger.data?.messages, identities, tabState.showOrchestratorReplies, tabState.showAllReplies, tabState.showEvents]);
+  }, [team, history.pages, ledger.data?.messages, ledger.data?.events, identities, t, tabState.showOrchestratorReplies, tabState.showAllReplies, tabState.showEvents]);
 
   const memberNames = useMemo(() => {
     const map = new Map<string, string>();

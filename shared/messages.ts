@@ -1,6 +1,28 @@
 // UI text. English is the default; Paseo picks the resource for the app's language.
 
 export const en = {
+  spawn: {
+    policy: "Spawn policy",
+    auto: "Automatically approve in-policy spawns",
+    maxGeneratedMembers: "Maximum active generated members",
+    maxDepth: "Maximum spawn depth",
+    providers: "Providers allowed for automatic spawning",
+    warning: "Native restrictions are best effort. Enabling this provider records your acknowledgement for automatic spawning.",
+    enable: "Enable {{provider}}",
+    save: "Save spawn policy",
+    stopAll: "Stop all generated members",
+    stopFailed: "Could not stop {{members}}. Retry Stop All.",
+    proposal: "Spawn request for {{member}}",
+    parent: "Parent {{parent}} · Depth {{depth}}",
+    acknowledge: "I acknowledge this member’s native limits.",
+    unavailable: "This request cannot be reviewed now.",
+    spawned: "Spawned {{member}}",
+    terminated: "Terminated {{member}}",
+    disabledReason: "Automatic spawning is disabled.",
+    countReason: "The active generated member limit has been reached.",
+    depthReason: "The request exceeds the spawn depth limit.",
+    providerReason: "This provider is not enabled for automatic spawning.",
+  },
   swarmPackage: {
     hint: "Prompt and record paths are relative to the Swarm package directory.",
     outside: "Choose a file inside this Swarm package.",
@@ -365,6 +387,28 @@ export const en = {
 type Shape<T> = { readonly [K in keyof T]: T[K] extends string ? string : Shape<T[K]> };
 
 export const ko: Shape<typeof en> = {
+  spawn: {
+    policy: "생성 정책",
+    auto: "정책 범위 내 생성을 자동 승인",
+    maxGeneratedMembers: "활성 생성 멤버의 최대 수",
+    maxDepth: "최대 생성 깊이",
+    providers: "자동 생성에 허용된 제공자",
+    warning: "기본 도구 제한은 최선 노력 방식입니다. 이 제공자를 활성화하면 자동 생성에 대한 동의가 기록됩니다.",
+    enable: "{{provider}} 활성화",
+    save: "생성 정책 저장",
+    stopAll: "생성된 멤버 모두 중지",
+    stopFailed: "{{members}}을(를) 중지하지 못했습니다. 모두 중지를 다시 시도하세요.",
+    proposal: "{{member}} 생성 요청",
+    parent: "상위 멤버 {{parent}} · 깊이 {{depth}}",
+    acknowledge: "이 멤버의 기본 도구 제한을 확인했습니다.",
+    unavailable: "현재 이 요청을 검토할 수 없습니다.",
+    spawned: "{{member}} 생성됨",
+    terminated: "{{member}} 종료됨",
+    disabledReason: "자동 생성이 꺼져 있습니다.",
+    countReason: "활성 생성 멤버 한도에 도달했습니다.",
+    depthReason: "생성 깊이 한도를 초과합니다.",
+    providerReason: "이 제공자는 자동 생성이 허용되지 않았습니다.",
+  },
   swarmPackage: {
     hint: "프롬프트와 기록 경로는 Swarm 패키지 디렉터리를 기준으로 합니다.",
     outside: "이 Swarm 패키지 안의 파일을 선택하세요.",
@@ -727,6 +771,28 @@ export const ko: Shape<typeof en> = {
 };
 
 export const ja: Shape<typeof en> = {
+  spawn: {
+    policy: "生成ポリシー",
+    auto: "ポリシー内の生成を自動承認",
+    maxGeneratedMembers: "アクティブな生成メンバーの上限",
+    maxDepth: "生成の深さの上限",
+    providers: "自動生成を許可するプロバイダー",
+    warning: "ネイティブの制限はベストエフォートです。プロバイダーを有効にすると自動生成への同意が記録されます。",
+    enable: "{{provider}} を有効にする",
+    save: "生成ポリシーを保存",
+    stopAll: "生成メンバーをすべて停止",
+    stopFailed: "{{members}} を停止できませんでした。すべて停止を再試行してください。",
+    proposal: "{{member}} の生成リクエスト",
+    parent: "親 {{parent}} · 深さ {{depth}}",
+    acknowledge: "このメンバーのネイティブ制限を確認しました。",
+    unavailable: "現在、このリクエストを確認できません。",
+    spawned: "{{member}} を生成しました",
+    terminated: "{{member}} を終了しました",
+    disabledReason: "自動生成は無効です。",
+    countReason: "アクティブな生成メンバーの上限に達しました。",
+    depthReason: "生成の深さの上限を超えています。",
+    providerReason: "このプロバイダーの自動生成は無効です。",
+  },
   swarmPackage: {
     hint: "プロンプトと記録のパスは Swarm パッケージディレクトリが基準です。",
     outside: "この Swarm パッケージ内のファイルを選択してください。",
@@ -1089,6 +1155,28 @@ export const ja: Shape<typeof en> = {
 };
 
 export const zh: Shape<typeof en> = {
+  spawn: {
+    policy: "生成策略",
+    auto: "自动批准符合策略的生成请求",
+    maxGeneratedMembers: "活跃生成成员上限",
+    maxDepth: "最大生成深度",
+    providers: "允许自动生成的提供者",
+    warning: "原生权限限制仅尽力执行。启用此提供者会记录你对自动生成的确认。",
+    enable: "启用 {{provider}}",
+    save: "保存生成策略",
+    stopAll: "停止所有生成成员",
+    stopFailed: "未能停止 {{members}}。请重试全部停止。",
+    proposal: "为 {{member}} 生成成员的请求",
+    parent: "父成员 {{parent}} · 深度 {{depth}}",
+    acknowledge: "我确认此成员的原生权限限制。",
+    unavailable: "目前无法审查此请求。",
+    spawned: "已生成 {{member}}",
+    terminated: "已终止 {{member}}",
+    disabledReason: "自动生成已关闭。",
+    countReason: "已达到活跃生成成员上限。",
+    depthReason: "该请求超出生成深度上限。",
+    providerReason: "此提供者未启用自动生成。",
+  },
   swarmPackage: {
     hint: "提示词和记录路径相对于 Swarm 包目录。",
     outside: "请选择此 Swarm 包内的文件。",
