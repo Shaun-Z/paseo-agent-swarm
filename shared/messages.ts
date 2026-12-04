@@ -27,6 +27,7 @@ export const en = {
     removeError: "Could not remove the generated member.",
   },
   modelGuide: {
+    routeOverrides: "Route overrides", maxOutput: "Maximum output · {{count}} tokens",
     migrationConflicts: "Conflicting legacy model entries", resolvingConflicts: "Legacy model entries this proposal resolves",
     staleAfterDays: "Stale after {{count}} days", ignoredRoutes: "Ignored routes ({{count}})",
     title: "Model guide update", pending: "Awaiting review", stale: "The guide changed. Request a new proposal before approving.", unavailable: "Current guide unavailable",
@@ -384,6 +385,7 @@ export const ko: Shape<typeof en> = {
     removeError: "생성된 멤버를 제거할 수 없습니다.",
   },
   modelGuide: {
+    routeOverrides: "경로별 재정의", maxOutput: "최대 출력 · {{count}} 토큰",
     migrationConflicts: "충돌하는 이전 모델 항목", resolvingConflicts: "이 제안으로 해결되는 이전 모델 항목",
     staleAfterDays: "{{count}}일 후 오래된 항목으로 표시", ignoredRoutes: "무시된 경로 ({{count}})",
     title: "모델 가이드 업데이트", pending: "검토 대기 중", stale: "가이드가 변경되었습니다. 승인하려면 새 제안을 요청하세요.", unavailable: "현재 가이드를 확인할 수 없음",
@@ -739,6 +741,7 @@ export const ja: Shape<typeof en> = {
     removeError: "生成メンバーを削除できませんでした。",
   },
   modelGuide: {
+    routeOverrides: "ルート別の上書き", maxOutput: "最大出力 · {{count}} トークン",
     migrationConflicts: "競合している旧モデルエントリ", resolvingConflicts: "この提案で解決する旧モデルエントリ",
     staleAfterDays: "{{count}} 日後に期限切れ", ignoredRoutes: "除外ルート ({{count}})",
     title: "モデルガイドの更新", pending: "レビュー待ち", stale: "ガイドが変更されました。承認するには新しい提案を依頼してください。", unavailable: "現在のガイドを確認できません",
@@ -1094,6 +1097,7 @@ export const zh: Shape<typeof en> = {
     removeError: "无法移除生成成员。",
   },
   modelGuide: {
+    routeOverrides: "路由覆盖设置", maxOutput: "最大输出 · {{count}} 个令牌",
     migrationConflicts: "冲突的旧版模型条目", resolvingConflicts: "此提案解决的旧版模型条目",
     staleAfterDays: "{{count}} 天后过期", ignoredRoutes: "已忽略的路由（{{count}}）",
     title: "模型指南更新", pending: "等待审核", stale: "指南已更改。请先请求新的提案，再批准更新。", unavailable: "当前指南不可用",

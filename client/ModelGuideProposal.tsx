@@ -4,7 +4,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Linking, Pressable, Text, View } from "react-native";
 import type { z } from "zod";
 import type { ModelGuideEntrySchema, ModelGuideMigrationConflictsSchema, ModelGuideViewSchema } from "../shared/model-guide";
-import { modelGuideConfidence, modelGuideKey } from "../shared/model-guide";
+import { modelGuideConfidence, modelGuideKey, modelGuideRouteMetrics } from "../shared/model-guide";
 import { researchModelGuideReviewRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 
@@ -18,9 +18,6 @@ function GuideEntry({ entry, colors }: { entry: z.infer<typeof ModelGuideEntrySc
   };
   return <View style={{ gap: 4 }}>
     <Text selectable style={{ color: colors.foreground }}>{entry.displayName ?? entry.modelId} · {entry.vendor}</Text>
-    {!!entry.routes.length && <Text selectable style={{ color: colors.foregroundMuted }}>
-      {entry.routes.map(({ provider, model }) => `${provider}/${model}`).join(", ")}
-    </Text>}
     <Text selectable style={{ color: colors.foregroundMuted }}>
       {t("modelGuide.reviewed", { date: entry.verifiedAt })} · {t(modelGuideConfidence(entry) === "verified" ? "modelGuide.verified" : "modelGuide.inferred")}
     </Text>
@@ -29,6 +26,28 @@ function GuideEntry({ entry, colors }: { entry: z.infer<typeof ModelGuideEntrySc
     {entry.contextWindowTokens && <Text selectable style={{ color: colors.foregroundMuted }}>
       {t("modelGuide.context", { count: entry.contextWindowTokens.value })} · {evidence(entry.contextWindowTokens)}
     </Text>}
+    {entry.maxOutputTokens && <Text selectable style={{ color: colors.foregroundMuted }}>
+      {t("modelGuide.maxOutput", { count: entry.maxOutputTokens.value })} · {evidence(entry.maxOutputTokens)}
+    </Text>}
+    {entry.routes.map(route => {
+      const { confidence } = modelGuideRouteMetrics(entry, route);
+      const hasOverrides = route.costTier || route.contextWindowTokens || route.maxOutputTokens;
+      return <View key={modelGuideKey(route)} style={{ gap: 3 }}>
+        <Text selectable style={{ color: colors.foregroundMuted }}>
+          {route.provider}/{route.model} · {t(confidence === "verified" ? "modelGuide.verified" : "modelGuide.inferred")}
+          {hasOverrides ? ` · ${t("modelGuide.routeOverrides")}` : ""}
+        </Text>
+        {route.costTier && <Text selectable style={{ color: colors.foregroundMuted }}>
+          {t("modelGuide.costTier", { value: route.costTier.value })} · {evidence(route.costTier)}
+        </Text>}
+        {route.contextWindowTokens && <Text selectable style={{ color: colors.foregroundMuted }}>
+          {t("modelGuide.context", { count: route.contextWindowTokens.value })} · {evidence(route.contextWindowTokens)}
+        </Text>}
+        {route.maxOutputTokens && <Text selectable style={{ color: colors.foregroundMuted }}>
+          {t("modelGuide.maxOutput", { count: route.maxOutputTokens.value })} · {evidence(route.maxOutputTokens)}
+        </Text>}
+      </View>;
+    })}
     {!!entry.strengths.length && <Text selectable style={{ color: colors.foregroundMuted }}>{t("modelGuide.strengths", { tags: entry.strengths.join(", ") })}</Text>}
     {!!entry.weaknesses.length && <Text selectable style={{ color: colors.foregroundMuted }}>{t("modelGuide.weaknesses", { tags: entry.weaknesses.join(", ") })}</Text>}
     {!!entry.thinkingNotes && <Text selectable style={{ color: colors.foregroundMuted }}>{t("modelGuide.thinking", { notes: entry.thinkingNotes })}</Text>}

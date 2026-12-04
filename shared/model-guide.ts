@@ -11,7 +11,7 @@ export const TaskTagSchema = z.enum([
 
 const text = z.string().trim().min(1);
 const keyFields = { provider: text, model: text };
-export const ModelGuideRouteSchema = z.strictObject(keyFields);
+const LegacyModelGuideRouteSchema = z.strictObject(keyFields);
 const modelIdentity = { modelId: text.refine(id => id !== "__proto__", "Invalid canonical model ID") };
 const ModelIdentitySchema = z.strictObject(modelIdentity);
 const IgnoredRouteSchema = z.strictObject({ ...keyFields, reason: text });
@@ -43,7 +43,14 @@ const evidenceFields = {
   sourceIndexes: z.array(z.number().int().nonnegative()).optional().describe("Zero-based indexes into this entry's sources"),
 };
 const provenance = <S extends z.ZodType>(value: S) => z.strictObject({ value, ...evidenceFields });
-const metricNames = ["costTier", "speedTier", "contextWindowTokens"] as const;
+const routeMetricNames = ["costTier", "contextWindowTokens", "maxOutputTokens"] as const;
+const entryMetricNames = [...routeMetricNames, "speedTier"] as const;
+const routeMetricFields = {
+  costTier: provenance(tier).optional(),
+  contextWindowTokens: provenance(contextTokens).optional(),
+  maxOutputTokens: provenance(contextTokens).optional(),
+};
+export const ModelGuideRouteSchema = z.strictObject({ ...keyFields, ...routeMetricFields });
 const legacyEntry = z.strictObject({
   ...keyFields, ...entryFields, contextWindowTokens: contextTokens.optional(), costTier: tier, speedTier: tier,
   confidence: z.enum(["verified", "inferred"]),
@@ -54,25 +61,31 @@ const attributedFields = {
   ...entryFields, contextWindowTokens: provenance(contextTokens).optional(), costTier: provenance(tier), speedTier: provenance(tier),
 };
 
-function checkEvidence(entry: z.output<z.ZodObject<typeof attributedFields>>, ctx: z.RefinementCtx) {
-  for (const field of metricNames) {
-    const metric = entry[field];
+type EvidenceMetrics = Partial<Record<typeof entryMetricNames[number], z.infer<typeof attributedFields.costTier>>>;
+function checkEvidence(metrics: EvidenceMetrics, sourceCount: number, ctx: z.RefinementCtx, path: (string | number)[] = []) {
+  for (const field of entryMetricNames) {
+    const metric = metrics[field];
     if (!metric) continue;
     if (metric.basis === "cited" && !metric.sourceIndexes?.length) {
-      ctx.addIssue({ code: "custom", path: [field, "sourceIndexes"], message: "Cited fields need at least one source index" });
+      ctx.addIssue({ code: "custom", path: [...path, field, "sourceIndexes"], message: "Cited fields need at least one source index" });
     }
     metric.sourceIndexes?.forEach((index, position) => {
-      if (index >= entry.sources.length) {
-        ctx.addIssue({ code: "custom", path: [field, "sourceIndexes", position], message: "Source index does not refer to an entry source" });
+      if (index >= sourceCount) {
+        ctx.addIssue({ code: "custom", path: [...path, field, "sourceIndexes", position], message: "Source index does not refer to an entry source" });
       }
     });
   }
 }
 
-const V2EntrySchema = z.strictObject({ ...keyFields, ...attributedFields }).superRefine(checkEvidence);
+const V2EntrySchema = z.strictObject({ ...keyFields, ...attributedFields }).superRefine((entry, ctx) => {
+  checkEvidence(entry, entry.sources.length, ctx);
+});
 export const ModelGuideEntrySchema = z.strictObject({
-  ...modelIdentity, ...attributedFields, routes: z.array(ModelGuideRouteSchema),
-}).superRefine(checkEvidence);
+  ...modelIdentity, ...attributedFields, maxOutputTokens: routeMetricFields.maxOutputTokens, routes: z.array(ModelGuideRouteSchema),
+}).superRefine((entry, ctx) => {
+  checkEvidence(entry, entry.sources.length, ctx);
+  entry.routes.forEach((route, index) => checkEvidence(route, entry.sources.length, ctx, ["routes", index]));
+});
 
 type ModelGuideEntry = z.infer<typeof ModelGuideEntrySchema>;
 type LegacyEntry = z.infer<typeof legacyEntry> | z.infer<typeof V2EntrySchema>;
@@ -91,8 +104,8 @@ function migrateEntry({ provider, model, costTier, speedTier, contextWindowToken
   };
 }
 
-export function modelGuideConfidence(entry: Pick<ModelGuideEntry, typeof metricNames[number]>) {
-  return metricNames.every(field => entry[field]?.basis !== "inferred") ? "verified" : "inferred";
+export function modelGuideConfidence(entry: Pick<ModelGuideEntry, typeof entryMetricNames[number]>) {
+  return entryMetricNames.every(field => entry[field]?.basis !== "inferred") ? "verified" : "inferred";
 }
 
 export const modelGuideKey = ({ provider, model }: Route) => JSON.stringify([provider, model]);
@@ -158,13 +171,18 @@ export const ModelGuideSchema = onDiskGuide.transform((guide) => {
 });
 
 export const ModelGuideFilterSchema = z.object({ tags: z.array(TaskTagSchema).optional() });
+const looseMetric = (value: typeof tier | typeof contextTokens) => z.looseObject({ value, ...evidenceFields });
 // The SDK carries unknown keys through to the redacted scan without a strict error echo.
 export const ModelGuideToolSchema = z.looseObject({
   upserts: z.array(z.looseObject({
-    ...modelIdentity, ...entryFields, routes: z.array(z.looseObject(keyFields)), sources: z.array(z.looseObject(sourceFields)),
-    costTier: z.looseObject({ value: tier, ...evidenceFields }),
-    speedTier: z.looseObject({ value: tier, ...evidenceFields }),
-    contextWindowTokens: z.looseObject({ value: contextTokens, ...evidenceFields }).optional(),
+    ...modelIdentity, ...entryFields, sources: z.array(z.looseObject(sourceFields)),
+    costTier: looseMetric(tier), speedTier: looseMetric(tier),
+    contextWindowTokens: looseMetric(contextTokens).optional(),
+    maxOutputTokens: looseMetric(contextTokens).optional(),
+    routes: z.array(z.looseObject({
+      ...keyFields, costTier: looseMetric(tier).optional(),
+      contextWindowTokens: looseMetric(contextTokens).optional(), maxOutputTokens: looseMetric(contextTokens).optional(),
+    })),
   })).optional(),
   removals: z.array(z.looseObject(modelIdentity)).optional(),
   ignoredRoutes: z.array(z.looseObject({ ...keyFields, reason: text })).optional(),
@@ -215,12 +233,12 @@ const currentRecord = z.object({
 const legacyRecords = z.union([
   z.object({
     ...guideRecordFields, schemaVersion: z.literal(2),
-    proposal: z.strictObject({ upserts: z.array(V2EntrySchema).default([]), removals: z.array(ModelGuideRouteSchema).default([]) }),
+    proposal: z.strictObject({ upserts: z.array(V2EntrySchema).default([]), removals: z.array(LegacyModelGuideRouteSchema).default([]) }),
     changes: z.array(changeSchema(V2EntrySchema)),
   }),
   z.object({
     ...guideRecordFields, schemaVersion: z.literal(1).optional(),
-    proposal: z.strictObject({ upserts: z.array(legacyEntry).default([]), removals: z.array(ModelGuideRouteSchema).default([]) }),
+    proposal: z.strictObject({ upserts: z.array(legacyEntry).default([]), removals: z.array(LegacyModelGuideRouteSchema).default([]) }),
     changes: z.array(changeSchema(legacyEntry)),
   }),
 ]).transform(record => ({
@@ -295,8 +313,22 @@ export function modelGuideMigrationConflicts(guide: ModelGuide) {
   return guide.migrationConflicts.map(({ modelId, rows }) => ({ modelId, rows }));
 }
 
+type GuideMetric = ModelGuideEntry["costTier"];
+function effectiveMetric(inherited: GuideMetric | undefined, override?: GuideMetric) {
+  return override ? { ...override, source: "route" as const } : inherited ? { ...inherited, source: "entry" as const } : undefined;
+}
+
+export function modelGuideRouteMetrics(entry: ModelGuideEntry, route: Route) {
+  const costTier = route.costTier ? { ...route.costTier, source: "route" as const } : { ...entry.costTier, source: "entry" as const };
+  const contextWindowTokens = effectiveMetric(entry.contextWindowTokens, route.contextWindowTokens);
+  const maxOutputTokens = effectiveMetric(entry.maxOutputTokens, route.maxOutputTokens);
+  const confidence = [costTier, contextWindowTokens, maxOutputTokens].every(metric => metric?.basis !== "inferred")
+    ? "verified" as const : "inferred" as const;
+  return { costTier, ...(contextWindowTokens && { contextWindowTokens }), ...(maxOutputTokens && { maxOutputTokens }), confidence };
+}
+
 export function modelGuideRouteEntries(guide: ModelGuide | undefined) {
-  return new Map(guide?.entries.flatMap(entry => entry.routes.map(route => [modelGuideKey(route), entry] as const)));
+  return new Map(guide?.entries.flatMap(entry => entry.routes.map(route => [modelGuideKey(route), { entry, route }] as const)));
 }
 
 function routeHint(model: string) {
@@ -307,7 +339,7 @@ export function modelGuideForCatalog(guide: ModelGuide, snapshot: ProviderCatalo
   const byRoute = modelGuideRouteEntries(guide);
   const ignored = new Set(guide.ignoredRoutes.map(modelGuideKey));
   const availableWithoutKnowledge = [];
-  const byModel = new Map<string, ReturnType<typeof catalogRoute>[]>();
+  const byModel = new Map<string, (ReturnType<typeof catalogRoute> & ReturnType<typeof modelGuideRouteMetrics>)[]>();
   const seen = new Set<string>();
   const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   for (const provider of providerCatalogEntries(snapshot)) {
@@ -325,9 +357,10 @@ export function modelGuideForCatalog(guide: ModelGuide, snapshot: ProviderCatalo
         availableWithoutKnowledge.push({ ...item, candidateModelIds, suggestedModelId: hint });
         continue;
       }
-      const routes = byModel.get(knowledge.modelId) ?? [];
-      routes.push(item);
-      byModel.set(knowledge.modelId, routes);
+      const { entry, route } = knowledge;
+      const routes = byModel.get(entry.modelId) ?? [];
+      routes.push({ ...item, ...modelGuideRouteMetrics(entry, route) });
+      byModel.set(entry.modelId, routes);
     }
   }
   let staleCount = 0;

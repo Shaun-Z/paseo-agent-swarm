@@ -147,7 +147,7 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
   return defineAgentTool({
     name: PROPOSE_MODEL_GUIDE_TOOL,
     title: "Propose a model guide update",
-    description: "Save v3 canonical modelId upserts and removals for human review. Each upsert lists explicit provider/model routes; use an empty list for off-host models. Optional ignoredRoutes replaces the current ignore list. Give cost tier, speed tier and context their own cited or inferred basis. Use zero-based source indexes, public HTTPS URLs, and a YYYY-MM-DD review date. Cost tier 1 is least expensive; speed tier 1 is slowest. Limit: 256 KiB input. Wait for the proposal ID before sending another update. Omit credentials.",
+    description: "Save v3 canonical modelId upserts and removals for human review. Each upsert lists explicit provider/model routes; use an empty list for off-host models. A route may override cost tier, context window and maximum output with its own evidence. Omitted metrics inherit from the model. Optional ignoredRoutes replaces the current ignore list. Give cost tier, speed tier and context their own cited or inferred basis. Use zero-based source indexes, public HTTPS URLs, and a YYYY-MM-DD review date. Cost tier 1 is least expensive; speed tier 1 is slowest. Limit: 256 KiB input. Wait for the proposal ID before sending another update. Omit credentials.",
     input: ModelGuideToolSchema,
     async execute(input, context) {
       try {

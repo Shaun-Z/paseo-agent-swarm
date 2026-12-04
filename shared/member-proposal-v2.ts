@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ModelGuide, modelGuideKey, modelGuideRouteEntries } from "./model-guide";
+import { type ModelGuide, modelGuideKey, modelGuideRouteEntries, modelGuideRouteMetrics } from "./model-guide";
 import { providerCatalogEntries, type ProviderCatalogSnapshot } from "./provider-catalog";
 import { canonical, LaunchSchema, ResearchIdSchema, type ResearchTeam } from "./research-team";
 import { deniedCapabilityIssue, SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
@@ -79,7 +79,7 @@ export function estimateCompositions(proposal: MemberProposalV2, guide: ModelGui
     const missingMemberIds = [];
     for (const entry of composition.members) {
       const model = lookup.get(modelGuideKey(entry.launchSnapshot));
-      if (model) knownSum += model.costTier.value;
+      if (model) knownSum += modelGuideRouteMetrics(model.entry, model.route).costTier.value;
       else missingMemberIds.push(entry.id);
     }
     const knowledge = [...new Set(composition.members.flatMap(entry => entry.knowledgeRefs))].map(ref => {
