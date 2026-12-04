@@ -424,20 +424,20 @@ describe("TASK-025 2. swarm_model_guide coverage, ignoredRoutes, candidate hints
 
     // Ignored local/embed-small is excluded from unmappedRoutes; candidate hint identifies claude-opus-4-6 cleanly.
     expect(sc.unmappedRoutes.map(r => `${r.provider}/${r.model}`)).toEqual([
-      "openrouter/anthropic/claude-opus-4-6[1m]",
       "local/gpt-5-mini",
+      "openrouter/anthropic/claude-opus-4-6[1m]",
     ]);
     expect(sc.unmappedRoutes[0]).toMatchObject({
-      provider: "openrouter",
-      model: "anthropic/claude-opus-4-6[1m]",
-      candidateModelIds: ["claude-opus-4-6"],
-      suggestedModelId: "claude-opus-4-6",
-    });
-    expect(sc.unmappedRoutes[1]).toMatchObject({
       provider: "local",
       model: "gpt-5-mini",
       candidateModelIds: [],
       suggestedModelId: "gpt-5-mini",
+    });
+    expect(sc.unmappedRoutes[1]).toMatchObject({
+      provider: "openrouter",
+      model: "anthropic/claude-opus-4-6[1m]",
+      candidateModelIds: ["claude-opus-4-6"],
+      suggestedModelId: "claude-opus-4-6",
     });
     expect(sc.availableWithoutKnowledge).toEqual(sc.unmappedRoutes);
     expect(sc.coverage).toEqual({

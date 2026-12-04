@@ -175,6 +175,7 @@ export const ModelGuideFilterSchema = z.object({
   modelIds: z.array(text).optional().describe("Exact canonical model IDs"),
   providers: z.array(text).optional().describe("Exact provider IDs"),
   routes: z.array(LegacyModelGuideRouteSchema).optional().describe("Exact provider/model pairs"),
+  cursor: text.max(1024).optional().describe("Use the returned nextCursor and repeat the same filters and mode"),
   detail: z.boolean().optional().describe("Return full saved entries. Requires a model, provider or route selector."),
 });
 const looseMetric = (value: typeof tier | typeof contextTokens) => z.looseObject({ value, ...evidenceFields });
@@ -343,12 +344,12 @@ function routeHint(model: string) {
   return model.split("/").at(-1)?.replace(/(?:\[[a-z0-9]+\]|-free|-ultraspeed)$/i, "") ?? model;
 }
 
-function guideEntryStale(guide: ModelGuide, entry: ModelGuideEntry, now: Date) {
+export function guideEntryStale(guide: ModelGuide, entry: ModelGuideEntry, now: Date) {
   const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   return today - Date.parse(entry.verifiedAt) > guide.staleAfterDays * 86_400_000;
 }
 
-function guideEntryMatchesTags(entry: ModelGuideEntry, tags: readonly TaskTag[]) {
+export function guideEntryMatchesTags(entry: ModelGuideEntry, tags: readonly TaskTag[]) {
   return !tags.length || tags.some(tag => entry.strengths.includes(tag) || entry.weaknesses.includes(tag));
 }
 
@@ -393,78 +394,6 @@ export function modelGuideForCatalog(guide: ModelGuide, snapshot: ProviderCatalo
     migrationConflicts: modelGuideMigrationConflicts(guide),
     coverage: { availableWithoutKnowledge: availableWithoutKnowledge.length, unmappedRoutes: availableWithoutKnowledge.length,
       availableModels: byModel.size, knowledgeNotOnHost, stale: staleCount } };
-}
-
-export function modelGuideToolView(
-  guide: ModelGuide, snapshot: ProviderCatalogSnapshot, input: z.infer<typeof ModelGuideFilterSchema>, now: Date,
-) {
-  const modelIds = new Set(input.modelIds);
-  const providers = new Set(input.providers);
-  const routes = new Set(input.routes?.map(modelGuideKey));
-  if (input.detail && !modelIds.size && !providers.size && !routes.size) {
-    return { isError: true as const, text: "Select at least one modelId, provider or route to read guide detail." };
-  }
-
-  // Compute coverage before applying presentation filters.
-  const view = modelGuideForCatalog(guide, snapshot, [], now);
-  const availableById = new Map(view.available.map(entry => [entry.modelId, entry]));
-  const routeMatches = (route: Pick<Route, "provider" | "model">) =>
-    (!providers.size || providers.has(route.provider)) && (!routes.size || routes.has(modelGuideKey(route)));
-  const entryMatches = (entry: ModelGuideEntry) =>
-    (!modelIds.size || modelIds.has(entry.modelId)) &&
-    ((!providers.size && !routes.size) || entry.routes.some(routeMatches)) &&
-    guideEntryMatchesTags(entry, input.tags ?? []);
-  const entries = guide.entries.filter(entryMatches);
-  const unmappedRoutes = view.unmappedRoutes.filter(route =>
-    routeMatches(route) &&
-    (!modelIds.size || modelIds.has(route.suggestedModelId) || route.candidateModelIds.some(id => modelIds.has(id))));
-  const migrationConflicts = view.migrationConflicts.filter(conflict => conflict.rows.some(entryMatches));
-  if (input.detail) {
-    return { structuredContent: {
-      ...view,
-      available: entries.flatMap(entry => availableById.get(entry.modelId) ?? []),
-      offHost: entries.filter(entry => !availableById.has(entry.modelId)),
-      availableWithoutKnowledge: unmappedRoutes,
-      unmappedRoutes,
-      migrationConflicts,
-    } };
-  }
-
-  const lines = entries.map(entry => {
-    const selectable = new Set(availableById.get(entry.modelId)?.catalogRoutes.map(modelGuideKey));
-    const row = {
-      modelId: entry.modelId,
-      vendor: entry.vendor,
-      costTier: entry.costTier.value,
-      speedTier: entry.speedTier.value,
-      context: entry.contextWindowTokens?.value,
-      maxOutput: entry.maxOutputTokens?.value,
-      routes: entry.routes.map(route => {
-        const id = `${route.provider}/${route.model}`;
-        const available = selectable.has(modelGuideKey(route));
-        if (available && !route.costTier && !route.speedTier && !route.contextWindowTokens && !route.maxOutputTokens) return id;
-        return {
-          route: id,
-          ...(!available && { selectable: false }),
-          costTier: route.costTier?.value,
-          speedTier: route.speedTier?.value,
-          context: route.contextWindowTokens?.value,
-          maxOutput: route.maxOutputTokens?.value,
-        };
-      }),
-      stale: guideEntryStale(guide, entry, now),
-    };
-    return JSON.stringify(row);
-  });
-  const hints = unmappedRoutes.map(({ provider, model, suggestedModelId, candidateModelIds }) =>
-    JSON.stringify({ route: `${provider}/${model}`, hint: suggestedModelId, ...(candidateModelIds.length && { candidateModelIds }) }));
-  return { text: [
-    `Coverage (whole host) ${JSON.stringify(view.coverage)}`,
-    "Entries (context and maxOutput are tokens; routes use provider/model; omitted route metrics inherit, and routes are selectable unless marked false)",
-    ...lines,
-    ...(hints.length ? ["Unmapped route hints", ...hints] : []),
-    ...(migrationConflicts.length ? [`Migration conflicts ${JSON.stringify(migrationConflicts.map(conflict => conflict.modelId))}`] : []),
-  ].join("\n") };
 }
 
 type CatalogProvider = ReturnType<typeof providerCatalogEntries>[number];

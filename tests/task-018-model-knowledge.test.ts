@@ -173,6 +173,15 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
     const expectedUnmapped = [
       {
         provider: "test",
+        model: "alternative",
+        displayName: "Alt",
+        modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
+        thinkingOptions: [],
+        candidateModelIds: [],
+        suggestedModelId: "alternative",
+      },
+      {
+        provider: "test",
         model: "m",
         displayName: "M",
         modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
@@ -180,15 +189,6 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
         defaultThinkingOptionId: "high",
         candidateModelIds: [],
         suggestedModelId: "m",
-      },
-      {
-        provider: "test",
-        model: "alternative",
-        displayName: "Alt",
-        modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
-        thinkingOptions: [],
-        candidateModelIds: [],
-        suggestedModelId: "alternative",
       },
     ];
     expect(emptyRes.structuredContent).toEqual({

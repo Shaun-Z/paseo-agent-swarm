@@ -5,7 +5,7 @@ import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/ser
 import { z } from "zod";
 import { isMap, isNode, isScalar, isSeq, parseDocument, Pair, YAMLMap } from "yaml";
 import {
-  applyModelGuideUpdate, MODEL_GUIDE_FILE, ModelGuideFilterSchema, modelGuideToolView, modelGuideKey,
+  applyModelGuideUpdate, MODEL_GUIDE_FILE, ModelGuideFilterSchema, modelGuideKey,
   ModelGuideEntryHashesSchema, ModelGuideRecordSchema, ModelGuideSchema, ModelGuideToolSchema, modelGuideMigrationConflicts, validateModelGuideUpdate,
   type ModelGuide, type ModelGuideRecord, type ModelGuideUpdate,
 } from "../shared/model-guide";
@@ -14,6 +14,7 @@ import type { researchModelGuideReviewRpc } from "../shared/research-rpc";
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { launchCatalog } from "./launch-catalog";
+import { modelGuideToolView } from "./model-guide-view";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";
 import { parseTeamConfig, serializeCommentedConfig } from "./team-config";
@@ -122,7 +123,7 @@ export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
   return defineAgentTool({
     name: MODEL_GUIDE_TOOL,
     title: "Read the Swarm model guide",
-    description: "Read the Swarm model guide as compact lines by default. Filter with exact modelIds, providers or routes (provider/model pairs), or by task tags. Coverage always counts the whole host. Before proposing an update, use detail: true with the exact modelIds you will change to fetch the complete saved entries and evidence. Preserve existing fields and omit derived catalogRoutes, stale and confidence from upserts.",
+    description: "Read the Swarm model guide as compact lines by default. Filter with exact modelIds, providers or routes (provider/model pairs), or by task tags. Coverage on the first page counts the whole host. For another page, repeat your filters and pass the returned cursor. Before proposing an update, use detail: true with the exact modelIds you will change to fetch the complete saved entries and evidence. Preserve existing fields and omit derived catalogRoutes, stale and confidence from upserts.",
     input: ModelGuideFilterSchema,
     async execute(input, context) {
       try {
@@ -135,7 +136,7 @@ export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
         }
         const guide = await readProjectModelGuide(project.root);
         const catalog = await launchCatalog(scope.paseo.providers, project.root);
-        return modelGuideToolView(guide, catalog, input ?? {}, new Date());
+        return modelGuideToolView(guide, catalog, input ?? {}, new Date(), project.root);
       } catch {
         return { isError: true, text: "Could not read the model guide. Check models.yaml and the host provider catalog." };
       }

@@ -6,8 +6,8 @@ import {
   ModelGuideFilterSchema,
   ModelGuideSchema,
   modelGuideForCatalog,
-  modelGuideToolView,
 } from "../shared/model-guide";
+import { modelGuideToolView } from "../server/model-guide-view";
 
 const now = new Date("2026-12-04T00:00:00Z");
 
@@ -185,11 +185,22 @@ describe("TASK-036 2. 38-entry compact output budget", () => {
         models: extra.map(entry => ({ id: entry.modelId, label: entry.modelId })),
       }],
     };
-    const view = modelGuideToolView(projected, catalog47 as never, {}, now) as { text?: string };
-    const bytes = Buffer.byteLength(view.text ?? "", "utf8");
+    // Part-C projection: paging measures the pages; no 38-entry cap is imposed here.
+    let cursor: string | undefined;
+    const pages: Array<{ bytes: number; entries: number }> = [];
+    let total = 0;
+    for (let guard = 0; guard < 100; guard++) {
+      const view = modelGuideToolView(projected, catalog47 as never, cursor ? { cursor } : {}, now) as { text?: string };
+      const text = view.text ?? "";
+      const count = entryLines(text).length;
+      pages.push({ bytes: Buffer.byteLength(text, "utf8"), entries: count });
+      total += count;
+      cursor = /^nextCursor: (.+)$/m.exec(text)?.[1];
+      if (!cursor) break;
+    }
     expect(projected.entries).toHaveLength(47);
-    expect(entryLines(view.text ?? "")).toHaveLength(47);
-    // Part-C projection: record the size; it only blocks if Developer reports a needed field cannot fit.
-    expect(bytes).toBeGreaterThan(0);
+    expect(total).toBe(47);
+    expect(pages.length).toBeGreaterThan(0);
+    expect(pages.every(page => page.bytes > 0)).toBe(true);
   });
 });
