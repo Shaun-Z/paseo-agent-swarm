@@ -153,7 +153,7 @@ export function createTeamSendMessageTool(params: {
         const senderApproval = generated.launch.get(params.senderMemberId);
         if (params.generatedKey && (params.generatedKey !== senderApproval?.key ||
             senderApproval.sessions.get(params.senderAgentId) !== params.senderMemberId)) {
-          return { isError: true, text: "The generated member does not have an active approval." };
+          return { isError: true, text: "The generated member approval is not committed or no longer active. An active approval is required." };
         }
         const role = senderApproval ? { grants: senderApproval.member.grants } : memberRole(team, params.senderMemberId);
         const parent = memberRole(team, team.orchestratorMemberId);

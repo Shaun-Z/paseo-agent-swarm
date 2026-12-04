@@ -7,6 +7,7 @@ import { canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type Res
 import { utf8Bytes } from "../shared/swarm-proposal";
 import { teamStateDirectory } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
+import { CodexStartupSchema, type CodexStartup } from "./codex-startup";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 
 export const GENERATED_LABEL = "paseo-agent-swarm.approval";
@@ -39,8 +40,20 @@ const GeneratedMemberSchema = z.union([
     options: OpenCodeOptionsSchema, env: z.strictObject({}),
   }),
   member.extend({
-    profile: z.strictObject({ provider: z.literal("pi"), policy: z.literal("unrestricted"), version, acknowledged: z.literal(true) }),
+    profile: z.strictObject({ provider: z.enum(["pi", "antigravity", "antigravity-cli"]), policy: z.literal("unrestricted"), version, acknowledged: z.literal(true) }),
     options: z.strictObject({}), env: z.strictObject({}),
+  }),
+  member.extend({
+    profile: z.strictObject({ provider: z.literal("codex"), policy: z.literal("sandboxed-acknowledged"), version, acknowledged: z.literal(true) }),
+    options: z.strictObject({
+      sandbox_mode: z.enum(["read-only", "workspace-write"]),
+      sandbox_workspace_write: z.strictObject({
+        writable_roots: z.tuple([]), network_access: z.literal(false), exclude_slash_tmp: z.literal(true), exclude_tmpdir_env_var: z.literal(true),
+      }),
+      approval_policy: z.literal("never"), web_search: z.enum(["disabled", "live"]),
+      features: z.strictObject({ multi_agent_v2: z.literal(false) }),
+    }),
+    env: z.strictObject({}),
   }),
 ]).refine(value => value.launchSnapshot.provider === (value.profile?.provider ?? "claude"));
 const IntentSchema = z.object({
@@ -51,7 +64,7 @@ const IntentSchema = z.object({
   roles: z.array(ResearchRoleSchema.required({ grants: true }).extend({ promptHash: z.hash("sha256") })),
   members: z.array(GeneratedMemberSchema),
 });
-const ApprovalSchema = z.object({ completedAt: z.iso.datetime() });
+const ApprovalSchema = z.object({ completedAt: z.iso.datetime(), codexStartup: z.record(ResearchIdSchema, CodexStartupSchema).optional() });
 const SessionSchema = z.object({ agentId: z.uuid(), memberId: ResearchIdSchema });
 export type GeneratedIntent = z.infer<typeof IntentSchema>;
 export type GeneratedMember = GeneratedIntent["members"][number];
@@ -186,8 +199,17 @@ export async function writeGeneratedMirror(root: string, store: Store, intent: G
   await writeProjectFile(root, `${store.mirror}/${key}.status.json`, JSON.stringify({ status, removed }, null, 2) + "\n");
 }
 
-export async function finishGeneratedApproval(store: HostStore, key: string, state: "approved" | "failed" | "retired" | `removed.${string}`) {
-  await writeProjectFile(store.home, `${store.dir}/${key}.${state}.json`, JSON.stringify({ completedAt: new Date().toISOString() }) + "\n", false);
+export function generatedCodexStartupFile(store: HostStore, key: string, agentId: string) {
+  return `${store.dir}/${key}.startup.${SessionSchema.shape.agentId.parse(agentId)}.json`;
+}
+
+export function readGeneratedCodexStartup(store: HostStore, key: string, agentId: string) {
+  return readJson(store.home, generatedCodexStartupFile(store, key, agentId), CodexStartupSchema);
+}
+
+export async function finishGeneratedApproval(store: HostStore, key: string, state: "approved" | "failed" | "retired" | `removed.${string}`,
+  codexStartup?: Record<string, CodexStartup>) {
+  await writeProjectFile(store.home, `${store.dir}/${key}.${state}.json`, JSON.stringify({ completedAt: new Date().toISOString(), ...(codexStartup && Object.keys(codexStartup).length ? { codexStartup } : {}) }) + "\n", false);
 }
 
 export async function retireGeneratedApprovals(root: string, projectId: string, teamId: string) {
@@ -220,14 +242,14 @@ export async function activeGenerated(root: string, projectId: string, team: Res
   return entries;
 }
 
-/** Only the reserved Pi create can attach dormant tools before the approval commits. */
-export async function pendingPiOpen(root: string, projectId: string, team: ResearchTeam, workspaceId: string,
-  key: string, agentId: string, memberId: string) {
+/** Only reserved Pi and Codex creates can attach dormant tools before the approval commits. */
+export async function pendingGeneratedOpen(root: string, projectId: string, team: ResearchTeam, workspaceId: string,
+  key: string, agentId: string, memberId: string, provider: "codex" | "pi") {
   const store = await generatedStore(root, projectId, team.id);
   if (!store) return;
   const entry = (await generatedEntries(store)).find(candidate => candidate.key === key && candidate.intent.workspaceId === workspaceId);
   if (!entry || entry.status === "approved" || entry.removed.includes(memberId) || entry.sessions.get(agentId) !== memberId ||
-      !entry.intent.members.some(member => member.id === memberId && member.profile?.provider === "pi") ||
+      !entry.intent.members.some(member => member.id === memberId && member.profile?.provider === provider) ||
       !mirrorMatches(await projectImportText(root, `${store.mirror}/${intentName(key)}`), entry.intent)) return;
   // A retried approval can have a failed receipt and several old reservations. Only attach to the new create.
   return entry;

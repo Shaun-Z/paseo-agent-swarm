@@ -3,16 +3,18 @@ import { join } from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { researchGeneratedRemoveRpc, researchMemberApprovalRpc } from "../shared/research-rpc";
+import { codexSandbox, type CodexStartup } from "./codex-startup";
+import { requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
 import { withinSwarmGrant } from "../shared/member-proposal-v2";
 import { canonical, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { activeGenerated, claudeLimits, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
-  generatedEntries, generatedHash, generatedKey, generatedPromptFile, generatedStore, reservedGeneratedSessions,
+  generatedEntries, generatedHash, readGeneratedCodexStartup, generatedKey, generatedPromptFile, generatedStore, reservedGeneratedSessions,
   writeGeneratedIntent, writeGeneratedMirror, type GeneratedIntent, type GeneratedMember } from "./generated-layer";
 import { latestMemberSelection, readMemberProposal, validateSelectionLaunches } from "./member-selections";
 import { allPages } from "./pagination";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { applyResearchUnlocked, readResearchRuntimeFile, researchContext, withProjectWriteLock } from "./research-team";
-import { generatedHarnessName, generatedHarnessVersion, generatedMode, GeneratedStartupError, openCodeLimits } from "./generated-providers";
+import { codexLimits, isAgy, generatedHarnessName, generatedHarnessVersion, generatedMode, GeneratedStartupError, openCodeLimits } from "./generated-providers";
 import { existingRuntimeFile } from "./swarm-paths";
 import { proposalDirectory } from "./swarm-proposal-store";
 import { projectOf, teamFileErrors } from "./team-directory";
@@ -45,25 +47,43 @@ async function archiveGenerated(paseo: Api, root: string, intent: GeneratedInten
   }
 }
 
-function requirePiAcknowledgements(ids: readonly string[], acknowledgements: Record<string, true>) {
-  if (Object.keys(acknowledgements).some(id => !ids.includes(id))) {
+function requireAcknowledgements(members: readonly { id: string; provider: string }[],
+  acknowledgements: Record<string, true>, piAcknowledgements: Record<string, true>) {
+  if (Object.keys(piAcknowledgements).some(id => !members.some(member => member.id === id && member.provider === "pi"))) {
     throw new Error("Pi acknowledgements must refer to Pi members in the latest selection.");
   }
-  for (const id of ids) {
-    if (acknowledgements[id] !== true) throw new Error(`Acknowledge unrestricted Pi access for member ${id} before approving.`);
+  const required = members.filter(member => requiresGeneratedAcknowledgement(member.provider));
+  if (Object.keys(acknowledgements).some(id => !required.some(member => member.id === id))) {
+    throw new Error("Acknowledgements must refer to members that require them in the latest selection.");
+  }
+  for (const { id, provider } of required) {
+    if (acknowledgements[id] === true || (provider === "pi" && piAcknowledgements[id] === true)) continue;
+    const label = provider === "pi" ? "unrestricted Pi access" : provider === "codex" ? "the Codex sandbox limits" : "unrestricted agy access";
+    throw new Error(`Acknowledge ${label} for member ${id} before approving.`);
   }
 }
 
 async function startIdle(paseo: Api, agentId: string, member: GeneratedMember) {
   const harness = generatedHarnessName(member.profile?.provider);
   let result: Awaited<ReturnType<ReturnType<Api["agents"]["ref"]>["commands"]>>;
-  try { result = await paseo.agents.ref(agentId).commands(); }
-  catch (error) { throw new GeneratedStartupError(member.id, harness, error); }
+  try {
+    const agent = paseo.agents.ref(agentId);
+    result = await agent.commands();
+    // Paseo can list commands even when Codex thread/start failed. Runtime info is only published
+    // after the native thread exists. The new thread has no saved sessionId until its first turn.
+    const provider = member.profile?.provider;
+    if (provider === "codex" || (provider && isAgy(provider))) {
+      const info = (await agent.refresh())?.agent.runtimeInfo;
+      if (provider === "codex" ? info?.provider !== "codex" : !info?.sessionId) {
+        throw new Error("The provider did not return idle session information.");
+      }
+    }
+  } catch (error) { throw new GeneratedStartupError(member.id, harness, error); }
   if (!Array.isArray(result?.commands) || result.error != null) throw new GeneratedStartupError(member.id, harness, result?.error);
 }
 
 export async function approveMemberProposal(
-  { workspaceId, proposalId, sequence, selectionHash, piAcknowledgements = {} }: RpcInput<typeof researchMemberApprovalRpc>,
+  { workspaceId, proposalId, sequence, selectionHash, acknowledgements = {}, piAcknowledgements = {} }: RpcInput<typeof researchMemberApprovalRpc>,
   { paseo }: PluginHandlerContext,
 ): Promise<RpcOutput<typeof researchMemberApprovalRpc>> {
   const project = await projectOf(paseo, { workspaceId });
@@ -88,7 +108,7 @@ export async function approveMemberProposal(
     }
     const active = await activeGenerated(root, project.id, own.team, workspaceId);
     if (previousApproval) {
-      requirePiAcknowledgements(previousApproval.intent.members.filter(member => member.profile?.provider === "pi").map(member => member.id), piAcknowledgements);
+      requireAcknowledgements(previousApproval.intent.members.map(member => ({ id: member.id, provider: member.launchSnapshot.provider })), acknowledgements, piAcknowledgements);
       await writeGeneratedMirror(root, store, previousApproval.intent, "approved", previousApproval.removed);
       return { status: "approved", memberIds: previousApproval.intent.members.filter(member => !previousApproval.removed.includes(member.id)).map(member => member.id) };
     }
@@ -102,7 +122,7 @@ export async function approveMemberProposal(
     const roles: GeneratedIntent["roles"] = record.proposal.roles.map(role => ({
       id: role.id, name: role.name, grants: role.grants, promptFiles: [generatedPromptFile(store, role.id)], promptHash: generatedHash(role.promptBody),
     }));
-    requirePiAcknowledgements(launches.filter(({ settings }) => settings.provider === "pi").map(({ member }) => member.id), piAcknowledgements);
+    requireAcknowledgements(launches.map(({ member, settings }) => ({ id: member.id, provider: settings.provider })), acknowledgements, piAcknowledgements);
 
     const versions = new Map<string, Promise<string>>();
     const members = await Promise.all(launches.map(async ({ member, settings }): Promise<GeneratedMember> => {
@@ -111,20 +131,27 @@ export async function approveMemberProposal(
       if (grants.some(grant => !withinSwarmGrant(grant, parentGrants))) throw new Error("A selected Role exceeds the current Orchestrator Swarm grants.");
       const base = { id: member.id, name: member.name, roleId: member.roleId, launchSnapshot: { ...settings, modeId }, grants };
       const provider = settings.provider;
-      if (provider !== "opencode" && provider !== "pi") {
+      if (provider === "claude") {
         return { ...base, ...(!prior || prior.intent.members.find(entry => entry.id === member.id)?.profile
           ? { profile: { provider: "claude", policy: "best-effort" } } as const : {}), ...claudeLimits(grants) };
       }
       if (Object.keys(settings.featureValues ?? {}).some(key => provider !== "opencode" || key !== "auto_accept" || settings.featureValues?.[key] !== false)) {
         throw new Error(`Unsupported provider feature for generated member ${member.id}.`);
       }
-      const options = provider === "opencode" ? openCodeLimits(grants) : undefined;
+      if (provider !== "opencode" && provider !== "pi" && provider !== "codex" && !isAgy(provider)) {
+        throw new Error("This provider is unavailable for generated members.");
+      }
+      const openCodeOptions = provider === "opencode" ? openCodeLimits(grants) : undefined;
+      const codexOptions = provider === "codex" ? codexLimits(grants) : undefined;
       const check = versions.get(provider) ?? generatedHarnessVersion(paseo, provider);
       versions.set(provider, check);
       const version = await check;
-      return options
-        ? { ...base, profile: { provider: "opencode", policy: "best-effort", version }, options, env: {} }
-        : { ...base, profile: { provider: "pi", policy: "unrestricted", version, acknowledged: true }, options: {}, env: {} };
+      if (openCodeOptions) return { ...base, profile: { provider: "opencode", policy: "best-effort", version }, options: openCodeOptions, env: {} };
+      if (codexOptions) return { ...base, profile: { provider: "codex", policy: "sandboxed-acknowledged", version, acknowledged: true }, options: codexOptions, env: {} };
+      if (provider === "pi" || isAgy(provider)) {
+        return { ...base, profile: { provider, policy: "unrestricted", version, acknowledged: true }, options: {}, env: {} };
+      }
+      throw new Error("The generated provider profile could not be resolved.");
     }));
     const intent: GeneratedIntent = {
       projectId: project.id, workspaceId, teamId: own.team.id, policyRevision: GENERATED_POLICY, proposalId, selection, selectionHash,
@@ -157,13 +184,21 @@ export async function approveMemberProposal(
       }
       await applyResearchUnlocked(context, own.team, {}, paseo, { approval: intent });
       const agents = await generatedAgents(paseo, root, intent);
+      const observed: Record<string, CodexStartup> = {};
       for (const member of members) {
         const agent = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === member.id);
         if (!agent) throw new GeneratedStartupError(member.id, generatedHarnessName(member.profile?.provider), null);
         // Pi create already requires an idle get_state response. Other adapters use commands as a process-readiness check.
         if (member.profile?.provider !== "pi") await startIdle(paseo, agent.id, member);
+        if (member.profile?.provider === "codex" && "sandbox_mode" in member.options && member.options.sandbox_mode) {
+          const policy = await readGeneratedCodexStartup(store, key, agent.id).catch(() => null);
+          if (!policy || policy.sandbox !== codexSandbox(member.options.sandbox_mode)) {
+            throw new GeneratedStartupError(member.id, "Codex", "sandbox policy could not be verified");
+          }
+          observed[member.id] = policy;
+        }
       }
-      await finishGeneratedApproval(store, key, "approved");
+      await finishGeneratedApproval(store, key, "approved", observed);
     } catch (error) {
       const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent), finishGeneratedApproval(store, key, "failed")]);
       await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
@@ -178,8 +213,8 @@ export async function approveMemberProposal(
     const agents = await generatedAgents(paseo, root, intent).catch(() => []);
     const reopenFailed = (await Promise.all(members.map(async member => {
       const { id } = member;
-      // Pi attaches dormant messaging on reserved create. Reload needs a transcript Pi has not written yet.
-      if (member.profile?.provider === "pi") return null;
+      // Pi and Codex attach dormant messaging on create. Their idle sessions cannot be reloaded safely.
+      if (member.profile?.provider === "pi" || member.profile?.provider === "codex") return null;
       const current = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === id);
       if (!current) return id;
       try {

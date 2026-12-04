@@ -10,7 +10,7 @@ import {
   generatedHash,
   generatedStore,
 } from "../server/generated-layer";
-import { codexUnavailable, generatedHarnessVersion, openCodeLimits } from "../server/generated-providers";
+import { generatedHarnessVersion, openCodeLimits } from "../server/generated-providers";
 import { approveMemberProposal } from "../server/member-approvals";
 import { selectMemberProposal } from "../server/member-selections";
 import { applyResearch, readResearch } from "../server/research-team";
@@ -600,10 +600,10 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     await expect(approveMemberProposal({
       workspaceId: "wks", proposalId, sequence: selCodex.sequence, selectionHash: selCodex.selectionHash,
       piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(codexUnavailable);
+    }, h.ctx)).rejects.toThrow(/Acknowledge the Codex sandbox limits/i);
     expect(await readdir(hostRoot).catch(() => [])).toEqual([]);
 
-    // Non-Codex unsupported provider also refused cleanly.
+    // Unsupported provider refused cleanly.
     const selTest = await h.selectWith(proposalId, "claude-pair", {
       "oc-1": { provider: "test", model: "m", modeId: "auto" },
     });
@@ -611,7 +611,7 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
       .toBe("unsupported");
     await expect(approveMemberProposal({
       workspaceId: "wks", proposalId, sequence: selTest.sequence, selectionHash: selTest.selectionHash,
-    }, h.ctx)).rejects.toThrow(/supported OpenCode or Pi members/i);
+    }, h.ctx)).rejects.toThrow(/provider is unavailable for generated members/i);
 
     // Approve valid OpenCode + Pi selection where OpenCode was checked without override.
     const selOpenCodeOnlyPi = await h.selectWith(proposalId, "mixed", {
@@ -655,7 +655,7 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     expect(view).toContain("limitOpencode");
     expect(view).toContain("limitPi");
     expect(view).toContain("limitCodex");
-    expect(view).toContain("piAcknowledgements");
+    expect(view).toContain("acknowledgements");
     expect(view).toContain('accessibilityRole="checkbox"');
 
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");

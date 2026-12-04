@@ -9,7 +9,8 @@ import { projectOf, projectTeams, resolveProjectTeam } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
 import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamStorageRoot } from "./swarm-paths";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL, pendingPiOpen } from "./generated-layer";
+import { codexLaunchWrap, codexSandbox } from "./codex-startup";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexStartupFile, generatedStore, pendingGeneratedOpen } from "./generated-layer";
 
 import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
@@ -37,6 +38,7 @@ export async function ensureTeamStorage(projectRoot: string, teamId: string) {
 /** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */
 export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext) {
   if (request.purpose !== "interactive" || !request.workspaceId) return;
+  let generatedCodex = false;
   try {
     const agent = (await paseo.agents.ref(request.agentId).refresh())?.agent;
     if (agent && (agent.archivedAt || agent.workspaceId !== request.workspaceId)) return;
@@ -44,6 +46,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const labels = agent?.labels ?? (request.reason === "create" ? request.labels : undefined);
     const teamId = labels?.[TEAM_LABEL], memberId = labels?.[MEMBER_LABEL];
     if (!teamId || !memberId) return;
+    generatedCodex = request.provider === "codex" && Boolean(labels?.[GENERATED_LABEL]);
     const project = await projectOf(paseo, { workspaceId: request.workspaceId });
     const workspace = await paseo.workspaces.ref(request.workspaceId).refresh();
     if (!workspace || workspace.archivingAt || workspace.projectId !== project.id) return;
@@ -55,9 +58,10 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const { file } = own;
     const entries = await activeGenerated(root, project.id, own.team, request.workspaceId);
     const key = labels?.[GENERATED_LABEL];
-    if (key && request.reason === "create" && request.provider === "pi" && !entries.some(entry => entry.key === key)) {
-      const pending = await pendingPiOpen(root, project.id, own.team, request.workspaceId, key, request.agentId, memberId);
-      if (pending) entries.push(pending);
+    let pendingApproval = false;
+    if (key && request.reason === "create" && (request.provider === "pi" || request.provider === "codex") && !entries.some(entry => entry.key === key)) {
+      const pending = await pendingGeneratedOpen(root, project.id, own.team, request.workspaceId, key, request.agentId, memberId, request.provider);
+      if (pending) { entries.push(pending); pendingApproval = true; }
     }
     const generated = effectiveGenerated(own.team, entries);
     const team = generated.team, approved = generated.launch.get(memberId);
@@ -90,13 +94,25 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       createSwarmProposeMembersTool(scope), createSwarmModelGuideTool(scope), createSwarmProposeModelGuideTool(scope),
     ] : [];
     const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL];
+    let wrap = request.wrap;
+    if (request.provider === "codex" && approved && approved.member.profile?.provider === "codex" &&
+        "sandbox_mode" in approved.member.options && approved.member.options.sandbox_mode) {
+      if (wrap) throw new Error("The Codex sandbox gate cannot share another launch wrap.");
+      const store = pendingApproval ? await generatedStore(root, project.id, team.id, true) : undefined;
+      const receipt = store && generatedCodexStartupFile(store, approved.key, request.agentId);
+      if (store && receipt) await projectFileInfo(store.home, receipt);
+      const observation = store && receipt ? join(store.home, receipt) : undefined;
+      wrap = codexLaunchWrap(codexSandbox(approved.member.options.sandbox_mode), observation);
+    }
     return {
       ...request,
+      ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), tool, ...orchestratorTools],
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId, !approved), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
     };
   } catch (error) {
+    if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");
     console.warn(`Could not initialize team tools for agent ${request.agentId}: ${String(error)}`);
   }
 }

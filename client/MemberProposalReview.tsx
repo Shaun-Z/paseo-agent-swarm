@@ -6,7 +6,7 @@ import { Linking, Pressable, ScrollView, Text, View } from "react-native";
 import type { z } from "zod";
 import { applySelectionOverride, diffLaunch, type MemberProposalV2ViewSchema } from "../shared/member-proposal-v2";
 import { researchMemberApprovalRpc, researchMemberSelectionRpc } from "../shared/research-rpc";
-import { generatedLimit } from "../shared/generated-profiles";
+import { generatedLimit, requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
 import { canonical, type Member } from "../shared/research-team";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { messages } from "./i18n";
@@ -17,7 +17,7 @@ type ViewRecord = z.infer<typeof MemberProposalV2ViewSchema>;
 type Launch = Member["launchSnapshot"];
 const limitKeys = {
   claude: "generatedMembers.limitClaude", opencode: "generatedMembers.limitOpencode",
-  pi: "generatedMembers.limitPi", codex: "generatedMembers.limitCodex", unsupported: "generatedMembers.limitUnsupported",
+  pi: "generatedMembers.limitPi", codex: "generatedMembers.limitCodex", agy: "generatedMembers.limitAgy", unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
 function ProposedRole({ role, colors }: { role: ViewRecord["proposal"]["roles"][number]; colors: Colors }) {
@@ -61,9 +61,9 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
     onSuccess: refresh,
   });
   const choice = proposal.compositions.find(entry => entry.id === selected);
-  const [confirmation, setConfirmation] = useState<{ sequence: number; selectionHash: string; label: string; piAcknowledgements: Record<string, true> } | null>(null);
+  const [confirmation, setConfirmation] = useState<{ sequence: number; selectionHash: string; label: string; acknowledgements: Record<string, true> } | null>(null);
   const approval = useMutation({
-    mutationFn: ({ sequence, selectionHash, piAcknowledgements }: NonNullable<typeof confirmation>) => approve({ workspaceId, proposalId: record.id, sequence, selectionHash, piAcknowledgements }),
+    mutationFn: ({ sequence, selectionHash, acknowledgements }: NonNullable<typeof confirmation>) => approve({ workspaceId, proposalId: record.id, sequence, selectionHash, acknowledgements }),
     onSuccess: async () => { setConfirmation(null); await invalidateTeamQueries(cache); },
     onSettled: refresh,
   });
@@ -74,12 +74,12 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
     canonical(applySelectionOverride(member.launchSnapshot, receipt?.overrides[member.id])));
   const selectedLaunch = (member: NonNullable<typeof choice>["members"][number]) =>
     drafts.get(`${choice?.id}:${member.id}`) ?? member.launchSnapshot;
-  const piMembers = choice?.members.filter(member => selectedLaunch(member).provider === "pi") ?? [];
-  const blocked = choice?.members.some(member => ["codex", "unsupported"].includes(generatedLimit(selectedLaunch(member).provider)));
+  const acknowledgementMembers = choice?.members.filter(member => requiresGeneratedAcknowledgement(selectedLaunch(member).provider)) ?? [];
+  const blocked = choice?.members.some(member => generatedLimit(selectedLaunch(member).provider) === "unsupported");
   const canApprove = !blocked && !approvalDone && !approval.isPending && !mutation.isPending && record.status === "valid" &&
     !!receipt?.proposalHash && !!record.selectionHash && receipt.compositionId === choice?.id && !hasLocalChanges;
   const canConfirm = canApprove && confirmation?.sequence === receipt?.sequence && confirmation?.selectionHash === record.selectionHash &&
-    piMembers.every(member => confirmation?.piAcknowledgements[member.id] === true);
+    acknowledgementMembers.every(member => confirmation?.acknowledgements[member.id] === true);
   const status = record.status === "valid" ? "proposals.valid" : record.status === "stale" ? "proposals.stale" : "proposals.unavailable";
   const saveDisabled = mutation.isPending || record.status !== "valid" || !choice || choice.members.some(member => !(drafts.get(`${choice.id}:${member.id}`) ?? member.launchSnapshot).model);
   return <View style={{ gap: 10, borderWidth: 1, borderRadius: 10, borderColor: colors.border, padding: 12 }}>
@@ -144,15 +144,15 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
       {record.approval === "failed" && <Text style={{ color: colors.statusDanger }}>{t("generatedMembers.failed")}</Text>}
       {confirmation ? <View style={{ gap: 8 }}>
         <Text style={{ color: colors.foreground }}>{t("generatedMembers.confirmApproval", { label: confirmation.label })}</Text>
-        {piMembers.map(member => {
-          const checked = confirmation.piAcknowledgements[member.id] === true;
-          const label = `${member.name ?? member.id} · ${t(limitKeys.pi)}`;
+        {acknowledgementMembers.map(member => {
+          const checked = confirmation.acknowledgements[member.id] === true;
+          const label = `${member.name ?? member.id} · ${t(limitKeys[generatedLimit(selectedLaunch(member).provider)])}`;
           return <Pressable key={member.id} accessibilityRole="checkbox" accessibilityLabel={label} accessibilityState={{ checked, disabled: approval.isPending }}
             disabled={approval.isPending} style={{ flexDirection: "row", alignItems: "center", gap: 8 }} onPress={() => {
-              const piAcknowledgements = { ...confirmation.piAcknowledgements };
-              if (checked) delete piAcknowledgements[member.id];
-              else piAcknowledgements[member.id] = true;
-              setConfirmation({ ...confirmation, piAcknowledgements });
+              const acknowledgements = { ...confirmation.acknowledgements };
+              if (checked) delete acknowledgements[member.id];
+              else acknowledgements[member.id] = true;
+              setConfirmation({ ...confirmation, acknowledgements });
             }}>
             <View style={{ width: 18, height: 18, flexShrink: 0, borderRadius: 5, borderWidth: 1,
               borderColor: checked ? colors.accent : colors.border, backgroundColor: checked ? colors.accent : colors.surface0 }} />
@@ -166,7 +166,7 @@ export function MemberProposalReview({ record, workspaceId, cwd, colors, refresh
           <Text style={{ color: colors.foregroundMuted }}>{t("review.cancel")}</Text>
         </Pressable>
       </View> : <Pressable accessibilityRole="button" accessibilityState={{ disabled: !canApprove }} disabled={!canApprove}
-        onPress={() => setConfirmation({ sequence: receipt.sequence, selectionHash: record.selectionHash!, label: choice!.label, piAcknowledgements: {} })}>
+        onPress={() => setConfirmation({ sequence: receipt.sequence, selectionHash: record.selectionHash!, label: choice!.label, acknowledgements: {} })}>
         <Text style={{ color: canApprove ? colors.accent : colors.foregroundMuted }}>{t("generatedMembers.reviewApproval")}</Text>
       </Pressable>}
       {approval.error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>

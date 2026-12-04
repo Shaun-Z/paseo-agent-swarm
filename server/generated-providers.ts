@@ -7,7 +7,22 @@ import type { SwarmGrant } from "../shared/swarm-grants";
 
 type Api = PluginHandlerContext["paseo"];
 
-export const codexUnavailable = "Codex generated members are unavailable. Paseo cannot yet verify the required file and tool restrictions before the first prompt.";
+export function codexLimits(grants: readonly SwarmGrant[]) {
+  if (grants.some(grant => grant.capability === "web.fetch" && grant.scope)) {
+    throw new Error("Generated Codex members cannot use a host-scoped web.fetch grant.");
+  }
+  return {
+    sandbox_mode: grants.some(grant => grant.capability === "files.write") ? "workspace-write" as const : "read-only" as const,
+    sandbox_workspace_write: { writable_roots: [] as [], network_access: false as const, exclude_slash_tmp: true as const, exclude_tmpdir_env_var: true as const },
+    approval_policy: "never" as const,
+    web_search: grants.some(grant => grant.capability === "web.search") ? "live" as const : "disabled" as const,
+    features: { multi_agent_v2: false as const },
+  };
+}
+
+export const isAgy = (provider: string): provider is "antigravity" | "antigravity-cli" =>
+  provider === "antigravity" || provider === "antigravity-cli";
+type VersionedProvider = "codex" | "opencode" | "pi" | "antigravity" | "antigravity-cli";
 
 export function openCodeLimits(grants: readonly SwarmGrant[]) {
   if (grants.some(grant => grant.capability === "shell")) throw new Error("Generated OpenCode members cannot use a shell grant.");
@@ -25,15 +40,18 @@ export function openCodeLimits(grants: readonly SwarmGrant[]) {
 
 export function generatedMode(settings: Member["launchSnapshot"]) {
   const { provider, modeId } = settings;
-  if (provider === "codex") throw new Error(codexUnavailable);
+  if (provider === "codex" && (!modeId || modeId === "auto")) return "auto";
+  if (isAgy(provider) && (!modeId || modeId === "default")) return "default";
   if (provider === "claude") {
     if (/^(?:bypass|dontAsk)/i.test(modeId ?? "")) throw new Error("Generated Claude members cannot use bypass or dontAsk modes.");
     return modeId ?? "default";
   }
   if (provider === "opencode" && (!modeId || modeId === "build" || modeId === "plan")) return modeId ?? "build";
   if (provider === "pi" && (!modeId || modeId === "default")) return undefined;
-  if (provider === "opencode" || provider === "pi") throw new Error(`Generated ${provider === "opencode" ? "OpenCode" : "Pi"} members cannot use the selected mode.`);
-  throw new Error("Phase 1 can create only Claude members and supported OpenCode or Pi members.");
+  if (provider === "opencode" || provider === "pi" || provider === "codex" || isAgy(provider)) {
+    throw new Error(`Generated ${generatedHarnessName(provider)} members cannot use the selected mode.`);
+  }
+  throw new Error("This provider is unavailable for generated members.");
 }
 
 async function discoveredOpenCodeVersion(paseo: Api, endpoint: string) {
@@ -48,31 +66,46 @@ async function discoveredOpenCodeVersion(paseo: Api, endpoint: string) {
   if (typeof published === "string" && new URL(published).href === url.href && typeof version === "string") return version;
 }
 
-export async function generatedHarnessVersion(paseo: Api, provider: "opencode" | "pi") {
+export async function generatedHarnessVersion(paseo: Api, provider: VersionedProvider) {
   let version: string | undefined;
   try {
     const { diagnostic } = await paseo.providers.diagnostic(provider);
     const endpoint = provider === "opencode" ? /^OpenCode server: (\S+)\s*$/m.exec(diagnostic)?.[1] : undefined;
     version = endpoint ? await discoveredOpenCodeVersion(paseo, endpoint)
-      : /^  Version: (?:opencode\s+|pi\s+)?v?(\d+\.\d+\.\d+)\s*$/m.exec(diagnostic)?.[1];
+      : /^  Version: (?:(?:opencode|pi|codex-cli|agy|antigravity)\s+)?v?(\d+\.\d+\.\d+)\s*$/m.exec(diagnostic)?.[1];
   } catch { /* Missing or unreadable host information means the profile cannot be verified. */ }
   const match = version && /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   const [, major, minor, patch] = match ? match.map(Number) : [];
-  if (version && (provider === "opencode" ? major === 2 && (minor > 0 || patch >= 10) : major === 1 && minor >= 8)) return version;
-  throw new Error(provider === "opencode"
-    ? "Generated OpenCode members need a verifiable OpenCode v2 installation (2.0.10 or later)."
-    : "Generated Pi members need a verifiable Pi 1.x installation (1.8.0 or later).");
+  if (provider === "opencode") {
+    if (version && major === 2 && (minor > 0 || patch >= 10)) return version;
+    throw new Error("Generated OpenCode members need a verifiable OpenCode v2 installation (2.0.10 or later).");
+  }
+  if (provider === "codex") {
+    if (version && major === 0 && minor >= 173) return version;
+    throw new Error("Generated Codex members need a verifiable Codex 0.x installation (0.173.0 or later).");
+  }
+  if (provider === "pi") {
+    if (version && major === 1 && minor >= 8) return version;
+    throw new Error("Generated Pi members need a verifiable Pi 1.x installation (1.8.0 or later).");
+  }
+  if (version && major === 1 && (minor > 5 || (minor === 5 && patch >= 1))) return version;
+  throw new Error("Generated agy members need a verifiable Antigravity 1.x installation (1.5.1 or later).");
 }
 
-export function generatedHarnessName(provider?: "claude" | "opencode" | "pi") {
-  return provider === "opencode" ? "OpenCode" : provider === "pi" ? "Pi" : "Claude";
+export function generatedHarnessName(provider?: "claude" | VersionedProvider) {
+  if (provider === "opencode") return "OpenCode";
+  if (provider === "codex") return "Codex";
+  if (provider === "pi") return "Pi";
+  if (provider && isAgy(provider)) return "agy";
+  return "Claude";
 }
 
 export class GeneratedStartupError extends Error {
   constructor(memberId: string, harness: string, error: unknown) {
     const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
     const code = /\bexit(?:ed with)? code[ :]+(\d{1,3})\b/i.exec(detail)?.[1];
-    const reason = code ? `${harness} exited with code ${code}`
+    const reason = detail.includes("sandbox policy could not be verified") ? "Codex sandbox policy could not be verified"
+      : code ? `${harness} exited with code ${code}`
       : /timed? ?out|deadline exceeded/i.test(detail) ? `${harness} initialization timed out`
       : `${harness} did not initialize`;
     super(`Generated member ${memberId}: ${reason}.`);

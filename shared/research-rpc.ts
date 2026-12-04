@@ -36,6 +36,7 @@ export const researchMemberSelectionRpc = defineRpc({ name: "research.member-pro
 }), output: MemberSelectionSchema });
 export const researchMemberApprovalRpc = defineRpc({ name: "research.member-proposal.approve", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), sequence: z.number().int().positive(), selectionHash: z.hash("sha256"),
+  acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
   piAcknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
 }), output: z.object({ status: z.literal("approved"), memberIds: z.array(ResearchIdSchema), reopenFailed: z.array(ResearchIdSchema).optional() }) });
 export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-member.remove", input: z.object({

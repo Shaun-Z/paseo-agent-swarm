@@ -303,7 +303,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     let agent: ReturnType<typeof candidates>[number] | undefined = candidates(entries, workspaceId, team.id, member.id)[0];
     const extra = generated.launch.get(member.id);
     const profile = extra?.member.profile;
-    if (!approval && (!agent || member.id === resetId) && (profile?.provider === "opencode" || profile?.provider === "pi")) {
+    if (!approval && (!agent || member.id === resetId) && profile && profile.provider !== "claude") {
       if (await generatedHarnessVersion(paseo, profile.provider) !== profile.version) {
         throw new Error(`The provider version changed for generated member ${member.id}. Remove the member and approve a replacement.`);
       }
@@ -323,7 +323,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
           ...(extra ? { [GENERATED_LABEL]: extra.key } : {}),
           ...(member.id === team.orchestratorMemberId ? { [LABEL]: "orchestrator" } : {}) },
       }).catch(error => {
-        if (profile?.provider === "pi" || profile?.provider === "opencode") {
+        if (profile && profile.provider !== "claude") {
           throw new GeneratedStartupError(member.id, generatedHarnessName(profile.provider), error);
         }
         throw error;
