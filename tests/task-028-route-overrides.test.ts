@@ -187,7 +187,7 @@ describe("TASK-028 2. Route-aware cost estimates and fallback to canonical entry
     }, f.ctx)).resolves.toEqual({ status: "approved" });
 
     // Confirm swarm_model_guide preserves authored routes[], resolves catalogRoutes with source: "route" | "entry", and tracks per-route confidence.
-    const guideRead = await guideTool.execute({}, toolCtx());
+    const guideRead = await guideTool.execute({ detail: true, providers: ["base-prov", "free-prov", "fast-prov"] }, toolCtx());
     const avail = (guideRead.structuredContent as {
       available: Array<{
         modelId: string;

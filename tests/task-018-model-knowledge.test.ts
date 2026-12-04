@@ -168,7 +168,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
       ],
     });
 
-    const emptyRes = await guideTool.execute({}, toolCtx(lead.id));
+    const emptyRes = await guideTool.execute({ detail: true, providers: ["test"] }, toolCtx(lead.id));
     expect(emptyRes.isError).toBeUndefined();
     const expectedUnmapped = [
       {
@@ -195,6 +195,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
       available: [],
       availableWithoutKnowledge: expectedUnmapped,
       unmappedRoutes: expectedUnmapped,
+      offHost: [],
       knowledgeNotOnHost: 0,
       migrationConflicts: [],
       coverage: {
@@ -238,7 +239,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
       "",
     ].join("\n"));
 
-    const fullRes = await guideTool.execute({}, toolCtx(lead.id));
+    const fullRes = await guideTool.execute({ detail: true, providers: ["test"] }, toolCtx(lead.id));
     const sc = fullRes.structuredContent as {
       available: Array<Record<string, unknown>>;
       availableWithoutKnowledge: Array<Record<string, unknown>>;
@@ -261,10 +262,10 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
     expect(sc.knowledgeNotOnHost).toBe(1);
 
     // Filter by tags: matches strengths/weaknesses without altering host-gap tracking
-    const missTag = await guideTool.execute({ tags: ["multimodal"] }, toolCtx(lead.id));
+    const missTag = await guideTool.execute({ detail: true, providers: ["test"], tags: ["multimodal"] }, toolCtx(lead.id));
     expect((missTag.structuredContent as typeof sc).available).toHaveLength(0);
     expect((missTag.structuredContent as typeof sc).knowledgeNotOnHost).toBe(1);
-    const hitWeakness = await guideTool.execute({ tags: ["writing"] }, toolCtx(lead.id));
+    const hitWeakness = await guideTool.execute({ detail: true, providers: ["test"], tags: ["writing"] }, toolCtx(lead.id));
     expect((hitWeakness.structuredContent as typeof sc).available).toHaveLength(1);
   });
 
@@ -340,7 +341,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
     (f.ctx.paseo.providers as unknown as { snapshot: typeof snapshot; waitForReady: typeof waitForReady }).snapshot = snapshot;
     (f.ctx.paseo.providers as unknown as { waitForReady: typeof waitForReady }).waitForReady = waitForReady;
 
-    const result = await guideTool.execute({}, toolCtx(lead.id));
+    const result = await guideTool.execute({ detail: true, providers: ["test"] }, toolCtx(lead.id));
     expect(waitForReady).toHaveBeenCalledTimes(1);
     expect(result.isError).toBeUndefined();
     const serialized = JSON.stringify(result);

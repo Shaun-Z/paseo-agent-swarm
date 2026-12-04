@@ -1,0 +1,732 @@
+version: 3
+staleAfterDays: 90
+entries:
+  - modelId: claude-opus-5-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-5-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-sonnet-5-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-sonnet-5-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 4
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-haiku-5-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-haiku-5-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 5
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-fable-5-2
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-fable-5-2
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 5
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-fable-5-1
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-fable-5-1
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 5
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-fable-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-fable-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 5
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-4-8
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-4-8
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-4-8[1m]
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-4-8[1m]
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-4-7
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-4-7
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-4-7[1m]
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-4-7[1m]
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-4-6
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-4-6
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 1
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-opus-4-6[1m]
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-opus-4-6[1m]
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 1
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-sonnet-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-sonnet-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-sonnet-5[1m]
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-sonnet-5[1m]
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-sonnet-4-6
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-sonnet-4-6
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-sonnet-4-6[1m]
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-sonnet-4-6[1m]
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: claude-haiku-4-5
+    vendor: Anthropic
+    routes:
+      - provider: claude
+        model: claude-haiku-4-5
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 2
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 200000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6.2-astra
+    vendor: OpenAI
+    routes:
+      - provider: pi
+        model: openai-codex/gpt-6.2-astra
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 5
+      basis: inferred
+    speedTier:
+      value: 1
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6.2-sol
+    vendor: OpenAI
+    routes:
+      - provider: codex
+        model: gpt-6.2-sol
+      - provider: pi
+        model: openai-codex/gpt-6.2-sol
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6.1-sol
+    vendor: OpenAI
+    routes:
+      - provider: codex
+        model: gpt-6.1-sol
+      - provider: pi
+        model: openai-codex/gpt-6.1-sol
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 1
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6.1-terra
+    vendor: OpenAI
+    routes:
+      - provider: codex
+        model: gpt-6.1-terra
+      - provider: pi
+        model: openai-codex/gpt-6.1-terra
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 2
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6-astra
+    vendor: OpenAI
+    routes:
+      - provider: pi
+        model: openai-codex/gpt-6-astra
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 5
+      basis: inferred
+    speedTier:
+      value: 1
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6-sol
+    vendor: OpenAI
+    routes:
+      - provider: codex
+        model: gpt-6-sol
+      - provider: pi
+        model: openai-codex/gpt-6-sol
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-6-luna
+    vendor: OpenAI
+    routes:
+      - provider: codex
+        model: gpt-6-luna
+      - provider: pi
+        model: openai-codex/gpt-6-luna
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-5.6-sol
+    vendor: OpenAI
+    routes:
+      - provider: pi
+        model: openai-codex/gpt-5.6-sol
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-5.6-terra
+    vendor: OpenAI
+    routes:
+      - provider: pi
+        model: openai-codex/gpt-5.6-terra
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gpt-5.6-luna
+    vendor: OpenAI
+    routes:
+      - provider: codex
+        model: gpt-5.6-luna
+      - provider: pi
+        model: openai-codex/gpt-5.6-luna
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1050000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gemini-4-carbon
+    vendor: Google
+    routes:
+      - provider: antigravity
+        model: gemini-4-carbon
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 4
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gemini-4-neon
+    vendor: Google
+    routes:
+      - provider: antigravity
+        model: gemini-4-neon
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 3
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: gemini-4-hydrogen
+    vendor: Google
+    routes:
+      - provider: antigravity
+        model: gemini-4-hydrogen
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 3
+      basis: inferred
+    speedTier:
+      value: 4
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: nemotron-3.5-super-vl
+    vendor: NVIDIA
+    routes:
+      - provider: opencode
+        model: opencode/nemotron-3.5-super-vl-free
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 5
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: nemotron-3.5-lightning
+    vendor: NVIDIA
+    routes:
+      - provider: opencode
+        model: opencode/nemotron-3.5-lightning-free
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 5
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: hy4-flash
+    vendor: Tencent
+    routes:
+      - provider: opencode
+        model: opencode/hy4-flash-free
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 4
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: deepseek-v4.1-flash
+    vendor: DeepSeek
+    routes:
+      - provider: pi
+        model: deepseek/deepseek-flash
+      - provider: opencode
+        model: opencode/deepseek-v4.1-flash-free
+        costTier:
+          value: 1
+          basis: inferred
+        contextWindowTokens:
+          value: 200000
+          basis: inferred
+        maxOutputTokens:
+          value: 32000
+          basis: inferred
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 4
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: deepseek-v4-pro
+    vendor: DeepSeek
+    routes:
+      - provider: pi
+        model: deepseek/deepseek-v4-pro
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 2
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: mimo-v2.6-pro
+    vendor: Xiaomi
+    routes:
+      - provider: opencode
+        model: xiaomi/mimo-v2.6-pro
+      - provider: opencode
+        model: xiaomi/mimo-v2.6-pro-ultraspeed
+        costTier:
+          value: 3
+          basis: inferred
+        contextWindowTokens:
+          value: 1048576
+          basis: inferred
+        maxOutputTokens:
+          value: 131072
+          basis: inferred
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 2
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03
+  - modelId: mimo-v2.6-flash
+    vendor: Xiaomi
+    routes:
+      - provider: opencode
+        model: xiaomi/mimo-v2.6-flash
+      - provider: opencode
+        model: opencode/mimo-v2.6-flash-free
+        costTier:
+          value: 1
+          basis: inferred
+        contextWindowTokens:
+          value: 200000
+          basis: inferred
+        maxOutputTokens:
+          value: 32000
+          basis: inferred
+    strengths: []
+    weaknesses: []
+    costTier:
+      value: 1
+      basis: inferred
+    speedTier:
+      value: 1
+      basis: inferred
+    contextWindowTokens:
+      value: 1000000
+      basis: inferred
+    sources: []
+    verifiedAt: 2026-12-03

@@ -1,0 +1,232 @@
+[
+  {
+    "provider": "claude",
+    "enabled": true,
+    "status": "ready",
+    "models": [
+      {
+        "id": "claude-opus-5-5"
+      },
+      {
+        "id": "claude-opus-5"
+      },
+      {
+        "id": "claude-fable-5-2"
+      },
+      {
+        "id": "claude-fable-5-1"
+      },
+      {
+        "id": "claude-fable-5"
+      },
+      {
+        "id": "claude-opus-4-8[1m]"
+      },
+      {
+        "id": "claude-opus-4-8"
+      },
+      {
+        "id": "claude-sonnet-5-5"
+      },
+      {
+        "id": "claude-sonnet-5"
+      },
+      {
+        "id": "claude-sonnet-5[1m]"
+      },
+      {
+        "id": "claude-opus-4-7[1m]"
+      },
+      {
+        "id": "claude-opus-4-7"
+      },
+      {
+        "id": "claude-opus-4-6[1m]"
+      },
+      {
+        "id": "claude-opus-4-6"
+      },
+      {
+        "id": "claude-sonnet-4-6[1m]"
+      },
+      {
+        "id": "claude-sonnet-4-6"
+      },
+      {
+        "id": "claude-haiku-5-5"
+      },
+      {
+        "id": "claude-haiku-4-5"
+      }
+    ]
+  },
+  {
+    "provider": "codex",
+    "enabled": true,
+    "status": "ready",
+    "models": [
+      {
+        "id": "gpt-6.2-sol"
+      },
+      {
+        "id": "gpt-6.1-terra"
+      },
+      {
+        "id": "gpt-6.1-sol"
+      },
+      {
+        "id": "gpt-6-sol"
+      },
+      {
+        "id": "gpt-6-luna"
+      },
+      {
+        "id": "gpt-5.6-luna"
+      }
+    ]
+  },
+  {
+    "provider": "copilot",
+    "enabled": true,
+    "status": "unavailable",
+    "models": []
+  },
+  {
+    "provider": "opencode",
+    "enabled": true,
+    "status": "ready",
+    "models": [
+      {
+        "id": "opencode/seaglass-alpha-free"
+      },
+      {
+        "id": "opencode/tidepool-alpha-free"
+      },
+      {
+        "id": "opencode/hy4-flash-free"
+      },
+      {
+        "id": "opencode/iceman-free"
+      },
+      {
+        "id": "opencode/flint-40b-free"
+      },
+      {
+        "id": "opencode/deepseek-v4.1-flash-free"
+      },
+      {
+        "id": "deepseek/deepseek-flash"
+      },
+      {
+        "id": "opencode/nemotron-3.5-super-vl-free"
+      },
+      {
+        "id": "xiaomi/mimo-v2.6-pro-ultraspeed"
+      },
+      {
+        "id": "xiaomi/mimo-v2.6-flash"
+      },
+      {
+        "id": "xiaomi/mimo-v2.6-pro"
+      },
+      {
+        "id": "opencode/mimo-v2.6-flash-free"
+      },
+      {
+        "id": "deepseek/deepseek-v4-pro"
+      },
+      {
+        "id": "opencode/nemotron-3.5-lightning-free"
+      },
+      {
+        "id": "opencode/big-pickle"
+      }
+    ]
+  },
+  {
+    "provider": "pi",
+    "enabled": true,
+    "status": "ready",
+    "models": [
+      {
+        "id": "deepseek/deepseek-flash"
+      },
+      {
+        "id": "deepseek/deepseek-v4-pro"
+      },
+      {
+        "id": "openai-codex/gpt-5.6-luna"
+      },
+      {
+        "id": "openai-codex/gpt-5.6-sol"
+      },
+      {
+        "id": "openai-codex/gpt-5.6-terra"
+      },
+      {
+        "id": "openai-codex/gpt-6-astra"
+      },
+      {
+        "id": "openai-codex/gpt-6-luna"
+      },
+      {
+        "id": "openai-codex/gpt-6-sol"
+      },
+      {
+        "id": "openai-codex/gpt-6.1-sol"
+      },
+      {
+        "id": "openai-codex/gpt-6.1-terra"
+      },
+      {
+        "id": "openai-codex/gpt-6.2-astra"
+      },
+      {
+        "id": "openai-codex/gpt-6.2-sol"
+      }
+    ]
+  },
+  {
+    "provider": "omp",
+    "enabled": false,
+    "status": "unavailable",
+    "models": []
+  },
+  {
+    "provider": "antigravity",
+    "enabled": true,
+    "status": "ready",
+    "models": [
+      {
+        "id": "gemini-4-neon"
+      },
+      {
+        "id": "gemini-4-carbon"
+      },
+      {
+        "id": "gemini-4-hydrogen"
+      },
+      {
+        "id": "gemini-pro-orchestrator-neon"
+      },
+      {
+        "id": "gemini-pro-orchestrator"
+      },
+      {
+        "id": "gemini-pro-orchestrator-argon"
+      },
+      {
+        "id": "claude-opus-5-5"
+      },
+      {
+        "id": "claude-sonnet-5-5"
+      }
+    ]
+  },
+  {
+    "provider": "muse",
+    "enabled": true,
+    "status": "unavailable",
+    "models": []
+  }
+]

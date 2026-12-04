@@ -194,7 +194,7 @@ describe("TASK-025 1. v3 schema, route uniqueness, v2 migration, conflicts, and 
     vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
 
     // Read guide merges merge-m across 2 routes (1 canonical model) and surfaces conflict-m without sourceRows.
-    const guideBefore = (await guideTool.execute({}, toolCtx())).structuredContent as {
+    const guideBefore = (await guideTool.execute({ detail: true, providers: ["anthropic", "openrouter", "prov-a", "prov-b"] }, toolCtx())).structuredContent as {
       available: Array<{ modelId: string; routes: unknown[]; catalogRoutes: unknown[] }>;
       migrationConflicts: Array<{ modelId: string; rows: unknown[]; sourceRows?: unknown }>;
       coverage: { availableModels: number };
@@ -398,7 +398,7 @@ describe("TASK-025 2. swarm_model_guide coverage, ignoredRoutes, candidate hints
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
 
-    const full = await guideTool.execute({}, toolCtx());
+    const full = await guideTool.execute({ detail: true, providers: ["anthropic", "bedrock", "openrouter", "local"] }, toolCtx());
     expect(waitForReady).toHaveBeenCalledTimes(1);
     expect(full.isError).toBeUndefined();
     const sc = full.structuredContent as {
@@ -449,7 +449,7 @@ describe("TASK-025 2. swarm_model_guide coverage, ignoredRoutes, candidate hints
     });
 
     // Tag filter excluding claude-opus-4-6 still leaves whole-host canonical coverage unchanged.
-    const filtered = (await guideTool.execute({ tags: ["multimodal"] }, toolCtx())).structuredContent as typeof sc;
+    const filtered = (await guideTool.execute({ detail: true, providers: ["anthropic", "bedrock", "openrouter", "local"], tags: ["multimodal"] }, toolCtx())).structuredContent as typeof sc;
     expect(filtered.available).toEqual([]);
     expect(filtered.coverage).toEqual(sc.coverage);
   });

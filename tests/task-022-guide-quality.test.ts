@@ -147,7 +147,7 @@ describe("TASK-022 1. Per-field provenance, source index validation, and derived
     expect(yamlDoc.entries).toHaveLength(2);
     expect(yamlDoc.entries.every(e => !("confidence" in e))).toBe(true);
 
-    const guideRes = await guideTool.execute({}, toolCtx);
+    const guideRes = await guideTool.execute({ detail: true, providers: ["test"] }, toolCtx);
     const sc = guideRes.structuredContent as { available: Array<{ modelId: string; confidence: string }> };
     expect(sc.available.find(e => e.modelId === "m")?.confidence).toBe("verified");
     expect(sc.available.find(e => e.modelId === "alternative")?.confidence).toBe("inferred");
@@ -202,7 +202,7 @@ describe("TASK-022 2. v1 guide migration on read/write and v1 proposal needs-res
     f.setProvidersSnapshot({
       entries: [{ provider: "test", enabled: true, status: "ready", models: [{ id: "keep-v1", label: "Keep" }, { id: "m", label: "M" }] }],
     });
-    const guideBefore = await guideTool.execute({}, toolCtx);
+    const guideBefore = await guideTool.execute({ detail: true, providers: ["test"] }, toolCtx);
     const availBefore = (guideBefore.structuredContent as { available: Array<{ modelId: string; confidence: string; costTier: unknown }> }).available;
     expect(availBefore.find(e => e.modelId === "keep-v1")?.confidence).toBe("inferred");
     expect(availBefore.find(e => e.modelId === "keep-v1")?.costTier).toEqual({ value: 2, basis: "inferred" });
@@ -342,7 +342,7 @@ describe("TASK-022 3 & 4. Whole-host coverage, researcher template, and UI/local
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
 
-    const unfiltered = await guideTool.execute({}, toolCtx);
+    const unfiltered = await guideTool.execute({ detail: true, providers: ["test"] }, toolCtx);
     expect(unfiltered.structuredContent).toMatchObject({
       knowledgeNotOnHost: 1,
       coverage: { availableWithoutKnowledge: 2, stale: 1 },
@@ -350,7 +350,7 @@ describe("TASK-022 3 & 4. Whole-host coverage, researcher template, and UI/local
     expect((unfiltered.structuredContent as { available: unknown[] }).available).toHaveLength(2);
 
     // Filtered by tag ["coding"] excludes stale m-stale from available, yet whole-host coverage.stale remains 1.
-    const filtered = await guideTool.execute({ tags: ["coding"] }, toolCtx);
+    const filtered = await guideTool.execute({ detail: true, providers: ["test"], tags: ["coding"] }, toolCtx);
     expect(filtered.structuredContent).toMatchObject({
       knowledgeNotOnHost: 1,
       coverage: { availableWithoutKnowledge: 2, stale: 1 },
