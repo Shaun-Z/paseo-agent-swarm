@@ -228,7 +228,8 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const spec = team;
   const activeWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
   const approved = activeWorkspace ? await activeGenerated(root, project.id, team, activeWorkspace.id) : [];
-  const generated = effectiveGenerated(team, approval
+  const restoring = approval && approved.some(entry => entry.key === generatedKey(approval));
+  const generated = effectiveGenerated(team, approval && !restoring
     ? [...approved, { key: generatedKey(approval), intent: approval, status: "applying", removed: [], sessions: new Map() }] : approved);
   team = generated.team;
   const snapshot = await launchCatalog(paseo.providers, root, team.members.map(member => member.launchSnapshot.provider));
@@ -305,7 +306,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     let agent: ReturnType<typeof candidates>[number] | undefined = candidates(entries, workspaceId, team.id, member.id)[0];
     const extra = generated.launch.get(member.id);
     const profile = extra?.member.profile;
-    if (!approval && (!agent || member.id === resetId) && profile && profile.provider !== "claude") {
+    if ((!approval || restoring) && (!agent || member.id === resetId) && profile && profile.provider !== "claude") {
       if (await generatedHarnessVersion(paseo, profile.provider) !== profile.version) {
         throw new Error(`The provider version changed for generated member ${member.id}. Remove the member and approve a replacement.`);
       }

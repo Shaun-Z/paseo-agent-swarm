@@ -150,9 +150,15 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     })));
     proposals.push(...guideViews);
   }
-  for (const record of spawns) proposals.push({ ...record, id: record.proposalId, issues: [], proposalHash: generatedHash(record),
-    status: !validDefinition ? "unavailable" : approvals.some(entry => entry.intent.proposalId === record.proposalId && entry.status === "approved") ? "approved" : "pending",
-  });
+  const spawnApprovals = approvals.filter(entry => entry.status === "approved" && entry.intent.workspaceId === input.workspaceId);
+  for (const record of spawns) {
+    const proposalHash = generatedHash(record);
+    const approved = spawnApprovals.some(entry => entry.intent.proposalId === record.proposalId);
+    const superseded = spawnApprovals.some(entry => entry.intent.supersededSpawnProposals?.[record.proposalId] === proposalHash);
+    proposals.push({ ...record, id: record.proposalId, issues: [], proposalHash,
+      status: !validDefinition ? "unavailable" : approved ? "approved" : superseded ? "superseded" : "pending",
+    });
+  }
   proposals.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   const conflicts = validDefinition && knowledge ? modelGuideMigrationConflicts(knowledge) : [];
   return { proposals, ...(conflicts.length ? { migrationConflicts: conflicts } : {}) };

@@ -6,8 +6,8 @@ import { dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { GENERATED_LABEL, GENERATED_POLICY, generatedEntries, generatedHash, generatedKey, generatedPromptFile, generatedStore, finishGeneratedApproval, reserveGeneratedSession, writeGeneratedIntent, writeGeneratedMirror } from "../server/generated-layer";
-import { generatedMemberProfile } from "../server/member-approvals";
+import { GENERATED_LABEL, GENERATED_POLICY, effectiveGenerated, generatedEntries, generatedHash, generatedKey, generatedPromptFile, generatedStore, finishGeneratedApproval, reserveGeneratedSession, writeGeneratedIntent, writeGeneratedMirror } from "../server/generated-layer";
+import { generatedMemberProfile, removeGeneratedMember } from "../server/member-approvals";
 import { readGeneratedEvents } from "../server/generated-events";
 import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { applyResearch, readResearch } from "../server/research-team";
@@ -608,6 +608,8 @@ describe("TASK-039 A. pending spawn dedupe", () => {
       { ...dedupeBase, role: { ...dedupeBase.role, grants: [{ capability: "swarm.propose" }, { capability: "swarm.spawn" }] } },
       { ...dedupeBase, role: { ...dedupeBase.role, grants: [{ capability: "swarm.spawn" }, { capability: "swarm.propose" }] } },
       { ...dedupeBase, launchSnapshot: { provider: "other", model: "m", modeId: "auto" } },
+      { ...dedupeBase, launchSnapshot: { provider: "test", model: "m", modeId: "plan" } },
+      { ...dedupeBase, launchSnapshot: { provider: "test", model: "m", modeId: "ask" } },
     ];
     const ids = new Set([first.proposalId]);
     for (const request of variants) {
@@ -632,11 +634,12 @@ describe("TASK-039 A. pending spawn dedupe", () => {
     const olderId = randomUUID(), tieId = "00000000-0000-4000-8000-000000000000";
     await writeProposal(h, olderId, { ...record, proposalId: olderId, createdAt: "2020-01-01T00:00:00.000Z" });
     await writeProposal(h, tieId, { ...record, proposalId: tieId, createdAt: "2020-01-01T00:00:00.000Z" });
-    const foreignId = randomUUID(), brokenId = randomUUID();
+    const foreignId = randomUUID(), brokenId = randomUUID(), mismatchId = randomUUID();
     await writeProposal(h, foreignId, { ...record, proposalId: foreignId, workspaceId: "other" });
+    await writeProposal(h, mismatchId, { ...record, proposalId: randomUUID() });
     await writeFile(join(proposalsDir(h), `${brokenId}.json`), "{not json");
     const before = await proposalFiles(h);
-    expect(before).toHaveLength(5);
+    expect(before).toHaveLength(6);
 
     const result = await pending(h);
     expect(result.proposalId).toBe(tieId); // oldest createdAt, then lowest proposal ID
@@ -647,7 +650,7 @@ describe("TASK-039 A. pending spawn dedupe", () => {
     await rm(join(proposalsDir(h), `${first.proposalId}.json`));
     const afterDelete = await pending(h);
     expect(afterDelete.proposalId).not.toBe(first.proposalId);
-    expect(await proposalFiles(h)).toHaveLength(3); // original, foreign, broken, plus the new one
+    expect(await proposalFiles(h)).toHaveLength(4); // foreign, mismatched, broken, plus the new one
   });
 
   it("does not reuse an approved proposal, including after the generated member is removed", async () => {
@@ -659,20 +662,21 @@ describe("TASK-039 A. pending spawn dedupe", () => {
     expect(approved.status).toBe("spawned");
     const before = await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8");
 
-    // TASK-037 retry path: reuse the admitted placement or report a collision; never a new pending.
+    // TASK-041: an identical retry after manual approval returns the admitted placement.
     const retry = await runSpawn(h);
-    expect(retry.structuredContent).not.toMatchObject({ status: "pending" });
-    if (retry.isError) expect(retry.text).toMatch(/already exists/i);
-    else expect(retry.structuredContent).toMatchObject({ status: "spawned", memberId: "child-1", agentId: approved.agentId });
+    expect(retry.isError, retry.text).toBeUndefined();
+    expect(retry.structuredContent).toMatchObject({ status: "spawned", memberId: "child-1", agentId: approved.agentId });
     expect(await proposalFiles(h)).toEqual([`${first.proposalId}.json`]);
 
     const terminated = await h.terminateTool!.execute({ memberId: "child-1" }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
     expect(terminated.isError, terminated.text).toBeUndefined();
+    // TASK-041: removal releases the IDs; the still-disabled policy creates a fresh pending proposal.
     const afterRemoval = await runSpawn(h);
-    expect(afterRemoval.structuredContent).not.toMatchObject({ status: "pending" });
-    if (afterRemoval.isError) expect(afterRemoval.text).toMatch(/already exists|no longer active/i);
-    else expect((afterRemoval.structuredContent as { proposalId?: string }).proposalId).not.toBe(first.proposalId);
+    expect(afterRemoval.isError, afterRemoval.text).toBeUndefined();
+    expect(afterRemoval.structuredContent).toMatchObject({ status: "pending" });
+    expect((afterRemoval.structuredContent as { proposalId: string }).proposalId).not.toBe(first.proposalId);
     expect(await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8")).toBe(before);
+    expect(await proposalFiles(h)).toHaveLength(2);
   });
 
   it("matches only the documented parent IDs and Workspace, ignoring parent depth", async () => {
@@ -746,6 +750,22 @@ describe("TASK-039 B. policy edit and cap races", () => {
     expect(await proposalFiles(h)).toHaveLength(1);
   });
 
+  it("uses the new policy when the edit holds the lock first and the spawn waits", async () => {
+    const h = await setupTeam();
+    const gate = h.f.hold("workspacesList");
+    const edit = setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] }) }, h.ctx);
+    await gate.reached; // the editor is inside the Project lock, before its policy write
+    const spawn = runSpawn(h, { ...dedupeBase, memberId: "edit-first", role: { ...dedupeBase.role, id: "role-edit-first" } });
+    await flush();
+    gate.release();
+    const [policy, spawnResult] = await Promise.all([edit, spawn]);
+    expect(policy.autoApprove).toBe(true);
+    expect(spawnResult.isError, spawnResult.text).toBeUndefined();
+    expect(spawnResult.structuredContent).toMatchObject({ status: "spawned", memberId: "edit-first" });
+    expect(await proposalFiles(h)).toHaveLength(0);
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy?.autoApprove).toBe(true);
+  });
+
   it("serializes a held spawn, a waiting policy edit and a later spawn in lock order", async () => {
     const h = await setupTeam();
     const gate = h.f.hold("agentsList");
@@ -806,5 +826,349 @@ describe("TASK-039 C. pending card prompt toggle", () => {
       expect(resource.proposals.hidePrompt.trim().length, `${locale}.hidePrompt`).toBeGreaterThan(0);
       expect(resource.proposals.showPrompt, `${locale}.prompt labels differ`).not.toBe(resource.proposals.hidePrompt);
     }
+  });
+});
+
+const autoSpawnPolicy = { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] };
+const spawnRequest = (memberId: string, roleId: string, promptBody = "Work.") => ({
+  ...dedupeBase, memberId, role: { ...dedupeBase.role, id: roleId, promptBody },
+});
+
+async function storeFor(h: Awaited<ReturnType<typeof setupTeam>>) {
+  const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, false);
+  if (!store) throw new Error("generated store missing");
+  return store;
+}
+async function receiptsFor(h: Awaited<ReturnType<typeof setupTeam>>) {
+  return generatedEntries(await storeFor(h));
+}
+async function receiptFor(h: Awaited<ReturnType<typeof setupTeam>>, memberId: string) {
+  const entry = (await receiptsFor(h)).find(entry => entry.intent.members.some(member => member.id === memberId));
+  if (!entry) throw new Error(`receipt missing for ${memberId}`);
+  return entry;
+}
+async function promptText(h: Awaited<ReturnType<typeof setupTeam>>, entry: Awaited<ReturnType<typeof receiptFor>>) {
+  const file = entry.intent.roles[0]!.promptFiles[0]!;
+  return { file, text: await readFile(join(h.f.root, file), "utf8") };
+}
+
+/**
+ * Write a TASK-037-style legacy manual receipt: no spawnRequestHash, a direct Role prompt path,
+ * and a selection hash taken from an existing pending spawn proposal.
+ */
+async function writeLegacySpawnFromProposal(h: Awaited<ReturnType<typeof setupTeam>>, proposalId: string) {
+  const proposal = JSON.parse(await readFile(join(proposalsDir(h), `${proposalId}.json`), "utf8"));
+  const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, true);
+  if (!store) throw new Error("generated store missing");
+  const role = proposal.request.role;
+  const promptFile = generatedPromptFile(store, role.id);
+  await mkdir(dirname(join(h.f.root, promptFile)), { recursive: true });
+  await writeFile(join(h.f.root, promptFile), role.promptBody);
+  const member = await generatedMemberProfile(h.ctx.paseo,
+    { id: proposal.request.memberId, name: proposal.request.name ?? proposal.request.memberId, roleId: role.id },
+    proposal.request.launchSnapshot, role.grants);
+  const selection = { proposalId, sequence: 1, compositionId: "spawn", overrides: {}, createdAt: proposal.createdAt,
+    proposalHash: generatedHash(proposal) };
+  const intent = {
+    projectId: h.f.projects[0]!.id, workspaceId: "wks", teamId: h.team.id, policyRevision: GENERATED_POLICY,
+    proposalId, parent: proposal.parent, selection, selectionHash: generatedHash(selection),
+    approvedAt: proposal.createdAt, tier: "custom" as const, orchestratorMemberId: h.team.orchestratorMemberId,
+    roles: [{ id: role.id, name: role.name, grants: role.grants, promptFiles: [promptFile], promptHash: generatedHash(role.promptBody) }],
+    members: [member],
+  };
+  await writeGeneratedIntent(store, intent as never);
+  await finishGeneratedApproval(store, generatedKey(intent as never), "approved");
+  await writeGeneratedMirror(h.f.root, store, intent as never, "approved");
+  const agentId = await reserveGeneratedSession(h.f.root, h.f.projects[0]!.id, h.team.id, generatedKey(intent as never), proposal.request.memberId);
+  h.f.addAgent({ id: agentId, workspaceId: "wks", labels: {
+    [TEAM_LABEL]: h.team.id, [MEMBER_LABEL]: proposal.request.memberId, [GENERATED_LABEL]: generatedKey(intent as never),
+  } });
+  return { intent, store, agentId, key: generatedKey(intent as never), proposal };
+}
+
+describe("TASK-041 A. re-spawn after termination and removal", () => {
+  it("replaces a terminated member with a new placement while retaining the old receipt, prompt and events", async () => {
+    const h = await setupTeam({ policy: autoSpawnPolicy });
+    const request = spawnRequest("reuse-1", "role-reuse-1", "Old prompt.");
+    const first = await runSpawn(h, request);
+    expect(first.isError, first.text).toBeUndefined();
+    const firstPlacement = first.structuredContent as { status: string; memberId: string; agentId: string };
+    expect(firstPlacement).toMatchObject({ status: "spawned", memberId: "reuse-1" });
+    const firstEntry = await receiptFor(h, "reuse-1");
+    const firstPrompt = await promptText(h, firstEntry);
+    const firstKey = firstEntry.key;
+
+    const terminated = await h.terminateTool!.execute({ memberId: "reuse-1" }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+    expect(terminated.isError, terminated.text).toBeUndefined();
+    const oldAfterTermination = await receiptFor(h, "reuse-1");
+    expect(oldAfterTermination.key).toBe(firstKey);
+    expect(oldAfterTermination.removed).toContain("reuse-1");
+    expect(await readFile(join(h.f.root, firstPrompt.file), "utf8")).toBe(firstPrompt.text);
+
+    const second = await runSpawn(h, request);
+    expect(second.isError, second.text).toBeUndefined();
+    const secondPlacement = second.structuredContent as { status: string; memberId: string; agentId: string };
+    expect(secondPlacement).toMatchObject({ status: "spawned", memberId: "reuse-1" });
+    expect(secondPlacement.agentId).not.toBe(firstPlacement.agentId);
+    const entries = await receiptsFor(h);
+    expect(entries).toHaveLength(2);
+    const secondEntry = entries.find(entry => entry.key !== firstKey && entry.intent.members.some(member => member.id === "reuse-1"))!;
+    const secondPrompt = await promptText(h, secondEntry);
+    expect(secondEntry.key).not.toBe(firstKey);
+    expect(secondPrompt.file).not.toBe(firstPrompt.file);
+    expect(secondPrompt.text).toBe(firstPrompt.text);
+    expect(oldAfterTermination.removed).toContain("reuse-1");
+
+    const events = (await readGeneratedEvents(h.f.root, h.team.id)).filter(event => event.memberId === "reuse-1");
+    expect(events.filter(event => event.kind === "generated-member-spawned").map(event => event.agentId).sort())
+      .toEqual([firstPlacement.agentId, secondPlacement.agentId].sort());
+    expect(events.some(event => event.kind === "generated-member-terminated" && event.agentId === firstPlacement.agentId)).toBe(true);
+    expect(new Set(events.map(event => event.eventId)).size).toBe(events.length);
+  });
+
+  it("reuses a Role ID with a new prompt and a member ID with a new Role after removal", async () => {
+    const h = await setupTeam({ policy: autoSpawnPolicy });
+    const old = await runSpawn(h, spawnRequest("role-holder-a", "shared-role", "Old prompt."));
+    expect(old.isError, old.text).toBeUndefined();
+    const oldEntry = await receiptFor(h, "role-holder-a");
+    const oldPrompt = await promptText(h, oldEntry);
+    await h.terminateTool!.execute({ memberId: "role-holder-a" }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+
+    const replacement = await runSpawn(h, spawnRequest("role-holder-b", "shared-role", "New prompt."));
+    expect(replacement.isError, replacement.text).toBeUndefined();
+    expect(replacement.structuredContent).toMatchObject({ status: "spawned", memberId: "role-holder-b" });
+    const replacementEntry = await receiptFor(h, "role-holder-b");
+    const replacementPrompt = await promptText(h, replacementEntry);
+    expect(replacementPrompt.file).not.toBe(oldPrompt.file);
+    expect(await readFile(join(h.f.root, oldPrompt.file), "utf8")).toBe("Old prompt.");
+    expect(await readFile(join(h.f.root, replacementPrompt.file), "utf8")).toBe("New prompt.");
+
+    const h2 = await setupTeam({ policy: autoSpawnPolicy });
+    const first = await runSpawn(h2, spawnRequest("member-reuse", "role-before"));
+    expect(first.isError, first.text).toBeUndefined();
+    await h2.terminateTool!.execute({ memberId: "member-reuse" }, { agent: { id: h2.lead.id, workspaceId: "wks" } } as never);
+    const reused = await runSpawn(h2, spawnRequest("member-reuse", "role-after"));
+    expect(reused.isError, reused.text).toBeUndefined();
+    expect(reused.structuredContent).toMatchObject({ status: "spawned", memberId: "member-reuse" });
+    expect((await receiptsFor(h2)).map(entry => entry.key)).toHaveLength(2);
+  });
+
+  it("releases IDs after removeGeneratedMember and serializes concurrent re-spawns", async () => {
+    const h = await setupTeam({ policy: autoSpawnPolicy });
+    const first = await runSpawn(h, spawnRequest("removed-1", "role-removed"));
+    expect(first.isError, first.text).toBeUndefined();
+    await removeGeneratedMember({ workspaceId: "wks", memberId: "removed-1" }, h.ctx);
+    expect((await receiptFor(h, "removed-1")).removed).toContain("removed-1");
+
+    const [a, b] = await Promise.all([runSpawn(h, spawnRequest("removed-1", "role-removed")), runSpawn(h, spawnRequest("removed-1", "role-removed"))]);
+    expect(a.isError, a.text).toBeUndefined();
+    expect(b.isError, b.text).toBeUndefined();
+    const placements = [a, b].map(result => result.structuredContent as { status: string; agentId: string });
+    expect(placements.every(placement => placement.status === "spawned")).toBe(true);
+    expect(placements[0]!.agentId).toBe(placements[1]!.agentId);
+    expect(await receiptsFor(h)).toHaveLength(2);
+  });
+
+  it("keeps spec and live generated IDs colliding while removed IDs are released", async () => {
+    const h = await setupTeam({ policy: autoSpawnPolicy });
+    expect((await runSpawn(h, spawnRequest("live-1", "live-role"))).structuredContent).toMatchObject({ status: "spawned" });
+    expect((await runSpawn(h, spawnRequest("live-1", "other-role"))).text).toBe("The requested member ID already exists.");
+    expect((await runSpawn(h, spawnRequest("live-2", "live-role"))).text).toBe("The requested Role ID already exists.");
+    expect((await runSpawn(h, spawnRequest("LEAD", "spec-member-role"))).text).toBe("The requested member ID already exists.");
+    expect((await runSpawn(h, spawnRequest("spec-role-member", "ANCHOR"))).text).toBe("The requested Role ID already exists.");
+
+    await h.terminateTool!.execute({ memberId: "live-1" }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+    const released = await runSpawn(h, spawnRequest("live-1", "live-role"));
+    expect(released.isError, released.text).toBeUndefined();
+    expect(released.structuredContent).toMatchObject({ status: "spawned", memberId: "live-1" });
+  });
+});
+
+describe("TASK-041 B. manual approval retry and legacy receipts", () => {
+  it("returns exactly one placement for repeated identical retries after manual approval", async () => {
+    const h = await setupTeam();
+    const first = await pending(h, dedupeBase);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(proposal => proposal.id === first.proposalId);
+    if (view?.kind !== "spawn") throw new Error("spawn proposal missing");
+    const approved = await approveSpawnProposal({ workspaceId: "wks", proposalId: first.proposalId, proposalHash: view.proposalHash, acknowledgements: {} }, h.ctx);
+    expect(approved.status).toBe("spawned");
+    for (let index = 0; index < 3; index++) {
+      const retry = await runSpawn(h, dedupeBase);
+      expect(retry.isError, retry.text).toBeUndefined();
+      expect(retry.structuredContent).toMatchObject({ status: "spawned", memberId: "dedupe-1", agentId: approved.agentId });
+    }
+    expect(await proposalFiles(h)).toHaveLength(1);
+    expect(await receiptsFor(h)).toHaveLength(1);
+    expect(h.f.agents.filter(agent => agent.labels[MEMBER_LABEL] === "dedupe-1" && !agent.archivedAt)).toHaveLength(1);
+  });
+
+  it("restores an archived child under the same committed receipt with a new reservation", async () => {
+    const h = await setupTeam();
+    const proposal = await pending(h, dedupeBase);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(record => record.id === proposal.proposalId);
+    if (view?.kind !== "spawn") throw new Error("spawn proposal missing");
+    const approved = await approveSpawnProposal({ workspaceId: "wks", proposalId: proposal.proposalId, proposalHash: view.proposalHash, acknowledgements: {} }, h.ctx);
+    expect(approved.status).toBe("spawned");
+    const before = await receiptFor(h, "dedupe-1");
+    const oldAgentId = approved.agentId;
+    expect(before.sessions.has(oldAgentId)).toBe(true);
+    await h.ctx.paseo.agents.ref(oldAgentId).archive();
+    expect(h.f.agents.find(agent => agent.id === oldAgentId)?.archivedAt).toBeTruthy();
+
+    const restored = await runSpawn(h, dedupeBase);
+    expect(restored.isError, restored.text).toBeUndefined();
+    const placement = restored.structuredContent as { status: string; memberId: string; agentId: string };
+    expect(placement).toMatchObject({ status: "spawned", memberId: "dedupe-1" });
+    expect(placement.agentId).not.toBe(oldAgentId);
+    const after = await receiptFor(h, "dedupe-1");
+    expect(after.key).toBe(before.key);
+    expect(after.removed).toEqual([]);
+    expect(after.sessions.has(oldAgentId)).toBe(true);
+    expect(after.sessions.has(placement.agentId)).toBe(true);
+    expect(after.sessions.size).toBe(2);
+    expect(h.f.agents.find(agent => agent.id === placement.agentId)?.archivedAt).toBeFalsy();
+    expect(await proposalFiles(h)).toHaveLength(1);
+    expect(await receiptsFor(h)).toHaveLength(1);
+  });
+
+  it("reuses a legacy manual receipt only when its stored proposal hash matches", async () => {
+    const h = await setupTeam();
+    const proposal = await pending(h, dedupeBase);
+    const legacy = await writeLegacySpawnFromProposal(h, proposal.proposalId);
+    const retry = await runSpawn(h, dedupeBase);
+    expect(retry.isError, retry.text).toBeUndefined();
+    expect(retry.structuredContent).toMatchObject({ status: "spawned", memberId: "dedupe-1", agentId: legacy.agentId });
+    expect(await proposalFiles(h)).toHaveLength(1);
+    expect(await receiptsFor(h)).toHaveLength(1);
+
+    // Removing the stored proposal breaks the legacy hash fallback; the active ID still collides.
+    await rm(join(proposalsDir(h), `${proposal.proposalId}.json`));
+    const afterMissing = await runSpawn(h, dedupeBase);
+    expect(afterMissing.text).toBe("The requested member ID already exists.");
+    expect(afterMissing.structuredContent).toBeUndefined();
+  });
+});
+
+describe("TASK-041 C. superseded pending proposals", () => {
+  it("marks an old pending proposal superseded and leaves its stored file unchanged", async () => {
+    const h = await setupTeam();
+    const pendingProposal = await pending(h, spawnRequest("supersede-1", "role-supersede"));
+    const before = await readFile(join(proposalsDir(h), `${pendingProposal.proposalId}.json`), "utf8");
+    const viewBefore = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(proposal => proposal.id === pendingProposal.proposalId);
+    if (viewBefore?.kind !== "spawn") throw new Error("spawn proposal missing");
+
+    await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse(autoSpawnPolicy) }, h.ctx);
+    const admitted = await runSpawn(h, spawnRequest("supersede-1", "role-supersede"));
+    expect(admitted.isError, admitted.text).toBeUndefined();
+    expect(admitted.structuredContent).toMatchObject({ status: "spawned", memberId: "supersede-1" });
+    const viewAfter = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(proposal => proposal.id === pendingProposal.proposalId);
+    expect(viewAfter?.kind).toBe("spawn");
+    if (viewAfter?.kind !== "spawn") throw new Error("spawn proposal missing");
+    expect(viewAfter.status).toBe("superseded");
+    expect(viewAfter.proposalHash).toBe(viewBefore.proposalHash);
+    expect(await readFile(join(proposalsDir(h), `${pendingProposal.proposalId}.json`), "utf8")).toBe(before);
+
+    const receipt = await receiptFor(h, "supersede-1");
+    expect(receipt.intent.supersededSpawnProposals).toEqual({ [pendingProposal.proposalId]: viewBefore.proposalHash });
+    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: pendingProposal.proposalId, proposalHash: viewBefore.proposalHash, acknowledgements: {} }, h.ctx))
+      .rejects.toThrow("This spawn proposal was superseded. The member was already spawned.");
+    expect(await readFile(join(proposalsDir(h), `${pendingProposal.proposalId}.json`), "utf8")).toBe(before);
+    expect(await receiptsFor(h)).toHaveLength(1);
+
+    const retry = await runSpawn(h, spawnRequest("supersede-1", "role-supersede"));
+    expect(retry.structuredContent).toMatchObject({ status: "spawned", memberId: "supersede-1" });
+    expect((retry.structuredContent as { agentId: string }).agentId).toBe((admitted.structuredContent as { agentId: string }).agentId);
+  });
+
+  it("supersedes every exact duplicate on automatic admission but not on manual approval", async () => {
+    const h = await setupTeam();
+    const first = await pending(h, spawnRequest("duplicate-supersede", "role-duplicate"));
+    const record = JSON.parse(await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8"));
+    const duplicateId = randomUUID();
+    await writeProposal(h, duplicateId, { ...record, proposalId: duplicateId });
+    await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse(autoSpawnPolicy) }, h.ctx);
+    const admitted = await runSpawn(h, spawnRequest("duplicate-supersede", "role-duplicate"));
+    expect(admitted.isError, admitted.text).toBeUndefined();
+    const views = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals;
+    for (const id of [first.proposalId, duplicateId]) {
+      const view = views.find(proposal => proposal.id === id);
+      expect(view?.kind).toBe("spawn");
+      if (view?.kind === "spawn") {
+        expect(view.status).toBe("superseded");
+        await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: id, proposalHash: view.proposalHash, acknowledgements: {} }, h.ctx))
+          .rejects.toThrow("This spawn proposal was superseded. The member was already spawned.");
+      }
+    }
+    expect(await receiptsFor(h)).toHaveLength(1);
+
+    const manual = await setupTeam();
+    const manualFirst = await pending(manual, spawnRequest("manual-pending", "role-manual"));
+    const manualView = (await readSwarmProposals({ workspaceId: "wks" }, manual.ctx)).proposals.find(proposal => proposal.id === manualFirst.proposalId);
+    if (manualView?.kind !== "spawn") throw new Error("spawn proposal missing");
+    const manualSecond = JSON.parse(await readFile(join(proposalsDir(manual), `${manualFirst.proposalId}.json`), "utf8"));
+    const manualDuplicate = randomUUID();
+    await writeProposal(manual, manualDuplicate, { ...manualSecond, proposalId: manualDuplicate });
+    const approved = await approveSpawnProposal({ workspaceId: "wks", proposalId: manualFirst.proposalId, proposalHash: manualView.proposalHash, acknowledgements: {} }, manual.ctx);
+    expect(approved.status).toBe("spawned");
+    const manualViews = (await readSwarmProposals({ workspaceId: "wks" }, manual.ctx)).proposals;
+    const other = manualViews.find(proposal => proposal.id === manualDuplicate);
+    expect(other?.kind).toBe("spawn");
+    if (other?.kind === "spawn") expect(other.status).toBe("pending");
+  });
+
+  it("keeps a pending proposal after a failed native startup and permits a clean retry", async () => {
+    const h = await setupTeam({ commandError: "startup failed" });
+    const proposal = await pending(h, spawnRequest("startup-1", "role-startup"));
+    const before = await readFile(join(proposalsDir(h), `${proposal.proposalId}.json`), "utf8");
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(record => record.id === proposal.proposalId);
+    if (view?.kind !== "spawn") throw new Error("spawn proposal missing");
+    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: proposal.proposalId, proposalHash: view.proposalHash, acknowledgements: {} }, h.ctx))
+      .rejects.toThrow(/Approval failed/i);
+    expect(await readFile(join(proposalsDir(h), `${proposal.proposalId}.json`), "utf8")).toBe(before);
+    const afterFailure = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(record => record.id === proposal.proposalId);
+    if (afterFailure?.kind === "spawn") expect(afterFailure.status).toBe("pending");
+    h.setCommandError(null);
+    const retry = await approveSpawnProposal({ workspaceId: "wks", proposalId: proposal.proposalId, proposalHash: view.proposalHash, acknowledgements: {} }, h.ctx);
+    expect(retry.status).toBe("spawned");
+  });
+});
+describe("TASK-041 D. superseded presentation", () => {
+  it("exposes the superseded status in the pending card and all four locales", () => {
+    const source = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
+    expect(source).toContain('status === "superseded"');
+    expect(source).toContain('t("spawn.superseded")');
+    expect(readFileSync(resolve(__dirname, "../shared/swarm-spawn.ts"), "utf8")).toContain('"superseded"');
+    for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
+      expect(resource.spawn.superseded.trim().length, `${locale}.superseded`).toBeGreaterThan(0);
+    }
+  });
+});
+describe("TASK-041 E. cross-receipt Role ownership", () => {
+  it("resolves a shared Role through legacy and roleOwners links and releases it only when no active member uses it", () => {
+    const team = teamFixture();
+    const role = { id: "shared-role", name: "Shared Role", grants: [], promptFiles: [".agents/paseo-agent-swarm/x/generated/roles/shared-role.md"], promptHash: "hash" };
+    const member = (id: string) => ({ id, name: id, roleId: "shared-role", grants: [] });
+    const entry = (key: string, roles: unknown[], members: unknown[], removed: string[] = [], roleOwners?: Record<string, string>) => ({
+      key, intent: { roles, members, ...(roleOwners ? { roleOwners } : {}) }, removed, sessions: new Map(),
+    });
+    const first = entry("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.1", [role], [member("role-a")]);
+    const legacyConsumer = entry("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.1", [], [member("role-b")]);
+    const ownedConsumer = entry("cccccccc-cccc-4ccc-8ccc-cccccccccccc.1", [], [member("role-c")], [], { "shared-role": first.key });
+
+    const active = effectiveGenerated(team, [first, legacyConsumer, ownedConsumer] as never);
+    expect(active.team.roles.some(candidate => candidate.id === "shared-role")).toBe(true);
+    expect(active.team.members.map(candidate => candidate.id)).toEqual(expect.arrayContaining(["role-a", "role-b", "role-c"]));
+    expect(active.roleOwners.get("shared-role")).toBe(first.key);
+
+    const firstRemoved = effectiveGenerated(team, [{ ...first, removed: ["role-a"] }, legacyConsumer, ownedConsumer] as never);
+    expect(firstRemoved.team.roles.some(candidate => candidate.id === "shared-role")).toBe(true);
+
+    const allRemoved = effectiveGenerated(team, [
+      { ...first, removed: ["role-a"] },
+      { ...legacyConsumer, removed: ["role-b"] },
+      { ...ownedConsumer, removed: ["role-c"] },
+    ] as never);
+    expect(allRemoved.team.roles.some(candidate => candidate.id === "shared-role")).toBe(false);
+    expect(allRemoved.roleOwners.size).toBe(0);
   });
 });

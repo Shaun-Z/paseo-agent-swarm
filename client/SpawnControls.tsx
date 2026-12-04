@@ -123,6 +123,7 @@ export function SpawnProposal({ record, workspaceId, colors }: {
       <TeamAction colors={colors} label={t("generatedMembers.approve")} icon="Check" disabled={review.isPending || (requiresAck && !acknowledged)} onPress={() => review.mutate()} />
     </>}
     {status === "approved" && <Text style={{ color: colors.foreground }}>{t("generatedMembers.approved")}</Text>}
+    {status === "superseded" && <Text style={{ color: colors.foregroundMuted }}>{t("spawn.superseded")}</Text>}
     {status === "unavailable" && <Text style={{ color: colors.statusWarning }}>{t("spawn.unavailable")}</Text>}
     {review.error && <Text style={{ color: colors.statusDanger }}>{String(review.error)}</Text>}
   </View>;

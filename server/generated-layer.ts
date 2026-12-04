@@ -61,6 +61,9 @@ const IntentSchema = z.object({
   projectId: z.string(), teamId: ResearchIdSchema, workspaceId: z.string(), policyRevision: z.literal(GENERATED_POLICY),
   orchestratorMemberId: ResearchIdSchema,
   parent: SpawnParentSchema.optional(),
+  spawnRequestHash: z.hash("sha256").optional(),
+  supersededSpawnProposals: z.record(z.uuid(), z.hash("sha256")).optional(),
+  roleOwners: z.record(ResearchIdSchema, z.string().regex(/^[0-9a-f-]{36}\.[1-9]\d*$/)).optional(),
   proposalId: z.uuid(), selection: MemberSelectionSchema, selectionHash: z.hash("sha256"),
   approvedAt: z.iso.datetime(), tier: z.enum(["economy", "balanced", "premium", "custom"]),
   roles: z.array(ResearchRoleSchema.required({ grants: true }).extend({ promptHash: z.hash("sha256") })),
@@ -191,7 +194,8 @@ export async function reservedGeneratedSessions(root: string, intent: GeneratedI
   if (!entry) throw new Error("The generated session reservation record is unavailable.");
   return entry.sessions;
 }
-export const generatedPromptFile = (store: Store, roleId: string) => `${store.mirror}/roles/${roleId}.md`;
+export const generatedPromptFile = (store: Pick<Store, "mirror">, roleId: string, key?: string) =>
+  `${store.mirror}/roles/${key ? `${key}/` : ""}${roleId}.md`;
 
 export async function writeGeneratedMirror(root: string, store: Store, intent: GeneratedIntent, status: Entry["status"], removed: string[] = []) {
   const key = generatedKey(intent), file = `${store.mirror}/${intentName(key)}`;
@@ -238,8 +242,10 @@ export async function activeGenerated(root: string, projectId: string, team: Res
       throw new Error("The generated manifest differs from the host approval.");
     }
     for (const role of intent.roles) {
-      const file = `${mirror}/roles/${role.id}.md`;
-      if (role.promptFiles.length !== 1 || role.promptFiles[0] !== file || generatedHash(await projectImportText(root, file)) !== role.promptHash) {
+      const [file] = role.promptFiles;
+      if (role.promptFiles.length !== 1 ||
+          (file !== generatedPromptFile({ mirror }, role.id, key) && file !== generatedPromptFile({ mirror }, role.id)) ||
+          generatedHash(await projectImportText(root, file)) !== role.promptHash) {
         throw new Error(`The generated prompt for ${role.id} differs from the host approval.`);
       }
     }
@@ -267,10 +273,30 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
   const addedRoles: ResearchTeam["roles"] = [];
   const addedMembers: ResearchTeam["members"] = [];
   const promptHashes = new Map<string, string>();
-  for (const { intent } of entries) {
-    for (const { promptHash, ...role } of intent.roles) {
-      if (roles.has(role.id.toLowerCase())) throw new Error(`Generated Role ID ${role.id} already exists.`);
-      roles.add(role.id.toLowerCase());
+  const roleOwners = new Map<string, string>();
+  const byKey = new Map(entries.map(entry => [entry.key, entry.intent]));
+  // Older approvals used one prompt path per Role ID. New approvals bind shared Roles to their receipt.
+  const legacyOwners = new Map<string, string>();
+  for (const { key, intent } of entries) {
+    for (const role of intent.roles) {
+      if (role.promptFiles[0]?.endsWith(`/roles/${role.id}.md`)) legacyOwners.set(role.id, key);
+    }
+  }
+  for (const { key, intent, removed } of entries) {
+    for (const member of intent.members) {
+      if (removed.includes(member.id)) continue;
+      const id = member.roleId;
+      // Prefer a Role defined by this receipt. Shared Roles use the recorded owner,
+      // with direct prompt paths identifying the owner for older receipts.
+      const owner = intent.roles.some(role => role.id === id) ? key
+        : intent.roleOwners === undefined ? legacyOwners.get(id)
+        : Object.hasOwn(intent.roleOwners, id) ? intent.roleOwners[id] : undefined;
+      if (!owner || roleOwners.get(id) === owner) continue;
+      const record = byKey.get(owner)?.roles.find(role => role.id === id);
+      if (!record || roles.has(id.toLowerCase())) throw new Error(`Generated Role ID ${id} already exists or is unavailable.`);
+      const { promptHash, ...role } = record;
+      roleOwners.set(id, owner);
+      roles.add(id.toLowerCase());
       role.promptFiles.forEach(file => promptHashes.set(file, promptHash));
       addedRoles.push(role);
     }
@@ -292,7 +318,7 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
   }
   return {
     team: { ...team, roles: combinedRoles, members: [...team.members, ...addedMembers] },
-    members: addedMembers, launch, promptHashes, roleIds: new Set(addedRoles.map(role => role.id)),
+    members: addedMembers, launch, promptHashes, roleOwners, roleIds: new Set(addedRoles.map(role => role.id)),
   };
 }
 

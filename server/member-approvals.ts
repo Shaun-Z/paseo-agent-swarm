@@ -117,7 +117,7 @@ export async function approveMemberProposal(
       await writeGeneratedMirror(root, store, previousApproval.intent, "approved", previousApproval.removed);
       return { status: "approved", memberIds: previousApproval.intent.members.filter(member => !previousApproval.removed.includes(member.id)).map(member => member.id) };
     }
-    const { team } = effectiveGenerated(own.team, active);
+    const { team, roleOwners } = effectiveGenerated(own.team, active);
     const record = await readMemberProposal(root, directory, proposalId);
     if (selection.proposalHash !== generatedHash(record.proposal)) throw new Error("The proposal changed or the saved selection predates approval support. Save the selection again.");
     const { choice, launches, estimates, parentGrants, modelGuideHash } = await validateSelectionLaunches(root, paseo, team, record, selection.compositionId, selection.overrides);
@@ -125,7 +125,10 @@ export async function approveMemberProposal(
     if (canonical(estimates) !== canonical(record.estimates)) throw new Error("The model guide estimates changed. Ask the Orchestrator to re-propose.");
     const proposed = new Map(record.proposal.roles.map(role => [role.id, role]));
     const roles: GeneratedIntent["roles"] = record.proposal.roles.map(role => ({
-      id: role.id, name: role.name, grants: role.grants, promptFiles: [generatedPromptFile(store, role.id)], promptHash: generatedHash(role.promptBody),
+      id: role.id, name: role.name, grants: role.grants,
+      promptFiles: prior?.intent.roles.find(previous => previous.id === role.id)?.promptFiles ??
+        [generatedPromptFile(store, role.id, `${proposalId}.${sequence}`)],
+      promptHash: generatedHash(role.promptBody),
     }));
     requireAcknowledgements(launches.map(({ member, settings }) => ({ id: member.id, provider: settings.provider })), acknowledgements, piAcknowledgements);
 
@@ -139,6 +142,9 @@ export async function approveMemberProposal(
     const intent: GeneratedIntent = {
       projectId: project.id, workspaceId, teamId: own.team.id, policyRevision: GENERATED_POLICY, proposalId, selection, selectionHash,
       approvedAt: prior?.intent.approvedAt ?? new Date().toISOString(), tier: choice.tier, roles, members,
+      ...(!prior || prior.intent.roleOwners ? { roleOwners: Object.fromEntries(
+        [...roleOwners].filter(([id]) => members.some(member => member.roleId === id)),
+      ) } : {}),
       orchestratorMemberId: record.fromMemberId,
     };
     return applyGeneratedIntent(context, paseo, store, intent, new Map([...proposed].map(([id, role]) => [id, role.promptBody])), history);
@@ -182,6 +188,8 @@ export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof re
   const { workspaceId, selection, roles, members } = intent;
   const prior = history.find(entry => entry.intent.selection.sequence === selection.sequence);
   const key = generatedKey(intent);
+  const restoring = prior?.status === "approved";
+  if (restoring && prior.removed.length) throw new Error("The generated member is no longer active.");
   if (prior && canonical(prior.intent) !== canonical(intent)) throw new Error("Approval inputs changed. Ask the Orchestrator to re-propose.");
 
   // If a process stopped mid-apply, clear only its own sessions before another attempt.
@@ -199,15 +207,17 @@ export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof re
   }
   let stage = "Could not publish the generated manifest.";
   try {
-    await writeGeneratedMirror(root, store, intent, "applying");
-    stage = "Could not prepare the generated Role prompts.";
-    for (const role of roles) {
-      const file = role.promptFiles[0]!, body = prompts.get(role.id)!;
-      const present = await projectImportText(root, file);
-      if (present === null) {
-        if (!await writeProjectFile(root, file, body, false)) throw new Error(`The generated prompt for ${role.id} already exists.`);
-      } else if (generatedHash(present) !== role.promptHash) {
-        throw new Error(`The generated prompt for ${role.id} differs from the host approval.`);
+    if (!restoring) {
+      await writeGeneratedMirror(root, store, intent, "applying");
+      stage = "Could not prepare the generated Role prompts.";
+      for (const role of roles) {
+        const file = role.promptFiles[0]!, body = prompts.get(role.id)!;
+        const present = await projectImportText(root, file);
+        if (present === null) {
+          if (!await writeProjectFile(root, file, body, false)) throw new Error(`The generated prompt for ${role.id} already exists.`);
+        } else if (generatedHash(present) !== role.promptHash) {
+          throw new Error(`The generated prompt for ${role.id} differs from the host approval.`);
+        }
       }
     }
     stage = "Apply could not create the generated sessions.";
@@ -232,14 +242,16 @@ export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof re
       }
     }
     stage = "Could not commit the host approval receipt.";
-    await finishGeneratedApproval(store, key, "approved", observed);
+    if (!restoring) await finishGeneratedApproval(store, key, "approved", observed);
   } catch (error) {
-    const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent), finishGeneratedApproval(store, key, "failed")]);
-    await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
+    const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent),
+      ...(restoring ? [] : [finishGeneratedApproval(store, key, "failed")])]);
+    if (!restoring) await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
     const reason = ` ${error instanceof GeneratedStartupError ? error.message : stage}`;
     if (cleanup.some(outcome => outcome.status === "rejected")) throw new Error(`Approval failed and cleanup is incomplete.${reason} Retry to finish cleanup.`);
     throw new Error(`Approval failed.${reason} Generated sessions were archived. Retry approval after checking the Project and provider.`);
   }
+  if (restoring) return { status: "approved" as const, memberIds: members.map(member => member.id) };
   // The host receipt commits admission. A later retry can repair display files without creating again.
   await writeGeneratedMirror(root, store, intent, "approved");
   const memberIds = members.map(member => member.id);

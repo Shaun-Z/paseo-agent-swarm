@@ -61,10 +61,9 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const { file } = own;
     const entries = await activeGenerated(root, project.id, own.team, request.workspaceId);
     const key = labels?.[GENERATED_LABEL];
-    let pendingApproval = false;
     if (key && request.reason === "create" && (request.provider === "pi" || request.provider === "codex") && !entries.some(entry => entry.key === key)) {
       const pending = await pendingGeneratedOpen(root, project.id, own.team, request.workspaceId, key, request.agentId, memberId, request.provider);
-      if (pending) { entries.push(pending); pendingApproval = true; }
+      if (pending) entries.push(pending);
     }
     const generated = effectiveGenerated(own.team, entries);
     const team = generated.team, approved = generated.launch.get(memberId);
@@ -110,7 +109,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     if (request.provider === "codex" && approved && approved.member.profile?.provider === "codex" &&
         "sandbox_mode" in approved.member.options && approved.member.options.sandbox_mode) {
       if (wrap) throw new Error("The Codex sandbox gate cannot share another launch wrap.");
-      const store = pendingApproval ? await generatedStore(root, project.id, team.id, true) : undefined;
+      const store = request.reason === "create" ? await generatedStore(root, project.id, team.id, true) : undefined;
       const receipt = store && generatedCodexStartupFile(store, approved.key, request.agentId);
       if (store && receipt) await projectFileInfo(store.home, receipt);
       const observation = store && receipt ? join(store.home, receipt) : undefined;

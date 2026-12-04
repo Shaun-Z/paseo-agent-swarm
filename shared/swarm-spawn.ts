@@ -23,7 +23,7 @@ export const SpawnProposalSchema = z.strictObject({
 });
 export const SpawnProposalViewSchema = SpawnProposalSchema.extend({
   id: z.uuid(), issues: z.array(z.object({ path: z.string(), message: z.string() })),
-  status: z.enum(["pending", "approved", "unavailable"]),
+  status: z.enum(["pending", "approved", "superseded", "unavailable"]),
   proposalHash: z.hash("sha256"),
 });
 

@@ -355,8 +355,8 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
     expect(await readdir(hostDir)).toEqual(expect.arrayContaining([`${proposalId}.${sequence}.json`, `${proposalId}.${sequence}.approved.json`]));
     const genDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/generated`);
     expect(await readdir(genDir)).toEqual(expect.arrayContaining([`${proposalId}.${sequence}.json`, `${proposalId}.${sequence}.status.json`, "roles"]));
-    expect(await readFile(join(genDir, "roles/reviewer.md"), "utf8")).toBe("Review changes with file and web bounds.");
-    expect(await readFile(join(genDir, "roles/runner.md"), "utf8")).toBe("Run tests in shell.");
+    expect(await readFile(join(genDir, `roles/${proposalId}.${sequence}/reviewer.md`), "utf8")).toBe("Review changes with file and web bounds.");
+    expect(await readFile(join(genDir, `roles/${proposalId}.${sequence}/runner.md`), "utf8")).toBe("Run tests in shell.");
 
     // Exact SDK create options passed for rev-1 (no shell) and run-1 (shell).
     const revCreate = f.creates.find(c => c.labels[MEMBER_LABEL] === "rev-1")!;
@@ -445,7 +445,7 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
     expect(await readFile(specFile, "utf8")).toBe(specBefore);
 
     // Tampered generated prompt hash or mirror manifest is refused rather than trusted silently.
-    await writeFile(join(genDir, "roles/reviewer.md"), "Tampered prompt!");
+    await writeFile(join(genDir, `roles/${proposalId}.${sequence}/reviewer.md`), "Tampered prompt!");
     const tamperedRead = await readResearch({ workspaceId: "wks" }, ctx);
     expect(tamperedRead.errors.join("\n")).toMatch(/differs from the host approval/i);
     expect(await openSession(revAgent.id, "rev-1")).toBeUndefined();
