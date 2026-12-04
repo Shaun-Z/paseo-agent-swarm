@@ -1,4 +1,6 @@
 import { z } from "zod";
+
+export const TEAM_SEND_MESSAGE_TOOL = "team_send_message";
 import { FEED_TAGS, parseTeamEnvelope, summarizeMessage, validThreadId, type FeedTag } from "./message-digest";
 import { USER_PARTICIPANT, type HistoryPage } from "./team-history";
 

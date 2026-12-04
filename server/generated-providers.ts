@@ -8,6 +8,9 @@ import type { SwarmGrant } from "../shared/swarm-grants";
 type Api = PluginHandlerContext["paseo"];
 
 export function codexLimits(grants: readonly SwarmGrant[]) {
+  if (grants.some(grant => grant.capability === "paseo.read")) {
+    throw new Error("Generated Codex members cannot use a paseo.read grant. Remove it and re-propose.");
+  }
   if (grants.some(grant => grant.capability === "web.fetch" && grant.scope)) {
     throw new Error("Generated Codex members cannot use a host-scoped web.fetch grant.");
   }
@@ -105,6 +108,8 @@ export class GeneratedStartupError extends Error {
     const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
     const code = /\bexit(?:ed with)? code[ :]+(\d{1,3})\b/i.exec(detail)?.[1];
     const reason = detail.includes("sandbox policy could not be verified") ? "Codex sandbox policy could not be verified"
+      : detail.includes("Codex Swarm tool policy could not be configured") ? "Codex Swarm tool policy could not be configured"
+      : detail.includes("Codex Paseo tool inventory could not be verified") ? "Codex Paseo tool inventory could not be verified"
       : code ? `${harness} exited with code ${code}`
       : /timed? ?out|deadline exceeded/i.test(detail) ? `${harness} initialization timed out`
       : `${harness} did not initialize`;

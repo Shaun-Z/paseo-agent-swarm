@@ -65,10 +65,12 @@ function requireAcknowledgements(members: readonly { id: string; provider: strin
 
 async function startIdle(paseo: Api, agentId: string, member: GeneratedMember) {
   const harness = generatedHarnessName(member.profile?.provider);
-  let result: Awaited<ReturnType<ReturnType<Api["agents"]["ref"]>["commands"]>>;
   try {
     const agent = paseo.agents.ref(agentId);
-    result = await agent.commands();
+    const result = await agent.commands();
+    if (!Array.isArray(result?.commands) || result.error != null) {
+      throw new GeneratedStartupError(member.id, harness, result?.error);
+    }
     // Paseo can list commands even when Codex thread/start failed. Runtime info is only published
     // after the native thread exists. The new thread has no saved sessionId until its first turn.
     const provider = member.profile?.provider;
@@ -78,8 +80,10 @@ async function startIdle(paseo: Api, agentId: string, member: GeneratedMember) {
         throw new Error("The provider did not return idle session information.");
       }
     }
-  } catch (error) { throw new GeneratedStartupError(member.id, harness, error); }
-  if (!Array.isArray(result?.commands) || result.error != null) throw new GeneratedStartupError(member.id, harness, result?.error);
+  } catch (error) {
+    if (error instanceof GeneratedStartupError) throw error;
+    throw new GeneratedStartupError(member.id, harness, error);
+  }
 }
 
 export async function approveMemberProposal(
@@ -194,6 +198,10 @@ export async function approveMemberProposal(
           const policy = await readGeneratedCodexStartup(store, key, agent.id).catch(() => null);
           if (!policy || policy.sandbox !== codexSandbox(member.options.sandbox_mode)) {
             throw new GeneratedStartupError(member.id, "Codex", "sandbox policy could not be verified");
+          }
+          const messengerGranted = member.grants.some(grant => grant.capability === "team.message");
+          if (Boolean(policy.paseoTools.length) !== messengerGranted) {
+            throw new GeneratedStartupError(member.id, "Codex", "Codex Paseo tool inventory could not be verified");
           }
           observed[member.id] = policy;
         }

@@ -7,7 +7,7 @@ import { canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type Res
 import { utf8Bytes } from "../shared/swarm-proposal";
 import { teamStateDirectory } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
-import { CodexStartupSchema, type CodexStartup } from "./codex-startup";
+import { CodexObservationSchema, CodexStartupSchema, type CodexStartup } from "./codex-startup";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 
 export const GENERATED_LABEL = "paseo-agent-swarm.approval";
@@ -64,7 +64,10 @@ const IntentSchema = z.object({
   roles: z.array(ResearchRoleSchema.required({ grants: true }).extend({ promptHash: z.hash("sha256") })),
   members: z.array(GeneratedMemberSchema),
 });
-const ApprovalSchema = z.object({ completedAt: z.iso.datetime(), codexStartup: z.record(ResearchIdSchema, CodexStartupSchema).optional() });
+const ApprovalSchema = z.object({
+  completedAt: z.iso.datetime(),
+  codexStartup: z.record(ResearchIdSchema, CodexObservationSchema.or(CodexStartupSchema)).optional(),
+});
 const SessionSchema = z.object({ agentId: z.uuid(), memberId: ResearchIdSchema });
 export type GeneratedIntent = z.infer<typeof IntentSchema>;
 export type GeneratedMember = GeneratedIntent["members"][number];
@@ -204,7 +207,7 @@ export function generatedCodexStartupFile(store: HostStore, key: string, agentId
 }
 
 export function readGeneratedCodexStartup(store: HostStore, key: string, agentId: string) {
-  return readJson(store.home, generatedCodexStartupFile(store, key, agentId), CodexStartupSchema);
+  return readJson(store.home, generatedCodexStartupFile(store, key, agentId), CodexObservationSchema);
 }
 
 export async function finishGeneratedApproval(store: HostStore, key: string, state: "approved" | "failed" | "retired" | `removed.${string}`,

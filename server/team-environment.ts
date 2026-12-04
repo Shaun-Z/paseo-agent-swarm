@@ -95,6 +95,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     ] : [];
     const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL];
     let wrap = request.wrap;
+    let messaging = true;
     if (request.provider === "codex" && approved && approved.member.profile?.provider === "codex" &&
         "sandbox_mode" in approved.member.options && approved.member.options.sandbox_mode) {
       if (wrap) throw new Error("The Codex sandbox gate cannot share another launch wrap.");
@@ -102,14 +103,15 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       const receipt = store && generatedCodexStartupFile(store, approved.key, request.agentId);
       if (store && receipt) await projectFileInfo(store.home, receipt);
       const observation = store && receipt ? join(store.home, receipt) : undefined;
-      wrap = codexLaunchWrap(codexSandbox(approved.member.options.sandbox_mode), observation);
+      messaging = approved.member.grants.some(grant => grant.capability === "team.message");
+      wrap = codexLaunchWrap(codexSandbox(approved.member.options.sandbox_mode), observation, messaging ? request.agentId : undefined);
     }
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
-      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), tool, ...orchestratorTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId, !approved), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
+      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...orchestratorTools],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
     };
   } catch (error) {
     if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");

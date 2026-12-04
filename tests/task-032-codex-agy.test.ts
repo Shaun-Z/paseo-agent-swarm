@@ -339,10 +339,11 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
       const obsFile = session?.wrap?.at(-1);
       expect(obsFile).toMatch(/\.startup\.[\da-f-]+\.json$/i);
       const expectedSandbox = memberId === "cx-w" ? "workspaceWrite" : "readOnly";
+      const paseoTools = memberId === "cx-r" ? ["team_send_message"] : [];
       if (observationMode === "mismatch" && obsFile) {
-        await writeFile(obsFile, JSON.stringify({ sandbox: "workspaceWrite", networkAccess: false, approvalPolicy: "never" }) + "\n");
+        await writeFile(obsFile, JSON.stringify({ sandbox: "workspaceWrite", networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
       } else if (observationMode === "valid" && obsFile) {
-        await writeFile(obsFile, JSON.stringify({ sandbox: expectedSandbox, networkAccess: false, approvalPolicy: "never" }) + "\n");
+        await writeFile(obsFile, JSON.stringify({ sandbox: expectedSandbox, networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
       }
       if (memberId !== "cx-r") return;
       cxPreCommitSession = session;
@@ -404,8 +405,8 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     const key = `${proposalId}.${validSel.sequence}`;
     const approvedReceipt = JSON.parse(await readFile(join(hostRoot, `${key}.approved.json`), "utf8")) as { codexStartup?: unknown };
     expect(approvedReceipt.codexStartup).toEqual({
-      "cx-r": { sandbox: "readOnly", networkAccess: false, approvalPolicy: "never" },
-      "cx-w": { sandbox: "workspaceWrite", networkAccess: false, approvalPolicy: "never" },
+      "cx-r": { sandbox: "readOnly", networkAccess: false, approvalPolicy: "never", paseoTools: ["team_send_message"] },
+      "cx-w": { sandbox: "workspaceWrite", networkAccess: false, approvalPolicy: "never", paseoTools: [] },
     });
 
     const receiptPath = join(hostRoot, `${key}.json`);
@@ -432,6 +433,8 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
               ? { type: "readOnly", networkAccess: false }
               : { type: "workspaceWrite", networkAccess: false };
             process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr_1" }, sandbox, approvalPolicy: "never" } }) + "\\n");
+          } else if (msg.method === "mcpServerStatus/list") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [], nextCursor: null } }) + "\\n");
           } else if (msg.method === "turn/start") {
             process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { started: true } }) + "\\n");
           }
@@ -466,7 +469,7 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     expect(matchReplies[1]?.result).toEqual({ started: true });
     expect(matchReplies[2]?.error).toMatchObject({ code: -32000, message: expect.stringMatching(/policy could not be verified/i) });
     expect(JSON.parse(await readFile(matchObs, "utf8"))).toEqual({
-      sandbox: "readOnly", networkAccess: false, approvalPolicy: "never",
+      sandbox: "readOnly", networkAccess: false, approvalPolicy: "never", paseoTools: [],
     });
 
     const badObs = join(dir, "mismatch.json");
@@ -563,7 +566,7 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
     h.onReservedCreate.push(async (memberId, provider, session) => {
       createdPreSessions.set(memberId, session);
       if (provider === "codex" && session?.wrap?.at(-1)) {
-        await writeFile(session.wrap.at(-1)!, JSON.stringify({ sandbox: "readOnly", networkAccess: false, approvalPolicy: "never" }) + "\n");
+        await writeFile(session.wrap.at(-1)!, JSON.stringify({ sandbox: "readOnly", networkAccess: false, approvalPolicy: "never", paseoTools: ["team_send_message"] }) + "\n");
       }
     });
 

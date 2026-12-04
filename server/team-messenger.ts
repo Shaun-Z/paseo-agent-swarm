@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { researchFeedRpc } from "../shared/research-rpc";
 import { THREAD_ID_PATTERN } from "../shared/message-digest";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
-import { FeedTagSchema, StructuredFeedMessageSchema, type StructuredFeedMessage } from "../shared/team-feed";
+import { FeedTagSchema, StructuredFeedMessageSchema, TEAM_SEND_MESSAGE_TOOL, type StructuredFeedMessage } from "../shared/team-feed";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { teamFeedFile } from "../shared/team-storage";
 import { allPages } from "./pagination";
@@ -127,7 +127,7 @@ export function createTeamSendMessageTool(params: {
   ensureStorage: (projectRoot: string, teamId: string) => Promise<Record<string, string>>;
 }) {
   return defineAgentTool({
-    name: "team_send_message",
+    name: TEAM_SEND_MESSAGE_TOOL,
     title: "Send structured team message",
     description: "Send a tracked message to another configured member of this Paseo team with mandatory threadId and concise summary.",
     input: ToolInputSchema,
