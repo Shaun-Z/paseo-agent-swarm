@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { researchProposalsRpc } from "../shared/research-rpc";
-import { ModelGuideRecordSchema } from "../shared/model-guide";
+import { modelGuideMigrationConflicts, ModelGuideRecordSchema } from "../shared/model-guide";
 import { estimateCompositions, MemberProposalV2ToolSchema, StoredMemberProposalV2Schema, validateMemberProposalV2 } from "../shared/member-proposal-v2";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { latestMemberSelection } from "./member-selections";
@@ -15,11 +15,11 @@ import { teamFileErrors } from "./team-directory";
 import { launchCatalog } from "./launch-catalog";
 import { activeGenerated, effectiveGenerated, generatedEntries, generatedHash, generatedStore } from "./generated-layer";
 
-import { currentModelGuideBaseline, modelGuideProposalStatus, readProjectModelGuide } from "./model-guide";
+import { modelGuideProposalStatus, readProjectModelGuide, readProjectModelGuideSnapshot } from "./model-guide";
 import { currentOrchestrator, proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 
 export const SWARM_PROPOSAL_TOOL = "swarm_propose_members";
-export const swarmProposalPrompt = "Consult swarm_model_guide before proposing members. When researching the guide, keep working until availableWithoutKnowledge is empty or the budget or research limit is reached, then state what remains uncovered and which entries are stale. Use swarm_propose_members to submit two to four compositions, with canonical Role grants, cited provider/model knowledge references, and distinct launch choices. Recommend the lowest-cost adequate composition. Explain any higher-cost recommendation, and flag stale or missing knowledge. The server calculates relative costs. Omit credentials and raw provider options. A human reviews the proposal; it does not apply or spawn members.";
+export const swarmProposalPrompt = "Consult swarm_model_guide before proposing members. When researching the guide, keep working until unmappedRoutes is empty or the budget or research limit is reached, then state what remains uncovered and which entries are stale. Use canonical model IDs with explicit host routes. Treat route hints as candidates and submit one model guide update at a time. Use swarm_propose_members to submit two to four compositions, with canonical Role grants, cited provider/model knowledge references, and distinct launch choices. Recommend the lowest-cost adequate composition. Explain any higher-cost recommendation, and flag stale or missing knowledge. The server calculates relative costs. Omit credentials and raw provider options. A human reviews the proposal; it does not apply or spawn members.";
 
 export function createSwarmProposeMembersTool(params: OrchestratorToolScope) {
   return defineAgentTool({
@@ -92,7 +92,8 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
       const guide = ModelGuideRecordSchema.safeParse(value);
       if (guide.success) {
         const { id, proposal, changes } = guide.data;
-        if (`${id}.json` === file.name && !proposalSecretIssues([proposal, changes]).length) guides.push(guide.data);
+        const diff = guide.data.schemaVersion === 3 ? [guide.data.resolvedConflicts, guide.data.settingsChange] : [];
+        if (`${id}.json` === file.name && !proposalSecretIssues([proposal, changes, ...diff]).length) guides.push(guide.data);
       } else {
         const v2 = StoredMemberProposalV2Schema.safeParse(value);
         if (v2.success && `${v2.data.id}.json` === file.name && !proposalSecretIssues(v2.data.proposal).length) members.push(v2.data);
@@ -107,10 +108,11 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
   const store = members.length ? await generatedStore(root, project.id, own.team.id).catch(() => null) : null;
   const approvals = store ? await generatedEntries(store).catch(() => []) : [];
   const requested = members.flatMap(record => record.proposal.compositions.flatMap(choice => choice.members.map(member => member.launchSnapshot.provider)));
-  const [catalog, knowledge] = await Promise.all([
+  const [catalog, guideSnapshot] = await Promise.all([
     validDefinition && generated ? launchCatalog(paseo.providers, root, requested).catch(() => undefined) : undefined,
-    members.length ? readProjectModelGuide(root).catch(() => undefined) : undefined,
+    validDefinition || members.length ? readProjectModelGuideSnapshot(root).catch(() => undefined) : undefined,
   ]);
+  const knowledge = guideSnapshot?.guide;
   const proposals: RpcOutput<typeof researchProposalsRpc>["proposals"] = legacy.map(record => ({
     ...record, status: "needs-resubmission", issues: [],
   }));
@@ -131,12 +133,12 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     });
   }
   if (guides.length) {
-    const baseline = validDefinition ? await currentModelGuideBaseline(root).catch(() => null) : null;
     const guideViews = await Promise.all(guides.map(async record => ({
-      ...record, status: await modelGuideProposalStatus(root, directory, record, baseline), issues: [],
+      ...record, status: await modelGuideProposalStatus(root, directory, record, validDefinition ? guideSnapshot : undefined), issues: [],
     })));
     proposals.push(...guideViews);
   }
   proposals.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-  return { proposals };
+  const conflicts = validDefinition && knowledge ? modelGuideMigrationConflicts(knowledge) : [];
+  return { proposals, ...(conflicts.length ? { migrationConflicts: conflicts } : {}) };
 }

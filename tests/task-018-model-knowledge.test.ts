@@ -19,7 +19,7 @@ import {
   modelGuideForCatalog,
   validateModelGuideUpdate,
 } from "../shared/model-guide";
-import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import { canonical, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 
@@ -72,10 +72,10 @@ async function setupTeam() {
 
 function sampleEntry(overrides: Record<string, unknown> = {}) {
   return {
-    provider: "test",
-    model: "m",
+    modelId: "m",
     vendor: "Anthropic",
     displayName: "Model M",
+    routes: [{ provider: "test", model: "m" }],
     strengths: ["coding", "code-review"],
     weaknesses: ["low-latency"],
     contextWindowTokens: { value: 200_000, basis: "cited", sourceIndexes: [0] },
@@ -97,7 +97,7 @@ describe("TASK-018 1. Model guide schema (.agents/swarm-knowledge/models.yaml)",
       "math-reasoning", "tool-use", "planning", "writing", "multimodal", "low-latency",
     ]);
 
-    const parsed = ModelGuideSchema.parse({ version: 2, entries: [sampleEntry()] });
+    const parsed = ModelGuideSchema.parse({ version: 3, entries: [sampleEntry()] });
     expect(parsed.staleAfterDays).toBe(90);
     expect(modelGuideConfidence(parsed.entries[0]!)).toBe("verified");
 
@@ -114,8 +114,8 @@ describe("TASK-018 1. Model guide schema (.agents/swarm-knowledge/models.yaml)",
     expect(missingSource.success).toBe(false);
 
     // Invalid version, unknown TaskTag, out-of-range tiers, insecure or credentialed URLs, bad date, duplicate key
-    expect(ModelGuideSchema.safeParse({ version: 3, entries: [] }).success).toBe(false);
-    expect(ModelGuideSchema.safeParse({ version: 2, staleAfterDays: 0, entries: [] }).success).toBe(false);
+    expect(ModelGuideSchema.safeParse({ version: 4, entries: [] }).success).toBe(false);
+    expect(ModelGuideSchema.safeParse({ version: 3, staleAfterDays: 0, entries: [] }).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ strengths: ["made-up-tag"] })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ costTier: { value: 0, basis: "cited", sourceIndexes: [0] } })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ speedTier: { value: 6, basis: "cited", sourceIndexes: [0] } })).success).toBe(false);
@@ -123,7 +123,7 @@ describe("TASK-018 1. Model guide schema (.agents/swarm-knowledge/models.yaml)",
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ sources: [{ title: "Creds", url: "https://user:pass@example.com/doc" }] })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ sources: [{ title: "QueryToken", url: "https://example.com/doc?token=secretValue" }] })).success).toBe(false);
     expect(ModelGuideEntrySchema.safeParse(sampleEntry({ verifiedAt: "2026/11/15" })).success).toBe(false);
-    expect(ModelGuideSchema.safeParse({ version: 2, entries: [sampleEntry(), sampleEntry()] }).success).toBe(false);
+    expect(ModelGuideSchema.safeParse({ version: 3, entries: [sampleEntry(), sampleEntry()] }).success).toBe(false);
   });
 });
 
@@ -170,27 +170,40 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
 
     const emptyRes = await guideTool.execute({}, toolCtx(lead.id));
     expect(emptyRes.isError).toBeUndefined();
+    const expectedUnmapped = [
+      {
+        provider: "test",
+        model: "m",
+        displayName: "M",
+        modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
+        thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
+        defaultThinkingOptionId: "high",
+        candidateModelIds: [],
+        suggestedModelId: "m",
+      },
+      {
+        provider: "test",
+        model: "alternative",
+        displayName: "Alt",
+        modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
+        thinkingOptions: [],
+        candidateModelIds: [],
+        suggestedModelId: "alternative",
+      },
+    ];
     expect(emptyRes.structuredContent).toEqual({
       available: [],
-      availableWithoutKnowledge: [
-        {
-          provider: "test",
-          model: "m",
-          displayName: "M",
-          modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
-          thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
-          defaultThinkingOptionId: "high",
-        },
-        {
-          provider: "test",
-          model: "alternative",
-          displayName: "Alt",
-          modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
-          thinkingOptions: [],
-        },
-      ],
+      availableWithoutKnowledge: expectedUnmapped,
+      unmappedRoutes: expectedUnmapped,
       knowledgeNotOnHost: 0,
-      coverage: { availableWithoutKnowledge: 2, stale: 0 },
+      migrationConflicts: [],
+      coverage: {
+        availableModels: 0,
+        availableWithoutKnowledge: 2,
+        unmappedRoutes: 2,
+        knowledgeNotOnHost: 0,
+        stale: 0,
+      },
     });
     // Reading missing models.yaml does not materialize it on disk.
     await expect(readFile(join(f.root, MODEL_GUIDE_FILE), "utf8")).rejects.toThrow();
@@ -233,12 +246,16 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
     };
     expect(sc.available).toHaveLength(1);
     expect(sc.available[0]).toMatchObject({
-      provider: "test",
-      model: "m",
+      modelId: "m",
+      routes: [{ provider: "test", model: "m" }],
       stale: false,
-      modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
-      thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
-      defaultThinkingOptionId: "high",
+      catalogRoutes: [{
+        provider: "test",
+        model: "m",
+        modes: [{ id: "auto", label: "Auto" }, { id: "plan" }],
+        thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
+        defaultThinkingOptionId: "high",
+      }],
     });
     expect(sc.availableWithoutKnowledge.map(e => `${e.provider}/${e.model}`)).toEqual(["test/alternative"]);
     expect(sc.knowledgeNotOnHost).toBe(1);
@@ -253,11 +270,11 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
 
   it("flags stale entries accurately at the staleAfterDays boundary (day N fresh, day N+1 stale)", () => {
     const guide90 = ModelGuideSchema.parse({
-      version: 2,
+      version: 3,
       staleAfterDays: 90,
       entries: [
-        sampleEntry({ model: "day-90", verifiedAt: "2026-09-04" }),
-        sampleEntry({ model: "day-91", verifiedAt: "2026-09-03" }),
+        sampleEntry({ modelId: "day-90", routes: [{ provider: "test", model: "day-90" }], verifiedAt: "2026-09-04" }),
+        sampleEntry({ modelId: "day-91", routes: [{ provider: "test", model: "day-91" }], verifiedAt: "2026-09-03" }),
       ],
     });
     const snapshot = {
@@ -269,22 +286,22 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
       }],
     };
     const res = modelGuideForCatalog(guide90, snapshot, [], new Date("2026-12-03T23:59:00Z"));
-    expect(res.available.find(e => e.model === "day-90")?.stale).toBe(false);
-    expect(res.available.find(e => e.model === "day-91")?.stale).toBe(true);
+    expect(res.available.find(e => e.modelId === "day-90")?.stale).toBe(false);
+    expect(res.available.find(e => e.modelId === "day-91")?.stale).toBe(true);
 
     const guide7 = ModelGuideSchema.parse({
-      version: 2,
+      version: 3,
       staleAfterDays: 7,
       entries: [
-        sampleEntry({ model: "day-7", verifiedAt: "2026-11-26" }),
-        sampleEntry({ model: "day-8", verifiedAt: "2026-11-25" }),
+        sampleEntry({ modelId: "day-7", routes: [{ provider: "test", model: "day-7" }], verifiedAt: "2026-11-26" }),
+        sampleEntry({ modelId: "day-8", routes: [{ provider: "test", model: "day-8" }], verifiedAt: "2026-11-25" }),
       ],
     });
     const res7 = modelGuideForCatalog(guide7, {
       entries: [{ provider: "test", enabled: true, status: "ready", models: [{ id: "day-7", label: "D7" }, { id: "day-8", label: "D8" }] }],
     }, [], new Date("2026-12-03T12:00:00Z"));
-    expect(res7.available.find(e => e.model === "day-7")?.stale).toBe(false);
-    expect(res7.available.find(e => e.model === "day-8")?.stale).toBe(true);
+    expect(res7.available.find(e => e.modelId === "day-7")?.stale).toBe(false);
+    expect(res7.available.find(e => e.modelId === "day-8")?.stale).toBe(true);
   });
 
   it("supports compact catalogs, waits on cold loading catalogs, and never echoes secrets or raw provider errors", async () => {
@@ -398,12 +415,16 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
     // Duplicate/conflicting keys across upserts and removals rejected
     const dup = await proposeGuideTool.execute({
       upserts: [sampleEntry()],
-      removals: [{ provider: "test", model: "m" }],
+      removals: [{ modelId: "m" }],
     }, toolCtx(lead.id));
     expect(dup.isError).toBe(true);
 
     // Upsert a model not present in host catalog -> accepted for human review
-    const offHost = sampleEntry({ provider: "future-provider", model: "future-model-9", vendor: "Future" });
+    const offHost = sampleEntry({
+      modelId: "future-model-9",
+      routes: [{ provider: "future-provider", model: "future-model-9" }],
+      vendor: "Future",
+    });
     const ok = await proposeGuideTool.execute({ upserts: [offHost] }, toolCtx(lead.id));
     expect(ok.isError).toBeUndefined();
     const proposalId = (ok.structuredContent as { proposalId?: string }).proposalId!;
@@ -418,7 +439,10 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
     if (view.kind === "model-guide") {
       expect(view.baseline).toBe(expectedBaseline);
       expect(view.status).toBe("pending");
-      expect(view.changes).toEqual([{ kind: "added", after: expect.objectContaining({ provider: "future-provider", model: "future-model-9" }) }]);
+      expect(view.changes).toEqual([{
+        kind: "added",
+        after: expect.objectContaining({ modelId: "future-model-9", routes: [{ provider: "future-provider", model: "future-model-9" }] }),
+      }]);
     }
   });
 
@@ -458,7 +482,7 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
   it("supports removals-only proposals, refuses no-op removals, and avoids echoing malformed input via parseAsync", async () => {
     const { f, lead, proposeGuideTool, toolCtx } = await setupTeam();
     // Removing from an empty/missing guide is a no-op -> rejected.
-    const noop = await proposeGuideTool.execute({ removals: [{ provider: "test", model: "m" }] }, toolCtx(lead.id));
+    const noop = await proposeGuideTool.execute({ removals: [{ modelId: "m" }] }, toolCtx(lead.id));
     expect(noop.isError).toBe(true);
 
     // Malformed non-object entry containing a secret fails parseAsync without echoing the secret.
@@ -484,13 +508,16 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
       "",
     ].join("\n"));
 
-    const removeOnly = await proposeGuideTool.execute({ removals: [{ provider: "test", model: "m" }] }, toolCtx(lead.id));
+    const removeOnly = await proposeGuideTool.execute({ removals: [{ modelId: "m" }] }, toolCtx(lead.id));
     expect(removeOnly.isError).toBeUndefined();
     const list = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
     const view = list.proposals[0]!;
     expect(view.kind).toBe("model-guide");
     if (view.kind === "model-guide") {
-      expect(view.changes).toEqual([{ kind: "removed", before: expect.objectContaining({ provider: "test", model: "m" }) }]);
+      expect(view.changes).toEqual([{
+        kind: "removed",
+        before: expect.objectContaining({ modelId: "m", routes: [{ provider: "test", model: "m" }] }),
+      }]);
     }
   });
 });
@@ -546,9 +573,9 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
     const submit = await proposeGuideTool.execute({
       upserts: [
         sampleEntry({ vendor: "NewVendor" }),
-        sampleEntry({ provider: "added-prov", model: "added-m", vendor: "AddedVendor" }),
+        sampleEntry({ modelId: "added-m", routes: [{ provider: "added-prov", model: "added-m" }], vendor: "AddedVendor" }),
       ],
-      removals: [{ provider: "old-prov", model: "remove-me" }],
+      removals: [{ modelId: "remove-me" }],
     }, toolCtx(lead.id));
     expect(submit.isError).toBeUndefined();
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
@@ -578,11 +605,11 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
     await writeFile(join(f.root, MODEL_GUIDE_FILE), "version: 1\nstaleAfterDays: 90\nentries: []\n");
 
     const propA = await proposeGuideTool.execute({
-      upserts: [sampleEntry({ model: "from-wks-a" })],
+      upserts: [sampleEntry({ modelId: "shared-m", routes: [{ provider: "test", model: "shared-m" }], vendor: "VendorA" })],
     }, toolCtx(lead.id));
     const idA = (propA.structuredContent as { proposalId: string }).proposalId;
 
-    // Second Workspace in the same Project proposes and approves an update to models.yaml first.
+    // Second Workspace in the same Project proposes and approves a competing update to the same entry first.
     const wksB = f.addWorkspace({ id: "wks-b", title: "team-b" });
     const teamB = { ...teamFixture(), id: "team-b", workspace: "team-b" };
     await applyResearch({ workspaceId: wksB.id, team: teamB, bindings: {} }, f.ctx);
@@ -595,7 +622,9 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
       },
     }, f.ctx as never);
     const proposeB = sessionB!.tools.find(t => t.name === "swarm_propose_model_guide")!;
-    const submitB = await proposeB.execute({ upserts: [sampleEntry({ model: "from-wks-b" })] }, { agent: { id: leadB.id, workspaceId: wksB.id } } as never);
+    const submitB = await proposeB.execute({
+      upserts: [sampleEntry({ modelId: "shared-m", routes: [{ provider: "test", model: "shared-m" }], vendor: "VendorB" })],
+    }, { agent: { id: leadB.id, workspaceId: wksB.id } } as never);
     const idB = (submitB.structuredContent as { proposalId: string }).proposalId;
 
     await expect(reviewModelGuideProposal({ workspaceId: wksB.id, proposalId: idB, decision: "approve" }, f.ctx)).resolves.toEqual({ status: "approved" });
@@ -675,15 +704,21 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
     const submit = await proposeGuideTool.execute({ upserts: [sampleEntry()] }, toolCtx(lead.id));
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
 
+    const entry = ModelGuideEntrySchema.parse(sampleEntry());
     const approvedBytes = serializeCommentedConfig(
       MODEL_GUIDE_FILE,
-      ModelGuideSchema.parse({ version: 2, entries: [sampleEntry()] }),
+      ModelGuideSchema.parse({ version: 3, entries: [entry] }),
     );
     const resultHash = createHash("sha256").update(approvedBytes).digest("hex");
     const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
+    const rawRecord = JSON.parse(await readFile(join(dir, `${proposalId}.json`), "utf8"));
+    const recordHash = createHash("sha256").update(canonical(rawRecord)).digest("hex");
+    const entryHash = createHash("sha256").update(canonical(entry)).digest("hex");
     await mkdir(join(f.root, ".agents/swarm-knowledge"), { recursive: true });
     await writeFile(join(f.root, MODEL_GUIDE_FILE), approvedBytes);
-    await writeFile(join(dir, `${proposalId}.approval.json`), JSON.stringify({ result: resultHash }) + "\n");
+    await writeFile(join(dir, `${proposalId}.approval.json`), JSON.stringify({
+      result: resultHash, recordHash, entryResults: { m: entryHash },
+    }) + "\n");
 
     const beforeRetry = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
     // An interrupted approval (models.yaml + .approval.json written without .review.json) remains pending so retry Approve is still offered rather than stale.

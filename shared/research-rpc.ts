@@ -5,7 +5,7 @@ import { SessionSettingsSchema } from "./member-settings";
 import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
 import { SwarmProposalViewSchema } from "./swarm-proposal";
-import { ModelGuideViewSchema } from "./model-guide";
+import { ModelGuideMigrationConflictsSchema, ModelGuideViewSchema } from "./model-guide";
 import { MemberProposalV2ViewSchema, MemberSelectionSchema, SelectionOverrideSchema } from "./member-proposal-v2";
 const target = z.union([z.object({ workspaceId: z.string() }), z.object({ projectId: z.string() })]);
 export const researchGitFetchRpc = defineRpc({ name: "research.git.fetch", input: target.and(z.object({ repository: z.string().trim().min(1), ref: z.string().trim().default("HEAD") })), output: z.object({
@@ -29,6 +29,7 @@ export const MemberStateSchema = z.object({
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema])),
+  migrationConflicts: ModelGuideMigrationConflictsSchema.optional(),
 }) });
 export const researchMemberSelectionRpc = defineRpc({ name: "research.member-proposal.select", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), compositionId: ResearchIdSchema, overrides: z.record(ResearchIdSchema, SelectionOverrideSchema).default({}),

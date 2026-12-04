@@ -651,7 +651,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect((await proposeTool.execute(makeV2Proposal(), toolCtx(lead.id))).isError).toBe(true);
     expect((await proposeGuideTool.execute({
       upserts: [{
-        provider: "test", model: "m", vendor: "V", strengths: ["coding"], weaknesses: [],
+        modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],
         costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
       }],
     }, toolCtx(lead.id))).isError).toBe(true);
@@ -671,7 +671,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect((await proposeTool.execute(nativeOnlyProposal, toolCtx(lead.id))).isError).toBeUndefined();
     expect((await proposeGuideTool.execute({
       upserts: [{
-        provider: "test", model: "m", vendor: "V", strengths: ["coding"], weaknesses: [],
+        modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],
         costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
       }],
     }, toolCtx(lead.id))).isError).toBeUndefined();
@@ -685,7 +685,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect((await proposeTool.execute(nativeOnlyProposal, toolCtx(lead.id))).isError).toBe(true);
     expect((await proposeGuideTool.execute({
       upserts: [{
-        provider: "test", model: "m", vendor: "V", strengths: ["coding"], weaknesses: [],
+        modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],
         costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
       }],
     }, toolCtx(lead.id))).isError).toBe(true);

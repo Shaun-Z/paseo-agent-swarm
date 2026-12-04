@@ -6,7 +6,7 @@ import { Linking, Pressable, Text, View } from "react-native";
 import { researchProposalsRpc } from "../shared/research-rpc";
 import type { SwarmProposal } from "../shared/swarm-proposal";
 import { messages } from "./i18n";
-import { ModelGuideProposal } from "./ModelGuideProposal";
+import { ModelGuideConflicts, ModelGuideProposal } from "./ModelGuideProposal";
 import { MemberProposalReview } from "./MemberProposalReview";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
@@ -31,8 +31,10 @@ export function SwarmProposals({ workspaceId, cwd, colors }: { workspaceId: stri
   if (query.isPending) return <Text style={{ color: colors.foregroundMuted }}>{t("loading")}</Text>;
   if (query.isError) return <Text style={{ color: colors.statusDanger }}>{t("proposals.readError")}</Text>;
   const proposals = query.data.proposals;
-  if (!proposals.length) return <Text style={{ color: colors.foregroundMuted }}>{t("proposals.empty")}</Text>;
+  const conflicts = query.data.migrationConflicts ?? [];
+  if (!proposals.length && !conflicts.length) return <Text style={{ color: colors.foregroundMuted }}>{t("proposals.empty")}</Text>;
   return <View style={{ gap: 12 }}>
+    <ModelGuideConflicts conflicts={conflicts} colors={colors} />
     {proposals.map(record => {
       if (record.kind === "model-guide") return <ModelGuideProposal key={record.id} record={record} workspaceId={workspaceId} colors={colors} refresh={() => { void query.refetch(); }} />;
       if (record.schemaVersion === 2) return <MemberProposalReview key={record.id} record={record} workspaceId={workspaceId} cwd={cwd} colors={colors} refresh={() => { void query.refetch(); }} />;

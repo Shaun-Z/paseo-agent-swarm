@@ -26,12 +26,12 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map(fn => fn()));
 });
 
-function v2Entry(overrides: Record<string, unknown> = {}) {
+function guideEntry(overrides: Record<string, unknown> = {}) {
   return {
-    provider: "test",
-    model: "m",
+    modelId: "m",
     vendor: "TestVendor",
     displayName: "Model M",
+    routes: [{ provider: "test", model: "m" }],
     strengths: ["coding"],
     weaknesses: ["low-latency"],
     contextWindowTokens: { value: 200_000, basis: "cited", sourceIndexes: [0] },
@@ -78,17 +78,17 @@ async function setupTeam() {
 describe("TASK-022 1. Per-field provenance, source index validation, and derived confidence", () => {
   it("validates zero-based sourceIndexes for both cited and inferred metrics", () => {
     // Valid cited entry with optional contextWindowTokens omitted -> confidence is verified.
-    const noCtx = ModelGuideEntrySchema.parse(v2Entry({ contextWindowTokens: undefined }));
+    const noCtx = ModelGuideEntrySchema.parse(guideEntry({ contextWindowTokens: undefined }));
     expect(modelGuideConfidence(noCtx)).toBe("verified");
 
     // Inferred metric may carry valid sourceIndexes (e.g. underlying pricing source while tier is inferred).
-    const inferredWithSource = ModelGuideEntrySchema.parse(v2Entry({
+    const inferredWithSource = ModelGuideEntrySchema.parse(guideEntry({
       costTier: { value: 3, basis: "inferred", sourceIndexes: [0] },
     }));
     expect(modelGuideConfidence(inferredWithSource)).toBe("inferred");
 
     // If only optional contextWindowTokens is inferred while cost/speed are cited, confidence is inferred.
-    const inferredCtxOnly = ModelGuideEntrySchema.parse(v2Entry({
+    const inferredCtxOnly = ModelGuideEntrySchema.parse(guideEntry({
       contextWindowTokens: { value: 128_000, basis: "inferred" },
     }));
     expect(modelGuideConfidence(inferredCtxOnly)).toBe("inferred");
@@ -102,9 +102,9 @@ describe("TASK-022 1. Per-field provenance, source index validation, and derived
       { value: 3, basis: "cited", sourceIndexes: [2] }, // sources.length === 2
       { value: 3, basis: "inferred", sourceIndexes: [2] }, // out-of-range inferred index also rejected
     ]) {
-      expect(ModelGuideEntrySchema.safeParse(v2Entry({ costTier: badMetric })).success, JSON.stringify(badMetric)).toBe(false);
+      expect(ModelGuideEntrySchema.safeParse(guideEntry({ costTier: badMetric })).success, JSON.stringify(badMetric)).toBe(false);
     }
-    expect(ModelGuideEntrySchema.safeParse(v2Entry({
+    expect(ModelGuideEntrySchema.safeParse(guideEntry({
       sources: [],
       costTier: { value: 3, basis: "inferred", sourceIndexes: [0] },
       speedTier: { value: 4, basis: "inferred" },
@@ -124,9 +124,10 @@ describe("TASK-022 1. Per-field provenance, source index validation, and derived
       }],
     });
 
-    const verifiedEntry = v2Entry({ model: "m", verifiedAt: new Date().toISOString().slice(0, 10) });
-    const inferredEntry = v2Entry({
-      model: "alternative",
+    const verifiedEntry = guideEntry({ modelId: "m", routes: [{ provider: "test", model: "m" }], verifiedAt: new Date().toISOString().slice(0, 10) });
+    const inferredEntry = guideEntry({
+      modelId: "alternative",
+      routes: [{ provider: "test", model: "alternative" }],
       costTier: { value: 2, basis: "inferred", sourceIndexes: [0] },
       verifiedAt: new Date().toISOString().slice(0, 10),
     });
@@ -136,20 +137,20 @@ describe("TASK-022 1. Per-field provenance, source index validation, and derived
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
 
     const rawProposal = JSON.parse(await readFile(join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals/${proposalId}.json`), "utf8"));
-    expect(rawProposal.schemaVersion).toBe(2);
+    expect(rawProposal.schemaVersion).toBe(3);
     expect("confidence" in rawProposal.proposal.upserts[0]).toBe(false);
 
     await expect(reviewModelGuideProposal({ workspaceId: "wks", proposalId, decision: "approve" }, f.ctx)).resolves.toEqual({ status: "approved" });
 
     const yamlDoc = parse(await readFile(join(f.root, MODEL_GUIDE_FILE), "utf8")) as { version: number; entries: Array<Record<string, unknown>> };
-    expect(yamlDoc.version).toBe(2);
+    expect(yamlDoc.version).toBe(3);
     expect(yamlDoc.entries).toHaveLength(2);
     expect(yamlDoc.entries.every(e => !("confidence" in e))).toBe(true);
 
     const guideRes = await guideTool.execute({}, toolCtx);
-    const sc = guideRes.structuredContent as { available: Array<{ model: string; confidence: string }> };
-    expect(sc.available.find(e => e.model === "m")?.confidence).toBe("verified");
-    expect(sc.available.find(e => e.model === "alternative")?.confidence).toBe("inferred");
+    const sc = guideRes.structuredContent as { available: Array<{ modelId: string; confidence: string }> };
+    expect(sc.available.find(e => e.modelId === "m")?.confidence).toBe("verified");
+    expect(sc.available.find(e => e.modelId === "alternative")?.confidence).toBe("inferred");
   });
 });
 
@@ -192,21 +193,21 @@ describe("TASK-022 2. v1 guide migration on read/write and v1 proposal needs-res
     await writeFile(join(f.root, MODEL_GUIDE_FILE), v1Yaml);
 
     const migrated = ModelGuideSchema.parse(parse(v1Yaml));
-    expect(migrated.version).toBe(2);
+    expect(migrated.version).toBe(3);
     expect(migrated.entries[0]?.costTier).toEqual({ value: 2, basis: "inferred" });
     expect(migrated.entries[0]?.contextWindowTokens).toEqual({ value: 100_000, basis: "inferred" });
     expect(modelGuideConfidence(migrated.entries[0]!)).toBe("inferred");
 
-    // Propose and approve a v2 edit -> upgrades models.yaml on disk to version 2 while keeping YAML comments.
+    // Propose and approve a v3 edit -> upgrades models.yaml on disk to version 3 while keeping YAML comments.
     f.setProvidersSnapshot({
       entries: [{ provider: "test", enabled: true, status: "ready", models: [{ id: "keep-v1", label: "Keep" }, { id: "m", label: "M" }] }],
     });
     const guideBefore = await guideTool.execute({}, toolCtx);
-    const availBefore = (guideBefore.structuredContent as { available: Array<{ model: string; confidence: string; costTier: unknown }> }).available;
-    expect(availBefore.find(e => e.model === "keep-v1")?.confidence).toBe("inferred");
-    expect(availBefore.find(e => e.model === "keep-v1")?.costTier).toEqual({ value: 2, basis: "inferred" });
+    const availBefore = (guideBefore.structuredContent as { available: Array<{ modelId: string; confidence: string; costTier: unknown }> }).available;
+    expect(availBefore.find(e => e.modelId === "keep-v1")?.confidence).toBe("inferred");
+    expect(availBefore.find(e => e.modelId === "keep-v1")?.costTier).toEqual({ value: 2, basis: "inferred" });
 
-    const submit = await proposeGuideTool.execute({ upserts: [v2Entry({ vendor: "MigratedNewVendor" })] }, toolCtx);
+    const submit = await proposeGuideTool.execute({ upserts: [guideEntry({ vendor: "MigratedNewVendor" })] }, toolCtx);
     expect(submit.isError).toBeUndefined();
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
 
@@ -216,7 +217,7 @@ describe("TASK-022 2. v1 guide migration on read/write and v1 proposal needs-res
     expect(savedText).toContain("# Untouched v1 entry comment");
     expect(savedText).toContain("# Edited entry comment");
     const savedDoc = parse(savedText) as { version: number; entries: Array<Record<string, unknown>> };
-    expect(savedDoc.version).toBe(2);
+    expect(savedDoc.version).toBe(3);
     expect(savedDoc.entries[0]?.costTier).toEqual({ value: 2, basis: "inferred" });
     expect("confidence" in savedDoc.entries[0]!).toBe(false);
     expect(savedDoc.entries[1]?.vendor).toBe("MigratedNewVendor");
@@ -354,7 +355,7 @@ describe("TASK-022 3 & 4. Whole-host coverage, researcher template, and UI/local
       knowledgeNotOnHost: 1,
       coverage: { availableWithoutKnowledge: 2, stale: 1 },
     });
-    expect((filtered.structuredContent as { available: Array<{ model: string }> }).available.map(e => e.model)).toEqual(["m-fresh"]);
+    expect((filtered.structuredContent as { available: Array<{ modelId: string }> }).available.map(e => e.modelId)).toEqual(["m-fresh"]);
   });
 
   it("checks researcher template rules, 1-based UI numbering with no Approve on legacy, and 4-language parity", () => {

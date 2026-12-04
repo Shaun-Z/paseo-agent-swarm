@@ -3,7 +3,7 @@ import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useMutation } from "@tanstack/react-query";
 import { Linking, Pressable, Text, View } from "react-native";
 import type { z } from "zod";
-import type { ModelGuideEntrySchema, ModelGuideViewSchema } from "../shared/model-guide";
+import type { ModelGuideEntrySchema, ModelGuideMigrationConflictsSchema, ModelGuideViewSchema } from "../shared/model-guide";
 import { modelGuideConfidence, modelGuideKey } from "../shared/model-guide";
 import { researchModelGuideReviewRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
@@ -17,7 +17,10 @@ function GuideEntry({ entry, colors }: { entry: z.infer<typeof ModelGuideEntrySc
     return sourceIndexes?.length ? `${label} [${sourceIndexes.map(index => index + 1).join(", ")}]` : label;
   };
   return <View style={{ gap: 4 }}>
-    <Text selectable style={{ color: colors.foreground }}>{entry.displayName ?? entry.model} · {entry.vendor}</Text>
+    <Text selectable style={{ color: colors.foreground }}>{entry.displayName ?? entry.modelId} · {entry.vendor}</Text>
+    {!!entry.routes.length && <Text selectable style={{ color: colors.foregroundMuted }}>
+      {entry.routes.map(({ provider, model }) => `${provider}/${model}`).join(", ")}
+    </Text>}
     <Text selectable style={{ color: colors.foregroundMuted }}>
       {t("modelGuide.reviewed", { date: entry.verifiedAt })} · {t(modelGuideConfidence(entry) === "verified" ? "modelGuide.verified" : "modelGuide.inferred")}
     </Text>
@@ -37,6 +40,20 @@ function GuideEntry({ entry, colors }: { entry: z.infer<typeof ModelGuideEntrySc
   </View>;
 }
 
+export function ModelGuideConflicts({ conflicts, colors, resolving = false }: {
+  conflicts: z.infer<typeof ModelGuideMigrationConflictsSchema>; colors: Colors; resolving?: boolean;
+}) {
+  const { t } = useTranslation(messages);
+  if (!conflicts.length) return null;
+  return <View style={{ gap: 8 }}>
+    <Text style={{ color: colors.statusWarning }}>{t(resolving ? "modelGuide.resolvingConflicts" : "modelGuide.migrationConflicts")}</Text>
+    {conflicts.map(({ modelId, rows }) => <View key={modelId} style={{ gap: 8 }}>
+      <Text selectable style={{ color: colors.foreground, fontWeight: "600" }}>{modelId}</Text>
+      {rows.map((entry, index) => <GuideEntry key={index} entry={entry} colors={colors} />)}
+    </View>)}
+  </View>;
+}
+
 export function ModelGuideProposal({ record, workspaceId, colors, refresh }: {
   record: z.infer<typeof ModelGuideViewSchema>; workspaceId: string; colors: Colors; refresh: () => void;
 }) {
@@ -47,17 +64,18 @@ export function ModelGuideProposal({ record, workspaceId, colors, refresh }: {
     onSettled: refresh,
   });
   const status = mutation.data?.status ?? record.status;
+  const settingsChange = record.settingsChange;
   const note = status === "pending" ? "modelGuide.pending" : status === "approved" ? "modelGuide.approved"
     : status === "rejected" ? "modelGuide.rejected" : status === "stale" ? "modelGuide.stale"
     : status === "needs-resubmission" ? "modelGuide.legacy" : "modelGuide.unavailable";
   return <View style={{ gap: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 12 }}>
     <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{t("modelGuide.title")}</Text>
     <Text style={{ color: status === "approved" ? colors.statusSuccess : status === "stale" ? colors.statusWarning : colors.foregroundMuted }}>{t(note)}</Text>
-    {record.changes.map(change => {
+    {record.changes.map((change, index) => {
       const model = change.kind === "removed" ? change.before : change.after;
       const label = change.kind === "added" ? "modelGuide.added" : change.kind === "changed" ? "modelGuide.changed" : "modelGuide.removed";
-      return <View key={modelGuideKey(model)} style={{ gap: 6, borderTopWidth: 1, borderColor: colors.border, paddingTop: 8 }}>
-        <Text selectable style={{ color: colors.foreground, fontWeight: "600" }}>{t(label)} · {model.provider}/{model.model}</Text>
+      return <View key={`${model.modelId}:${index}`} style={{ gap: 6, borderTopWidth: 1, borderColor: colors.border, paddingTop: 8 }}>
+        <Text selectable style={{ color: colors.foreground, fontWeight: "600" }}>{t(label)} · {model.modelId}</Text>
         {change.kind !== "added" && <>
           {change.kind === "changed" && <Text style={{ color: colors.foregroundMuted }}>{t("modelGuide.before")}</Text>}
           <GuideEntry entry={change.before} colors={colors} />
@@ -66,6 +84,18 @@ export function ModelGuideProposal({ record, workspaceId, colors, refresh }: {
           {change.kind === "changed" && <Text style={{ color: colors.foregroundMuted }}>{t("modelGuide.after")}</Text>}
           <GuideEntry entry={change.after} colors={colors} />
         </>}
+      </View>;
+    })}
+    {!!record.resolvedConflicts?.length && <ModelGuideConflicts conflicts={record.resolvedConflicts} colors={colors} resolving />}
+    {settingsChange && (["before", "after"] as const).map(side => {
+      const settings = settingsChange[side];
+      return <View key={side} style={{ gap: 4 }}>
+        <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t(`modelGuide.${side}`)}</Text>
+        <Text style={{ color: colors.foregroundMuted }}>{t("modelGuide.staleAfterDays", { count: settings.staleAfterDays })}</Text>
+        <Text style={{ color: colors.foregroundMuted }}>{t("modelGuide.ignoredRoutes", { count: settings.ignoredRoutes.length })}</Text>
+        {settings.ignoredRoutes.map(route => <Text key={modelGuideKey(route)} selectable style={{ color: colors.foregroundMuted }}>
+          {route.provider}/{route.model} · {route.reason}
+        </Text>)}
       </View>;
     })}
     {mutation.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>

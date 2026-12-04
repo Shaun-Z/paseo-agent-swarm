@@ -11,7 +11,10 @@ export const TaskTagSchema = z.enum([
 
 const text = z.string().trim().min(1);
 const keyFields = { provider: text, model: text };
-const ModelKeySchema = z.strictObject(keyFields);
+export const ModelGuideRouteSchema = z.strictObject(keyFields);
+const modelIdentity = { modelId: text.refine(id => id !== "__proto__", "Invalid canonical model ID") };
+const ModelIdentitySchema = z.strictObject(modelIdentity);
+const IgnoredRouteSchema = z.strictObject({ ...keyFields, reason: text });
 const sourceFields = {
   title: text,
   url: z.string(),
@@ -29,7 +32,7 @@ const SourceSchema = z.strictObject({
 });
 const tier = z.number().int().min(1).max(5);
 const entryFields = {
-  ...keyFields, vendor: text, displayName: text.optional(),
+  vendor: text, displayName: text.optional(),
   strengths: z.array(TaskTagSchema), weaknesses: z.array(TaskTagSchema),
   thinkingNotes: text.optional(), notes: text.optional(),
   sources: z.array(SourceSchema), verifiedAt: z.iso.date(),
@@ -42,14 +45,16 @@ const evidenceFields = {
 const provenance = <S extends z.ZodType>(value: S) => z.strictObject({ value, ...evidenceFields });
 const metricNames = ["costTier", "speedTier", "contextWindowTokens"] as const;
 const legacyEntry = z.strictObject({
-  ...entryFields, contextWindowTokens: contextTokens.optional(), costTier: tier, speedTier: tier,
+  ...keyFields, ...entryFields, contextWindowTokens: contextTokens.optional(), costTier: tier, speedTier: tier,
   confidence: z.enum(["verified", "inferred"]),
 }).refine(entry => entry.confidence !== "verified" || entry.sources.length > 0, {
   path: ["sources"], message: "A verified entry needs at least one source",
 });
-export const ModelGuideEntrySchema = z.strictObject({
+const attributedFields = {
   ...entryFields, contextWindowTokens: provenance(contextTokens).optional(), costTier: provenance(tier), speedTier: provenance(tier),
-}).superRefine((entry, ctx) => {
+};
+
+function checkEvidence(entry: z.output<z.ZodObject<typeof attributedFields>>, ctx: z.RefinementCtx) {
   for (const field of metricNames) {
     const metric = entry[field];
     if (!metric) continue;
@@ -62,94 +67,179 @@ export const ModelGuideEntrySchema = z.strictObject({
       }
     });
   }
-});
-
-type ModelGuideEntry = z.infer<typeof ModelGuideEntrySchema>;
-function migrateEntry({ confidence, costTier, speedTier, contextWindowTokens, ...entry }: z.infer<typeof legacyEntry>): ModelGuideEntry {
-  const inferred = (value: number) => ({ value, basis: "inferred" as const });
-  return { ...entry, costTier: inferred(costTier), speedTier: inferred(speedTier),
-    ...(contextWindowTokens === undefined ? {} : { contextWindowTokens: inferred(contextWindowTokens) }) };
 }
 
-export function modelGuideConfidence(entry: ModelGuideEntry) {
+const V2EntrySchema = z.strictObject({ ...keyFields, ...attributedFields }).superRefine(checkEvidence);
+export const ModelGuideEntrySchema = z.strictObject({
+  ...modelIdentity, ...attributedFields, routes: z.array(ModelGuideRouteSchema),
+}).superRefine(checkEvidence);
+
+type ModelGuideEntry = z.infer<typeof ModelGuideEntrySchema>;
+type LegacyEntry = z.infer<typeof legacyEntry> | z.infer<typeof V2EntrySchema>;
+type Route = z.infer<typeof ModelGuideRouteSchema>;
+
+function migrateEntry({ provider, model, costTier, speedTier, contextWindowTokens, ...metadata }: LegacyEntry): ModelGuideEntry {
+  const inferred = (value: number) => ({ value, basis: "inferred" as const });
+  const { confidence: _confidence, ...entry } = { confidence: undefined, ...metadata };
+  return {
+    ...entry, modelId: model, routes: [{ provider, model }],
+    costTier: typeof costTier === "number" ? inferred(costTier) : costTier,
+    speedTier: typeof speedTier === "number" ? inferred(speedTier) : speedTier,
+    ...(contextWindowTokens === undefined ? {} : {
+      contextWindowTokens: typeof contextWindowTokens === "number" ? inferred(contextWindowTokens) : contextWindowTokens,
+    }),
+  };
+}
+
+export function modelGuideConfidence(entry: Pick<ModelGuideEntry, typeof metricNames[number]>) {
   return metricNames.every(field => entry[field]?.basis !== "inferred") ? "verified" : "inferred";
 }
 
-export const modelGuideKey = ({ provider, model }: z.infer<typeof ModelKeySchema>) => JSON.stringify([provider, model]);
-const staleAfterDays = z.number().int().positive().default(90);
-export const ModelGuideSchema = z.discriminatedUnion("version", [
-  z.strictObject({ version: z.literal(1), staleAfterDays, entries: z.array(legacyEntry) }),
-  z.strictObject({ version: z.literal(2), staleAfterDays, entries: z.array(ModelGuideEntrySchema) }),
-]).superRefine(({ entries }, ctx) => {
-  const seen = new Set<string>();
-  entries.forEach((entry, index) => {
-    const key = modelGuideKey(entry);
-    if (seen.has(key)) ctx.addIssue({ code: "custom", path: ["entries", index, "model"], message: "Duplicate provider/model entry" });
-    seen.add(key);
+export const modelGuideKey = ({ provider, model }: Route) => JSON.stringify([provider, model]);
+const staleAfterDays = z.number().int().positive();
+const guideFields = { staleAfterDays: staleAfterDays.default(90) };
+const MigrationConflictSchema = z.strictObject({
+  modelId: text, rows: z.array(ModelGuideEntrySchema).min(2), sourceRows: z.array(z.string()).optional(),
+});
+
+const V3GuideSchema = z.strictObject({
+  version: z.literal(3), ...guideFields, entries: z.array(ModelGuideEntrySchema),
+  ignoredRoutes: z.array(IgnoredRouteSchema).default([]),
+  migrationConflicts: z.array(MigrationConflictSchema).default([]),
+}).superRefine((guide, ctx) => {
+  const models = new Set<string>(), routes = new Set<string>();
+  const addRoute = (route: Route, path: (string | number)[]) => {
+    const key = modelGuideKey(route);
+    if (routes.has(key)) ctx.addIssue({ code: "custom", path, message: "Provider/model route is already assigned or ignored" });
+    routes.add(key);
+  };
+  guide.entries.forEach((entry, index) => {
+    if (models.has(entry.modelId)) ctx.addIssue({ code: "custom", path: ["entries", index, "modelId"], message: "Duplicate canonical model ID" });
+    models.add(entry.modelId);
+    entry.routes.forEach((route, i) => addRoute(route, ["entries", index, "routes", i]));
   });
-}).transform(guide => guide.version === 2 ? guide : { ...guide, version: 2 as const, entries: guide.entries.map(migrateEntry) });
+  guide.migrationConflicts.forEach(({ modelId, rows }, index) => {
+    if (models.has(modelId) || rows.some(row => row.modelId !== modelId)) {
+      ctx.addIssue({ code: "custom", path: ["migrationConflicts", index], message: "Invalid legacy model conflict" });
+    }
+    models.add(modelId);
+    const conflictRoutes = new Map(rows.flatMap(row => row.routes.map(route => [modelGuideKey(route), route] as const)));
+    for (const route of conflictRoutes.values()) addRoute(route, ["migrationConflicts", index]);
+  });
+  guide.ignoredRoutes.forEach((route, index) => addRoute(route, ["ignoredRoutes", index]));
+});
+
+const onDiskGuide = z.discriminatedUnion("version", [
+  z.strictObject({ version: z.literal(1), ...guideFields, entries: z.array(legacyEntry) }),
+  z.strictObject({ version: z.literal(2), ...guideFields, entries: z.array(V2EntrySchema) }),
+  V3GuideSchema,
+]);
+
+export const ModelGuideSchema = onDiskGuide.transform((guide) => {
+  if (guide.version === 3) return guide;
+  const grouped = new Map<string, ModelGuideEntry[]>();
+  for (const row of guide.entries) {
+    const entry = migrateEntry(row);
+    const rows = grouped.get(entry.modelId) ?? [];
+    rows.push(entry);
+    grouped.set(entry.modelId, rows);
+  }
+  const entries: ModelGuideEntry[] = [], migrationConflicts: z.infer<typeof MigrationConflictSchema>[] = [];
+  for (const [modelId, rows] of grouped) {
+    const [first, ...others] = rows;
+    if (!first) continue;
+    const routes = rows.flatMap(row => row.routes);
+    const hasConflicts = new Set(routes.map(modelGuideKey)).size !== routes.length ||
+      others.some(row => canonical({ ...row, routes: [] }) !== canonical({ ...first, routes: [] }));
+    if (hasConflicts) migrationConflicts.push({ modelId, rows });
+    else entries.push({ ...first, routes });
+  }
+  return { version: 3 as const, staleAfterDays: guide.staleAfterDays, entries, ignoredRoutes: [], migrationConflicts };
+});
 
 export const ModelGuideFilterSchema = z.object({ tags: z.array(TaskTagSchema).optional() });
-// The SDK must carry unknown keys through to the redacted scan, without a strict error echo.
+// The SDK carries unknown keys through to the redacted scan without a strict error echo.
 export const ModelGuideToolSchema = z.looseObject({
   upserts: z.array(z.looseObject({
-    ...entryFields, sources: z.array(z.looseObject(sourceFields)),
+    ...modelIdentity, ...entryFields, routes: z.array(z.looseObject(keyFields)), sources: z.array(z.looseObject(sourceFields)),
     costTier: z.looseObject({ value: tier, ...evidenceFields }),
     speedTier: z.looseObject({ value: tier, ...evidenceFields }),
     contextWindowTokens: z.looseObject({ value: contextTokens, ...evidenceFields }).optional(),
   })).optional(),
-  removals: z.array(z.looseObject(keyFields)).optional(),
+  removals: z.array(z.looseObject(modelIdentity)).optional(),
+  ignoredRoutes: z.array(z.looseObject({ ...keyFields, reason: text })).optional(),
+  staleAfterDays: staleAfterDays.optional(),
 });
+
 export const ModelGuideUpdateSchema = z.strictObject({
   upserts: z.array(ModelGuideEntrySchema).max(100).default([]),
-  removals: z.array(ModelKeySchema).max(100).default([]),
+  removals: z.array(ModelIdentitySchema).max(100).default([]),
+  ignoredRoutes: z.array(IgnoredRouteSchema).optional(),
+  staleAfterDays: staleAfterDays.optional(),
 }).superRefine((proposal, ctx) => {
-  if (!proposal.upserts.length && !proposal.removals.length) ctx.addIssue({ code: "custom", message: "Propose at least one upsert or removal" });
+  if (!proposal.upserts.length && !proposal.removals.length && proposal.ignoredRoutes === undefined && proposal.staleAfterDays === undefined) {
+    ctx.addIssue({ code: "custom", message: "Propose at least one model or guide setting change" });
+  }
   const seen = new Set<string>();
   for (const field of ["upserts", "removals"] as const) {
-    proposal[field].forEach((entry, index) => {
-      const key = modelGuideKey(entry);
-      if (seen.has(key)) ctx.addIssue({ code: "custom", path: [field, index, "model"], message: "Duplicate provider/model operation" });
-      seen.add(key);
+    proposal[field].forEach(({ modelId }, index) => {
+      if (seen.has(modelId)) ctx.addIssue({ code: "custom", path: [field, index, "modelId"], message: "Duplicate canonical model operation" });
+      seen.add(modelId);
     });
   }
 });
 
-const ModelGuideChangeSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("added"), after: ModelGuideEntrySchema }),
-  z.object({ kind: z.literal("changed"), before: ModelGuideEntrySchema, after: ModelGuideEntrySchema }),
-  z.object({ kind: z.literal("removed"), before: ModelGuideEntrySchema }),
-]);
+function changeSchema<T extends z.ZodType>(entry: T) {
+  return z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("added"), after: entry }),
+    z.object({ kind: z.literal("changed"), before: entry, after: entry }),
+    z.object({ kind: z.literal("removed"), before: entry }),
+  ]);
+}
+
+const ModelGuideChangeSchema = changeSchema(ModelGuideEntrySchema);
+const PublicMigrationConflictSchema = MigrationConflictSchema.omit({ sourceRows: true });
+const GuideSettingsSchema = z.object({ staleAfterDays, ignoredRoutes: z.array(IgnoredRouteSchema) });
+const GuideSettingsChangeSchema = z.object({ before: GuideSettingsSchema, after: GuideSettingsSchema });
 const guideRecordFields = {
   kind: z.literal("model-guide"), id: z.uuid(), createdAt: z.iso.datetime(), fromMemberId: text, fromAgentId: text,
   baseline: z.hash("sha256"),
 };
+
+export const ModelGuideEntryHashesSchema = z.record(text, z.hash("sha256").nullable());
 const currentRecord = z.object({
-  ...guideRecordFields, schemaVersion: z.literal(2), proposal: ModelGuideUpdateSchema, changes: z.array(ModelGuideChangeSchema),
+  ...guideRecordFields, schemaVersion: z.literal(3), proposal: ModelGuideUpdateSchema, changes: z.array(ModelGuideChangeSchema),
+  entryBaselines: ModelGuideEntryHashesSchema, resolvedConflicts: z.array(PublicMigrationConflictSchema),
+  settingsChange: GuideSettingsChangeSchema.optional(),
 });
-const legacyRecord = z.object({
-  ...guideRecordFields, schemaVersion: z.literal(1).optional(),
-  proposal: z.strictObject({ upserts: z.array(legacyEntry).default([]), removals: z.array(ModelKeySchema).default([]) }),
-  changes: z.array(z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("added"), after: legacyEntry }),
-    z.object({ kind: z.literal("changed"), before: legacyEntry, after: legacyEntry }),
-    z.object({ kind: z.literal("removed"), before: legacyEntry }),
-  ])),
-});
-export const ModelGuideRecordSchema = z.union([
-  currentRecord,
-  legacyRecord.transform(record => ({
-    ...record, schemaVersion: 1 as const,
-    proposal: { ...record.proposal, upserts: record.proposal.upserts.map(migrateEntry) },
-    changes: record.changes.map(change => {
-      if (change.kind === "added") return { kind: change.kind, after: migrateEntry(change.after) };
-      if (change.kind === "removed") return { kind: change.kind, before: migrateEntry(change.before) };
-      return { kind: change.kind, before: migrateEntry(change.before), after: migrateEntry(change.after) };
-    }),
-  })),
-]);
+const legacyRecords = z.union([
+  z.object({
+    ...guideRecordFields, schemaVersion: z.literal(2),
+    proposal: z.strictObject({ upserts: z.array(V2EntrySchema).default([]), removals: z.array(ModelGuideRouteSchema).default([]) }),
+    changes: z.array(changeSchema(V2EntrySchema)),
+  }),
+  z.object({
+    ...guideRecordFields, schemaVersion: z.literal(1).optional(),
+    proposal: z.strictObject({ upserts: z.array(legacyEntry).default([]), removals: z.array(ModelGuideRouteSchema).default([]) }),
+    changes: z.array(changeSchema(legacyEntry)),
+  }),
+]).transform(record => ({
+  ...record, schemaVersion: record.schemaVersion ?? (1 as const),
+  proposal: { upserts: record.proposal.upserts.map(migrateEntry), removals: record.proposal.removals.map(({ model }) => ({ modelId: model })) },
+  changes: record.changes.map(change => {
+    if (change.kind === "added") return { kind: change.kind, after: migrateEntry(change.after) };
+    if (change.kind === "removed") return { kind: change.kind, before: migrateEntry(change.before) };
+    return { kind: change.kind, before: migrateEntry(change.before), after: migrateEntry(change.after) };
+  }),
+}));
+
+export const ModelGuideRecordSchema = z.union([currentRecord, legacyRecords]);
+export const ModelGuideMigrationConflictsSchema = z.array(PublicMigrationConflictSchema);
 export const ModelGuideViewSchema = currentRecord.extend({
-  schemaVersion: z.union([z.literal(1), z.literal(2)]),
+  schemaVersion: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  proposal: z.object(ModelGuideUpdateSchema.shape),
+  entryBaselines: ModelGuideEntryHashesSchema.optional(),
+  resolvedConflicts: z.array(PublicMigrationConflictSchema).optional(),
   status: z.enum(["pending", "stale", "approved", "rejected", "unavailable", "needs-resubmission"]),
   issues: z.array(z.object({ path: z.string(), message: z.string() })),
 });
@@ -160,10 +250,13 @@ export type ModelGuideRecord = z.infer<typeof ModelGuideRecordSchema>;
 export type ModelGuideChange = z.infer<typeof ModelGuideChangeSchema>;
 type TaskTag = z.infer<typeof TaskTagSchema>;
 
+export const MODEL_GUIDE_PROPOSAL_LIMIT = 256 * 1024;
 export function validateModelGuideUpdate(input: unknown) {
+  if (utf8Bytes(JSON.stringify(input) ?? "") > MODEL_GUIDE_PROPOSAL_LIMIT) {
+    return { issues: [{ path: "$", message: "Proposal exceeds 256 KiB. Split it into smaller updates." }] };
+  }
   const issues = proposalSecretIssues(input);
   if (issues.length) return { issues };
-  if (utf8Bytes(JSON.stringify(input) ?? "") > 256 * 1024) return { issues: [{ path: "$", message: "Proposal exceeds 256 KiB" }] };
   const parsed = ModelGuideUpdateSchema.safeParse(input);
   if (parsed.success) return { proposal: parsed.data, issues };
   return { issues: parsed.error.issues.map(issue => ({
@@ -172,54 +265,93 @@ export function validateModelGuideUpdate(input: unknown) {
 }
 
 export function applyModelGuideUpdate(guide: ModelGuide, proposal: ModelGuideUpdate) {
-  const entries = new Map(guide.entries.map(entry => [modelGuideKey(entry), entry]));
+  const entries = new Map(guide.entries.map(entry => [entry.modelId, entry]));
   const changes: ModelGuideChange[] = [];
   for (const after of proposal.upserts) {
-    const key = modelGuideKey(after), before = entries.get(key);
+    const before = entries.get(after.modelId);
     if (!before) changes.push({ kind: "added", after });
     else if (canonical(before) !== canonical(after)) changes.push({ kind: "changed", before, after });
-    entries.set(key, after);
+    entries.set(after.modelId, after);
   }
-  for (const removal of proposal.removals) {
-    const key = modelGuideKey(removal), before = entries.get(key);
+  for (const { modelId } of proposal.removals) {
+    const before = entries.get(modelId);
     if (before) changes.push({ kind: "removed", before });
-    entries.delete(key);
+    entries.delete(modelId);
   }
-  return { guide: { ...guide, entries: [...entries.values()] }, changes };
+  const touched = new Set([...proposal.upserts, ...proposal.removals].map(({ modelId }) => modelId));
+  const after = V3GuideSchema.safeParse({
+    ...guide, entries: [...entries.values()], ignoredRoutes: proposal.ignoredRoutes ?? guide.ignoredRoutes,
+    migrationConflicts: guide.migrationConflicts.filter(({ modelId }) => !touched.has(modelId)),
+    staleAfterDays: proposal.staleAfterDays ?? guide.staleAfterDays,
+  });
+  const resolvedConflicts = modelGuideMigrationConflicts(guide).filter(({ modelId }) => touched.has(modelId));
+  const settings = (value: ModelGuide) => ({ ignoredRoutes: value.ignoredRoutes, staleAfterDays: value.staleAfterDays });
+  const settingsChange = after.success && canonical(settings(guide)) !== canonical(settings(after.data)) ?
+    { before: settings(guide), after: settings(after.data) } : undefined;
+  return { guide: after.success ? after.data : undefined, changes, resolvedConflicts, settingsChange };
+}
+
+export function modelGuideMigrationConflicts(guide: ModelGuide) {
+  return guide.migrationConflicts.map(({ modelId, rows }) => ({ modelId, rows }));
+}
+
+export function modelGuideRouteEntries(guide: ModelGuide | undefined) {
+  return new Map(guide?.entries.flatMap(entry => entry.routes.map(route => [modelGuideKey(route), entry] as const)));
+}
+
+function routeHint(model: string) {
+  return model.split("/").at(-1)?.replace(/(?:\[[a-z0-9]+\]|-free|-ultraspeed)$/i, "") ?? model;
 }
 
 export function modelGuideForCatalog(guide: ModelGuide, snapshot: ProviderCatalogSnapshot, tags: readonly TaskTag[], now: Date) {
-  const entries = new Map(guide.entries.map(entry => [modelGuideKey(entry), entry]));
-  const available = [], availableWithoutKnowledge = [];
-  const host = new Set<string>();
-  let staleCount = 0;
+  const byRoute = modelGuideRouteEntries(guide);
+  const ignored = new Set(guide.ignoredRoutes.map(modelGuideKey));
+  const availableWithoutKnowledge = [];
+  const byModel = new Map<string, ReturnType<typeof catalogRoute>[]>();
+  const seen = new Set<string>();
   const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   for (const provider of providerCatalogEntries(snapshot)) {
     if (!provider.enabled || provider.status !== "ready") continue;
     for (const model of provider.models ?? []) {
       if (model.isSelectable === false) continue;
-      const key = modelGuideKey({ provider: provider.provider, model: model.id });
-      if (host.has(key)) continue;
-      const item = {
-        provider: provider.provider, model: model.id, displayName: model.label,
-        modes: (provider.modes ?? []).map(({ id, label }) => ({ id, ...(label === undefined ? {} : { label }) })),
-        thinkingOptions: (model.thinkingOptions ?? []).map(({ id, label }) => ({ id, label })),
-        ...(model.defaultThinkingOptionId === undefined ? {} : { defaultThinkingOptionId: model.defaultThinkingOptionId }),
-      };
-      if (proposalSecretIssues(item).length) continue;
-      host.add(key);
-      const knowledge = entries.get(key);
+      const item = catalogRoute(provider, model);
+      const key = modelGuideKey(item);
+      if (seen.has(key) || ignored.has(key) || proposalSecretIssues(item).length) continue;
+      seen.add(key);
+      const knowledge = byRoute.get(key);
       if (!knowledge) {
-        availableWithoutKnowledge.push(item);
+        const hint = routeHint(item.model);
+        const candidateModelIds = guide.entries.filter(entry => routeHint(entry.modelId) === hint).map(entry => entry.modelId);
+        availableWithoutKnowledge.push({ ...item, candidateModelIds, suggestedModelId: hint });
         continue;
       }
-      const stale = today - Date.parse(knowledge.verifiedAt) > guide.staleAfterDays * 86_400_000;
-      if (stale) staleCount++;
-      if (!tags.length || tags.some(tag => knowledge.strengths.includes(tag) || knowledge.weaknesses.includes(tag))) {
-        available.push({ ...item, ...knowledge, confidence: modelGuideConfidence(knowledge), stale });
-      }
+      const routes = byModel.get(knowledge.modelId) ?? [];
+      routes.push(item);
+      byModel.set(knowledge.modelId, routes);
     }
   }
-  return { available, availableWithoutKnowledge, knowledgeNotOnHost: guide.entries.filter(entry => !host.has(modelGuideKey(entry))).length,
-    coverage: { availableWithoutKnowledge: availableWithoutKnowledge.length, stale: staleCount } };
+  let staleCount = 0;
+  const available = guide.entries.flatMap(knowledge => {
+    const catalogRoutes = byModel.get(knowledge.modelId);
+    if (!catalogRoutes) return [];
+    const stale = today - Date.parse(knowledge.verifiedAt) > guide.staleAfterDays * 86_400_000;
+    if (stale) staleCount++;
+    if (tags.length && !tags.some(tag => knowledge.strengths.includes(tag) || knowledge.weaknesses.includes(tag))) return [];
+    return [{ ...knowledge, catalogRoutes, confidence: modelGuideConfidence(knowledge), stale }];
+  });
+  const knowledgeNotOnHost = guide.entries.length - byModel.size;
+  return { available, availableWithoutKnowledge, unmappedRoutes: availableWithoutKnowledge, knowledgeNotOnHost,
+    migrationConflicts: modelGuideMigrationConflicts(guide),
+    coverage: { availableWithoutKnowledge: availableWithoutKnowledge.length, unmappedRoutes: availableWithoutKnowledge.length,
+      availableModels: byModel.size, knowledgeNotOnHost, stale: staleCount } };
+}
+
+type CatalogProvider = ReturnType<typeof providerCatalogEntries>[number];
+function catalogRoute(provider: CatalogProvider, model: NonNullable<CatalogProvider["models"]>[number]) {
+  return {
+    provider: provider.provider, model: model.id, displayName: model.label,
+    modes: (provider.modes ?? []).map(({ id, label }) => ({ id, ...(label === undefined ? {} : { label }) })),
+    thinkingOptions: (model.thinkingOptions ?? []).map(({ id, label }) => ({ id, label })),
+    ...(model.defaultThinkingOptionId === undefined ? {} : { defaultThinkingOptionId: model.defaultThinkingOptionId }),
+  };
 }

@@ -27,11 +27,13 @@ export const en = {
     removeError: "Could not remove the generated member.",
   },
   modelGuide: {
+    migrationConflicts: "Conflicting legacy model entries", resolvingConflicts: "Legacy model entries this proposal resolves",
+    staleAfterDays: "Stale after {{count}} days", ignoredRoutes: "Ignored routes ({{count}})",
     title: "Model guide update", pending: "Awaiting review", stale: "The guide changed. Request a new proposal before approving.", unavailable: "Current guide unavailable",
     approved: "Approved", rejected: "Rejected", approve: "Approve model guide update", reject: "Reject model guide update", reviewError: "Could not review this update.",
     added: "Added", changed: "Changed", removed: "Removed", before: "Before", after: "After", sources: "Sources",
     reviewed: "Reviewed {{date}}", verified: "Verified", inferred: "Inferred", cited: "Cited",
-    costTier: "Cost tier {{value}} / 5", speedTier: "Speed tier {{value}} / 5", legacy: "Needs resubmission (v2)",
+    costTier: "Cost tier {{value}} / 5", speedTier: "Speed tier {{value}} / 5", legacy: "Needs resubmission (v3)",
     context: "Context window · {{count}} tokens", strengths: "Strengths · {{tags}}", weaknesses: "Weaknesses · {{tags}}", thinking: "Thinking · {{notes}}",
   },
   proposals: {
@@ -382,11 +384,13 @@ export const ko: Shape<typeof en> = {
     removeError: "생성된 멤버를 제거할 수 없습니다.",
   },
   modelGuide: {
+    migrationConflicts: "충돌하는 이전 모델 항목", resolvingConflicts: "이 제안으로 해결되는 이전 모델 항목",
+    staleAfterDays: "{{count}}일 후 오래된 항목으로 표시", ignoredRoutes: "무시된 경로 ({{count}})",
     title: "모델 가이드 업데이트", pending: "검토 대기 중", stale: "가이드가 변경되었습니다. 승인하려면 새 제안을 요청하세요.", unavailable: "현재 가이드를 확인할 수 없음",
     approved: "승인됨", rejected: "거절됨", approve: "모델 가이드 업데이트 승인", reject: "모델 가이드 업데이트 거절", reviewError: "이 업데이트를 검토할 수 없습니다.",
     added: "추가", changed: "변경", removed: "삭제", before: "변경 전", after: "변경 후", sources: "출처",
     reviewed: "검토일 {{date}}", verified: "검증됨", inferred: "추정", cited: "출처 인용",
-    costTier: "비용 등급 {{value}} / 5", speedTier: "속도 등급 {{value}} / 5", legacy: "v2로 다시 제출해야 함",
+    costTier: "비용 등급 {{value}} / 5", speedTier: "속도 등급 {{value}} / 5", legacy: "v3로 다시 제출해야 함",
     context: "컨텍스트 창 · {{count}} 토큰", strengths: "강점 · {{tags}}", weaknesses: "약점 · {{tags}}", thinking: "추론 · {{notes}}",
   },
   proposals: {
@@ -735,11 +739,13 @@ export const ja: Shape<typeof en> = {
     removeError: "生成メンバーを削除できませんでした。",
   },
   modelGuide: {
+    migrationConflicts: "競合している旧モデルエントリ", resolvingConflicts: "この提案で解決する旧モデルエントリ",
+    staleAfterDays: "{{count}} 日後に期限切れ", ignoredRoutes: "除外ルート ({{count}})",
     title: "モデルガイドの更新", pending: "レビュー待ち", stale: "ガイドが変更されました。承認するには新しい提案を依頼してください。", unavailable: "現在のガイドを確認できません",
     approved: "承認済み", rejected: "却下済み", approve: "モデルガイドの更新を承認", reject: "モデルガイドの更新を却下", reviewError: "この更新をレビューできませんでした。",
     added: "追加", changed: "変更", removed: "削除", before: "変更前", after: "変更後", sources: "出典",
     reviewed: "確認日 {{date}}", verified: "検証済み", inferred: "推定", cited: "出典あり",
-    costTier: "費用ランク {{value}} / 5", speedTier: "速度ランク {{value}} / 5", legacy: "v2 での再提出が必要",
+    costTier: "費用ランク {{value}} / 5", speedTier: "速度ランク {{value}} / 5", legacy: "v3 での再提出が必要",
     context: "コンテキストウィンドウ · {{count}} トークン", strengths: "強み · {{tags}}", weaknesses: "弱み · {{tags}}", thinking: "思考 · {{notes}}",
   },
   proposals: {
@@ -1088,11 +1094,13 @@ export const zh: Shape<typeof en> = {
     removeError: "无法移除生成成员。",
   },
   modelGuide: {
+    migrationConflicts: "冲突的旧版模型条目", resolvingConflicts: "此提案解决的旧版模型条目",
+    staleAfterDays: "{{count}} 天后过期", ignoredRoutes: "已忽略的路由（{{count}}）",
     title: "模型指南更新", pending: "等待审核", stale: "指南已更改。请先请求新的提案，再批准更新。", unavailable: "当前指南不可用",
     approved: "已批准", rejected: "已拒绝", approve: "批准模型指南更新", reject: "拒绝模型指南更新", reviewError: "无法审核此更新。",
     added: "新增", changed: "变更", removed: "移除", before: "变更前", after: "变更后", sources: "来源",
     reviewed: "审核日期 {{date}}", verified: "已验证", inferred: "推断", cited: "有引文",
-    costTier: "成本等级 {{value}} / 5", speedTier: "速度等级 {{value}} / 5", legacy: "需要按 v2 格式重新提交",
+    costTier: "成本等级 {{value}} / 5", speedTier: "速度等级 {{value}} / 5", legacy: "需要按 v3 格式重新提交",
     context: "上下文窗口 · {{count}} 个词元", strengths: "优势 · {{tags}}", weaknesses: "弱点 · {{tags}}", thinking: "推理 · {{notes}}",
   },
   proposals: {

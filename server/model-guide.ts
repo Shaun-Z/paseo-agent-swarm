@@ -3,9 +3,11 @@ import { realpath } from "node:fs/promises";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { isMap, isNode, isScalar, isSeq, parseDocument, Pair, YAMLMap } from "yaml";
 import {
   applyModelGuideUpdate, MODEL_GUIDE_FILE, ModelGuideFilterSchema, modelGuideForCatalog, modelGuideKey,
-  ModelGuideRecordSchema, ModelGuideSchema, ModelGuideToolSchema, validateModelGuideUpdate, type ModelGuideRecord,
+  ModelGuideEntryHashesSchema, ModelGuideRecordSchema, ModelGuideSchema, ModelGuideToolSchema, modelGuideMigrationConflicts, validateModelGuideUpdate,
+  type ModelGuide, type ModelGuideRecord, type ModelGuideUpdate,
 } from "../shared/model-guide";
 import { canonical } from "../shared/research-team";
 import type { researchModelGuideReviewRpc } from "../shared/research-rpc";
@@ -30,22 +32,90 @@ function guideHash(source: string | null) {
 
 function parseGuide(source: string | null) {
   try {
-    const raw = source === null ? { version: 2, entries: [] } : parseTeamConfig(MODEL_GUIDE_FILE, source);
-    if (!proposalSecretIssues(raw).length) {
-      const parsed = ModelGuideSchema.safeParse(raw);
-      if (parsed.success) return parsed.data;
+    const raw = source === null ? { version: 3, entries: [] } : parseTeamConfig(MODEL_GUIDE_FILE, source);
+    const parsed = ModelGuideSchema.safeParse(raw);
+    if (parsed.success && !proposalSecretIssues({ ...parsed.data, migrationConflicts: modelGuideMigrationConflicts(parsed.data) }).length) {
+      return parsed.data;
     }
   } catch { /* Keep file contents and parser errors out of tool and RPC responses. */ }
   throw new Error("The Project model guide is invalid. Check models.yaml for invalid fields or possible secrets.");
 }
 
 export async function readProjectModelGuide(root: string) {
-  return parseGuide(await projectImportText(root, MODEL_GUIDE_FILE));
+  return (await readProjectModelGuideSnapshot(root)).guide;
+}
+
+export async function readProjectModelGuideSnapshot(root: string) {
+  const source = await projectImportText(root, MODEL_GUIDE_FILE);
+  return { guide: parseGuide(source), hash: guideHash(source) };
+}
+
+function preserveConflictRows(source: string | null, guide: ModelGuide) {
+  if (source === null || guide.migrationConflicts.every(conflict => conflict.sourceRows)) return guide;
+  const document = parseDocument(source, { keepSourceTokens: true });
+  const sequence = document.get("entries", true);
+  if (!isSeq(sequence)) throw new Error("Could not preserve the original model conflict rows.");
+  const byId = new Map<string, string[]>();
+  const token = sequence.srcToken;
+  const items = token && "items" in token ? token.items : [];
+  const parsed = document.toJS({ maxAliasCount: 100 }) as { entries: { model: string }[] };
+  sequence.items.forEach((row, index) => {
+    if (!isNode(row) || !row.range) return;
+    const model = parsed.entries[index]?.model;
+    if (typeof model !== "string") return;
+    const startTokens = items[index]?.start ?? [];
+    const start = startTokens.find(item => item.type === "seq-item-ind" || item.type === "comment");
+    let offset = start?.offset ?? row.range[0];
+    if (start || row.commentBefore) {
+      const line = source.lastIndexOf("\n", offset - 1) + 1;
+      if (/^\s*$/.test(source.slice(line, offset))) {
+        offset = line;
+        // YAML associates a preceding comment block with the first row via the sequence node.
+        while (offset > 0) {
+          const previous = source.lastIndexOf("\n", offset - 2) + 1;
+          if (!/^ *#/.test(source.slice(previous, offset))) break;
+          offset = previous;
+        }
+      }
+    }
+    const rows = byId.get(model.trim()) ?? [];
+    rows.push(source.slice(offset, row.range[2]));
+    byId.set(model.trim(), rows);
+  });
+  return { ...guide, migrationConflicts: guide.migrationConflicts.map(conflict => {
+    if (conflict.sourceRows) return conflict;
+    const sourceRows = byId.get(conflict.modelId);
+    if (sourceRows?.length !== conflict.rows.length) throw new Error("Could not preserve the original model conflict rows.");
+    return { ...conflict, sourceRows };
+  }) };
+}
+
+// Retain comments on the identity fields when their YAML nodes move to the v3 layout.
+function migrationCommentSource(source: string | null) {
+  if (source === null) return undefined;
+  const document = parseDocument(source);
+  if (document.get("version") === 3) return source;
+  const sequence = document.get("entries", true);
+  if (!isSeq(sequence)) return source;
+  for (const row of sequence.items) {
+    if (!isMap(row)) continue;
+    const model = row.items.find(pair => isScalar(pair.key) && pair.key.value === "model");
+    const provider = row.items.find(pair => isScalar(pair.key) && pair.key.value === "provider");
+    if (!model || !provider || !isScalar(model.key) || !isScalar(model.value)) continue;
+    const route = new YAMLMap();
+    route.items.push(provider, new Pair(document.createNode("model"), document.createNode(model.value.value)));
+    row.items.splice(row.items.indexOf(provider), 1);
+    model.key.value = "modelId";
+    row.items.push(new Pair(document.createNode("routes"), document.createNode([route])));
+  }
+  return document.toString({ lineWidth: 0 });
 }
 
 function yamlEntryIdentity(value: unknown) {
-  if (typeof value !== "object" || !value || !("provider" in value) || !("model" in value)) return;
-  if (typeof value.provider === "string" && typeof value.model === "string") return modelGuideKey({ provider: value.provider.trim(), model: value.model.trim() });
+  if (typeof value !== "object" || !value) return;
+  if ("modelId" in value && typeof value.modelId === "string") return JSON.stringify(["entry", value.modelId.trim()]);
+  if (!("provider" in value) || !("model" in value) || typeof value.provider !== "string" || typeof value.model !== "string") return;
+  return "vendor" in value ? JSON.stringify(["entry", value.model.trim()]) : modelGuideKey({ provider: value.provider.trim(), model: value.model.trim() });
 }
 
 export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
@@ -77,7 +147,7 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
   return defineAgentTool({
     name: PROPOSE_MODEL_GUIDE_TOOL,
     title: "Propose a model guide update",
-    description: "Save v2 provider/model upserts and removals for human review. Give cost tier, speed tier, and optional context their own cited or inferred basis. Use zero-based source indexes, public HTTPS URLs, and a YYYY-MM-DD review date. Cost tier 1 is least expensive, speed tier 1 is slowest. Omit credentials.",
+    description: "Save v3 canonical modelId upserts and removals for human review. Each upsert lists explicit provider/model routes; use an empty list for off-host models. Optional ignoredRoutes replaces the current ignore list. Give cost tier, speed tier and context their own cited or inferred basis. Use zero-based source indexes, public HTTPS URLs, and a YYYY-MM-DD review date. Cost tier 1 is least expensive; speed tier 1 is slowest. Limit: 256 KiB input. Wait for the proposal ID before sending another update. Omit credentials.",
     input: ModelGuideToolSchema,
     async execute(input, context) {
       try {
@@ -92,12 +162,14 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
           const { proposal, issues } = validateModelGuideUpdate(input);
           if (!proposal) return { isError: true, text: issues.map(issue => `${issue.path}: ${issue.message}`).join("\n"), structuredContent: { issues } };
           const source = await projectImportText(project.root, MODEL_GUIDE_FILE);
-          const { changes } = applyModelGuideUpdate(parseGuide(source), proposal);
-          if (!changes.length) return { isError: true, text: "The proposal does not change the current model guide." };
+          const before = parseGuide(source);
+          const { guide, changes, resolvedConflicts, settingsChange } = applyModelGuideUpdate(before, proposal);
+          if (!guide) return { isError: true, text: conflictingRoutes };
+          if (canonical(guide) === canonical(before)) return { isError: true, text: "The proposal does not change the current model guide." };
           const id = randomUUID();
           const record: ModelGuideRecord = {
-            kind: "model-guide", schemaVersion: 2, id, createdAt: new Date().toISOString(), fromMemberId: scope.senderMemberId,
-            fromAgentId: scope.senderAgentId, baseline: guideHash(source), proposal, changes,
+            kind: "model-guide", schemaVersion: 3, id, createdAt: new Date().toISOString(), fromMemberId: scope.senderMemberId,
+            fromAgentId: scope.senderAgentId, baseline: guideHash(source), entryBaselines: entryHashes(before, proposal), proposal, changes, resolvedConflicts, settingsChange,
           };
           const text = JSON.stringify(record) + "\n";
           if (utf8Bytes(text) > SIZE_LIMIT) return { isError: true, text: "The proposal diff exceeds 512 KiB. Split it into smaller updates." };
@@ -115,9 +187,15 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
 }
 
 const ReviewSchema = z.object({ status: z.enum(["approved", "rejected"]), decidedAt: z.iso.datetime() });
-const ApprovalSchema = z.object({ result: z.hash("sha256") });
+const ApprovalSchema = z.object({
+  result: z.hash("sha256"),
+  recordHash: z.hash("sha256").optional(),
+  entryResults: ModelGuideEntryHashesSchema.optional(),
+});
 const reviewPath = (dir: string, id: string) => `${dir}/${id}.review.json`;
 const approvalPath = (dir: string, id: string) => `${dir}/${id}.approval.json`;
+const conflictingRoutes = "A provider/model route is already assigned to another model or is ignored. Review the current model guide.";
+type CurrentRecord = Extract<ModelGuideRecord, { schemaVersion: 3 }>;
 
 async function readRecord<S extends z.ZodType>(root: string, path: string, schema: S): Promise<z.output<S> | null> {
   const source = await projectImportText(root, path);
@@ -125,22 +203,45 @@ async function readRecord<S extends z.ZodType>(root: string, path: string, schem
   return schema.parse(JSON.parse(source));
 }
 
-export async function modelGuideProposalStatus(root: string, dir: string, record: ModelGuideRecord, baseline: string | null): Promise<"pending" | "stale" | "approved" | "rejected" | "unavailable" | "needs-resubmission"> {
+function entryHashes(guide: ModelGuide, proposal: ModelGuideUpdate) {
+  const entries = new Map(guide.entries.map(entry => [entry.modelId, entry]));
+  const conflicts = new Map(modelGuideMigrationConflicts(guide).map(conflict => [conflict.modelId, conflict]));
+  return Object.fromEntries([...proposal.upserts, ...proposal.removals].map(({ modelId }) => {
+    const entry = entries.get(modelId) ?? conflicts.get(modelId);
+    return [modelId, entry ? guideHash(canonical(entry)) : null];
+  }));
+}
+
+function touchesGlobals(proposal: ModelGuideUpdate) {
+  return proposal.ignoredRoutes !== undefined || proposal.staleAfterDays !== undefined;
+}
+
+function baselineMatches(record: CurrentRecord, before: ModelGuide, hash: string) {
+  return (!touchesGlobals(record.proposal) || hash === record.baseline) &&
+    canonical(entryHashes(before, record.proposal)) === canonical(record.entryBaselines);
+}
+
+function approvalApplied(record: CurrentRecord, approval: z.infer<typeof ApprovalSchema>, guide: ModelGuide, hash: string) {
+  if (approval.recordHash !== guideHash(canonical(record))) throw new Error("The proposal approval record does not match the update.");
+  return touchesGlobals(record.proposal) ? hash === approval.result :
+    !!approval.entryResults && canonical(approval.entryResults) === canonical(entryHashes(guide, record.proposal));
+}
+
+export async function modelGuideProposalStatus(root: string, dir: string, record: ModelGuideRecord, snapshot: Awaited<ReturnType<typeof readProjectModelGuideSnapshot>> | undefined): Promise<"pending" | "stale" | "approved" | "rejected" | "unavailable" | "needs-resubmission"> {
   try {
     const decision = await readRecord(root, reviewPath(dir, record.id), ReviewSchema);
     if (decision) return decision.status;
-    if (record.schemaVersion === 1) return "needs-resubmission";
-    if (baseline === null) return "unavailable";
+    if (record.schemaVersion !== 3) return "needs-resubmission";
+    if (!snapshot) return "unavailable";
+    const { guide: before, hash } = snapshot;
     const approval = await readRecord(root, approvalPath(dir, record.id), ApprovalSchema);
-    if (approval && baseline === approval.result) return "pending";
-    return baseline === record.baseline ? "pending" : "stale";
+    if (approval && approvalApplied(record, approval, before, hash)) return "pending";
+    if (!baselineMatches(record, before, hash)) return "stale";
+    const { guide } = applyModelGuideUpdate(before, record.proposal);
+    return guide ? "pending" : "stale";
   } catch {
     return "unavailable";
   }
-}
-
-export async function currentModelGuideBaseline(root: string) {
-  return guideHash(await projectImportText(root, MODEL_GUIDE_FILE));
 }
 
 export async function reviewModelGuideProposal(
@@ -155,8 +256,10 @@ export async function reviewModelGuideProposal(
     if (!own || teamFileErrors(listing, own.file).length) throw new Error("The Workspace has no valid Swarm definition.");
     const dir = await proposalDirectory(root, own.team.id);
     const record = await readRecord(root, `${dir}/${id}.json`, ModelGuideRecordSchema).catch(() => null);
-    if (!record || record.id !== id || proposalSecretIssues([record.proposal, record.changes]).length) throw new Error("Model guide proposal not found.");
-    if (decision === "approve" && record.schemaVersion === 1) throw new Error("This model guide proposal uses v1. Ask the Orchestrator to re-propose (v2).");
+    if (!record || record.id !== id || proposalSecretIssues(record.schemaVersion === 3 ?
+      [record.proposal, record.changes, record.resolvedConflicts, record.settingsChange] : [record.proposal, record.changes]).length) {
+      throw new Error("Model guide proposal not found.");
+    }
     const status = decision === "approve" ? "approved" : "rejected";
     const previous = await readRecord(root, reviewPath(dir, id), ReviewSchema).catch(() => { throw new Error("The proposal review record is invalid."); });
     if (previous) {
@@ -166,21 +269,31 @@ export async function reviewModelGuideProposal(
     const approval = await readRecord(root, approvalPath(dir, id), ApprovalSchema).catch(() => { throw new Error("The proposal approval record is invalid."); });
     if (decision === "reject" && approval) throw new Error("Approval has already started. Retry approval.");
     if (decision === "approve") {
+      if (record.schemaVersion !== 3) throw new Error("This model guide proposal uses a legacy format. Ask the Orchestrator to re-propose (v3).");
       const source = await projectImportText(root, MODEL_GUIDE_FILE);
-      const baseline = guideHash(source);
-      if (!approval || baseline !== approval.result) {
-        if (baseline !== record.baseline) throw new Error(stale);
-        const { guide, changes } = applyModelGuideUpdate(parseGuide(source), record.proposal);
-        if (!changes.length || canonical(changes) !== canonical(record.changes)) throw new Error("The stored proposal diff is invalid.");
-        const text = serializeCommentedConfig(MODEL_GUIDE_FILE, guide, source ?? undefined, yamlEntryIdentity, true);
+      const before = parseGuide(source), hash = guideHash(source);
+      if (!approval || !approvalApplied(record, approval, before, hash)) {
+        if (!baselineMatches(record, before, hash)) throw new Error(stale);
+        const { guide, changes, resolvedConflicts, settingsChange } = applyModelGuideUpdate(before, record.proposal);
+        if (!guide) throw new Error(conflictingRoutes);
+        if (canonical(guide) === canonical(before) || canonical([changes, resolvedConflicts, settingsChange]) !==
+          canonical([record.changes, record.resolvedConflicts, record.settingsChange])) {
+          throw new Error("The stored proposal diff is invalid.");
+        }
+        const text = serializeCommentedConfig(MODEL_GUIDE_FILE, preserveConflictRows(source, guide), migrationCommentSource(source), yamlEntryIdentity, true);
         if (utf8Bytes(text) > SIZE_LIMIT) throw new Error("The updated model guide exceeds 512 KiB.");
-        const result = guideHash(text);
-        if (approval && approval.result !== result) throw new Error("The proposal approval record does not match the update.");
-        // Record intent before the atomic replacement so a retry can finish after a partial failure.
-        if (!approval && !await writeProjectFile(root, approvalPath(dir, id), JSON.stringify({ result }) + "\n", false)) {
+        const intent = {
+          result: guideHash(text), recordHash: guideHash(canonical(record)), entryResults: entryHashes(guide, record.proposal),
+        };
+        if (approval && (canonical(approval.entryResults) !== canonical(intent.entryResults) ||
+          (touchesGlobals(record.proposal) && approval.result !== intent.result))) {
+          throw new Error("The proposal approval record does not match the update.");
+        }
+        // Record intent before replacement. Entry-scoped retries can complete after unrelated edits.
+        if (!approval && !await writeProjectFile(root, approvalPath(dir, id), JSON.stringify(intent) + "\n", false)) {
           throw new Error("Approval has already started. Retry approval.");
         }
-        if (await currentModelGuideBaseline(root) !== record.baseline) throw new Error(stale);
+        if (await projectImportText(root, MODEL_GUIDE_FILE) !== source) throw new Error(stale);
         if (!await writeProjectFile(root, MODEL_GUIDE_FILE, text, source !== null)) throw new Error(stale);
       }
     }

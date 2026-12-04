@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ModelGuide, modelGuideKey } from "./model-guide";
+import { type ModelGuide, modelGuideKey, modelGuideRouteEntries } from "./model-guide";
 import { providerCatalogEntries, type ProviderCatalogSnapshot } from "./provider-catalog";
 import { canonical, LaunchSchema, ResearchIdSchema, type ResearchTeam } from "./research-team";
 import { deniedCapabilityIssue, SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
@@ -70,8 +70,8 @@ type Launch = z.infer<typeof LaunchSchema>;
 type Issue = z.infer<typeof issueSchema>;
 
 export function estimateCompositions(proposal: MemberProposalV2, guide: ModelGuide | undefined, now: Date) {
-  const lookup = new Map(guide?.entries.map(entry => [modelGuideKey(entry), entry]));
-  const byRef = new Map(guide?.entries.map(entry => [`${entry.provider}/${entry.model}`, entry]));
+  const lookup = modelGuideRouteEntries(guide);
+  const byRef = new Map(guide?.entries.flatMap(entry => entry.routes.map(route => [`${route.provider}/${route.model}` as string, entry] as const)));
   const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const staleTime = (guide?.staleAfterDays ?? 90) * 86_400_000;
   return proposal.compositions.map(composition => {
