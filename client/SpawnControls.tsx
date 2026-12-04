@@ -90,7 +90,9 @@ export function SpawnProposal({ record, workspaceId, colors }: {
   const approve = useRpc(researchSpawnApprovalRpc);
   const cache = useQueryClient();
   const [acknowledged, setAcknowledged] = useState(false);
+  const [promptExpanded, setPromptExpanded] = useState(false);
   const { request, parent, status } = record;
+  const promptLabel = t(promptExpanded ? "proposals.hidePrompt" : "proposals.showPrompt");
   const { provider, model } = request.launchSnapshot;
   const requiresAck = requiresGeneratedAcknowledgement(provider);
   const review = useMutation({
@@ -103,7 +105,11 @@ export function SpawnProposal({ record, workspaceId, colors }: {
     <Text style={{ color: colors.foregroundMuted }}>{t("spawn.parent", { parent: parent.memberId, depth: parent.depth })}</Text>
     <Text selectable style={{ color: colors.foreground }}>{[ `${provider}/${model}`, request.launchSnapshot.modeId, request.launchSnapshot.thinkingOptionId ].filter(Boolean).join(" · ")}</Text>
     <Text selectable style={{ color: colors.foreground }}>{request.role.name} ({request.role.id})</Text>
-    <Text selectable style={{ color: colors.foregroundMuted }}>{request.role.promptBody}</Text>
+    {status === "pending" && <Pressable accessibilityRole="button" accessibilityLabel={promptLabel}
+      accessibilityState={{ expanded: promptExpanded }} onPress={() => setPromptExpanded(expanded => !expanded)}>
+      <Text style={{ color: colors.accent }}>{promptLabel}</Text>
+    </Pressable>}
+    {(status !== "pending" || promptExpanded) && <Text selectable style={{ color: colors.foregroundMuted }}>{request.role.promptBody}</Text>}
     {request.role.grants.map((grant, index) => <Text key={index} selectable style={{ color: colors.foregroundMuted }}>
       {grant.capability}{"scope" in grant && grant.scope ? ` · ${Array.isArray(grant.scope) ? grant.scope.join(", ") : grant.scope}` : ""}
     </Text>)}

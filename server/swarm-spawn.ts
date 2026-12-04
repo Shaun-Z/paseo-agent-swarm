@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { readdir, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -16,7 +17,7 @@ import { launchCatalog } from "./launch-catalog";
 import { applyGeneratedIntent, archiveGenerated, generatedAgents, generatedMemberProfile, requireAcknowledgements } from "./member-approvals";
 import { validateSelectedLaunch } from "./member-selections";
 import { allPages } from "./pagination";
-import { projectImportText, writeProjectFile } from "./project-files";
+import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { serializeTeamConfig } from "./team-config";
@@ -176,6 +177,37 @@ async function admit(state: SwarmState, proposal: Proposal, acknowledgements?: R
   return { status: "spawned" as const, memberId: request.memberId, agentId: agent.id };
 }
 
+async function findPendingSpawn(state: SwarmState, directory: string, parent: Proposal["parent"], request: SpawnMemberInput) {
+  const { root, receipts, workspaceId } = state;
+  // Validate the directory and its ancestors before listing proposals.
+  await projectFileInfo(root, `${directory}/.directory-check`);
+  const files = await readdir(join(root, directory), { withFileTypes: true }).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const approved = new Set(receipts.map(entry => entry.intent.proposalId));
+  const wanted = canonical(request);
+  let matching: Proposal | undefined;
+
+  for (const file of files) {
+    if (!file.isFile() || !/^[\da-f-]{36}\.json$/.test(file.name) || approved.has(file.name.slice(0, -5))) continue;
+    const text = await projectImportText(root, `${directory}/${file.name}`);
+    if (text === null) continue;
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { continue; }
+    const result = SpawnProposalSchema.safeParse(value);
+    if (!result.success) continue;
+    const proposal = result.data;
+    if (proposal.workspaceId !== workspaceId || `${proposal.proposalId}.json` !== file.name ||
+        proposal.parent.memberId !== parent.memberId || proposal.parent.agentId !== parent.agentId ||
+        proposal.request.memberId !== request.memberId || canonical(proposal.request) !== wanted ||
+        proposalSecretIssues(value).length) continue;
+    if (!matching || proposal.createdAt < matching.createdAt ||
+        (proposal.createdAt === matching.createdAt && proposal.proposalId < matching.proposalId)) matching = proposal;
+  }
+  return matching;
+}
+
 async function spawn(state: SwarmState, request: SpawnMemberInput, scope: OrchestratorToolScope) {
   const matching = state.receipts.find(entry => entry.intent.parent?.agentId === scope.senderAgentId &&
     entry.intent.parent.memberId === scope.senderMemberId && entry.intent.members.some(member => member.id === request.memberId) &&
@@ -192,16 +224,20 @@ async function spawn(state: SwarmState, request: SpawnMemberInput, scope: Orches
   const parent = await checkSpawn(state, request, scope.senderMemberId, scope.senderAgentId);
   const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
   const reasons = spawnPolicyReasons(policy, request.launchSnapshot.provider, parent.depth, await activeCount(state));
+  const directory = reasons.length ? await proposalDirectory(state.root, state.own.team.id) : undefined;
+  const pending = directory && await findPendingSpawn(state, directory, parent, request);
+  const reason = reasons.map(code => spawnPolicyReasonText[code]).join(" ");
+  if (pending) return { status: "pending" as const, proposalId: pending.proposalId, reason };
+
   const proposal: Proposal = {
     kind: "spawn", proposalId: randomUUID(), workspaceId: state.workspaceId, createdAt: new Date().toISOString(),
     parent, request, reasons,
   };
-  if (!reasons.length) return admit(state, proposal);
-  const directory = await proposalDirectory(state.root, state.own.team.id);
+  if (!directory) return admit(state, proposal);
   if (!await writeProjectFile(state.root, `${directory}/${proposal.proposalId}.json`, JSON.stringify(proposal) + "\n", false)) {
     throw new Error("Could not reserve the spawn proposal.");
   }
-  return { status: "pending" as const, proposalId: proposal.proposalId, reason: reasons.map(reason => spawnPolicyReasonText[reason]).join(" ") };
+  return { status: "pending" as const, proposalId: proposal.proposalId, reason };
 }
 
 export async function approveSpawnProposal(input: RpcInput<typeof researchSpawnApprovalRpc>, { paseo }: PluginHandlerContext) {

@@ -21,6 +21,7 @@ import { SpawnPolicySchema, spawnPolicyReasons } from "../shared/spawn-policy";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
+import { flush } from "./fixtures/async";
 
 const originalPaseoHome = process.env.PASEO_HOME;
 const cleanups: Array<() => Promise<void>> = [];
@@ -42,7 +43,7 @@ function catalog() {
   ] };
 }
 
-async function setupTeam(opts: { grants?: unknown[]; policy?: unknown; commandError?: string | null } = {}) {
+async function setupTeam(opts: { grants?: unknown[]; programmerGrants?: unknown[]; policy?: unknown; commandError?: string | null } = {}) {
   const f = await createServerFixture();
   cleanups.push(f.cleanup);
   const paseoHome = await realpath(await mkdtemp(join(tmpdir(), "paseo-home-037-")));
@@ -88,6 +89,7 @@ async function setupTeam(opts: { grants?: unknown[]; policy?: unknown; commandEr
 
   const team = teamFixture();
   team.roles[0]!.grants = (opts.grants ?? [{ capability: "swarm.spawn" }, { capability: "swarm.propose" }]) as never;
+  if (opts.programmerGrants !== undefined) team.roles[1]!.grants = opts.programmerGrants as never;
   (team as unknown as { spawnPolicy?: unknown }).spawnPolicy = opts.policy;
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, ctx);
   const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead")!;
@@ -527,5 +529,282 @@ describe("TASK-037 8. legacy manual receipts and reused parent IDs", () => {
     expect(h.f.agents.find(agent => agent.id === newParent.agentId)?.archivedAt).toBeTruthy();
     // The old child records a different parent agent ID, so the reused member ID must not adopt it.
     expect(h.f.agents.find(agent => agent.id === oldChild.agentId)?.archivedAt).toBeFalsy();
+  });
+});
+
+async function runSpawn(h: Awaited<ReturnType<typeof setupTeam>>, request: Record<string, unknown> = {}) {
+  return h.spawnTool!.execute(args(request), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+}
+async function pending(h: Awaited<ReturnType<typeof setupTeam>>, request: Record<string, unknown> = {}) {
+  const result = await runSpawn(h, request);
+  expect(result.isError, result.text).toBeUndefined();
+  expect(result.structuredContent).toMatchObject({ status: "pending" });
+  return result.structuredContent as { status: "pending"; proposalId: string; reason: string };
+}
+function proposalsDir(h: Awaited<ReturnType<typeof setupTeam>>) {
+  return join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/proposals`);
+}
+async function directoryNames(h: Awaited<ReturnType<typeof setupTeam>>) {
+  return readdir(proposalsDir(h)).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error));
+}
+async function proposalFiles(h: Awaited<ReturnType<typeof setupTeam>>) {
+  return (await directoryNames(h) ?? []).filter(name => /^[\da-f-]{36}\.json$/.test(name)).sort();
+}
+async function readProposal(h: Awaited<ReturnType<typeof setupTeam>>, proposalId: string) {
+  return JSON.parse(await readFile(join(proposalsDir(h), `${proposalId}.json`), "utf8"));
+}
+async function writeProposal(h: Awaited<ReturnType<typeof setupTeam>>, proposalId: string, record: unknown) {
+  await mkdir(proposalsDir(h), { recursive: true });
+  await writeFile(join(proposalsDir(h), `${proposalId}.json`), JSON.stringify(record) + "\n");
+}
+
+const dedupeBase = {
+  memberId: "dedupe-1", name: "Child",
+  role: { id: "role-dedupe-1", name: "Role", promptBody: "Work.", grants: [{ capability: "swarm.propose" }] },
+  launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" },
+};
+
+describe("TASK-039 A. pending spawn dedupe", () => {
+  it("reuses the same pending proposal with no side effects and keeps policy-only changes out of the key", async () => {
+    const h = await setupTeam();
+    const first = await pending(h);
+    expect(await proposalFiles(h)).toEqual([`${first.proposalId}.json`]);
+    const beforeProposal = await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8");
+    const beforeTeam = await readFile(join(h.f.root, (await readResearch({ workspaceId: "wks" }, h.ctx)).file!), "utf8");
+    const beforePolicy = (await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy;
+    const beforeAgents = h.f.agents.length;
+    const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, false);
+    if (!store) throw new Error("generated store missing");
+    const beforeGenerated = (await generatedEntries(store)).length;
+
+    const retry = await pending(h);
+    expect(retry.proposalId).toBe(first.proposalId);
+    expect(retry.reason).toBe(first.reason);
+    expect(await proposalFiles(h)).toEqual([`${first.proposalId}.json`]);
+    expect(await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8")).toBe(beforeProposal);
+    expect(await readFile(join(h.f.root, (await readResearch({ workspaceId: "wks" }, h.ctx)).file!), "utf8")).toBe(beforeTeam);
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy).toEqual(beforePolicy);
+    expect(h.f.agents).toHaveLength(beforeAgents);
+    expect((await generatedEntries(store)).length).toBe(beforeGenerated);
+
+    // Policy reasons and createdAt are excluded: a policy edit that changes the reasons still reuses.
+    await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: false, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] }) }, h.ctx);
+    const afterPolicy = await pending(h);
+    expect(afterPolicy.proposalId).toBe(first.proposalId);
+    expect(afterPolicy.reason).not.toBe(first.reason);
+    expect(await proposalFiles(h)).toEqual([`${first.proposalId}.json`]);
+  });
+
+  it("creates distinct proposals for each changed request field, grant order and a different parent", async () => {
+    const h = await setupTeam({ programmerGrants: [{ capability: "swarm.spawn" }, { capability: "swarm.propose" }] });
+    const first = await pending(h, dedupeBase);
+    const variants = [
+      { ...dedupeBase, memberId: "dedupe-2" },
+      { ...dedupeBase, name: "Changed name" },
+      { ...dedupeBase, role: { ...dedupeBase.role, id: "other-role" } },
+      { ...dedupeBase, role: { ...dedupeBase.role, name: "Changed role name" } },
+      { ...dedupeBase, role: { ...dedupeBase.role, promptBody: "Changed prompt." } },
+      { ...dedupeBase, role: { ...dedupeBase.role, grants: [{ capability: "swarm.spawn" }] } },
+      { ...dedupeBase, role: { ...dedupeBase.role, grants: [{ capability: "swarm.propose" }, { capability: "swarm.spawn" }] } },
+      { ...dedupeBase, role: { ...dedupeBase.role, grants: [{ capability: "swarm.spawn" }, { capability: "swarm.propose" }] } },
+      { ...dedupeBase, launchSnapshot: { provider: "other", model: "m", modeId: "auto" } },
+    ];
+    const ids = new Set([first.proposalId]);
+    for (const request of variants) {
+      const result = await runSpawn(h, request);
+      expect(result.isError, result.text).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({ status: "pending" });
+      ids.add((result.structuredContent as { proposalId: string }).proposalId);
+    }
+    const coder = h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "coder-a")!;
+    const coderSession = await sessionFor(h, coder.id, "coder-a", "claude");
+    const coderResult = await coderSession!.tools.find(t => t.name === "swarm_spawn_member")!.execute(args({ ...dedupeBase, memberId: "dedupe-parent" }), { agent: { id: coder.id, workspaceId: "wks" } } as never);
+    expect(coderResult.isError, coderResult.text).toBeUndefined();
+    ids.add((coderResult.structuredContent as { proposalId: string }).proposalId);
+    expect(ids.size).toBe(variants.length + 2); // first + each variant + different parent
+    expect(await proposalFiles(h)).toHaveLength(ids.size);
+  });
+
+  it("picks the oldest duplicate, breaks createdAt ties by proposal ID, and skips malformed or foreign records", async () => {
+    const h = await setupTeam();
+    const first = await pending(h);
+    const record = await readProposal(h, first.proposalId);
+    const olderId = randomUUID(), tieId = "00000000-0000-4000-8000-000000000000";
+    await writeProposal(h, olderId, { ...record, proposalId: olderId, createdAt: "2020-01-01T00:00:00.000Z" });
+    await writeProposal(h, tieId, { ...record, proposalId: tieId, createdAt: "2020-01-01T00:00:00.000Z" });
+    const foreignId = randomUUID(), brokenId = randomUUID();
+    await writeProposal(h, foreignId, { ...record, proposalId: foreignId, workspaceId: "other" });
+    await writeFile(join(proposalsDir(h), `${brokenId}.json`), "{not json");
+    const before = await proposalFiles(h);
+    expect(before).toHaveLength(5);
+
+    const result = await pending(h);
+    expect(result.proposalId).toBe(tieId); // oldest createdAt, then lowest proposal ID
+    expect(await proposalFiles(h)).toEqual(before);
+
+    await rm(join(proposalsDir(h), `${tieId}.json`));
+    await rm(join(proposalsDir(h), `${olderId}.json`));
+    await rm(join(proposalsDir(h), `${first.proposalId}.json`));
+    const afterDelete = await pending(h);
+    expect(afterDelete.proposalId).not.toBe(first.proposalId);
+    expect(await proposalFiles(h)).toHaveLength(3); // original, foreign, broken, plus the new one
+  });
+
+  it("does not reuse an approved proposal, including after the generated member is removed", async () => {
+    const h = await setupTeam();
+    const first = await pending(h);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(p => p.id === first.proposalId);
+    if (view?.kind !== "spawn") throw new Error("spawn proposal missing");
+    const approved = await approveSpawnProposal({ workspaceId: "wks", proposalId: first.proposalId, proposalHash: view.proposalHash, acknowledgements: {} }, h.ctx);
+    expect(approved.status).toBe("spawned");
+    const before = await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8");
+
+    // TASK-037 retry path: reuse the admitted placement or report a collision; never a new pending.
+    const retry = await runSpawn(h);
+    expect(retry.structuredContent).not.toMatchObject({ status: "pending" });
+    if (retry.isError) expect(retry.text).toMatch(/already exists/i);
+    else expect(retry.structuredContent).toMatchObject({ status: "spawned", memberId: "child-1", agentId: approved.agentId });
+    expect(await proposalFiles(h)).toEqual([`${first.proposalId}.json`]);
+
+    const terminated = await h.terminateTool!.execute({ memberId: "child-1" }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+    expect(terminated.isError, terminated.text).toBeUndefined();
+    const afterRemoval = await runSpawn(h);
+    expect(afterRemoval.structuredContent).not.toMatchObject({ status: "pending" });
+    if (afterRemoval.isError) expect(afterRemoval.text).toMatch(/already exists|no longer active/i);
+    else expect((afterRemoval.structuredContent as { proposalId?: string }).proposalId).not.toBe(first.proposalId);
+    expect(await readFile(join(proposalsDir(h), `${first.proposalId}.json`), "utf8")).toBe(before);
+  });
+
+  it("matches only the documented parent IDs and Workspace, ignoring parent depth", async () => {
+    const cases: Array<{ label: string; parent?: Record<string, unknown>; workspace?: string; reuse: boolean }> = [
+      { label: "parent member", parent: { memberId: "other-parent" }, reuse: false },
+      { label: "parent agent", parent: { agentId: "other-agent" }, reuse: false },
+      { label: "parent depth", parent: { depth: 9 }, reuse: true },
+      { label: "workspace", workspace: "other-workspace", reuse: false },
+    ];
+    for (const testCase of cases) {
+      const h = await setupTeam();
+      const first = await pending(h);
+      const record = await readProposal(h, first.proposalId);
+      const copyId = randomUUID();
+      await writeProposal(h, copyId, {
+        ...record, proposalId: copyId,
+        ...(testCase.parent ? { parent: { ...record.parent, ...testCase.parent } } : {}),
+        ...(testCase.workspace ? { workspaceId: testCase.workspace } : {}),
+      });
+      await rm(join(proposalsDir(h), `${first.proposalId}.json`));
+      const result = await pending(h);
+      if (testCase.reuse) expect(result.proposalId, testCase.label).toBe(copyId);
+      else {
+        expect(result.proposalId, testCase.label).not.toBe(copyId);
+        expect(await readProposal(h, result.proposalId)).toMatchObject({ proposalId: result.proposalId, workspaceId: "wks" });
+      }
+    }
+  });
+
+  it("dedupes the concurrent first open of the proposal store and keeps distinct records separate", async () => {
+    const h = await setupTeam();
+    expect(await directoryNames(h)).toBeNull();
+    const [a, b] = await Promise.all([runSpawn(h), runSpawn(h)]);
+    expect(a.isError, a.text).toBeUndefined();
+    expect(b.isError, b.text).toBeUndefined();
+    const aId = (a.structuredContent as { proposalId: string }).proposalId;
+    expect((b.structuredContent as { proposalId: string }).proposalId).toBe(aId);
+    expect(await directoryNames(h)).toEqual([`${aId}.json`]);
+    const stored = await readProposal(h, aId);
+    expect(stored).toMatchObject({ proposalId: aId, workspaceId: "wks", request: { memberId: "child-1" } });
+
+    const h2 = await setupTeam();
+    expect(await directoryNames(h2)).toBeNull();
+    const [c, d] = await Promise.all([
+      runSpawn(h2, { ...dedupeBase, memberId: "open-a", role: { ...dedupeBase.role, id: "role-open-a" } }),
+      runSpawn(h2, { ...dedupeBase, memberId: "open-b", role: { ...dedupeBase.role, id: "role-open-b" } }),
+    ]);
+    expect(c.isError, c.text).toBeUndefined();
+    expect(d.isError, d.text).toBeUndefined();
+    const cId = (c.structuredContent as { proposalId: string }).proposalId;
+    const dId = (d.structuredContent as { proposalId: string }).proposalId;
+    expect(cId).not.toBe(dId);
+    expect((await proposalFiles(h2)).sort()).toEqual([`${cId}.json`, `${dId}.json`].sort());
+    for (const id of [cId, dId]) expect(await readProposal(h2, id)).toMatchObject({ proposalId: id });
+  });
+});
+
+describe("TASK-039 B. policy edit and cap races", () => {
+  it("uses the old policy when the spawn holds the lock and the edit waits", async () => {
+    const h = await setupTeam();
+    const gate = h.f.hold("agentsList");
+    const spawn = runSpawn(h);
+    await gate.reached;
+    const edit = setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] }) }, h.ctx);
+    gate.release();
+    const [spawnResult, policy] = await Promise.all([spawn, edit]);
+    expect(spawnResult.isError, spawnResult.text).toBeUndefined();
+    expect(spawnResult.structuredContent).toMatchObject({ status: "pending" });
+    expect(policy.autoApprove).toBe(true);
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy?.autoApprove).toBe(true);
+    expect(await proposalFiles(h)).toHaveLength(1);
+  });
+
+  it("serializes a held spawn, a waiting policy edit and a later spawn in lock order", async () => {
+    const h = await setupTeam();
+    const gate = h.f.hold("agentsList");
+    const held = runSpawn(h, { ...dedupeBase, memberId: "race-a", role: { ...dedupeBase.role, id: "role-race-a" } });
+    await gate.reached;
+    const edit = setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] }) }, h.ctx);
+    await flush();
+    const later = runSpawn(h, { ...dedupeBase, memberId: "race-b", role: { ...dedupeBase.role, id: "role-race-b" } });
+    await flush();
+    gate.release();
+    const [heldResult, policy, laterResult] = await Promise.all([held, edit, later]);
+    expect(heldResult.isError, heldResult.text).toBeUndefined();
+    expect(heldResult.structuredContent).toMatchObject({ status: "pending", reason: expect.stringContaining("disabled") });
+    expect(policy.autoApprove).toBe(true);
+    expect(laterResult.isError, laterResult.text).toBeUndefined();
+    expect(laterResult.structuredContent).toMatchObject({ status: "spawned", memberId: "race-b" });
+    expect(await proposalFiles(h)).toHaveLength(1); // only the spawn that ran under the old policy
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy?.autoApprove).toBe(true);
+  });
+
+  it("admits exactly one concurrent spawn at the cap and queues the other as pending", async () => {
+    const h = await setupTeam();
+    await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 1, maxDepth: 2, allowedProviders: ["claude"] }) }, h.ctx);
+    const [x, y] = await Promise.all([
+      runSpawn(h, { ...dedupeBase, memberId: "cap-a", role: { ...dedupeBase.role, id: "role-cap-a" } }),
+      runSpawn(h, { ...dedupeBase, memberId: "cap-b", role: { ...dedupeBase.role, id: "role-cap-b" } }),
+    ]);
+    expect(x.isError, x.text).toBeUndefined();
+    expect(y.isError, y.text).toBeUndefined();
+    const statuses = [x, y].map(result => (result.structuredContent as { status: string }).status).sort();
+    expect(statuses).toEqual(["pending", "spawned"]);
+    const pendingResult = [x, y].find(result => (result.structuredContent as { status: string }).status === "pending")!;
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(p => p.id === (pendingResult.structuredContent as { proposalId: string }).proposalId);
+    if (view?.kind === "spawn") expect(view.reasons).toContain("count");
+    expect(await proposalFiles(h)).toHaveLength(1);
+    expect(h.f.agents.filter(agent => ["cap-a", "cap-b"].includes(agent.labels[MEMBER_LABEL] ?? ""))).toHaveLength(1);
+  });
+});
+
+describe("TASK-039 C. pending card prompt toggle", () => {
+  it("collapses the prompt by default with an accessible localized toggle and unchanged review controls", () => {
+    const source = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
+    expect(source).toContain("const [promptExpanded, setPromptExpanded] = useState(false);");
+    expect(source).toContain('const promptLabel = t(promptExpanded ? "proposals.hidePrompt" : "proposals.showPrompt");');
+    expect(source).toContain('{status === "pending" && <Pressable accessibilityRole="button" accessibilityLabel={promptLabel}');
+    expect(source).toContain('accessibilityRole="button"');
+    expect(source).toContain("accessibilityState={{ expanded: promptExpanded }}");
+    expect(source).toContain("colors.accent");
+    expect(source).toContain("onPress={() => setPromptExpanded(expanded => !expanded)}");
+    expect(source).toContain("{(status !== \"pending\" || promptExpanded) && <Text selectable style={{ color: colors.foregroundMuted }}>{request.role.promptBody}</Text>}");
+    expect(source.match(/request\.role\.promptBody/g)).toHaveLength(1);
+    expect(source).toContain('t("generatedMembers.approve")');
+    expect(source).toContain('t("spawn.acknowledge")');
+    expect(source).not.toContain('"Show prompt"');
+    expect(source).not.toContain('"Hide prompt"');
+    for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
+      expect(resource.proposals.showPrompt.trim().length, `${locale}.showPrompt`).toBeGreaterThan(0);
+      expect(resource.proposals.hidePrompt.trim().length, `${locale}.hidePrompt`).toBeGreaterThan(0);
+      expect(resource.proposals.showPrompt, `${locale}.prompt labels differ`).not.toBe(resource.proposals.hidePrompt);
+    }
   });
 });
