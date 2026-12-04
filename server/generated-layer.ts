@@ -236,6 +236,12 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
   };
 }
 
+// Claude checks path rules through Read and Edit, including the built-in search and write tools.
+const sensitivePathDenies = [
+  "/.agents/**", "/.git/**", "/.git", ".env", ".env.*",
+  "**/*.pem", "**/*.key", "**/id_rsa*", "**/.npmrc", "**/.netrc", "**/credentials*", "**/.aws/**", "**/.ssh/**",
+].flatMap(path => [`Read(${path})`, `Edit(${path})`]);
+
 export function claudeLimits(grants: GeneratedMember["grants"]): Pick<GeneratedMember, "options" | "env"> {
   const tools = new Set<string>(), allow = new Set<string>();
   for (const grant of grants) {
@@ -262,7 +268,7 @@ export function claudeLimits(grants: GeneratedMember["grants"]): Pick<GeneratedM
   const deny = ["Agent", "Task", "PowerShell", ...(tools.has("Bash") ? [] : ["Bash"])];
   return {
     options: { extraArgs: { "strict-mcp-config": null, "no-chrome": null, "disable-slash-commands": null, tools: [...tools].join(",") },
-      disallowedTools: deny, settings: { permissions: { allow: [...allow], deny } } },
+      disallowedTools: deny, settings: { permissions: { allow: [...allow], deny: [...deny, ...sensitivePathDenies] } } },
     env: { ENABLE_CLAUDEAI_MCP_SERVERS: "false" },
   };
 }

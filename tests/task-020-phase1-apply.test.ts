@@ -365,6 +365,10 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
     expect(revCreate.config.mcpServers).toEqual({});
     expect(createEnvs.get("rev-1")?.ENABLE_CLAUDEAI_MCP_SERVERS).toBe("false");
     expect(createEnvs.get("run-1")?.ENABLE_CLAUDEAI_MCP_SERVERS).toBe("false");
+    const sensitiveDenies = [
+      "/.agents/**", "/.git/**", "/.git", ".env", ".env.*",
+      "**/*.pem", "**/*.key", "**/id_rsa*", "**/.npmrc", "**/.netrc", "**/credentials*", "**/.aws/**", "**/.ssh/**",
+    ].flatMap(path => [`Read(${path})`, `Edit(${path})`]);
     expect(revCreate.config.options).toEqual({
       extraArgs: {
         "strict-mcp-config": null, "no-chrome": null, "disable-slash-commands": null,
@@ -374,7 +378,7 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
       settings: {
         permissions: {
           allow: ["Read(/src/**)", "Edit(/tests/*.ts)", "WebSearch", "WebFetch(domain:docs.anthropic.com)"],
-          deny: ["Agent", "Task", "PowerShell", "Bash"],
+          deny: ["Agent", "Task", "PowerShell", "Bash", ...sensitiveDenies],
         },
       },
     });
@@ -388,7 +392,7 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
       settings: {
         permissions: {
           allow: ["Read(/README.md)"],
-          deny: ["Agent", "Task", "PowerShell"],
+          deny: ["Agent", "Task", "PowerShell", ...sensitiveDenies],
         },
       },
     });
