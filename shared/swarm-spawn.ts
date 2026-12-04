@@ -2,7 +2,7 @@ import { SpawnPolicyReasonSchema } from "./spawn-policy";
 import { TEAM_SEND_MESSAGE_TOOL } from "./team-feed";
 import { z } from "zod";
 import { LaunchSchema, ResearchIdSchema } from "./research-team";
-import { SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
+import { PROPOSE_MODEL_GUIDE_TOOL, SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
 
 const text = z.string().trim().min(1);
 export const SWARM_SPAWN_TOOL = "swarm_spawn_member";
@@ -37,10 +37,11 @@ export const GeneratedFeedEventSchema = z.object({
 export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;
 
 
-export const GENERATED_CODEX_PASEO_TOOLS = [SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, TEAM_SEND_MESSAGE_TOOL] as const;
+export const GENERATED_CODEX_PASEO_TOOLS = [PROPOSE_MODEL_GUIDE_TOOL, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, TEAM_SEND_MESSAGE_TOOL] as const;
 export type GeneratedCodexTool = typeof GENERATED_CODEX_PASEO_TOOLS[number];
 export function generatedCodexPaseoTools(grants: readonly SwarmGrant[]): GeneratedCodexTool[] {
   return [
+    ...(grants.some(grant => grant.capability === "swarm.propose") ? [PROPOSE_MODEL_GUIDE_TOOL] as const : []),
     ...(grants.some(grant => grant.capability === "swarm.spawn") ? [SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL] as const : []),
     ...(grants.some(grant => grant.capability === "team.message") ? [TEAM_SEND_MESSAGE_TOOL] as const : []),
   ];

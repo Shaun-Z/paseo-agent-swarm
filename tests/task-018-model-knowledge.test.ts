@@ -145,6 +145,7 @@ describe("TASK-018 2. swarm_model_guide (Orchestrator-only catalog intersection)
 
   it("treats a missing models.yaml as empty and splits available, availableWithoutKnowledge, and knowledgeNotOnHost with modes/thinking", async () => {
     const { f, lead, guideTool, toolCtx } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
 
     f.setProvidersSnapshot({
       entries: [
@@ -408,6 +409,7 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
 
   it("allows upserts for models absent from the host catalog, enforces schema rules, and stores baseline + diff", async () => {
     const { f, lead, proposeGuideTool, toolCtx } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
 
     // Missing source on cited entry is rejected
     const bad = await proposeGuideTool.execute({ upserts: [sampleEntry({ sources: [] })] }, toolCtx(lead.id));
@@ -640,6 +642,7 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
 
   it("appends a separate .review.json on reject without altering the original proposal file or models.yaml", async () => {
     const { f, team, lead, proposeGuideTool, toolCtx } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
     const submit = await proposeGuideTool.execute({ upserts: [sampleEntry()] }, toolCtx(lead.id));
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
 
@@ -692,6 +695,7 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
     const outside = await realpath(await mkdtemp(join(tmpdir(), "paseo-outside-kb-")));
     cleanups.push(() => rm(outside, { recursive: true, force: true }));
     await mkdir(join(f.root, ".agents"), { recursive: true });
+    await rm(join(f.root, ".agents/swarm-knowledge"), { recursive: true, force: true });
     await symlink(outside, join(f.root, ".agents/swarm-knowledge"));
     const guideTool = leadSession!.tools.find(t => t.name === "swarm_model_guide")!;
     const symlinkRead = await guideTool.execute({}, { agent: { id: lead.id, workspaceId: "wks" } } as never);

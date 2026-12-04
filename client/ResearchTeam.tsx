@@ -3,7 +3,7 @@ import { fitMemberGraph, MEMBER_CARD_HEIGHT, MEMBER_CARD_WIDTH, memberCommunicat
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTabState, useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
@@ -249,6 +249,7 @@ export function ResearchGraph({
 
 export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, ...surface }: Surface & { target: Target; onBack?(): void; onApplied?(result: Applied): void; openDashboard?(): void }) {
   const { t } = useTranslation(messages);
+  const toast = useToast();
   const c = surface.theme.colors;
   const query = useResearch(target);
   const providerIcons = useProviderIcons();
@@ -287,7 +288,10 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     changeDraft(current => ({ ...current, hasSavedDefinition: true, teamIdEditable: false, members: current.members.map(member => savedIds.get(member.rowKey) === member.id ? { ...member, saved: true } : member) }));
     await invalidateTeamQueries(cache);
     setSaved(true);
-    onApplied?.(result);
+    if (onApplied) {
+      for (const warning of result.warnings ?? []) toast.show(t(`applyWarnings.${warning}`));
+      onApplied(result);
+    }
   } });
   const restart = useMutation({ mutationFn: (memberId: string) => reset({ workspaceId: "workspaceId" in target ? target.workspaceId : save.data!.workspaceId, memberId }), onSuccess: () => { setResetRow(null); void invalidateTeamQueries(cache); } });
   const discard = () => {
@@ -491,6 +495,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {!parsed.success && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(needsLaunchSettings ? "research.ui.chooseProfiles" : "research.ui.requiredSettings")}</Text>}
     {save.isPending && <Text style={{ color: c.foregroundMuted }}>{t("research.applying")}</Text>}
     {saved && <Text style={{ color: c.statusSuccess }}>{t("research.saved")}</Text>}
+    {save.isSuccess && save.data.warnings?.map(warning => <Text accessibilityRole="alert" key={warning} style={{ color: c.statusWarning }}>{t(`applyWarnings.${warning}`)}</Text>)}
     {(save.error || restart.error || reload.error) && <Text style={{ color: c.statusDanger }}>{String(save.error ?? restart.error ?? reload.error)}</Text>}
     </ScrollView>
   </View>;

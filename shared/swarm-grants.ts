@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { TEAM_ID_PATTERN } from "./team-storage";
 
+export const PROPOSE_MODEL_GUIDE_TOOL = "swarm_propose_model_guide";
 export const PASEO_READ_TOOLS = ["list_providers", "list_models", "inspect_provider"] as const;
 const memberId = z.string().trim().regex(TEAM_ID_PATTERN);
 const projectGlob = z.string().trim().min(1).refine(value =>
@@ -40,6 +41,11 @@ export function allowsSwarmTool(role: RoleGrantSource | undefined, capability: "
   if (!role.grants) return capability !== "swarm.spawn";
   return role.grants.some(grant => grant.capability === capability &&
     (grant.capability !== "team.message" || grant.scope === undefined || grant.scope === "*" || (!!recipient && grant.scope.includes(recipient))));
+}
+
+/** Only the Orchestrator inherits the legacy default for guide proposals. */
+export function canProposeModelGuide(role: RoleGrantSource | undefined, isOrchestrator: boolean) {
+  return (isOrchestrator || !!role?.grants) && allowsSwarmTool(role, "swarm.propose");
 }
 
 export function deniedCapabilityIssue(value: unknown) {

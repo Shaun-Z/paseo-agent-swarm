@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
@@ -114,6 +114,7 @@ describe("TASK-022 1. Per-field provenance, source index validation, and derived
 
   it("persists v2 proposals and models.yaml without entry-level confidence while deriving confidence on read", async () => {
     const { f, team, proposeGuideTool, guideTool, toolCtx } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
     f.setProvidersSnapshot({
       entries: [{
         provider: "test", enabled: true, status: "ready",
@@ -225,6 +226,7 @@ describe("TASK-022 2. v1 guide migration on read/write and v1 proposal needs-res
 
   it("reads historical v1 proposals as needs-resubmission, refuses approve before any file write, and still permits reject", async () => {
     const { f, team, lead } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
     const legacyProposalId = "44444444-4444-4444-8444-444444444444";
     const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
     await mkdir(dir, { recursive: true });

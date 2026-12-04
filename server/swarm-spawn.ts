@@ -64,7 +64,7 @@ function allowsDelegation(grant: SwarmGrant, parent: readonly SwarmGrant[]) {
   );
 }
 
-async function actor(state: Pick<SwarmState, "paseo" | "own" | "effective" | "workspaceId">, memberId: string, agentId: string) {
+export async function swarmActor(state: Pick<SwarmState, "paseo" | "own" | "effective" | "workspaceId">, memberId: string, agentId: string) {
   const { paseo, own, effective, workspaceId } = state;
   const seen = new Set<string>();
   const chain = [];
@@ -79,13 +79,13 @@ async function actor(state: Pick<SwarmState, "paseo" | "own" | "effective" | "wo
       (launch && launch.sessions.get(agent.id) !== current.memberId)) throw new Error("The caller must have an active Swarm session and approval.");
     const role = memberRole(effective.team, current.memberId);
     if (!role) throw new Error("The caller's Role is no longer configured.");
-    chain.push(role);
+    chain.push({ memberId: current.memberId, role });
     if (!launch?.parent) {
       if (launch) {
         if (launch.orchestratorMemberId !== own.team.orchestratorMemberId) throw new Error("The generated Orchestrator changed.");
         const orchestrator = memberRole(own.team, launch.orchestratorMemberId);
         if (!orchestrator) throw new Error("The generated Orchestrator is no longer configured.");
-        chain.push(orchestrator);
+        chain.push({ memberId: launch.orchestratorMemberId, role: orchestrator });
       }
       return { chain, depth: effective.launch.get(memberId)?.parent?.depth ?? (effective.launch.has(memberId) ? 1 : 0) };
     }
@@ -94,15 +94,15 @@ async function actor(state: Pick<SwarmState, "paseo" | "own" | "effective" | "wo
 }
 
 /** Topology exceptions permit delivery to the direct parent and current Orchestrator only. */
-export async function mayMessageSpawnedMember(state: Parameters<typeof actor>[0], sender: string, agentId: string, recipient: string) {
+export async function mayMessageSpawnedMember(state: Parameters<typeof swarmActor>[0], sender: string, agentId: string, recipient: string) {
   const parent = state.effective.launch.get(sender)?.parent;
   if (!parent) return false;
-  const auth = await actor(state, sender, agentId).catch(() => null);
+  const auth = await swarmActor(state, sender, agentId).catch(() => null);
   if (!auth) return false;
   if (recipient === parent.memberId || recipient === state.own.team.orchestratorMemberId) {
-    return auth.chain[0]?.grants?.some(grant => grant.capability === "team.message") ?? false;
+    return auth.chain[0]?.role.grants?.some(grant => grant.capability === "team.message") ?? false;
   }
-  return auth.chain.every(role => allowsSwarmTool(role, "team.message", recipient));
+  return auth.chain.every(({ role }) => allowsSwarmTool(role, "team.message", recipient));
 }
 
 function proposalInput(raw: unknown) {
@@ -115,9 +115,9 @@ function proposalInput(raw: unknown) {
 }
 
 async function checkSpawn(state: SwarmState, request: SpawnMemberInput, parentMemberId: string, parentAgentId: string) {
-  const auth = await actor(state, parentMemberId, parentAgentId);
-  if (auth.chain.some(role => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
-  if (request.role.grants.some(grant => auth.chain.some(role => role.grants && !allowsDelegation(grant, role.grants)))) {
+  const auth = await swarmActor(state, parentMemberId, parentAgentId);
+  if (auth.chain.some(({ role }) => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
+  if (request.role.grants.some(grant => auth.chain.some(({ role }) => role.grants && !allowsDelegation(grant, role.grants)))) {
     throw new Error("A child grant exceeds the current parent Swarm grants.");
   }
   const { effective: { team }, root, paseo } = state;
@@ -184,8 +184,8 @@ async function spawn(state: SwarmState, request: SpawnMemberInput, scope: Orches
     const retry: Proposal = { kind: "spawn", proposalId: matching.intent.proposalId, workspaceId: state.workspaceId,
       createdAt: matching.intent.selection.createdAt, parent: matching.intent.parent, request, reasons: [] };
     if (matching.intent.selection.proposalHash === generatedHash(retry)) {
-      const auth = await actor(state, scope.senderMemberId, scope.senderAgentId);
-      if (auth.chain.some(role => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
+      const auth = await swarmActor(state, scope.senderMemberId, scope.senderAgentId);
+      if (auth.chain.some(({ role }) => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
       return admit(state, retry);
     }
   }
@@ -278,9 +278,9 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
     if (own.team.members.some(member => member.id === target)) throw new Error("Spec members cannot be terminated.");
     const node = nodes.get(target);
     if (!node) throw new Error("Unknown generated member in this Swarm.");
-    const caller = await actor(state, byMemberId, agentId);
+    const caller = await swarmActor(state, byMemberId, agentId);
     if (byMemberId !== own.team.orchestratorMemberId &&
-      (!caller.chain.every(role => allowsSwarmTool(role, "swarm.spawn")) || !descendsFrom(nodes, target, byMemberId, agentId))) {
+      (!caller.chain.every(({ role }) => allowsSwarmTool(role, "swarm.spawn")) || !descendsFrom(nodes, target, byMemberId, agentId))) {
       throw new Error("Only the Orchestrator or an ancestor with swarm.spawn can terminate this member.");
     }
   }

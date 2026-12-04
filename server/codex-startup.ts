@@ -9,7 +9,7 @@ export const CodexStartupSchema = z.strictObject({
   approvalPolicy: z.literal("never"),
 });
 export const CodexObservationSchema = CodexStartupSchema.extend({
-  paseoTools: z.array(z.enum(GENERATED_CODEX_PASEO_TOOLS)).max(3).refine(tools => {
+  paseoTools: z.array(z.enum(GENERATED_CODEX_PASEO_TOOLS)).max(GENERATED_CODEX_PASEO_TOOLS.length).refine(tools => {
     const spawning = tools.includes("swarm_spawn_member");
     return spawning === tools.includes("swarm_terminate_member") && tools.every((tool, i) => i === 0 || tools[i - 1]! < tool);
   }),

@@ -1,6 +1,10 @@
 // UI text. English is the default; Paseo picks the resource for the app's language.
 
 export const en = {
+  applyWarnings: {
+    "model-guide-invalid": "The Project model guide is invalid. Check .agents/swarm-knowledge/models.yaml.",
+    "model-guide-seed-failed": "Apply succeeded. The Project model guide could not be seeded. Check .agents/swarm-knowledge and try Apply again.",
+  },
   spawn: {
     policy: "Spawn policy",
     auto: "Automatically approve in-policy spawns",
@@ -387,6 +391,10 @@ export const en = {
 type Shape<T> = { readonly [K in keyof T]: T[K] extends string ? string : Shape<T[K]> };
 
 export const ko: Shape<typeof en> = {
+  applyWarnings: {
+    "model-guide-invalid": "프로젝트 모델 가이드가 올바르지 않습니다. .agents/swarm-knowledge/models.yaml을 확인하세요.",
+    "model-guide-seed-failed": "적용했습니다. 프로젝트 모델 가이드의 초기 파일을 만들지 못했습니다. .agents/swarm-knowledge를 확인하고 다시 적용하세요.",
+  },
   spawn: {
     policy: "생성 정책",
     auto: "정책 범위 내 생성을 자동 승인",
@@ -771,6 +779,10 @@ export const ko: Shape<typeof en> = {
 };
 
 export const ja: Shape<typeof en> = {
+  applyWarnings: {
+    "model-guide-invalid": "プロジェクトのモデルガイドが無効です。.agents/swarm-knowledge/models.yaml を確認してください。",
+    "model-guide-seed-failed": "適用しました。プロジェクトのモデルガイドの初期ファイルを作成できませんでした。.agents/swarm-knowledge を確認して、もう一度適用してください。",
+  },
   spawn: {
     policy: "生成ポリシー",
     auto: "ポリシー内の生成を自動承認",
@@ -1155,6 +1167,10 @@ export const ja: Shape<typeof en> = {
 };
 
 export const zh: Shape<typeof en> = {
+  applyWarnings: {
+    "model-guide-invalid": "项目模型指南无效。请检查 .agents/swarm-knowledge/models.yaml。",
+    "model-guide-seed-failed": "已应用，但未能创建项目模型指南的初始文件。请检查 .agents/swarm-knowledge 后重试应用。",
+  },
   spawn: {
     policy: "生成策略",
     auto: "自动批准符合策略的生成请求",

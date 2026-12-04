@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
@@ -267,6 +267,7 @@ describe("TASK-025 1. v3 schema, route uniqueness, v2 migration, conflicts, and 
 
   it("refuses pending v2 proposals (re-propose (v3)) without writes while keeping already-approved v2 history readable", async () => {
     const { f, team, lead } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
     const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
     await mkdir(dir, { recursive: true });
     const pendingV2Id = "55555555-5555-4555-8555-555555555555";
@@ -615,6 +616,7 @@ describe("TASK-025 3. Entry-level baselines, global whole-file checks, route con
 
   it("rejects >256 KiB proposal payloads cleanly and rejects canceled/partial tool inputs without writes or echoes", async () => {
     const { f, team, proposeGuideTool, toolCtx } = await setupTeam();
+    await rm(join(f.root, MODEL_GUIDE_FILE), { force: true });
     const secret = "sk-ant-api03-CanceledSecretNeverEcho1234567890";
     const oversized = { upserts: [v3Entry({ notes: "x".repeat(MODEL_GUIDE_PROPOSAL_LIMIT) })] };
     expect(validateModelGuideUpdate(oversized).issues[0]?.message).toContain("256 KiB");

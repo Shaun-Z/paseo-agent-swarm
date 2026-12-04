@@ -11,6 +11,7 @@ import { providerCatalogEntries } from "../shared/provider-catalog";
 import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, PackageResearchTeamSchema, ProjectPathSchema, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
 import type { researchApplyRpc, researchExportRpc, researchLoadRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { launchCatalog } from "./launch-catalog";
+import { seedProjectModelGuide } from "./model-guide";
 import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
 import { allPages } from "./pagination";
 import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-settings";
@@ -206,7 +207,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors };
 }
 /** Apply using a context read under the caller's Project write lock. */
-export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent } = {}) {
+export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean } = {}) {
   const { resetId, storageOriginId, approval } = options;
   if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Team workspace must match the current workspace");
   const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
@@ -293,6 +294,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
     await atomic(join(project.root, file), serializeTeamConfig(file, spec, source));
   }
+  const guideWarning = options.seedModelGuide ? await seedProjectModelGuide(root) : undefined;
   await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
   if (!approval) for (const { agent } of entries) if (!agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === team.id && !team.members.some(member => member.id === agent.labels[MEMBER_LABEL])) await paseo.agents.ref(agent.id).archive();
   // Save routing after each successful create so partial failure is recoverable.
@@ -334,7 +336,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
-  return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file) };
+  return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file), ...(guideWarning ? { warnings: [guideWarning] } : {}) };
 }
 export async function applyResearch({ team: input, bindings, storageOriginId, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
   const team = PackageResearchTeamSchema.parse(input);
@@ -345,7 +347,7 @@ export async function applyResearch({ team: input, bindings, storageOriginId, ..
     const existing = context.own?.team;
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
     const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy } : team;
-    return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin });
+    return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true });
   });
 }
 
