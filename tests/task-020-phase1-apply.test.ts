@@ -278,9 +278,9 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
 
     process.env.PASEO_HOME = paseoHome;
 
-    // Non-Claude member refused.
+    // Unsupported provider refused under Phase-1 admission rules.
     const nonClaude = await proposeAndSelect({}, { "rev-1": { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" } });
-    await expect(approveMemberProposal({ workspaceId: "wks", ...nonClaude }, ctx)).rejects.toThrow(/only Claude members/i);
+    await expect(approveMemberProposal({ workspaceId: "wks", ...nonClaude }, ctx)).rejects.toThrow(/supported OpenCode or Pi members/i);
 
     // bypassPermissions / dontAsk mode refused.
     const bypass = await proposeAndSelect({}, { "rev-1": { modeId: "bypassPermissions" } });

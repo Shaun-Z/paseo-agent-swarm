@@ -21,6 +21,7 @@ import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from 
 import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
+import { GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
@@ -300,14 +301,20 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     const prompt = prompts.get(member.id)!;
     directory.members = directory.members.filter(entry => entry.id !== member.id);
     let agent: ReturnType<typeof candidates>[number] | undefined = candidates(entries, workspaceId, team.id, member.id)[0];
+    const extra = generated.launch.get(member.id);
+    const profile = extra?.member.profile;
+    if (!approval && (!agent || member.id === resetId) && (profile?.provider === "opencode" || profile?.provider === "pi")) {
+      if (await generatedHarnessVersion(paseo, profile.provider) !== profile.version) {
+        throw new Error(`The provider version changed for generated member ${member.id}. Remove the member and approve a replacement.`);
+      }
+    }
     if (member.id === resetId && agent) { await paseo.agents.ref(agent.id).archive(); agent = undefined; }
     if (!agent) {
       const { provider, model, ...settings } = member.launchSnapshot;
-      const extra = generated.launch.get(member.id);
       const agentId = extra ? await reserveGeneratedSession(root, project.id, team.id, extra.key, member.id) : undefined;
       const handle = await paseo.workspaces.ref(workspaceId).agents.create({
         config: { provider: `${provider}/${model}`, ...settings, systemPrompt: prompt.systemPrompt,
-          ...(extra ? { modeId: settings.modeId ?? "default", options: extra.member.options, mcpServers: {} } : {}) },
+          ...(extra ? { options: extra.member.options, mcpServers: {} } : {}) },
         env: extra ? { ...env, ...extra.member.env } : env,
         ...(agentId ? { agentId } : {}),
         idempotencyKey: agentId ?? (resetId === member.id ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`),
@@ -315,6 +322,11 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
         labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: member.id, [CONFIG_LABEL]: prompt.fingerprint, role: member.roleId,
           ...(extra ? { [GENERATED_LABEL]: extra.key } : {}),
           ...(member.id === team.orchestratorMemberId ? { [LABEL]: "orchestrator" } : {}) },
+      }).catch(error => {
+        if (profile?.provider === "pi" || profile?.provider === "opencode") {
+          throw new GeneratedStartupError(member.id, generatedHarnessName(profile.provider), error);
+        }
+        throw error;
       });
       if (agentId && handle.id !== agentId) throw new Error("The host did not honor the generated session reservation.");
       directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint });

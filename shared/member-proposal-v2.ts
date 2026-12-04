@@ -1,3 +1,4 @@
+import { GeneratedLimitSchema } from "./generated-profiles";
 import { z } from "zod";
 import { type ModelGuide, modelGuideKey, modelGuideRouteEntries, modelGuideRouteMetrics } from "./model-guide";
 import { providerCatalogEntries, type ProviderCatalogSnapshot } from "./provider-catalog";
@@ -62,6 +63,9 @@ export const MemberProposalV2ViewSchema = StoredMemberProposalV2Schema.extend({
   selection: MemberSelectionSchema.nullable(),
   selectionHash: z.hash("sha256").optional(),
   approval: z.enum(["approved", "failed"]).optional(),
+  memberLimits: z.array(z.object({
+    compositionId: id, memberId: id, limit: GeneratedLimitSchema,
+  })).optional(),
 });
 
 export type MemberProposalV2 = z.infer<typeof MemberProposalV2Schema>;

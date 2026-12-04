@@ -5,7 +5,8 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { researchProposalsRpc } from "../shared/research-rpc";
 import { modelGuideMigrationConflicts, ModelGuideRecordSchema } from "../shared/model-guide";
-import { estimateCompositions, MemberProposalV2ToolSchema, StoredMemberProposalV2Schema, validateMemberProposalV2 } from "../shared/member-proposal-v2";
+import { generatedLimit } from "../shared/generated-profiles";
+import { applySelectionOverride, estimateCompositions, MemberProposalV2ToolSchema, StoredMemberProposalV2Schema, validateMemberProposalV2 } from "../shared/member-proposal-v2";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { latestMemberSelection } from "./member-selections";
 import { proposalSecretIssues, StoredSwarmProposalSchema, utf8Bytes } from "../shared/swarm-proposal";
@@ -129,6 +130,11 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     proposals.push({ ...record, estimates: estimateCompositions(record.proposal, knowledge, new Date()),
       status: !catalog ? "unavailable" : issues.length ? "stale" : "valid", issues,
       selection, selectionHash: selection ? generatedHash(selection) : undefined,
+      memberLimits: record.proposal.compositions.flatMap(choice => choice.members.map(member => ({
+        compositionId: choice.id, memberId: member.id,
+        limit: generatedLimit(applySelectionOverride(member.launchSnapshot,
+          selection?.compositionId === choice.id ? selection.overrides[member.id] : undefined).provider),
+      }))),
       approval: approved ? "approved" : failed ? "failed" : undefined,
     });
   }

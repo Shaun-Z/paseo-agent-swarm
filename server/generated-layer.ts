@@ -20,16 +20,36 @@ const OptionsSchema = z.object({
   disallowedTools: z.array(z.string()),
   settings: z.object({ permissions: z.object({ allow: z.array(z.string()), deny: z.array(z.string()) }) }),
 });
+const permission = z.enum(["allow", "deny"]);
+const deny = z.literal("deny");
+const OpenCodeOptionsSchema = z.strictObject({ auto_accept: z.literal(false), permission: z.strictObject({
+  read: permission, edit: permission, websearch: permission, webfetch: permission,
+  bash: deny, task: deny, external_directory: deny, glob: deny, grep: deny, list: deny,
+}) });
+const grants = ResearchRoleSchema.required({ grants: true }).shape.grants;
+const member = MemberSchema.extend({ grants });
+const version = z.string().regex(/^\d+\.\d+\.\d+$/);
+const GeneratedMemberSchema = z.union([
+  member.extend({
+    profile: z.strictObject({ provider: z.literal("claude"), policy: z.literal("best-effort") }).optional(),
+    options: OptionsSchema, env: z.object({ ENABLE_CLAUDEAI_MCP_SERVERS: z.literal("false") }),
+  }),
+  member.extend({
+    profile: z.strictObject({ provider: z.literal("opencode"), policy: z.literal("best-effort"), version }),
+    options: OpenCodeOptionsSchema, env: z.strictObject({}),
+  }),
+  member.extend({
+    profile: z.strictObject({ provider: z.literal("pi"), policy: z.literal("unrestricted"), version, acknowledged: z.literal(true) }),
+    options: z.strictObject({}), env: z.strictObject({}),
+  }),
+]).refine(value => value.launchSnapshot.provider === (value.profile?.provider ?? "claude"));
 const IntentSchema = z.object({
   projectId: z.string(), teamId: ResearchIdSchema, workspaceId: z.string(), policyRevision: z.literal(GENERATED_POLICY),
   orchestratorMemberId: ResearchIdSchema,
   proposalId: z.uuid(), selection: MemberSelectionSchema, selectionHash: z.hash("sha256"),
   approvedAt: z.iso.datetime(), tier: z.enum(["economy", "balanced", "premium", "custom"]),
   roles: z.array(ResearchRoleSchema.required({ grants: true }).extend({ promptHash: z.hash("sha256") })),
-  members: z.array(MemberSchema.extend({
-    options: OptionsSchema, env: z.object({ ENABLE_CLAUDEAI_MCP_SERVERS: z.literal("false") }),
-    grants: ResearchRoleSchema.required({ grants: true }).shape.grants,
-  })),
+  members: z.array(GeneratedMemberSchema),
 });
 const ApprovalSchema = z.object({ completedAt: z.iso.datetime() });
 const SessionSchema = z.object({ agentId: z.uuid(), memberId: ResearchIdSchema });
@@ -200,6 +220,19 @@ export async function activeGenerated(root: string, projectId: string, team: Res
   return entries;
 }
 
+/** Only the reserved Pi create can attach dormant tools before the approval commits. */
+export async function pendingPiOpen(root: string, projectId: string, team: ResearchTeam, workspaceId: string,
+  key: string, agentId: string, memberId: string) {
+  const store = await generatedStore(root, projectId, team.id);
+  if (!store) return;
+  const entry = (await generatedEntries(store)).find(candidate => candidate.key === key && candidate.intent.workspaceId === workspaceId);
+  if (!entry || entry.status === "approved" || entry.removed.includes(memberId) || entry.sessions.get(agentId) !== memberId ||
+      !entry.intent.members.some(member => member.id === memberId && member.profile?.provider === "pi") ||
+      !mirrorMatches(await projectImportText(root, `${store.mirror}/${intentName(key)}`), entry.intent)) return;
+  // A retried approval can have a failed receipt and several old reservations. Only attach to the new create.
+  return entry;
+}
+
 export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]) {
   const roles = new Set(team.roles.map(role => role.id.toLowerCase()));
   const members = new Set(team.members.map(member => member.id.toLowerCase()));
@@ -225,7 +258,7 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
         throw new Error(`The Role or grants for generated member ${member.id} changed. Remove the member and submit a new proposal.`);
       }
       members.add(member.id.toLowerCase());
-      const { options, env, grants, ...definition } = member;
+      const { options, env, grants, profile, ...definition } = member;
       addedMembers.push(definition);
       launch.set(member.id, { key, member, orchestratorMemberId: intent.orchestratorMemberId, sessions });
     }
@@ -242,7 +275,7 @@ const sensitivePathDenies = [
   "**/*.pem", "**/*.key", "**/id_rsa*", "**/.npmrc", "**/.netrc", "**/credentials*", "**/.aws/**", "**/.ssh/**",
 ].flatMap(path => [`Read(${path})`, `Edit(${path})`]);
 
-export function claudeLimits(grants: GeneratedMember["grants"]): Pick<GeneratedMember, "options" | "env"> {
+export function claudeLimits(grants: GeneratedMember["grants"]): { options: z.infer<typeof OptionsSchema>; env: { ENABLE_CLAUDEAI_MCP_SERVERS: "false" } } {
   const tools = new Set<string>(), allow = new Set<string>();
   for (const grant of grants) {
     switch (grant.capability) {

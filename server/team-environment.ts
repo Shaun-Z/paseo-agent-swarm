@@ -9,7 +9,7 @@ import { projectOf, projectTeams, resolveProjectTeam } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
 import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamStorageRoot } from "./swarm-paths";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL } from "./generated-layer";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, pendingPiOpen } from "./generated-layer";
 
 import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
@@ -53,7 +53,13 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     if (errors.length) throw new Error(errors.join("\n"));
     if (!own) throw new Error("The team or member is no longer configured.");
     const { file } = own;
-    const generated = effectiveGenerated(own.team, await activeGenerated(root, project.id, own.team, request.workspaceId));
+    const entries = await activeGenerated(root, project.id, own.team, request.workspaceId);
+    const key = labels?.[GENERATED_LABEL];
+    if (key && request.reason === "create" && request.provider === "pi" && !entries.some(entry => entry.key === key)) {
+      const pending = await pendingPiOpen(root, project.id, own.team, request.workspaceId, key, request.agentId, memberId);
+      if (pending) entries.push(pending);
+    }
+    const generated = effectiveGenerated(own.team, entries);
     const team = generated.team, approved = generated.launch.get(memberId);
     if (labels?.[GENERATED_LABEL] && (!approved || approved.sessions.get(request.agentId) !== memberId)) return;
     if (!team.members.some(member => member.id === memberId) || labels?.[GENERATED_LABEL] !== approved?.key) {
@@ -61,7 +67,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     }
     if (workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The team definition does not match the Workspace title.");
     // Apply can open a session while holding the Project write lock, so this hook must stay outside it.
-    const env = await ensureTeamStorage(project.root, team.id);
+    const env: Record<string, string> = { ...await ensureTeamStorage(project.root, team.id), ...approved?.member.env };
     const tool = createTeamSendMessageTool({
       projectRoot: project.root,
       projectId: project.id,
@@ -71,6 +77,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       teamFile: file,
       senderMemberId: memberId,
       senderAgentId: request.agentId,
+      generatedKey: approved?.key,
       paseo,
       ensureStorage: ensureTeamStorage,
     });
@@ -85,7 +92,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL];
     return {
       ...request,
-      env: { ...request.env, ...env, ...approved?.member.env },
+      env: { ...request.env, ...env },
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), tool, ...orchestratorTools],
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), teamMessengerPrompt(team, memberId, !approved), ...(isOrchestrator ? [swarmProposalPrompt] : [])],
     };

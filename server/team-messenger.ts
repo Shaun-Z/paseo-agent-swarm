@@ -122,6 +122,7 @@ export function createTeamSendMessageTool(params: {
   teamFile?: string;
   senderMemberId: string;
   senderAgentId: string;
+  generatedKey?: string;
   paseo: Api;
   ensureStorage: (projectRoot: string, teamId: string) => Promise<Record<string, string>>;
 }) {
@@ -150,6 +151,10 @@ export function createTeamSendMessageTool(params: {
         }
         const team = generated.team;
         const senderApproval = generated.launch.get(params.senderMemberId);
+        if (params.generatedKey && (params.generatedKey !== senderApproval?.key ||
+            senderApproval.sessions.get(params.senderAgentId) !== params.senderMemberId)) {
+          return { isError: true, text: "The generated member does not have an active approval." };
+        }
         const role = senderApproval ? { grants: senderApproval.member.grants } : memberRole(team, params.senderMemberId);
         const parent = memberRole(team, team.orchestratorMemberId);
         if (!allowsSwarmTool(role, "team.message", input.toMemberId) ||
