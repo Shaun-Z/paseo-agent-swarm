@@ -1,11 +1,11 @@
 ---
 name: deploy
-description: Release this plugin. Bumps the version in package.json, tags and pushes it, creates a GitHub release on Shaun-Z/paseo-agent-team, and checks that the tag installs. Use when the user says "发布", "发版", "release", or "deploy".
+description: Release this plugin. Bumps the version in package.json, tags and pushes it, creates a GitHub release on Shaun-Z/paseo-agent-swarm, and checks that the tag installs. Use when the user says "发布", "发版", "release", or "deploy".
 ---
 
 # Deploy paseo-agent-swarm
 
-This repository is maintained independently. There is no Paseo registry listing, so a release is a tag plus a GitHub release; users install it with `paseo plugin add git:Shaun-Z/paseo-agent-team --ref v<version>`.
+This repository is maintained independently. There is no Paseo registry listing, so a release is a tag plus a GitHub release; users install it with `paseo plugin add git:Shaun-Z/paseo-agent-swarm --ref v<version>`.
 
 A release request authorizes every step below, including the push and the GitHub release. Stop and report instead of continuing when a check fails.
 
@@ -37,17 +37,20 @@ Build the notes from the commit subjects since the previous tag (or the whole hi
 
 ```bash
 git log --format='- %s' <previous>..v<version>~1
-gh release create v<version> --repo Shaun-Z/paseo-agent-team --title "v<version>" --notes "<notes>"
+gh release create v<version> --repo Shaun-Z/paseo-agent-swarm --title "v<version>" --notes "<notes>"
 ```
 
 ## 4. Check the release installs
 
-Do not touch the `paseo-agent-swarm` plugin installed on this host. Install the tag under a throwaway id, then remove it:
+Never touch plugins on the production daemon (`~/.paseo`); see AGENTS.md. Install the tag under a throwaway id on the development daemon home, then remove it:
 
 ```bash
-paseo plugin add git:Shaun-Z/paseo-agent-team --ref v<version> --id paseo-agent-swarm-release-check
-paseo plugin ls      # must be "running" with no error
-paseo plugin remove paseo-agent-swarm-release-check
+dev_home="$HOME/.paseo-dev"
+paseo --home "$dev_home" daemon start
+paseo --home "$dev_home" plugin add git:Shaun-Z/paseo-agent-swarm --ref v<version> --id paseo-agent-swarm-release-check
+paseo --home "$dev_home" plugin ls      # must be "running" with no error
+paseo --home "$dev_home" plugin remove paseo-agent-swarm-release-check
+paseo --home "$dev_home" daemon stop
 ```
 
 If it fails (for example the server runtime boundary rejecting an import), stop: the release is broken, so fix it and release the next patch.

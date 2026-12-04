@@ -65,7 +65,7 @@ Key details:
 
 ## Publishing
 
-- This repository (`Shaun-Z/paseo-agent-team`) is maintained independently of its original upstream. There is no Paseo registry listing; do not open PRs or issues on `getpaseo/plugins` or the original repository.
-- Releases follow `.claude/skills/deploy/SKILL.md`: bump the version, tag, push and create a GitHub release on `Shaun-Z/paseo-agent-team`.
-- Users install with `paseo plugin add git:Shaun-Z/paseo-agent-team` (optionally `--ref v<version>`) or from a local checkout with `paseo plugin install "$(pwd)"`. Both use the id `paseo-agent-swarm`, so `paseo plugin remove paseo-agent-swarm` before switching between them. A host that still has the earlier `paseo-agent-team` id installed must remove it first.
+- This repository (`Shaun-Z/paseo-agent-swarm`) is maintained independently of its original upstream. There is no Paseo registry listing; do not open PRs or issues on `getpaseo/plugins` or the original repository.
+- Releases follow `.claude/skills/deploy/SKILL.md`: bump the version, tag, push and create a GitHub release on `Shaun-Z/paseo-agent-swarm`.
+- Users install with `paseo plugin add git:Shaun-Z/paseo-agent-swarm` (optionally `--ref v<version>`) or from a local checkout with `paseo plugin install "$(pwd)"`. Both use the id `paseo-agent-swarm`, so `paseo plugin remove paseo-agent-swarm` before switching between them. A host that still has the earlier `paseo-agent-team` id installed must remove it first.
 - Keep `OVERVIEW.md` factual, with no install instructions, and update it and README "Limitations" when behaviour changes.

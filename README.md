@@ -18,7 +18,7 @@ Originally forked from `gyuha/paseo-agent-team`; this repository is now maintain
 From GitHub (latest `main`, or a release tag with `--ref v<version>`):
 
 ```bash
-paseo plugin add git:Shaun-Z/paseo-agent-team
+paseo plugin add git:Shaun-Z/paseo-agent-swarm
 paseo plugin ls
 ```
 
