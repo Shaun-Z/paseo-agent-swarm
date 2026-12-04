@@ -447,7 +447,7 @@ describe("TASK-028 4. Docs, UI route-override/confidence rendering, and 4-langua
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
     expect(readme).toMatch(/selected provider\/model routes/i);
-    expect(overview).toMatch(/cost tier, context window and maximum output/i);
+    expect(overview).toMatch(/cost tier, speed tier, context window and maximum output/i);
     expect(overview).toMatch(/selected provider\/model route/i);
 
     const view = readFileSync(resolve(__dirname, "../client/ModelGuideProposal.tsx"), "utf8");

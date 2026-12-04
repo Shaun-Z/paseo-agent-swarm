@@ -31,7 +31,7 @@ function GuideEntry({ entry, colors }: { entry: z.infer<typeof ModelGuideEntrySc
     </Text>}
     {entry.routes.map(route => {
       const { confidence } = modelGuideRouteMetrics(entry, route);
-      const hasOverrides = route.costTier || route.contextWindowTokens || route.maxOutputTokens;
+      const hasOverrides = route.costTier || route.speedTier || route.contextWindowTokens || route.maxOutputTokens;
       return <View key={modelGuideKey(route)} style={{ gap: 3 }}>
         <Text selectable style={{ color: colors.foregroundMuted }}>
           {route.provider}/{route.model} · {t(confidence === "verified" ? "modelGuide.verified" : "modelGuide.inferred")}
@@ -39,6 +39,9 @@ function GuideEntry({ entry, colors }: { entry: z.infer<typeof ModelGuideEntrySc
         </Text>
         {route.costTier && <Text selectable style={{ color: colors.foregroundMuted }}>
           {t("modelGuide.costTier", { value: route.costTier.value })} · {evidence(route.costTier)}
+        </Text>}
+        {route.speedTier && <Text selectable style={{ color: colors.foregroundMuted }}>
+          {t("modelGuide.speedTier", { value: route.speedTier.value })} · {evidence(route.speedTier)}
         </Text>}
         {route.contextWindowTokens && <Text selectable style={{ color: colors.foregroundMuted }}>
           {t("modelGuide.context", { count: route.contextWindowTokens.value })} · {evidence(route.contextWindowTokens)}

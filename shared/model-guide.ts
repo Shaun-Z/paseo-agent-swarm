@@ -43,10 +43,10 @@ const evidenceFields = {
   sourceIndexes: z.array(z.number().int().nonnegative()).optional().describe("Zero-based indexes into this entry's sources"),
 };
 const provenance = <S extends z.ZodType>(value: S) => z.strictObject({ value, ...evidenceFields });
-const routeMetricNames = ["costTier", "contextWindowTokens", "maxOutputTokens"] as const;
-const entryMetricNames = [...routeMetricNames, "speedTier"] as const;
+const metricNames = ["costTier", "speedTier", "contextWindowTokens", "maxOutputTokens"] as const;
 const routeMetricFields = {
   costTier: provenance(tier).optional(),
+  speedTier: provenance(tier).optional(),
   contextWindowTokens: provenance(contextTokens).optional(),
   maxOutputTokens: provenance(contextTokens).optional(),
 };
@@ -61,9 +61,9 @@ const attributedFields = {
   ...entryFields, contextWindowTokens: provenance(contextTokens).optional(), costTier: provenance(tier), speedTier: provenance(tier),
 };
 
-type EvidenceMetrics = Partial<Record<typeof entryMetricNames[number], z.infer<typeof attributedFields.costTier>>>;
+type EvidenceMetrics = Partial<Record<typeof metricNames[number], z.infer<typeof attributedFields.costTier>>>;
 function checkEvidence(metrics: EvidenceMetrics, sourceCount: number, ctx: z.RefinementCtx, path: (string | number)[] = []) {
-  for (const field of entryMetricNames) {
+  for (const field of metricNames) {
     const metric = metrics[field];
     if (!metric) continue;
     if (metric.basis === "cited" && !metric.sourceIndexes?.length) {
@@ -104,8 +104,8 @@ function migrateEntry({ provider, model, costTier, speedTier, contextWindowToken
   };
 }
 
-export function modelGuideConfidence(entry: Pick<ModelGuideEntry, typeof entryMetricNames[number]>) {
-  return entryMetricNames.every(field => entry[field]?.basis !== "inferred") ? "verified" : "inferred";
+export function modelGuideConfidence(entry: Pick<ModelGuideEntry, typeof metricNames[number]>) {
+  return metricNames.every(field => entry[field]?.basis !== "inferred") ? "verified" : "inferred";
 }
 
 export const modelGuideKey = ({ provider, model }: Route) => JSON.stringify([provider, model]);
@@ -180,7 +180,7 @@ export const ModelGuideToolSchema = z.looseObject({
     contextWindowTokens: looseMetric(contextTokens).optional(),
     maxOutputTokens: looseMetric(contextTokens).optional(),
     routes: z.array(z.looseObject({
-      ...keyFields, costTier: looseMetric(tier).optional(),
+      ...keyFields, costTier: looseMetric(tier).optional(), speedTier: looseMetric(tier).optional(),
       contextWindowTokens: looseMetric(contextTokens).optional(), maxOutputTokens: looseMetric(contextTokens).optional(),
     })),
   })).optional(),
@@ -320,11 +320,13 @@ function effectiveMetric(inherited: GuideMetric | undefined, override?: GuideMet
 
 export function modelGuideRouteMetrics(entry: ModelGuideEntry, route: Route) {
   const costTier = route.costTier ? { ...route.costTier, source: "route" as const } : { ...entry.costTier, source: "entry" as const };
+  const speedTier = route.speedTier ? { ...route.speedTier, source: "route" as const } : { ...entry.speedTier, source: "entry" as const };
   const contextWindowTokens = effectiveMetric(entry.contextWindowTokens, route.contextWindowTokens);
   const maxOutputTokens = effectiveMetric(entry.maxOutputTokens, route.maxOutputTokens);
-  const confidence = [costTier, contextWindowTokens, maxOutputTokens].every(metric => metric?.basis !== "inferred")
+  // Inherited speed retains its entry evidence and does not change existing route confidence.
+  const confidence = [costTier, route.speedTier, contextWindowTokens, maxOutputTokens].every(metric => metric?.basis !== "inferred")
     ? "verified" as const : "inferred" as const;
-  return { costTier, ...(contextWindowTokens && { contextWindowTokens }), ...(maxOutputTokens && { maxOutputTokens }), confidence };
+  return { costTier, speedTier, ...(contextWindowTokens && { contextWindowTokens }), ...(maxOutputTokens && { maxOutputTokens }), confidence };
 }
 
 export function modelGuideRouteEntries(guide: ModelGuide | undefined) {
