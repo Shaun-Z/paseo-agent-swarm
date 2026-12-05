@@ -29,6 +29,7 @@ export const researchBrowseHostRpc = defineRpc({ name: "research.browse-host", i
 export const MemberStateSchema = z.object({
   id: z.string(), agentId: z.string().nullable(), status: z.string(), pending: z.boolean(), error: z.string().nullable(),
   sessionSettings: SessionSettingsSchema.nullable(), settingsChanged: z.boolean(),
+  staleSessionIds: z.array(z.string()).optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema, SpawnProposalViewSchema])),
@@ -95,7 +96,10 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
 export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed"]);
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
   team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
-})), output: z.object({ workspaceId: z.string(), orchestratorAgentId: z.string(), file: z.string(), warnings: z.array(ApplyWarningSchema).optional() }) });
+})), output: z.object({
+  workspaceId: z.string(), orchestratorAgentId: z.string(), file: z.string(),
+  warnings: z.array(ApplyWarningSchema).optional(), staleSessionsArchived: z.array(z.string()).optional(),
+}) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });
 export const researchLoadRpc = defineRpc({ name: "research.load", input: target.and(z.object({ path: z.string().trim().min(1) })), output: z.object({ file: z.string(), team: PackageResearchTeamSchema }) });
 export const researchExportRpc = defineRpc({ name: "research.export", input: z.object({ workspaceId: z.string(), path: z.string().trim().min(1), overwrite: z.boolean().default(false) }), output: z.object({ file: z.string() }) });

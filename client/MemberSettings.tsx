@@ -22,6 +22,9 @@ export function CurrentMemberSettings({ state, colors }: { state?: MemberState; 
   if (!state?.sessionSettings) return null;
   return <View style={{ gap: 4 }}>
     <SettingsLine settings={state.sessionSettings} colors={colors} />
+    {!!state.staleSessionIds?.length && <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 11 }}>
+      {t("research.ui.staleSessions")}
+    </Text>}
     {state.settingsChanged && <>
       <Text style={{ color: colors.statusWarning, fontSize: 11 }}>{t("research.ui.settingsChanged")}</Text>
       <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{t("research.ui.resetUsesSaved")}</Text>

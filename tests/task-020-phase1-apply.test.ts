@@ -16,7 +16,7 @@ import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
 import type { MemberSelectionEdits } from "../shared/member-proposal-v2";
-import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
+import { MEMBER_LABEL, ResearchTeamSchema, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 
@@ -967,7 +967,7 @@ describe("TASK-042 promotion", () => {
     expect(h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "child-2" && !candidate.archivedAt)).toBeTruthy();
   });
 
-  it("invalidates the promotion alias after a reset so the new session is not the promoted one", async () => {
+  it("archives the promoted session on reset and reuses its replacement on the next Apply", async () => {
     const h = await setupPhase1Harness();
     await createGeneratedMembers(h);
     const oldAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
@@ -983,10 +983,66 @@ describe("TASK-042 promotion", () => {
 
     const reset = await resetResearchMember({ workspaceId: "wks", memberId: "rev-1" }, h.ctx);
     expect(reset.agentId).not.toBe(oldAgent.id);
+    expect(h.f.agents.find(agent => agent.id === oldAgent.id)?.archivedAt).toBeTruthy();
     const after = await readResearch({ workspaceId: "wks" }, h.ctx);
     expect(after.members.find(member => member.id === "rev-1")?.agentId).toBe(reset.agentId);
     expect(after.members.find(member => member.id === "rev-1")?.pending).toBe(false);
-    expect(after.members.find(member => member.id === "rev-1")?.agentId).not.toBe(oldAgent.id);
+    const creates = h.f.creates.length;
+    await applyResearch({ workspaceId: "wks", team: after.team as typeof h.team, bindings: {} }, h.ctx);
+    expect(h.f.creates).toHaveLength(creates);
+    const live = h.f.agents.filter(agent => agent.labels[MEMBER_LABEL] === "rev-1" && !agent.archivedAt);
+    expect(live.map(agent => agent.id)).toEqual([reset.agentId]);
+    expect(live[0]!.labels[GENERATED_LABEL]).toBeUndefined();
+  });
+
+  it.each(["configured", "promoted"] as const)("rearchives a revived %s session on Apply after a running reset", async kind => {
+    const h = await setupPhase1Harness();
+    const memberId = kind === "promoted" ? "rev-1" : "coder-a";
+    if (kind === "promoted") {
+      await createGeneratedMembers(h);
+      const request = promotionRequest("wks", [{ memberId }]);
+      const preview = await previewMemberPromotion(request, h.ctx);
+      await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    }
+    const oldAgent = h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === memberId)!;
+    oldAgent.status = "running";
+    const reset = await resetResearchMember({ workspaceId: "wks", memberId }, h.ctx);
+    expect(oldAgent.archivedAt).toBeTruthy();
+    expect(reset.agentId).not.toBe(oldAgent.id);
+
+    // Simulate Paseo resuming the persisted old turn after the archive response.
+    oldAgent.archivedAt = null;
+    const read = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(read.members.find(member => member.id === memberId)).toMatchObject({ agentId: reset.agentId, staleSessionIds: [oldAgent.id] });
+    const input = { workspaceId: "wks", team: ResearchTeamSchema.parse(read.team), bindings: {} };
+    const priorRuntime = await readResearchRuntime(h.f.root, h.team.id);
+    const originalDefinition = await readFile(join(h.f.root, read.file!), "utf8");
+    const creates = h.f.creates.length;
+
+    h.f.failArchiveFor(oldAgent.id);
+    await expect(applyResearch(input, h.ctx)).rejects.toThrow("agent is busy");
+    expect(oldAgent.archivedAt).toBeNull();
+    expect(await readResearchRuntime(h.f.root, h.team.id)).toEqual(priorRuntime);
+    expect(await readFile(join(h.f.root, read.file!), "utf8")).toBe(originalDefinition);
+    expect(h.f.creates).toHaveLength(creates);
+
+    expect((await applyResearch(input, h.ctx)).staleSessionsArchived).toEqual([oldAgent.id]);
+    expect(oldAgent.archivedAt).toBeTruthy();
+    expect(h.f.agents.filter(agent => agent.labels[MEMBER_LABEL] === memberId && !agent.archivedAt).map(agent => agent.id))
+      .toEqual([reset.agentId]);
+    expect((await applyResearch(input, h.ctx)).staleSessionsArchived).toBeUndefined();
+    expect(h.f.creates).toHaveLength(creates);
+  });
+
+  it("refuses to archive unbound duplicate sessions", async () => {
+    const h = await setupPhase1Harness();
+    const bound = h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "coder-a")!;
+    bound.archivedAt = "now";
+    const duplicateA = h.f.addAgent({ id: "unbound-a", workspaceId: "wks", labels: { ...bound.labels } });
+    const duplicateB = h.f.addAgent({ id: "unbound-b", workspaceId: "wks", labels: { ...bound.labels } });
+    await expect(applyResearch({ workspaceId: "wks", team: h.team, bindings: {} }, h.ctx))
+      .rejects.toThrow("Multiple sessions for member coder-a");
+    expect([duplicateA.archivedAt, duplicateB.archivedAt]).toEqual([null, null]);
   });
 
   it("refuses a parent rename while a live generated child depends on it, and allows it after termination", async () => {

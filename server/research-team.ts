@@ -195,10 +195,17 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       effective.members.some(member => member.id === agent.labels[MEMBER_LABEL]) && belongs(agent)) identities[agent.id] = agent.labels[MEMBER_LABEL]!;
     let prompts: Awaited<ReturnType<typeof compiled>> | undefined;
     try { prompts = await compiled(project.root, effective, own.file, undefined, generated); } catch (error) { errors.push(String(error)); }
-    try { const saved = await readResearchRuntime(project.root, team.id); if (saved?.workspaceId === workspace.id) Object.assign(bindings, saved.bindings); } catch (error) { errors.push(`Member directory: ${String(error)}`); }
+    let runtime: Awaited<ReturnType<typeof readResearchRuntime>> = null;
+    try {
+      const saved = await readResearchRuntime(project.root, team.id);
+      if (saved?.workspaceId === workspace.id) { runtime = saved; Object.assign(bindings, saved.bindings); }
+    } catch (error) { errors.push(`Member directory: ${String(error)}`); }
     for (const member of effective.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
-      const agent = agents[0];
+      const bound = runtime?.members.find(entry => entry.id === member.id)?.agentId;
+      const agent = agents.find(candidate => candidate.id === bound) ??
+        agents.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || a.id.localeCompare(b.id))[0];
+      const staleSessionIds = agents.filter(candidate => candidate.id !== agent?.id).map(candidate => candidate.id);
       const orchestratorLabelMismatch = (agent?.labels[LABEL] === "orchestrator") !== (member.id === team.orchestratorMemberId);
       const fingerprint = prompts?.get(member.id)?.fingerprint;
       const promotion = agent && generated && promotedSession(generated, workspace.id, member.id, agent);
@@ -209,13 +216,13 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
       members.push({ id: member.id, agentId: agent?.id ?? null, status: agent?.requiresAttention ? "attention" : agent?.status ?? "missing", pending,
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
-        error: agents.length > 1 ? "Multiple active sessions for this member; resolve them before applying." : null });
+        error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}) });
     }
   }
   return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors };
 }
 /** Apply using a context read under the caller's Project write lock. */
-export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean } = {}) {
+export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
   const { resetId, storageOriginId, approval } = options;
   if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Team workspace must match the current workspace");
   const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
@@ -259,12 +266,26 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     : undefined;
   let prompts = await compiled(root, team, file, copies, generated);
   let leadWorkspace = activeWorkspace;
+  const runtime = await existingRuntimeFile(root, team.id) ?? runtimeFile(team.id);
+  let previous: Awaited<ReturnType<typeof readResearchRuntimeFile>> = null;
+  try {
+    const saved = await readResearchRuntimeFile(root, runtime);
+    if (saved?.workspaceId === leadWorkspace?.id) previous = saved;
+  } catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
+  const staleSessions = new Set<string>();
   if (leadWorkspace) {
     const candidateWorkspaceId = leadWorkspace.id;
     for (const member of team.members) {
       const current = candidates(entries, leadWorkspace.id, team.id, member.id);
       const expected = generated.launch.get(member.id);
-      if (current.length > 1) throw new Error(`Multiple sessions for member ${member.id}`);
+      if (current.length > 1) {
+        const bound = previous?.members.filter(entry => entry.id === member.id) ?? [];
+        if (!options.archiveStaleSessions || expected || bound.length !== 1 ||
+            current.filter(agent => agent.id === bound[0].agentId).length !== 1) {
+          throw new Error(`Multiple sessions for member ${member.id}`);
+        }
+        for (const agent of current) if (agent.id !== bound[0].agentId) staleSessions.add(agent.id);
+      }
       if (current.some(agent => !promotedSession(generated, candidateWorkspaceId, member.id, agent) &&
         (agent.labels[GENERATED_LABEL] !== expected?.key || (expected && expected.sessions.get(agent.id) !== member.id)))) {
         throw new Error(`Conflicting sessions for member ${member.id}`);
@@ -281,6 +302,12 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const workspacePath = leadWorkspace.workspaceDirectory;
   if (workspacePath && await realpath(workspacePath) !== root) throw new Error("Research teams require a workspace in the Project checkout");
   const workspaceId = leadWorkspace.id;
+  // Validate every member before archiving. On failure, leave the definition and runtime binding intact.
+  for (const agentId of staleSessions) {
+    const { archivedAt } = await paseo.agents.ref(agentId).archive();
+    if (!archivedAt) throw new Error(`Could not archive stale session ${agentId}.`);
+    entries = entries.map(entry => entry.agent.id === agentId ? { ...entry, agent: { ...entry.agent, archivedAt } } : entry);
+  }
   let destinationAppeared = false;
   // Keep completed create-only copies if a later Apply step fails. A retry reuses them.
   for (const [path, contents] of copies ?? []) {
@@ -288,10 +315,6 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   }
   if (destinationAppeared) prompts = await compiled(root, team, file, undefined, generated);
   const env = await ensureTeamStorage(project.root, team.id);
-  const runtime = await existingRuntimeFile(root, team.id) ?? runtimeFile(team.id);
-  let previous: z.infer<typeof RuntimeSchema> | null = null;
-  try { const saved = await readResearchRuntimeFile(root, runtime); if (saved?.workspaceId === workspaceId) previous = saved; }
-  catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
   const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap(member => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [{ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" }] : []; }) };
   if (!inPackage && [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.startsWith(`${PROMPT_STORE}/`))) {
     const ignore = await promptIgnoreWrite(project.root);
@@ -348,7 +371,8 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
-  return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file), ...(guideWarning ? { warnings: [guideWarning] } : {}) };
+  return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
+    ...(guideWarning ? { warnings: [guideWarning] } : {}), ...(staleSessions.size ? { staleSessionsArchived: [...staleSessions] } : {}) };
 }
 export async function applyResearch({ team: input, bindings, storageOriginId, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
   const team = PackageResearchTeamSchema.parse(input);
@@ -359,7 +383,7 @@ export async function applyResearch({ team: input, bindings, storageOriginId, ..
     const existing = context.own?.team;
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
     const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy } : team;
-    return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true });
+    return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true, archiveStaleSessions: true });
   });
 }
 

@@ -445,13 +445,31 @@ describe("research sessions", () => {
     expect(stored.workspace).toBe("renamed");
     expect(stored.members).toHaveLength(3);
   });
-  it("refuses ambiguous active sessions instead of silently choosing a same-role agent", async () => {
+  it("archives an unbound plain duplicate on Apply and keeps the runtime-bound session", async () => {
     const f = await fixture(), team = teamFixture();
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     f.agents.push({ ...f.agents[1]!, id: "duplicate" });
-    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("Multiple sessions");
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    expect(applied.staleSessionsArchived).toEqual(["duplicate"]);
+    expect(f.archive).toHaveBeenCalledWith("duplicate");
+    expect(f.agents.find(agent => agent.id === "duplicate")?.archivedAt).toBeTruthy();
     expect(f.agents[0]!.labels[TEAM_LABEL]).toBe(team.id);
     expect(f.agents[0]!.labels[CONFIG_LABEL]).toHaveLength(64);
+  });
+  it("fails closed for a plain duplicate when no runtime session is bound", async () => {
+    const f = await fixture(), team = teamFixture();
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    f.agents.push({ ...f.agents[1]!, id: "unbound-duplicate" });
+    await rm(join(f.root, runtimeFile(team.id)));
+    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("Multiple sessions");
+    expect(f.agents.find(agent => agent.id === "unbound-duplicate")?.archivedAt).toBeNull();
+  });
+  it("fails closed when the unbound duplicate is a generated non-alias session", async () => {
+    const f = await fixture(), team = teamFixture();
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    f.agents.push({ ...f.agents[1]!, id: "generated-duplicate", labels: { ...f.agents[1]!.labels, "paseo-agent-swarm.approval": "foreign-receipt.1" } });
+    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow(/Conflicting sessions/i);
+    expect(f.agents.find(agent => agent.id === "generated-duplicate")?.archivedAt).toBeNull();
   });
   it("ignores retired definitions without converting files, prompts or sessions", async () => {
     const f = await fixture();

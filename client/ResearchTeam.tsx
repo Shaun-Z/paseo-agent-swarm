@@ -527,6 +527,9 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {save.isPending && <Text style={{ color: c.foregroundMuted }}>{t("research.applying")}</Text>}
     {saved && <Text style={{ color: c.statusSuccess }}>{t("research.saved")}</Text>}
     {save.isSuccess && save.data.warnings?.map(warning => <Text accessibilityRole="alert" key={warning} style={{ color: c.statusWarning }}>{t(`applyWarnings.${warning}`)}</Text>)}
+    {save.isSuccess && !!save.data.staleSessionsArchived?.length && <Text accessibilityRole="alert" style={{ color: c.foregroundMuted }}>
+      {t("research.ui.staleSessionsArchived", { ids: save.data.staleSessionsArchived.join(", ") })}
+    </Text>}
     {(save.error || restart.error || reload.error) && <Text style={{ color: c.statusDanger }}>{String(save.error ?? restart.error ?? reload.error)}</Text>}
     </ScrollView>
   </View>;

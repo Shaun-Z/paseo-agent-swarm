@@ -119,6 +119,8 @@ The plugin reads Project, Workspace, provider, Profile and agent metadata; local
 
 ## Limitations
 
+- Paseo can resume an archived session, including after a reset during a turn. Apply preserves the runtime-bound spec session and rearchives eligible duplicates in the same Swarm and Workspace.
+
 - Optional Role grants govern the plugin's own messaging, model guide, and proposal tools. The `paseo.read` scope lists Paseo provider tools. The guide checks the capability. Phase 1 native tool restrictions are best effort and come with no guarantee. Strict MCP excludes standard Project MCP discovery. User, Project and local Claude settings can add permission allows, and managed policy can take precedence. An unrestricted host shell is outside the approval-store boundary. Automatic approval uses the saved provider allowlist as standing acknowledgement. Manual approval retains the per-member acknowledgement.
 
 - Generated OpenCode members use supported v2 per-tool permissions and have shell and the native subagent action disabled. Path scopes and sensitive-path rules are not enforced. Roles with shell or host-scoped fetch grants cannot be approved for OpenCode. Provider and Project integrations can still expose capabilities beyond this profile.
