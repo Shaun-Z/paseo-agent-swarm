@@ -10,7 +10,7 @@ import { GENERATED_LABEL, GENERATED_POLICY, effectiveGenerated, generatedEntries
 import { generatedMemberProfile, removeGeneratedMember } from "../server/member-approvals";
 import { readGeneratedEvents } from "../server/generated-events";
 import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
-import { applyResearch, readResearch } from "../server/research-team";
+import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
 import { teamSessionEnvironment } from "../server/team-environment";
@@ -1260,5 +1260,77 @@ describe("TASK-043 spawn proposal isolation", () => {
     expect(view?.kind).toBe("spawn");
     if (view?.kind === "spawn") expect(view.status).toBe("pending");
     expect(await proposalFiles(h)).toEqual([`${spawn.proposalId}.json`]);
+  });
+});
+
+describe("TASK-054 generated feed restoration", () => {
+  const eventPath = (h: Awaited<ReturnType<typeof setupTeam>>, eventId: string) =>
+    join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/generated-events/${eventId}.json`);
+
+  it("records one restored event for a same-receipt replacement, leaves the spawn event unchanged, and adds nothing on retry", async () => {
+    const h = await setupTeam({ policy: autoSpawnPolicy });
+    const request = spawnRequest("restore-1", "role-restore-1", "Restore prompt.");
+    const first = await runSpawn(h, request);
+    expect(first.isError, first.text).toBeUndefined();
+    const firstPlacement = first.structuredContent as { status: string; memberId: string; agentId: string };
+    expect(firstPlacement).toMatchObject({ status: "spawned", memberId: "restore-1" });
+
+    const initial = (await readGeneratedEvents(h.f.root, h.team.id))
+      .find(event => event.kind === "generated-member-spawned" && event.memberId === "restore-1")!;
+    const initialBytes = await readFile(eventPath(h, initial.eventId), "utf8");
+
+    // Simulate an archive outside the plugin: the receipt stays active, but the session is gone.
+    h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "restore-1")!.archivedAt = "now";
+    const second = await runSpawn(h, request);
+    expect(second.isError, second.text).toBeUndefined();
+    const secondPlacement = second.structuredContent as { status: string; memberId: string; agentId: string };
+    expect(secondPlacement.agentId).not.toBe(firstPlacement.agentId);
+
+    const events = (await readGeneratedEvents(h.f.root, h.team.id)).filter(event => event.memberId === "restore-1");
+    expect(events.filter(event => event.kind === "generated-member-spawned")).toHaveLength(1);
+    expect(events.find(event => event.kind === "generated-member-restored")).toMatchObject({
+      memberId: "restore-1", agentId: secondPlacement.agentId,
+      byMemberId: "lead", parentMemberId: "lead", parentAgentId: h.lead.id, depth: 1,
+    });
+    expect(await readFile(eventPath(h, initial.eventId), "utf8")).toBe(initialBytes);
+
+    const beforeRetry = events.length;
+    const repeated = await runSpawn(h, request);
+    expect(repeated.isError, repeated.text).toBeUndefined();
+    expect(repeated.structuredContent).toMatchObject({ status: "spawned", agentId: secondPlacement.agentId });
+    expect((await readGeneratedEvents(h.f.root, h.team.id)).filter(event => event.memberId === "restore-1")).toHaveLength(beforeRetry);
+  });
+
+  it("maps a restored event to the localized feed label", () => {
+    const source = readFileSync(resolve(__dirname, "../client/TeamFeedPanel.tsx"), "utf8");
+    expect(source).toContain("generated-member-restored");
+    expect(source).toContain("spawn.restored");
+  });
+
+  it("records new sessions created by regular Apply and per-member reset under an existing spawn receipt", async () => {
+    const h = await setupTeam({ policy: autoSpawnPolicy });
+    const spawned = await runSpawn(h, spawnRequest("apply-restore", "role-apply-restore"));
+    expect(spawned.isError, spawned.text).toBeUndefined();
+    const firstPlacement = spawned.structuredContent as { agentId: string };
+
+    h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "apply-restore")!.archivedAt = "now";
+    await applyResearch({ workspaceId: "wks", team: h.team, bindings: {} }, h.ctx);
+    const appliedAgent = h.f.agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === "apply-restore")!;
+    expect(appliedAgent).toBeDefined();
+    expect(appliedAgent.id).not.toBe(firstPlacement.agentId);
+
+    let restored = (await readGeneratedEvents(h.f.root, h.team.id))
+      .filter(event => event.kind === "generated-member-restored" && event.memberId === "apply-restore");
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.agentId).toBe(appliedAgent.id);
+
+    appliedAgent.archivedAt = "now";
+    const reset = await resetResearchMember({ workspaceId: "wks", memberId: "apply-restore" }, h.ctx);
+    expect(reset.agentId).not.toBe(appliedAgent.id);
+    restored = (await readGeneratedEvents(h.f.root, h.team.id))
+      .filter(event => event.kind === "generated-member-restored" && event.memberId === "apply-restore");
+    expect(restored).toHaveLength(2);
+    expect(restored.map(event => event.agentId)).toEqual(expect.arrayContaining([appliedAgent.id, reset.agentId]));
+    expect(new Set(restored.map(event => event.eventId)).size).toBe(2);
   });
 });

@@ -31,7 +31,7 @@ export const GeneratedFeedEventSchema = z.object({
   eventId: z.string(), at: z.iso.datetime(), memberId: ResearchIdSchema, agentId: z.string(),
   byMemberId: ResearchIdSchema.optional(),
 }).and(z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("generated-member-spawned"), parentMemberId: ResearchIdSchema, parentAgentId: z.string(), depth: z.number().int().positive() }),
+  z.object({ kind: z.literal(["generated-member-spawned", "generated-member-restored"]), parentMemberId: ResearchIdSchema, parentAgentId: z.string(), depth: z.number().int().positive() }),
   z.object({ kind: z.literal("generated-member-terminated"), cause: z.enum(["tool", "stop-all"]) }),
 ]));
 export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;

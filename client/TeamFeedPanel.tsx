@@ -132,7 +132,8 @@ export function TeamFeedPanel({
       pages: history.pages,
       structured: ledger.data?.messages ?? [],
       events: ledger.data?.events?.map(event => {
-        const summary = t(event.kind === "generated-member-spawned" ? "spawn.spawned" : "spawn.terminated", { member: event.memberId });
+        const summary = t(event.kind === "generated-member-terminated" ? "spawn.terminated"
+          : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
         return {
           id: event.eventId, kind: "event", from: event.byMemberId ?? USER_PARTICIPANT,
           agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,

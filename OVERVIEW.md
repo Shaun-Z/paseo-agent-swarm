@@ -22,7 +22,9 @@ Every team starts from one Orchestrator in a saved team definition. Members are 
 
 In **Members**, use **Move to another Swarm** to move spec or generated members within the Project. Review the target definition, Role and prompt copies, narrowed message scopes, source removals and sessions to archive before confirming. Apply in the target Workspace to start fresh sessions. The source sessions remain in history, and an interrupted move can be resumed from **Members**.
 
-The team panel offers contextual hints for requesting an Orchestrator proposal, promoting generated members, and configuring spawn grants.
+The team panel offers contextual hints for requesting an Orchestrator proposal, promoting generated members, and configuring spawn grants. Dismissals persist across panel and plugin reloads.
+
+The Team feed records each new session when a spawned member is restored or re-spawned.
 
 Provider-native subagents, such as Claude's Agent tool, run inside one member's session. They are not Swarm members and are outside these limits.
 
@@ -118,6 +120,8 @@ English, Korean, Japanese and Simplified Chinese UI text are included. Daemon-si
 The plugin reads Project, Workspace, provider, Profile and agent metadata; local prompt files; and member conversation histories. It writes team definitions and a local member directory. Member prompts and task content are processed by the selected model providers under their normal behavior. Model turns consume provider usage. The plugin runs no separate external service.
 
 ## Limitations
+
+- Hint dismissals are specific to the team on the current host. They are stored with host-local runtime files.
 
 - Paseo's daemon-wide `daemon.appendSystemPrompt` applies to every agent, including Swarm members. The plugin cannot suppress it. Put instructions shared by one Swarm in `commonPromptFiles` in the team definition. Reserve `daemon.appendSystemPrompt` for instructions intended for every agent on the daemon.
 - In General, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue. Deferred messages expire after 30 minutes by default, and resume on the next team activity or panel refresh after a plugin reload. Native sends, human turns and provider subagents bypass the cap.

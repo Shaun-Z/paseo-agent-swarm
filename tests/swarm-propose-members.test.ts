@@ -638,7 +638,12 @@ describe("TASK-012 5. Proposal view sorting, read-time re-validation, read-only 
   it("keeps SwarmProposals view strictly read-only with RN primitives, theme colors, and all 4 languages", () => {
     const viewSource = readSync(resolve(__dirname, "../client/SwarmProposals.tsx"), "utf8");
     expect(viewSource).toContain("researchProposalsRpc");
-    expect(viewSource).not.toMatch(/apply|dismiss|delete|reset/i);
+    // Proposal and Team records stay read-only. The only write path is the
+    // explicitly requested host-local hint preference control (TASK-054).
+    expect(viewSource).not.toMatch(/\b(apply|delete|reset)\b/i);
+    expect(viewSource).not.toMatch(/research(?:Apply|Reset|Delete|MemberApproval|SpawnApproval|GeneratedRemove|SpawnPolicy|ConcurrencySet)Rpc/);
+    expect(viewSource).toContain("DismissibleHint");
+    expect(viewSource).toContain('hintId="proposals-empty"');
     expect(viewSource).toContain("colors.");
     expect(viewSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
 

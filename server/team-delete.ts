@@ -3,7 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, realpath, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { teamDeletePreviewRpc, teamDeleteRpc } from "../shared/research-rpc";
-import { isManagedDefinition, RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
+import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
 import { buildTeamDeleteScope, workspaceSkipReason } from "../shared/team-delete-plan";
 import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
 import { allPages } from "./pagination";
@@ -67,6 +67,8 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
     allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } })),
   ]);
   const configPaths: string[] = [];
+  const hints = hintPreferencesFile(team.id);
+  if (await ownedEntry(root, hints)) configPaths.push(hints);
   const runtimeWorkspaceIds: string[] = [];
   for (const { path, entry } of runtimeEntries) {
     if (!entry) continue;

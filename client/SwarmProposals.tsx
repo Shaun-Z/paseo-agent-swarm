@@ -9,6 +9,7 @@ import type { SwarmProposal } from "../shared/swarm-proposal";
 import { messages } from "./i18n";
 import { ModelGuideConflicts, ModelGuideProposal } from "./ModelGuideProposal";
 import { MemberProposalReview } from "./MemberProposalReview";
+import { DismissibleHint, type HintPreferences } from "./DismissibleHint";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -36,8 +37,9 @@ export function useSwarmProposals(workspaceId: string, { enabled = true, hint = 
   });
 }
 
-export function SwarmProposals({ workspaceId, cwd, colors }: { workspaceId: string; cwd: string; colors: Colors }) {
+export function SwarmProposals({ preferences, cwd, colors }: { preferences: HintPreferences; cwd: string; colors: Colors }) {
   const { t } = useTranslation(messages);
+  const { workspaceId } = preferences;
   const query = useSwarmProposals(workspaceId);
   if (query.isPending) return <Text style={{ color: colors.foregroundMuted }}>{t("loading")}</Text>;
   if (query.isError) return <Text style={{ color: colors.statusDanger }}>{t("proposals.readError")}</Text>;
@@ -46,7 +48,9 @@ export function SwarmProposals({ workspaceId, cwd, colors }: { workspaceId: stri
   return <View style={{ gap: 12 }}>
     {!proposals.length && !conflicts.length && <View style={{ gap: 5 }}>
       <Text style={{ color: colors.foreground }}>{t("proposals.empty")}</Text>
-      <Text accessibilityLabel={t("guidance.proposalsEmpty")} style={{ color: colors.foregroundMuted }}>{t("guidance.proposalsEmpty")}</Text>
+      <DismissibleHint preferences={preferences} hintId="proposals-empty" colors={colors}>
+        <Text style={{ color: colors.foregroundMuted }}>{t("guidance.proposalsEmpty")}</Text>
+      </DismissibleHint>
     </View>}
     <ModelGuideConflicts conflicts={conflicts} colors={colors} />
     {proposals.map(record => {

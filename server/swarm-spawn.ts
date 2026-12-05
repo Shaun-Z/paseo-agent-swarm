@@ -12,7 +12,7 @@ import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { SpawnMemberInputSchema, SpawnProposalSchema, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, type SpawnMemberInput } from "../shared/swarm-spawn";
 import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
   generatedEntries, generatedHash, generatedPromptFile, generatedStore, promotedSession, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
-import { recordGeneratedEvent } from "./generated-events";
+import { recordGeneratedEvent, recordSpawnPlacement } from "./generated-events";
 import { assertNoPendingMigration } from "./migration-guard";
 import { launchCatalog } from "./launch-catalog";
 import { applyGeneratedIntent, generatedAgents, generatedAgentsByReceipt, generatedMemberProfile, pruneGeneratedRuntime, requireAcknowledgements } from "./member-approvals";
@@ -202,11 +202,7 @@ async function spawnPlacement(state: SwarmState, committed: SwarmState["receipts
     agent = await liveAgent();
     if (!agent) throw new Error("The generated member has no active session.");
   }
-  await recordGeneratedEvent(root, own.team.id, {
-    kind: "generated-member-spawned", eventId: generatedHash([committed.key, memberId, "spawned"]),
-    at: committed.intent.approvedAt, memberId, agentId: agent.id, byMemberId: parent.memberId,
-    parentMemberId: parent.memberId, parentAgentId: parent.agentId, depth: parent.depth,
-  });
+  await recordSpawnPlacement(root, committed.key, committed.intent, memberId, agent);
   return { status: "spawned" as const, memberId, agentId: agent.id };
 }
 

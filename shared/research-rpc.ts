@@ -89,11 +89,22 @@ export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-
 export const researchModelGuideReviewRpc = defineRpc({ name: "research.model-guide.review", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), decision: z.enum(["approve", "reject"]),
 }), output: z.object({ status: z.enum(["approved", "rejected"]) }) });
+export const HINT_IDS = ["proposal-next-step", "proposals-empty", "promote", "spawn-grant", "spawn-roles", "auto-without-spawn", "manual-spawn"] as const;
+export const HintIdSchema = z.enum(HINT_IDS, { error: "Unknown hint ID." });
+export type HintId = z.infer<typeof HintIdSchema>;
+export const DismissedHintsSchema = z.array(HintIdSchema).max(HINT_IDS.length)
+  .refine(hints => new Set(hints).size === hints.length);
+export const researchDismissHintRpc = defineRpc({
+  name: "research.hint.dismiss",
+  input: z.object({ workspaceId: z.string(), teamId: ResearchIdSchema, hintId: HintIdSchema }),
+  output: z.object({ hintId: HintIdSchema }),
+});
 export const researchReadRpc = defineRpc({ name: "research.read", input: target, output: z.object({
   project: z.object({ id: z.string(), name: z.string(), root: z.string() }), workspace: z.string().nullable(),
   file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
   generatedMembers: z.array(MemberSchema).optional(),
   concurrencyStatus: ConcurrencyStatusSchema.optional(),
+  dismissedHints: DismissedHintsSchema.optional(),
   teamIdEditable: z.boolean().optional(),
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),

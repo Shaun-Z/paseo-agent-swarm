@@ -12,16 +12,19 @@ describe("TASK-044 contextual guidance", () => {
     expect(team).toContain("allowsSwarmTool(memberRole(data.team, data.team.orchestratorMemberId), \"swarm.propose\")");
     expect(team).toContain("data.members.some(member => member.id === orchestrator && !!member.agentId)");
     expect(team).toContain('visibleSection !== "proposals"');
-    expect(team).toContain("projectId={data.project.id}");
-    expect(team).toContain("teamId={data.team.id}");
+    expect(team).toContain("dismissedHints: data.dismissedHints");
+    expect(team).toContain("teamId: data.team.id");
+    expect(team).toContain("preferences={hintPreferences}");
 
-    expect(next).toContain('["swarm-guidance", "proposal-next-step", projectId, teamId]');
-    expect(next).toContain("projectId, teamId");
+    // TASK-054: the dismiss control is persistent, host-local, and per Team ID.
+    expect(next).toContain('const hintId = "proposal-next-step"');
+    expect(next).toContain("preferences.dismissedHints?.includes(hintId)");
     expect(next).toContain("enabled: !dismissed");
     expect(next).toContain('proposal.kind === "members"');
     expect(next).toContain("dismissed || !proposals.isSuccess");
     expect(next).toContain("copyText(examplePrompt)");
     expect(next).toContain("selectable");
+    expect(next).toContain("<DismissibleHint");
     expect(next).not.toContain("localStorage");
     expect(next).not.toContain("AsyncStorage");
     expect(next).not.toContain("researchApplyRpc");
@@ -41,6 +44,7 @@ describe("TASK-044 contextual guidance", () => {
     expect(team).toContain("activeGeneratedMembers.length > 0");
     expect(team).toContain("members={activeGeneratedMembers}");
     expect(team).toContain("guidance.promote");
+    expect(team).toContain('hintId="promote"');
   });
 
   it("derives configured spawn Roles and policy hints from saved Roles/policy, not generated Roles or draft policy", () => {

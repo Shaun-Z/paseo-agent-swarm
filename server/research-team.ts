@@ -9,7 +9,7 @@ import { workspaceLabel } from "../shared/apply-plan";
 import { LABEL } from "../shared/cleanup";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, PackageResearchTeamSchema, ProjectPathSchema, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
-import type { researchApplyRpc, researchExportRpc, researchLoadRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
+import { DismissedHintsSchema, HintIdSchema, type HintId, type researchApplyRpc, type researchDismissHintRpc, type researchExportRpc, type researchLoadRpc, type researchReadRpc, type researchResetRpc } from "../shared/research-rpc";
 import { launchCatalog } from "./launch-catalog";
 import { seedProjectModelGuide } from "./model-guide";
 import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
@@ -20,12 +20,13 @@ import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from
 import { assertNoPendingMigration } from "./migration-guard";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from "../shared/team-storage";
-import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
+import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
+import { recordSpawnPlacement } from "./generated-events";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -157,6 +158,28 @@ export async function researchContext(target: Target, paseo: Api, lockedProject?
   const own = workspace ? listing.teams.find(entry => entry.team.workspace.trim().toLowerCase() === workspaceLabel(workspace).toLowerCase()) : undefined;
   return { project, workspaces, workspace, listing, own };
 }
+async function readDismissedHints(root: string, teamId: string): Promise<HintId[]> {
+  const source = await projectImportText(root, hintPreferencesFile(teamId));
+  if (source === null) return [];
+  try { return DismissedHintsSchema.safeParse(JSON.parse(source)).data ?? []; }
+  catch (error) { if (error instanceof SyntaxError) return []; throw error; }
+}
+export async function dismissResearchHint({ workspaceId, teamId, hintId }: RpcInput<typeof researchDismissHintRpc>, { paseo }: PluginHandlerContext) {
+  HintIdSchema.parse(hintId);
+  const project = await projectOf(paseo, { workspaceId });
+  return withProjectWriteLock(project.root, async () => {
+    const { own, listing } = await researchContext({ workspaceId }, paseo, project);
+    if (!own || own.team.id !== teamId || teamFileErrors(listing, own.file).length) {
+      throw new Error("The Workspace no longer has the requested team.");
+    }
+    const dismissed = await readDismissedHints(project.root, teamId);
+    if (!dismissed.includes(hintId)) {
+      await ignoreRuntime(project.root);
+      await writeProjectFile(project.root, hintPreferencesFile(teamId), JSON.stringify([...dismissed, hintId]) + "\n");
+    }
+    return { hintId };
+  });
+}
 export async function readResearch(target: RpcInput<typeof researchReadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchReadRpc>> {
   const { project, workspaces, workspace, listing, own } = await researchContext(target, paseo);
   const errors = [...listing.errors];
@@ -174,8 +197,11 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   const members: RpcOutput<typeof researchReadRpc>["members"] = [];
   let generatedMembers: ResearchTeam["members"] = [];
   let teamIdEditable = false;
+  let dismissedHints: HintId[] | undefined;
   let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
   if (team && workspace && own) {
+    try { dismissedHints = await readDismissedHints(project.root, team.id); }
+    catch (error) { errors.push(`Could not read hint preferences: ${String(error)}`); }
     const entries = await allAgents(paseo);
     try { teamIdEditable = !await hasAppliedTeam(project, team.id, workspaces, entries); }
     catch (error) { errors.push(`Could not verify whether the team has been applied: ${String(error)}`); }
@@ -224,6 +250,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     }
   }
   return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
+    ...(dismissedHints?.length ? { dismissedHints } : {}),
     ...(concurrencyStatus ? { concurrencyStatus } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */
@@ -249,6 +276,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const spec = team;
   const activeWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
   const approved = activeWorkspace ? await activeGenerated(root, project.id, team, activeWorkspace.id) : [];
+  const spawnIntents = new Map(approved.filter(entry => entry.intent.parent).map(entry => [entry.key, entry.intent]));
   const restoring = approval && approved.some(entry => entry.key === generatedKey(approval));
   const generated = effectiveGenerated(team, approval && !restoring
     ? [...approved, { key: generatedKey(approval), intent: approval, status: "applying", removed: [], sessions: new Map() }] : approved);
@@ -374,6 +402,11 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
       directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint });
     } else directory.members.push({ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" });
     await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
+    const spawnIntent = !approval && extra && spawnIntents.get(extra.key);
+    if (spawnIntent) {
+      const { agentId } = directory.members.at(-1)!;
+      await recordSpawnPlacement(root, extra.key, spawnIntent, member.id, agent ?? { id: agentId });
+    }
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
   return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file),

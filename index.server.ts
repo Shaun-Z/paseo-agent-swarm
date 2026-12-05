@@ -3,7 +3,7 @@ import { researchMigrationTargetsRpc, researchMigrationPreviewRpc, researchMigra
 import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
 import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { applyResearch, exportResearch, loadResearch, readResearch, resetResearchMember } from "./server/research-team";
+import { applyResearch, dismissResearchHint, exportResearch, loadResearch, readResearch, resetResearchMember } from "./server/research-team";
 import { deleteTeam, previewTeamDelete, projectTeamsList, reconnectTeam, restoreTeam } from "./server/team-directory";
 import { promptFiles } from "./server/prompt-files";
 import { browseHost } from "./server/host-files";
@@ -18,7 +18,7 @@ import { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "./shar
 import { previewMemberSelection, selectMemberProposal } from "./server/member-selections";
 import { approveMemberProposal, removeGeneratedMember } from "./server/member-approvals";
 import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTeamConcurrency } from "./server/team-messenger";
-import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
+import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
   const stopConcurrency = registerConcurrencyHooks(server);
@@ -27,6 +27,7 @@ export default function contribute(server: PluginServerContext) {
     return teamSessionEnvironment(input, context);
   });
   server.handle(researchReadRpc, readResearch);
+  server.handle(researchDismissHintRpc, dismissResearchHint);
   server.handle(researchProposalsRpc, readSwarmProposals);
   server.handle(researchModelGuideReviewRpc, reviewModelGuideProposal);
   server.handle(researchMemberSelectionRpc, selectMemberProposal);

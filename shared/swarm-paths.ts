@@ -11,6 +11,8 @@ export const SWARM_RUNTIME_ROOT = ".agents/.runtime/paseo-agent-swarm";
 export const LEGACY_RUNTIME_ROOT = ".agents/.runtime/paseo-agent-team";
 export const RUNTIME_ROOTS = [SWARM_RUNTIME_ROOT, LEGACY_RUNTIME_ROOT] as const;
 export const runtimeFile = (id: string, root: typeof RUNTIME_ROOTS[number] = SWARM_RUNTIME_ROOT) => `${root}/${id}.json`;
+// Dismissals belong to this Team ID and stay in place on member moves and Team ID renames.
+export const hintPreferencesFile = (id: string) => `${SWARM_RUNTIME_ROOT}/hints/${id}.json`;
 
 export const isManagedDefinition = (file: string) =>
   !!swarmPackageDirectory(file) ||

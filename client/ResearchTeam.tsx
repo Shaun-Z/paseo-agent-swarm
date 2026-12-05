@@ -25,6 +25,7 @@ import { MemberConnectionCounts, MemberConnectionPaths } from "./MemberConnectio
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
 import { ProposalNextStep } from "./ProposalNextStep";
+import { DismissibleHint } from "./DismissibleHint";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { SwarmProposals } from "./SwarmProposals";
 import { TeamAction } from "./TeamControls";
@@ -358,6 +359,9 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     })}</Text>];
   });
   const proposalWorkspace = "workspaceId" in target && data.team ? target.workspaceId : undefined;
+  const hintPreferences = proposalWorkspace && data.team ? {
+    workspaceId: proposalWorkspace, teamId: data.team.id, dismissedHints: data.dismissedHints,
+  } : undefined;
   const tabs = proposalWorkspace ? (["team", "roles", "members", "proposals"] as const) : (["team", "roles", "members"] as const);
   const visibleSection = section === "proposals" && !proposalWorkspace ? "team" : section;
   const orchestrator = data.team?.orchestratorMemberId;
@@ -384,9 +388,9 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     <ScrollView contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
     {(visibleSection === "team" || visibleSection === "roles") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")}</Text>}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
-    {canRequestProposals && data.team && proposalWorkspace && visibleSection !== "proposals" &&
-      <ProposalNextStep workspaceId={proposalWorkspace} projectId={data.project.id} teamId={data.team.id} colors={c} />}
-    {visibleSection === "proposals" && proposalWorkspace && <SwarmProposals workspaceId={proposalWorkspace} cwd={data.project.root} colors={c} />}
+    {canRequestProposals && hintPreferences && visibleSection !== "proposals" &&
+      <ProposalNextStep preferences={hintPreferences} colors={c} />}
+    {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} cwd={data.project.root} colors={c} />}
     {visibleSection === "team" && <View style={card}>
       {field(t("research.teamId"), draft.id, id => changeDraft(current => packageDirectory
         ? renameEditorTeam({ ...current, teamIdEditable }, id, true)
@@ -400,7 +404,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.file && <Text selectable style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.teamDefinition")}: {data.file}</Text>}
       {data.file && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.fileHint")}</Text>}
     </View>}
-    {visibleSection === "team" && proposalWorkspace && <SpawnControls key={proposalWorkspace} workspaceId={proposalWorkspace}
+    {visibleSection === "team" && hintPreferences && <SpawnControls key={proposalWorkspace} preferences={hintPreferences}
       saved={data.team?.spawnPolicy} roles={data.team?.roles ?? []} hasMembers={!!data.generatedMembers?.length} colors={c} />}
     {visibleSection === "team" && proposalWorkspace && data.team && <ConcurrencyControls key={`concurrency:${proposalWorkspace}`}
       workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} colors={c} />}
@@ -502,8 +506,10 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
     {!!data.generatedMembers?.length && <View style={card}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
-      {"workspaceId" in target && activeGeneratedMembers.length > 0 &&
-        <Text accessibilityLabel={t("guidance.promote")} style={{ color: c.foregroundMuted }}>{t("guidance.promote")}</Text>}
+      {hintPreferences && activeGeneratedMembers.length > 0 &&
+        <DismissibleHint preferences={hintPreferences} hintId="promote" colors={c}>
+          <Text style={{ color: c.foregroundMuted }}>{t("guidance.promote")}</Text>
+        </DismissibleHint>}
       {"workspaceId" in target && data.team && <MemberPromotion workspaceId={target.workspaceId} colors={c}
         members={activeGeneratedMembers}
         disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}

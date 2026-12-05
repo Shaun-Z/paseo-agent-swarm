@@ -1,0 +1,79 @@
+import type { ModalProps, ModalContentProps } from "@getpaseo/plugin/client/ui";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render } from "@testing-library/react";
+import type { ReactElement, ReactNode } from "react";
+import { afterEach, vi } from "vitest";
+import { en } from "../../shared/messages";
+
+// jsdom checks presence and interaction. RN layout, including TASK-008's zero-height ScrollView, needs a host or browser.
+const mocks = vi.hoisted(() => ({
+  rpc: vi.fn<(name: string, input: unknown) => Promise<unknown>>(),
+  paseo: vi.fn<() => unknown>(),
+  copyText: vi.fn<(text: string) => Promise<void>>(),
+}));
+export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText } = mocks;
+
+function lookup(key: string): unknown {
+  let value: unknown = en;
+  for (const part of key.split(".")) {
+    if (typeof value !== "object" || value === null || !Object.hasOwn(value, part)) return undefined;
+    value = (value as Record<string, unknown>)[part];
+  }
+  return value;
+}
+
+export function translate(key: string, values: Record<string, unknown> = {}) {
+  const plural = typeof values.count === "number" ? lookup(`${key}_${values.count === 1 ? "one" : "other"}`) : undefined;
+  const message = plural ?? lookup(key);
+  if (typeof message !== "string") throw new Error(`Missing English translation: ${key}`);
+  return message.replace(/{{\s*(\w+)\s*}}/g, (placeholder, name: string) =>
+    Object.hasOwn(values, name) ? String(values[name]) : placeholder);
+}
+
+vi.mock("@getpaseo/plugin/client", async () => {
+  const { useState } = await import("react");
+  return {
+    defineTranslations: (value: unknown) => value,
+    useTranslation: () => ({ t: translate }),
+    useRpc: ({ name }: { name: string }) => (input: unknown) => mocks.rpc(name, input),
+    usePaseo: mocks.paseo,
+    useTabState: (_tab: unknown, _schema: unknown, initial: unknown) => useState(initial),
+  };
+});
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const { ScrollView, Text, TextInput, View } = await import("react-native");
+  return {
+    Icon: () => null,
+    Loading: () => null,
+    Markdown: ({ children }: { children: ReactNode }) => <Text>{children}</Text>,
+    SidebarRow: () => null,
+    ScrollView,
+    TextInput,
+    Modal: Object.assign(
+      ({ open, title, children }: ModalProps) => open ? <div role="dialog" aria-label={title}>{children}</div> : null,
+      { Content: ({ children }: ModalContentProps) => <View>{children}</View> },
+    ),
+    copyText: mocks.copyText,
+    useToast: () => ({ show: vi.fn(), error: vi.fn() }),
+  };
+});
+
+const clients = new Set<QueryClient>();
+afterEach(() => {
+  cleanup();
+  for (const client of clients) client.clear();
+  clients.clear();
+  mockRpc.mockReset();
+  mockPaseo.mockReset();
+  mockCopyText.mockReset();
+});
+
+export function renderClient(ui: ReactElement) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } } });
+  clients.add(queryClient);
+  return {
+    ...render(ui, { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> }),
+    queryClient,
+  };
+}

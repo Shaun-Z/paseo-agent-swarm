@@ -1,5 +1,6 @@
 module.exports = {
+  resolve: { alias: { "react-native": "react-native-web" } },
   test: {
     setupFiles: ["./tests/setup-paseo-home.ts"],
   },
-} satisfies { test: import("vitest/config").TestUserConfig };
+} satisfies import("vitest/config").ViteUserConfig;

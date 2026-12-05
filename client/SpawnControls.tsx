@@ -13,6 +13,7 @@ import type { SpawnProposalViewSchema } from "../shared/swarm-spawn";
 import { messages } from "./i18n";
 import { invalidateTeamQueries } from "./team-cache";
 import { TeamAction } from "./TeamControls";
+import { DismissibleHint, type HintPreferences } from "./DismissibleHint";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 const limitKeys = {
@@ -21,10 +22,11 @@ const limitKeys = {
   unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
-export function SpawnControls({ workspaceId, saved, hasMembers, roles, colors }: {
-  workspaceId: string; saved?: SpawnPolicy; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
+export function SpawnControls({ preferences, saved, hasMembers, roles, colors }: {
+  preferences: HintPreferences; saved?: SpawnPolicy; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
 }) {
   const { t } = useTranslation(messages);
+  const { workspaceId } = preferences;
   const update = useRpc(researchSpawnPolicyRpc);
   const stop = useRpc(researchStopGeneratedRpc);
   const cache = useQueryClient();
@@ -36,8 +38,9 @@ export function SpawnControls({ workspaceId, saved, hasMembers, roles, colors }:
   const roleHint = spawningRoles.length
     ? t("guidance.spawnRoles", { roles: spawningRoles.map(role => `${role.name} (${role.id})`).join(", ") })
     : t("guidance.noSpawnRoles");
-  const policyHint = policy.autoApprove && !spawningRoles.length ? t("guidance.autoWithoutSpawn")
-    : !policy.autoApprove && spawningRoles.length ? t("guidance.manualSpawn") : undefined;
+  const policyHint = policy.autoApprove && !spawningRoles.length
+    ? { id: "auto-without-spawn", text: t("guidance.autoWithoutSpawn") } as const
+    : !policy.autoApprove && spawningRoles.length ? { id: "manual-spawn", text: t("guidance.manualSpawn") } as const : undefined;
   const save = useMutation({
     mutationFn: () => update({ workspaceId, policy: current }),
     onSuccess: async () => { await invalidateTeamQueries(cache); setDraft(null); },
@@ -49,9 +52,15 @@ export function SpawnControls({ workspaceId, saved, hasMembers, roles, colors }:
   const busy = save.isPending || stopAll.isPending;
   return <View style={{ padding: 14, gap: 10, borderColor: colors.border, borderWidth: 1, borderRadius: 10 }}>
     <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("spawn.policy")}</Text>
-    <Text accessibilityLabel={t("guidance.spawnGrant")} style={{ color: colors.foregroundMuted }}>{t("guidance.spawnGrant")}</Text>
-    <Text accessibilityLabel={roleHint} style={{ color: colors.foregroundMuted }}>{roleHint}</Text>
-    {policyHint && <Text accessibilityLabel={policyHint} style={{ color: policy.autoApprove ? colors.statusWarning : colors.foregroundMuted }}>{policyHint}</Text>}
+    <DismissibleHint preferences={preferences} hintId="spawn-grant" colors={colors}>
+      <Text style={{ color: colors.foregroundMuted }}>{t("guidance.spawnGrant")}</Text>
+    </DismissibleHint>
+    <DismissibleHint preferences={preferences} hintId="spawn-roles" colors={colors}>
+      <Text style={{ color: colors.foregroundMuted }}>{roleHint}</Text>
+    </DismissibleHint>
+    {policyHint && <DismissibleHint key={policyHint.id} preferences={preferences} hintId={policyHint.id} colors={colors}>
+      <Text style={{ color: policy.autoApprove ? colors.statusWarning : colors.foregroundMuted }}>{policyHint.text}</Text>
+    </DismissibleHint>}
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <Switch accessibilityLabel={t("spawn.auto")} disabled={busy} value={current.autoApprove} onValueChange={autoApprove => setDraft({ ...current, autoApprove })} />
       <Text style={{ color: colors.foreground }}>{t("spawn.auto")}</Text>
