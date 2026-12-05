@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveMemberProposal, removeGeneratedMember } from "../server/member-approvals";
+import { confirmMemberMigration, memberMigrationTargets, previewMemberMigration } from "../server/member-migration";
 import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
-import { GENERATED_LABEL, generatedEntries, generatedHash, generatedStore } from "../server/generated-layer";
+import { GENERATED_LABEL, generatedEntries, generatedHash, generatedStore, projectMigrationStore } from "../server/generated-layer";
 import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
 import { applyResearch, loadResearch, readResearch, readResearchRuntime, resetResearchMember } from "../server/research-team";
 import { deleteTeam } from "../server/team-directory";
@@ -745,6 +746,27 @@ describe("TASK-043 editable review", () => {
   });
 });
 
+async function addTestTeam(h: Awaited<ReturnType<typeof setupPhase1Harness>>, opts: {
+  id: string; workspace: string; workspaceId: string; file: string; packageDir?: string;
+  roles: Array<{ id: string; name: string; prompt: string }>; members: Array<{ id: string; roleId: string }>;
+}) {
+  const team = { version: 2 as const, id: opts.id, workspace: opts.workspace, goal: "", commonPromptFiles: [],
+    orchestratorMemberId: opts.members[0]!.id,
+    roles: opts.roles.map(role => ({ id: role.id, name: role.name,
+      promptFiles: [opts.packageDir ? `roles/${role.id}.md` : `prompts/${role.id}.md`] })),
+    members: opts.members.map(member => ({ id: member.id, roleId: member.roleId, launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits" } })) };
+  for (const role of opts.roles) {
+    const path = opts.packageDir ? `${opts.packageDir}/roles/${role.id}.md` : `prompts/${role.id}.md`;
+    await mkdir(dirname(join(h.f.root, path)), { recursive: true });
+    await writeFile(join(h.f.root, path), role.prompt);
+  }
+  await mkdir(dirname(join(h.f.root, opts.file)), { recursive: true });
+  await writeFile(join(h.f.root, opts.file), serializeTeamConfig(opts.file, team as never));
+  h.f.addWorkspace({ id: opts.workspaceId, title: opts.workspace });
+  await applyResearch({ workspaceId: opts.workspaceId, team: team as never, bindings: {} }, h.ctx);
+  return team;
+}
+
 async function createGeneratedMembers(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
   const selected = await h.proposeAndSelect();
   const approved = await approveMemberProposal({ workspaceId: "wks", proposalId: selected.proposalId,
@@ -1080,4 +1102,354 @@ describe("TASK-042 promotion", () => {
     }
   });
 
+});
+
+function migrationRequest(target: Record<string, unknown>, members: Array<Record<string, string>>, extra: Record<string, unknown> = {}) {
+  return { workspaceId: "wks", target, members, ...extra };
+}
+
+describe("TASK-045 member migration", () => {
+  it("moves a generated member to a new target with preview, archived source session and explicit target Apply", async () => {
+    const h = await setupPhase1Harness();
+    await h.proposeAndSelect();
+    const generated = await createGeneratedMembers(h);
+    const sourceRead = await readResearch({ workspaceId: "wks" }, h.ctx);
+    const sourceFile = join(h.f.root, sourceRead.file!);
+    const sourceBefore = await readFile(sourceFile, "utf8");
+    const agent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const createsBefore = h.f.creates.length;
+    const request = migrationRequest({ kind: "new", name: "target", workspace: "target-workspace" }, [{ memberId: "rev-1" }],
+      { roles: { reviewer: { messageRecipients: [] } } });
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.target?.teamId).toBeTruthy();
+    expect(preview.target?.file).toMatch(/^\.agents\/swarms\//);
+    expect(preview.preselectedOrchestrator).toBe(true);
+    expect(preview.orchestratorMemberId).toBe("rev-1");
+    expect(preview.items[0]?.member.id).toBe("rev-1");
+    expect(preview.roles[0]?.promptPaths.some(path => path.endsWith("reviewer.md"))).toBe(true);
+    expect(preview.archives).toContainEqual({ memberId: "rev-1", agentId: agent.id });
+    expect(await readFile(sourceFile, "utf8")).toBe(sourceBefore);
+    expect(await readdir(join(h.f.root, ".agents/swarms"))).not.toContain(`${preview.target!.teamId}.yaml`);
+
+    const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    expect(confirmed.archives).toContainEqual({ memberId: "rev-1", agentId: agent.id });
+    expect(confirmed.target.workspaceId).toBeTruthy();
+    expect(h.f.agents.find(candidate => candidate.id === agent.id)?.archivedAt).toBeTruthy();
+    expect(h.f.creates).toHaveLength(createsBefore);
+    const sourceAfter = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(sourceAfter.team?.members.some(member => member.id === "rev-1")).toBe(false);
+    expect(sourceAfter.generatedMembers?.some(member => member.id === "rev-1")).toBe(false);
+    const targetRead = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
+    expect(targetRead.team?.members.find(member => member.id === "rev-1")?.roleId).toBe("reviewer");
+    expect(targetRead.members.find(member => member.id === "rev-1")?.agentId).toBeNull();
+    expect(targetRead.generatedMembers ?? []).toEqual([]);
+    expect(await readFile(sourceFile, "utf8")).toBe(sourceBefore);
+
+    const applied = await applyResearch({ workspaceId: confirmed.target.workspaceId!, team: targetRead.team as typeof h.team, bindings: {} }, h.ctx);
+    expect(applied.workspaceId).toBe(confirmed.target.workspaceId);
+    expect(h.f.creates).toHaveLength(createsBefore + 1);
+    const targetAfterApply = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
+    expect(targetAfterApply.members.find(member => member.id === "rev-1")?.agentId).toBeTruthy();
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).members.find(member => member.id === "rev-1")).toBeUndefined();
+    expect(generated.proposalId).toBeTruthy();
+  });
+
+  it("resumes from crash states after target/source publication without duplicating members or archives", async () => {
+    const h = await setupPhase1Harness();
+    await createGeneratedMembers(h);
+    const agent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const request = migrationRequest({ kind: "new", name: "marker-target", workspace: "marker-workspace" }, [{ memberId: "rev-1" }],
+      { roles: { reviewer: { messageRecipients: [] } } });
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    const confirmInput = { ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! };
+    await confirmMemberMigration(confirmInput as never, h.ctx);
+    const store = await projectMigrationStore(h.f.root, h.f.projects[0]!.id, true);
+    if (!store) throw new Error("migration store missing");
+    const marker = (name: string) => join(store.home, `${store.dir}/${preview.migrationId}.json.${name}`);
+    await rm(marker("complete"));
+    await rm(marker("target"));
+    const targetRetry = await confirmMemberMigration(confirmInput as never, h.ctx);
+    expect(targetRetry.migrationId).toBe(preview.migrationId);
+    const target = await readResearch({ workspaceId: targetRetry.target.workspaceId! }, h.ctx);
+    expect(target.team?.members.filter(member => member.id === "rev-1")).toHaveLength(1);
+    expect(h.f.agents.find(candidate => candidate.id === agent.id)?.archivedAt).toBeTruthy();
+
+    await rm(marker("complete"));
+    await rm(marker("source"));
+    const sourceRetry = await confirmMemberMigration(confirmInput as never, h.ctx);
+    expect(sourceRetry.migrationId).toBe(preview.migrationId);
+    expect((await readResearch({ workspaceId: sourceRetry.target.workspaceId! }, h.ctx)).team?.members.filter(member => member.id === "rev-1")).toHaveLength(1);
+    expect(await readFile(join(h.f.root, (await readResearch({ workspaceId: "wks" }, h.ctx)).file!), "utf8")).not.toContain("rev-1");
+  });
+
+  it("refuses a target created or changed between preview and confirm", async () => {
+    const h = await setupPhase1Harness();
+    const request = migrationRequest({ kind: "new", name: "stomp-target", workspace: "stomp-workspace" }, [{ memberId: "coder-a" }]);
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    await mkdir(dirname(join(h.f.root, preview.target!.file)), { recursive: true });
+    await writeFile(join(h.f.root, preview.target!.file), "version: 2\n");
+    await expect(confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx))
+      .rejects.toThrow(/changed|already exists|review|definition errors/i);
+    const source = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(source.team?.members.some(member => member.id === "coder-a")).toBe(true);
+  });
+
+  it("exposes migration preview/confirm UI, archive links and all four locale keys", () => {
+    const source = readFileSync(resolve(__dirname, "../client/MemberMigration.tsx"), "utf8");
+    expect(source).toContain("researchMigrationPreviewRpc");
+    expect(source).toContain("researchMigrationConfirmRpc");
+    expect(source).toContain("researchMigrationTargetsRpc");
+    expect(source).toContain('accessibilityRole="checkbox"');
+    expect(source).toContain("migration.sourceScopes");
+    expect(source).toContain("migration.archivedSession");
+    expect(source).toContain("migration.resume");
+    expect(source).toContain("result.conflicts.map");
+    for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
+      expect(Object.keys(resource.migration).sort(), locale).toEqual(Object.keys(en.migration).sort());
+      for (const key of Object.keys(en.migration)) {
+        expect(resource.migration[key as keyof typeof resource.migration].trim().length, `${locale}.${key}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("copies a single-file source prompt into an existing package target and keeps the source prompt resolvable", async () => {
+    const h = await setupPhase1Harness();
+    await addTestTeam(h, { id: "pkg-target", workspace: "pkg-target-ws", workspaceId: "wks-pkg-target",
+      file: ".agents/swarms/pkg-target/swarm.yaml", packageDir: ".agents/swarms/pkg-target",
+      roles: [{ id: "target-role", name: "Target Role", prompt: "Target prompt bytes" }],
+      members: [{ id: "target-lead", roleId: "target-role" }] });
+    const request = migrationRequest({ kind: "existing", teamId: "pkg-target" }, [{ memberId: "coder-a" }]);
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.roles.find(role => role.sourceRoleId === "programmer")?.promptPaths[0]).toBe(".agents/swarms/pkg-target/roles/programmer.md");
+    const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    const target = await readResearch({ workspaceId: "wks-pkg-target" }, h.ctx);
+    expect(target.errors).toEqual([]);
+    const prompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles[0]!;
+    expect(prompt).toBe("roles/programmer.md");
+    expect(await readFile(join(h.f.root, ".agents/swarms/pkg-target/roles/programmer.md"), "utf8")).toBe("Programmer");
+    await applyResearch({ workspaceId: "wks-pkg-target", team: target.team as typeof h.team, bindings: {} }, h.ctx);
+    const source = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(source.errors).toEqual([]);
+    expect(source.team?.members.some(member => member.id === "coder-a")).toBe(false);
+    expect(source.team?.roles.some(role => role.id === "programmer")).toBe(true);
+    expect(confirmed.target.workspaceId).toBe("wks-pkg-target");
+  });
+
+  it("copies package-source prompts into a new and an existing single-file target with resolvable paths", async () => {
+    const h = await setupPhase1Harness();
+    await addTestTeam(h, { id: "pkg-source", workspace: "pkg-source-ws", workspaceId: "wks-pkg", file: ".agents/swarms/pkg-source/swarm.yaml",
+      packageDir: ".agents/swarms/pkg-source", roles: [{ id: "pkg-role", name: "Package Role", prompt: "Package prompt bytes" }],
+      members: [{ id: "pkg-lead", roleId: "pkg-role" }, { id: "pkg-a", roleId: "pkg-role" }, { id: "pkg-b", roleId: "pkg-role" }] });
+    const newTarget = migrationRequest({ kind: "new", name: "pkg-new", workspace: "pkg-new-ws" }, [{ memberId: "pkg-a" }]);
+    (newTarget as { workspaceId: string }).workspaceId = "wks-pkg";
+    const preview = await previewMemberMigration(newTarget as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.roles[0]?.promptPaths[0]).toMatch(/roles\/pkg-new\/pkg-role\.md$/);
+    const confirmed = await confirmMemberMigration({ ...newTarget, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    const target = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
+    const targetPrompt = target.team?.roles.find(role => role.id === "pkg-role")?.promptFiles[0]!;
+    expect(await readFile(join(h.f.root, targetPrompt), "utf8")).toBe("Package prompt bytes");
+    const applied = await applyResearch({ workspaceId: confirmed.target.workspaceId!, team: target.team as typeof h.team, bindings: {} }, h.ctx);
+    expect(applied.workspaceId).toBe(confirmed.target.workspaceId);
+    const source = await readResearch({ workspaceId: "wks-pkg" }, h.ctx);
+    expect(source.errors).toEqual([]);
+    expect(source.team?.roles.some(role => role.id === "pkg-role")).toBe(true);
+
+    const single = await addTestTeam(h, { id: "single-target", workspace: "single-target-ws", workspaceId: "wks-single",
+      file: ".agents/swarms/single-target.yaml", roles: [{ id: "single-role", name: "Single Role", prompt: "Single prompt" }],
+      members: [{ id: "single-lead", roleId: "single-role" }] });
+    const existing = migrationRequest({ kind: "existing", teamId: "single-target" }, [{ memberId: "pkg-b" }]);
+    (existing as { workspaceId: string }).workspaceId = "wks-pkg";
+    const existingPreview = await previewMemberMigration(existing as never, h.ctx);
+    expect(existingPreview.conflicts).toEqual([]);
+    const existingConfirmed = await confirmMemberMigration({ ...existing, migrationId: existingPreview.migrationId, previewHash: existingPreview.previewHash! } as never, h.ctx);
+    const existingTarget = await readResearch({ workspaceId: "wks-single" }, h.ctx);
+    const existingPrompt = existingTarget.team?.roles.find(role => role.id === "pkg-role")?.promptFiles[0]!;
+    expect(existingPrompt).toMatch(/roles\/single-target\/pkg-role\.md$/);
+    expect(await readFile(join(h.f.root, existingPrompt), "utf8")).toBe("Package prompt bytes");
+    await applyResearch({ workspaceId: "wks-single", team: existingTarget.team as typeof h.team, bindings: {} }, h.ctx);
+    const sourceAfter = await readResearch({ workspaceId: "wks-pkg" }, h.ctx);
+    expect(sourceAfter.errors).toEqual([]);
+    expect(sourceAfter.team?.members.some(member => member.id === "pkg-b")).toBe(false);
+    expect(single.members.some(member => member.id === "single-lead")).toBe(true);
+  });
+
+  it("moves grouped generated parents and live dependents together without leaving an orphan", async () => {
+    const h = await setupPhase1Harness(team => ({
+      ...team,
+      spawnPolicy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] },
+      roles: team.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [{ capability: "swarm.propose" }, { capability: "swarm.spawn" }, { capability: "team.message", scope: "*" },
+          { capability: "files.read", scope: ["src/**", "README.md"] }, { capability: "files.write", scope: ["tests/*.ts"] },
+          { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" }] }
+        : role),
+    }));
+    const base = claudeProposal();
+    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
+      ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
+      : role) };
+    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
+    expect(submitted.isError, submitted.text).toBeUndefined();
+    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
+    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
+    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
+    const parentSession = await h.openSession(parent.id, "rev-1");
+    const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
+    const child = await spawn.execute({ memberId: "child-1", role: { id: "child-role", name: "Child", promptBody: "Child work.", grants: [] },
+      launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits" } }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(child.isError, child.text).toBeUndefined();
+    const childAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "child-1" && !candidate.archivedAt)!;
+    const partial = await previewMemberMigration(migrationRequest({ kind: "new", name: "family-partial", workspace: "family-partial" },
+      [{ memberId: "rev-1" }], { roles: { reviewer: { messageRecipients: [] } } }) as never, h.ctx);
+    expect(partial.conflicts.join("\n")).toMatch(/Move or terminate live descendant child-1/i);
+    const request = migrationRequest({ kind: "new", name: "family-target", workspace: "family-workspace" },
+      [{ memberId: "rev-1" }, { memberId: "child-1" }], { roles: { reviewer: { messageRecipients: [] } } });
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.archives).toEqual(expect.arrayContaining([{ memberId: "rev-1", agentId: parent.id }, { memberId: "child-1", agentId: childAgent.id }]));
+    const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    expect(confirmed.archives).toHaveLength(2);
+    expect(h.f.agents.find(candidate => candidate.id === parent.id)?.archivedAt).toBeTruthy();
+    expect(h.f.agents.find(candidate => candidate.id === childAgent.id)?.archivedAt).toBeTruthy();
+    const target = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
+    expect(target.team?.members.map(member => member.id).sort()).toEqual(expect.arrayContaining(["child-1", "rev-1"]));
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).generatedMembers?.map(member => member.id)).toEqual(["run-1"]);
+  });
+
+  it("narrows wildcard team.message to migrated teammates instead of granting target-wide access", async () => {
+    const h = await setupPhase1Harness(team => ({ ...team, roles: team.roles.map(role => role.id === "programmer"
+      ? { ...role, grants: [{ capability: "team.message", scope: "*" }] }
+      : role) }));
+    const request = migrationRequest({ kind: "new", name: "wildcard-target", workspace: "wildcard-workspace" },
+      [{ memberId: "coder-a" }, { memberId: "coder-b" }]);
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    const role = preview.roles.find(item => item.sourceRoleId === "programmer")!;
+    const message = role.role.grants?.find(grant => grant.capability === "team.message");
+    expect(message && "scope" in message ? message.scope : undefined).toEqual(["coder-a", "coder-b"]);
+    expect(role.allowedRecipients.sort()).toEqual(["coder-a", "coder-b"]);
+  });
+
+  it("flags missing named team.message recipients, narrows the source scope and keeps grants from widening", async () => {
+    const h = await setupPhase1Harness(team => ({ ...team, roles: team.roles.map(role => role.id === "programmer"
+      ? { ...role, grants: [{ capability: "team.message", scope: ["lead", "coder-a"] }] }
+      : role) }));
+    const target = { kind: "new", name: "scope-target", workspace: "scope-workspace" };
+    const unnamed = await previewMemberMigration(migrationRequest(target, [{ memberId: "coder-a" }]) as never, h.ctx);
+    expect(unnamed.roles.find(role => role.sourceRoleId === "programmer")?.missingRecipients).toContain("lead");
+    expect(unnamed.conflicts.join("\n")).toMatch(/missing from the target: lead/i);
+    const request = migrationRequest(target, [{ memberId: "coder-a" }], { roles: { programmer: { messageRecipients: ["coder-a"] } } });
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    const rolePreview = preview.roles.find(role => role.sourceRoleId === "programmer")!;
+    expect(rolePreview.role.grants).toContainEqual({ capability: "team.message", scope: ["coder-a"] });
+    expect(preview.sourceScopeChanges).toContainEqual({ roleId: "programmer", recipientsRemoved: ["coder-a"] });
+    await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    const source = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(source.team?.roles.find(role => role.id === "programmer")?.grants).toContainEqual({ capability: "team.message", scope: ["lead"] });
+    const targetRead = await readResearch({ workspaceId: (await memberMigrationTargets({ workspaceId: "wks" }, h.ctx)).targets.find(item => item.teamId === preview.target!.teamId)!.workspaceId! }, h.ctx);
+    expect(targetRead.team?.roles.find(role => role.id === "programmer")?.grants).toContainEqual({ capability: "team.message", scope: ["coder-a"] });
+  });
+
+  it("moves into an existing target with explicit member/Role renames and leaves target sessions untouched", async () => {
+    const h = await setupPhase1Harness();
+    h.f.addWorkspace({ id: "wks-target", title: "target" });
+    const targetTeam = { ...teamFixture(), id: "target-team", workspace: "target" };
+    await applyResearch({ workspaceId: "wks-target", team: targetTeam, bindings: {} }, h.ctx);
+    const targetBefore = await readResearch({ workspaceId: "wks-target" }, h.ctx);
+    const targetAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "coder-a" &&
+      candidate.workspaceId === "wks-target" && !candidate.archivedAt)!;
+    const sourceAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "coder-a" && candidate.workspaceId === "wks")!;
+    const collision = await previewMemberMigration(migrationRequest({ kind: "existing", teamId: "target-team" }, [{ memberId: "coder-a" }]) as never, h.ctx);
+    expect(collision.conflicts.join("\n")).toMatch(/coder-a already exists|Role ID programmer already exists/i);
+
+    const request = migrationRequest({ kind: "existing", teamId: "target-team" },
+      [{ memberId: "coder-a", targetMemberId: "coder-migrated" }],
+      { roles: { programmer: { targetRoleId: "programmer-target" } } });
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.target?.workspaceId).toBe("wks-target");
+    const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    expect(confirmed.target.workspaceId).toBe("wks-target");
+    expect(h.f.agents.find(candidate => candidate.id === targetAgent.id)?.archivedAt).toBeFalsy();
+    expect(h.f.agents.find(candidate => candidate.id === sourceAgent.id)?.archivedAt).toBeTruthy();
+    expect(h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "coder-migrated" && !candidate.archivedAt)).toBeUndefined();
+    const target = await readResearch({ workspaceId: "wks-target" }, h.ctx);
+    expect(target.members.find(member => member.id === "coder-a")?.agentId).toBe(targetAgent.id);
+    expect(target.team?.members.find(member => member.id === "coder-migrated")?.roleId).toBe("programmer-target");
+    expect(target.members.find(member => member.id === "coder-migrated")?.agentId).toBeNull();
+    expect(target.team?.roles.some(role => role.id === "programmer")).toBe(true);
+    const prompt = target.team?.roles.find(role => role.id === "programmer-target")?.promptFiles[0];
+    expect(prompt).toBeTruthy();
+    expect(await readFile(join(h.f.root, prompt!), "utf8")).toBe("Programmer");
+    expect(targetBefore.team?.members.some(member => member.id === "coder-a")).toBe(true);
+  });
+
+  it("does not archive prematurely and resumes an interrupted archive with the same migration ID", async () => {
+    const h = await setupPhase1Harness();
+    await createGeneratedMembers(h);
+    const agent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const request = migrationRequest({ kind: "new", name: "retry-target", workspace: "retry-workspace" }, [{ memberId: "rev-1" }],
+      { roles: { reviewer: { messageRecipients: [] } } });
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    h.f.failArchiveFor(agent.id);
+    await expect(confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx))
+      .rejects.toThrow(/busy|archive|could not be archived/i);
+    expect(h.f.agents.find(candidate => candidate.id === agent.id)?.archivedAt).toBeFalsy();
+    const pending = await memberMigrationTargets({ workspaceId: "wks" }, h.ctx);
+    expect(pending.pending.some(record => record.preview.migrationId === preview.migrationId)).toBe(true);
+
+    const retry = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    expect(retry.migrationId).toBe(preview.migrationId);
+    expect(h.f.agents.find(candidate => candidate.id === agent.id)?.archivedAt).toBeTruthy();
+    const target = await readResearch({ workspaceId: retry.target.workspaceId! }, h.ctx);
+    expect(target.team?.members.filter(member => member.id === "rev-1")).toHaveLength(1);
+    expect(await memberMigrationTargets({ workspaceId: "wks" }, h.ctx)).toMatchObject({ pending: [] });
+  });
+
+  it("refuses same-Swarm, used-Workspace, Orchestrator-without-replacement and target-ID collisions", async () => {
+    const h = await setupPhase1Harness();
+    const same = await previewMemberMigration(migrationRequest({ kind: "existing", teamId: h.team.id }, [{ memberId: "coder-a" }]) as never, h.ctx);
+    expect(same.conflicts.join("\n")).toMatch(/Choose a different Swarm/i);
+    const used = await previewMemberMigration(migrationRequest({ kind: "new", name: "target", workspace: "research" }, [{ memberId: "coder-a" }]) as never, h.ctx);
+    expect(used.conflicts.join("\n")).toMatch(/unused Workspace title/i);
+    const orchestrator = await previewMemberMigration(migrationRequest({ kind: "new", name: "target", workspace: "orchestrator-target" }, [{ memberId: "lead" }]) as never, h.ctx);
+    expect(orchestrator.conflicts.join("\n")).toMatch(/remaining spec member as the source Orchestrator/i);
+    const duplicate = await previewMemberMigration(migrationRequest({ kind: "new", name: "target", workspace: "duplicate-target" },
+      [{ memberId: "coder-a", targetMemberId: "same" }, { memberId: "coder-b", targetMemberId: "same" }]) as never, h.ctx);
+    expect(duplicate.conflicts.join("\n")).toMatch(/already exists in the target/i);
+  });
+
+  it("moves a spec member into a new target and copies its Role prompt while the source keeps the shared Role", async () => {
+    const h = await setupPhase1Harness();
+    const sourceRead = await readResearch({ workspaceId: "wks" }, h.ctx);
+    const oldAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "coder-a")!;
+    const createsBefore = h.f.creates.length;
+    const request = migrationRequest({ kind: "new", name: "target-spec", workspace: "target-spec-workspace" }, [{ memberId: "coder-a" }]);
+    const preview = await previewMemberMigration(request as never, h.ctx);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.items[0]?.member.id).toBe("coder-a");
+    expect(preview.preselectedOrchestrator).toBe(true);
+    expect(preview.roles.find(role => role.sourceRoleId === "programmer")?.promptPaths[0]).toContain("programmer.md");
+    expect(preview.sourceRolesRemoved).not.toContain("programmer"); // coder-b still uses it
+    const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
+    expect(confirmed.archives).toContainEqual({ memberId: "coder-a", agentId: oldAgent.id });
+    expect(h.f.agents.find(candidate => candidate.id === oldAgent.id)?.archivedAt).toBeTruthy();
+    expect(h.f.creates).toHaveLength(createsBefore);
+    const sourceAfter = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(sourceAfter.team?.members.some(member => member.id === "coder-a")).toBe(false);
+    expect(sourceAfter.team?.roles.some(role => role.id === "programmer")).toBe(true);
+    const target = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
+    expect(target.team?.members.find(member => member.id === "coder-a")?.roleId).toBe("programmer");
+    const rolePrompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles[0];
+    expect(rolePrompt).toBeTruthy();
+    expect(await readFile(join(h.f.root, rolePrompt!), "utf8")).toBe("Programmer");
+  });
 });

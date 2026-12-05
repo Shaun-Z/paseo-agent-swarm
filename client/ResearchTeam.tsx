@@ -1,3 +1,4 @@
+import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
 import { SpawnControls } from "./SpawnControls";
 import { fitMemberGraph, MEMBER_CARD_HEIGHT, MEMBER_CARD_WIDTH, memberCommunicationGraph } from "../shared/member-graph";
@@ -485,6 +486,16 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       </View>}
     </View>;
     })}
+    {"workspaceId" in target && data.team && <MemberMigration workspaceId={target.workspaceId}
+      sourceOrchestrator={data.team.orchestratorMemberId} specMembers={data.team.members}
+      generatedMembers={data.generatedMembers ?? []} colors={c}
+      disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}
+      onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
+      onMoved={async () => {
+        await invalidateTeamQueries(cache);
+        await reload.mutateAsync();
+        setSection("members");
+      }} />}
     {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
     {!!data.generatedMembers?.length && <View style={card}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>

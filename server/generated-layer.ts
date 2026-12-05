@@ -94,9 +94,18 @@ export async function generatedStore(root: string, projectId: string, teamId: st
   return store && { ...store, mirror: await mirrorDirectory(root, teamId) };
 }
 
+export async function projectMigrationStore(root: string, projectId: string, required: true): Promise<{ home: string; dir: string }>;
+export async function projectMigrationStore(root: string, projectId: string, required?: false): Promise<{ home: string; dir: string } | null>;
+export async function projectMigrationStore(root: string, projectId: string, required = false) {
+  const store = await hostStore(root, projectId, "migration", required);
+  return store && { home: store.home, dir: `${projectPluginDirectory(projectId)}/migrations` };
+}
+
 async function mirrorDirectory(root: string, teamId: string) {
   return `${teamStateDirectory(teamId, await resolveTeamStorageRoot(root, teamId))}/generated`;
 }
+
+const projectPluginDirectory = (projectId: string) => `plugin-data/paseo-agent-swarm/${generatedHash(projectId)}`;
 
 async function hostStore(root: string, projectId: string, teamId: string, required = false): Promise<HostStore | null> {
   const suppliedHome = process.env.PASEO_HOME;
@@ -115,7 +124,7 @@ async function hostStore(root: string, projectId: string, teamId: string, requir
     if (required) throw new Error("The daemon approval store must be outside the Project checkout.");
     return null;
   }
-  const dir = `plugin-data/paseo-agent-swarm/${generatedHash(projectId)}/approvals/${teamId}`;
+  const dir = `${projectPluginDirectory(projectId)}/approvals/${teamId}`;
   return { home, dir, projectId, teamId };
 }
 

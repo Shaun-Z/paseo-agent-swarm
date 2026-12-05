@@ -6,6 +6,7 @@ import { CONFIG_LABEL, PackageResearchTeamSchema, ResearchTeamSchema } from "../
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import type { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "../shared/research-rpc";
 import { activeGenerated, effectiveGenerated, generatedHash, generatedStore } from "./generated-layer";
+import { assertNoPendingMigration } from "./migration-guard";
 import { generatedAgents } from "./member-approvals";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { commitPromotion, promotionCommitted, readPromotion, writePromotion, type PromotionRecord } from "./promotion-records";
@@ -24,6 +25,7 @@ async function promotionContext(input: Request, paseo: Api, project: Awaited<Ret
       await realpath(workspace.workspaceDirectory).catch(() => null) !== project.root) {
     throw new Error("Promote members only in a valid Swarm in the Project checkout.");
   }
+  await assertNoPendingMigration(project.root, project.id, own.team.id);
   const store = await generatedStore(project.root, project.id, own.team.id, true);
   const source = await projectImportText(project.root, own.file);
   if (source === null) throw new Error("The Swarm definition disappeared.");

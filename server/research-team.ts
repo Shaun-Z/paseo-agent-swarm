@@ -17,6 +17,7 @@ import { allPages } from "./pagination";
 import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-settings";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from "./prompt-storage";
+import { assertNoPendingMigration } from "./migration-guard";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from "../shared/team-storage";
 import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
@@ -232,6 +233,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     originId = sameWorkspace.team.id;
   }
   const root = await realpath(project.root);
+  await assertNoPendingMigration(root, project.id, team.id);
   const spec = team;
   const activeWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
   const approved = activeWorkspace ? await activeGenerated(root, project.id, team, activeWorkspace.id) : [];
@@ -378,6 +380,7 @@ async function resolveExportParent(directory: string): Promise<string> {
 
 /** Shared by file and Git imports; source bindings survive only unchanged launch snapshots. */
 export async function researchDefinitionWrites(root: string, projectId: string, workspaceId: string | undefined, file: string, before: ResearchTeam | null, team: ResearchTeam, source?: string) {
+  await assertNoPendingMigration(root, projectId, team.id);
   if (workspaceId) effectiveGenerated(team, await activeGenerated(await realpath(root), projectId, team, workspaceId));
   const writes = [{ file, text: serializeTeamConfig(file, team, source) }];
   const runtime = await existingRuntimeFile(root, team.id);

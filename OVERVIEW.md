@@ -20,6 +20,8 @@ Every team starts from one Orchestrator in a saved team definition. Members are 
 - **Design them with the Orchestrator.** The Orchestrator proposes two to four compositions with Roles, grants, launch settings and relative costs from the Project model guide. In **Proposals**, choose a composition, remove members or Roles, edit proposed prompts, narrow grants and adjust launch settings, then approve. Approved members join the generated layer. In **Members**, promote them into the definition to make them fixed members.
 - **Let members spawn members.** With automatic approval enabled, a member whose Role grants `swarm.spawn` can create and terminate descendants on allowed providers within the count and depth limits. Requests outside the limits wait in **Proposals** for human approval.
 
+In **Members**, use **Move to another Swarm** to move spec or generated members within the Project. Review the target definition, Role and prompt copies, narrowed message scopes, source removals and sessions to archive before confirming. Apply in the target Workspace to start fresh sessions. The source sessions remain in history, and an interrupted move can be resumed from **Members**.
+
 The team panel offers contextual hints for requesting an Orchestrator proposal, promoting generated members, and configuring spawn grants.
 
 Provider-native subagents, such as Claude's Agent tool, run inside one member's session. They are not Swarm members and are outside these limits.

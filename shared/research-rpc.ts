@@ -1,3 +1,4 @@
+import { MemberMigrationRequestSchema, MigrationConfirmSchema, MigrationPreviewSchema, MigrationResultSchema, MigrationTargetSchema } from "./member-migration";
 import { SpawnPolicySchema } from "./spawn-policy";
 import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
@@ -129,3 +130,18 @@ export const teamReconnectRpc = defineRpc({ name: "team.reconnect", input: z.obj
   z.object({ ok: z.literal(false), errors: z.array(z.string()) }), z.object({ ok: z.literal(true), files: z.array(z.string()) }),
 ]) });
 export const teamRestoreRpc = defineRpc({ name: "team.restore", input: z.object({ projectId: z.string(), file: z.string() }), output: researchApplyRpc.output });
+
+export const researchMigrationTargetsRpc = defineRpc({
+  name: "research.member-migration.targets",
+  input: z.object({ workspaceId: z.string() }),
+  output: z.object({
+    targets: z.array(MigrationTargetSchema),
+    pending: z.array(z.object({ request: MigrationConfirmSchema, preview: MigrationPreviewSchema })),
+  }),
+});
+export const researchMigrationPreviewRpc = defineRpc({
+  name: "research.member-migration.preview", input: MemberMigrationRequestSchema, output: MigrationPreviewSchema,
+});
+export const researchMigrationConfirmRpc = defineRpc({
+  name: "research.member-migration.confirm", input: MigrationConfirmSchema, output: MigrationResultSchema,
+});

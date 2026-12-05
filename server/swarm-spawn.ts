@@ -13,6 +13,7 @@ import { SpawnMemberInputSchema, SpawnProposalSchema, SWARM_SPAWN_TOOL, SWARM_TE
 import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
   generatedEntries, generatedHash, generatedPromptFile, generatedStore, promotedSession, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
 import { recordGeneratedEvent } from "./generated-events";
+import { assertNoPendingMigration } from "./migration-guard";
 import { launchCatalog } from "./launch-catalog";
 import { applyGeneratedIntent, archiveGenerated, generatedAgents, generatedMemberProfile, requireAcknowledgements } from "./member-approvals";
 import { validateSelectedLaunch } from "./member-selections";
@@ -39,6 +40,7 @@ async function inSwarm<T>(workspaceId: string, paseo: Api, action: (state: Swarm
       throw new Error("The Workspace has no valid Swarm definition.");
     }
     if (await realpath(workspace.workspaceDirectory).catch(() => null) !== root) throw new Error("Manage generated members only in the Project checkout.");
+    await assertNoPendingMigration(root, project.id, own.team.id);
     await beforeLayer?.({ own, root });
     const receipts = await activeGenerated(root, project.id, own.team, workspaceId);
     const effective = effectiveGenerated(own.team, receipts);

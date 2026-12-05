@@ -1,3 +1,5 @@
+import { memberMigrationTargets, previewMemberMigration, confirmMemberMigration } from "./server/member-migration";
+import { researchMigrationTargetsRpc, researchMigrationPreviewRpc, researchMigrationConfirmRpc } from "./shared/research-rpc";
 import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
 import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -29,6 +31,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchGeneratedRemoveRpc, removeGeneratedMember);
   server.handle(researchPromotionPreviewRpc, previewMemberPromotion);
   server.handle(researchPromotionConfirmRpc, confirmMemberPromotion);
+  server.handle(researchMigrationTargetsRpc, memberMigrationTargets);
+  server.handle(researchMigrationPreviewRpc, previewMemberMigration);
+  server.handle(researchMigrationConfirmRpc, confirmMemberMigration);
   server.handle(researchSpawnApprovalRpc, approveSpawnProposal);
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
   server.handle(researchStopGeneratedRpc, stopGenerated);
