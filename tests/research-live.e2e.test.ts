@@ -25,7 +25,12 @@ describe.skipIf(process.env.PASEO_RESEARCH_E2E !== "1")("research team with save
   const roles = ["anchor", "programmer", "mathematician"] as const;
   let team: ResearchTeam;
   beforeAll(async () => {
-    const options = { url: process.env.PASEO_URL ?? "ws://127.0.0.1:6767/ws", reconnect: { enabled: false }, connectTimeoutMs: 5000 };
+    // D20: never target the production daemon. Default to the development instance.
+    const url = process.env.PASEO_URL ?? "ws://127.0.0.1:6768/ws";
+    if (new URL(url).port === "6767") {
+      throw new Error("Refusing to run the live research e2e against port 6767: that is the production daemon. Use the development daemon on ws://127.0.0.1:6768/ws.");
+    }
+    const options = { url, reconnect: { enabled: false }, connectTimeoutMs: 5000 };
     api = createPaseoClient({ ...options, clientId: `research-live-api-${nonce}` });
     wire = new DaemonClient({ ...options, clientId: `research-live-wire-${nonce}`, clientType: "cli" });
     await Promise.all([api.connect(), wire.connect()]);
