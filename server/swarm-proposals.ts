@@ -7,7 +7,7 @@ import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/ser
 import type { researchProposalsRpc } from "../shared/research-rpc";
 import { modelGuideMigrationConflicts, ModelGuideRecordSchema } from "../shared/model-guide";
 import { generatedLimit } from "../shared/generated-profiles";
-import { applySelectionOverride, estimateCompositions, MemberProposalV2ToolSchema, StoredMemberProposalV2Schema, validateMemberProposalV2 } from "../shared/member-proposal-v2";
+import { applySelectionOverride, estimateCompositions, estimateMemberSelection, projectMemberSelection, MemberProposalV2ToolSchema, StoredMemberProposalV2Schema, validateMemberProposalV2 } from "../shared/member-proposal-v2";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { latestMemberSelection } from "./member-selections";
 import { proposalSecretIssues, StoredSwarmProposalSchema, utf8Bytes } from "../shared/swarm-proposal";
@@ -133,7 +133,14 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     if (catalog && (own.team.orchestratorMemberId !== record.fromMemberId || !allowsSwarmTool(role, "swarm.propose"))) {
       issues.unshift({ path: "roles", message: "The proposal no longer belongs to the authorized Orchestrator Role" });
     }
-    proposals.push({ ...record, estimates: estimateCompositions(record.proposal, knowledge, new Date()),
+    let selectionEstimate;
+    if (selection && selection.proposalHash === generatedHash(record.proposal)) {
+      try {
+        const projected = projectMemberSelection(record.proposal, selection.compositionId, selection.overrides, selection.edits);
+        selectionEstimate = estimateMemberSelection(record.proposal, projected, knowledge, new Date());
+      } catch { /* An invalid selection can be replaced in review. */ }
+    }
+    proposals.push({ ...record, selectionEstimate, estimates: estimateCompositions(record.proposal, knowledge, new Date()),
       status: !catalog ? "unavailable" : issues.length ? "stale" : "valid", issues,
       selection, selectionHash: selection ? generatedHash(selection) : undefined,
       memberLimits: record.proposal.compositions.flatMap(choice => choice.members.map(member => ({

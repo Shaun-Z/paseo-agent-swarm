@@ -8,7 +8,7 @@ import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
 import { SwarmProposalViewSchema } from "./swarm-proposal";
 import { ModelGuideMigrationConflictsSchema, ModelGuideViewSchema } from "./model-guide";
-import { MemberProposalV2ViewSchema, MemberSelectionSchema, SelectionOverrideSchema } from "./member-proposal-v2";
+import { CompositionEstimateSchema, MemberProposalV2ViewSchema, MemberSelectionEditsSchema, MemberSelectionSchema, SelectionOverrideSchema } from "./member-proposal-v2";
 const target = z.union([z.object({ workspaceId: z.string() }), z.object({ projectId: z.string() })]);
 export const researchGitFetchRpc = defineRpc({ name: "research.git.fetch", input: target.and(z.object({ repository: z.string().trim().min(1), ref: z.string().trim().default("HEAD") })), output: z.object({
   sourceId: z.string(), commit: z.string(), configFiles: z.array(z.string()),
@@ -33,9 +33,17 @@ export const researchProposalsRpc = defineRpc({ name: "research.proposals", inpu
   proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema, SpawnProposalViewSchema])),
   migrationConflicts: ModelGuideMigrationConflictsSchema.optional(),
 }) });
-export const researchMemberSelectionRpc = defineRpc({ name: "research.member-proposal.select", input: z.object({
+const memberSelectionInput = z.object({
   workspaceId: z.string(), proposalId: z.uuid(), compositionId: ResearchIdSchema, overrides: z.record(ResearchIdSchema, SelectionOverrideSchema).default({}),
-}), output: MemberSelectionSchema });
+  edits: MemberSelectionEditsSchema.optional(),
+  expectedSequence: z.number().int().positive().nullable().optional(),
+});
+export const researchMemberSelectionRpc = defineRpc({
+  name: "research.member-proposal.select", input: memberSelectionInput, output: MemberSelectionSchema,
+});
+export const researchMemberSelectionPreviewRpc = defineRpc({
+  name: "research.member-proposal.preview", input: memberSelectionInput, output: CompositionEstimateSchema,
+});
 export const researchMemberApprovalRpc = defineRpc({ name: "research.member-proposal.approve", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), sequence: z.number().int().positive(), selectionHash: z.hash("sha256"),
   acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),

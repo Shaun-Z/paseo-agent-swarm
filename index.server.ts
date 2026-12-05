@@ -9,9 +9,9 @@ import { cleanupGitImports, compareResearchGit, fetchResearchGit, importResearch
 import { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc } from "./shared/research-rpc";
 import { teamSessionEnvironment } from "./server/team-environment";
 import { readSwarmProposals } from "./server/swarm-proposals";
-import { researchGeneratedRemoveRpc, researchMemberApprovalRpc, researchMemberSelectionRpc, researchModelGuideReviewRpc, researchProposalsRpc } from "./shared/research-rpc";
+import { researchGeneratedRemoveRpc, researchMemberApprovalRpc, researchMemberSelectionPreviewRpc, researchMemberSelectionRpc, researchModelGuideReviewRpc, researchProposalsRpc } from "./shared/research-rpc";
 import { reviewModelGuideProposal } from "./server/model-guide";
-import { selectMemberProposal } from "./server/member-selections";
+import { previewMemberSelection, selectMemberProposal } from "./server/member-selections";
 import { approveMemberProposal, removeGeneratedMember } from "./server/member-approvals";
 import { readTeamFeed } from "./server/team-messenger";
 import { researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
@@ -22,6 +22,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchProposalsRpc, readSwarmProposals);
   server.handle(researchModelGuideReviewRpc, reviewModelGuideProposal);
   server.handle(researchMemberSelectionRpc, selectMemberProposal);
+  server.handle(researchMemberSelectionPreviewRpc, previewMemberSelection);
   server.handle(researchMemberApprovalRpc, approveMemberProposal);
   server.handle(researchGeneratedRemoveRpc, removeGeneratedMember);
   server.handle(researchSpawnApprovalRpc, approveSpawnProposal);

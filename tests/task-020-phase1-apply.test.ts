@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveMemberProposal, removeGeneratedMember } from "../server/member-approvals";
-import { GENERATED_LABEL, generatedHash } from "../server/generated-layer";
-import { selectMemberProposal } from "../server/member-selections";
+import { GENERATED_LABEL, generatedEntries, generatedHash, generatedStore } from "../server/generated-layer";
+import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
 import { applyResearch, loadResearch, readResearch, readResearchRuntime } from "../server/research-team";
 import { deleteTeam } from "../server/team-directory";
 import { readSwarmProposals } from "../server/swarm-proposals";
@@ -13,6 +13,7 @@ import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
+import type { MemberSelectionEdits } from "../shared/member-proposal-v2";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
@@ -536,6 +537,209 @@ describe("TASK-020 4-7. Partial failure rollback & retry, removal keeping histor
     for (const resource of [en, ko, ja, zh]) {
       expect(Object.keys(resource.generatedMembers).sort()).toEqual(Object.keys(en.generatedMembers).sort());
       for (const value of Object.values(resource.generatedMembers)) expect(value.trim().length).toBeGreaterThan(0);
+    }
+  });
+});
+
+const asEdits = (value: unknown) => value as MemberSelectionEdits;
+
+async function submitMemberProposal(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
+  const submitted = await h.proposeTool.execute(claudeProposal(), h.toolCtx(h.lead.id));
+  expect(submitted.isError, submitted.text).toBeUndefined();
+  return (submitted.structuredContent as { proposalId: string }).proposalId;
+}
+
+function proposalDirectoryFor(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
+  return join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/proposals`);
+}
+
+function memberView(h: Awaited<ReturnType<typeof setupPhase1Harness>>, proposals: Awaited<ReturnType<typeof readSwarmProposals>>["proposals"], proposalId: string) {
+  const view = proposals.find(item => item.id === proposalId);
+  if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+  return view;
+}
+
+describe("TASK-043 editable review", () => {
+  it("previews and saves edits append-only, preserves the proposal, and exposes the edited estimate", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    const directory = proposalDirectoryFor(h);
+    const proposalPath = join(directory, `${proposalId}.json`);
+    const proposalBefore = await readFile(proposalPath, "utf8");
+    const edits = { removedMemberIds: ["run-1"], removedRoleIds: ["runner"] };
+    const input = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, edits, expectedSequence: null };
+
+    const preview = await previewMemberSelection({ ...input, edits: asEdits(edits) }, h.ctx);
+    expect(preview.id).toBe("economy");
+    expect(preview.missingMemberIds).not.toContain("run-1");
+    expect(typeof preview.knownSum).toBe("number");
+    expect(await readdir(directory)).not.toContain(`${proposalId}.selection.1.json`);
+
+    const first = await selectMemberProposal({ ...input, edits: asEdits(edits) }, h.ctx);
+    expect(first.sequence).toBe(1);
+    expect(first.edits).toEqual(edits);
+    const firstPath = join(directory, `${proposalId}.selection.1.json`);
+    const firstBytes = await readFile(firstPath, "utf8");
+    const firstView = memberView(h, (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals, proposalId);
+    expect(firstView.selection?.edits).toEqual(edits);
+    expect(firstView.selectionEstimate).toEqual(preview);
+    expect(await readFile(proposalPath, "utf8")).toBe(proposalBefore);
+
+    const secondEdits = asEdits({ ...edits, roleOverrides: { reviewer: { name: "Edited Reviewer" } } });
+    const second = await selectMemberProposal({ ...input, edits: secondEdits, expectedSequence: 1 }, h.ctx);
+    expect(second.sequence).toBe(2);
+    expect(await readFile(firstPath, "utf8")).toBe(firstBytes);
+    expect(await readFile(proposalPath, "utf8")).toBe(proposalBefore);
+    await expect(selectMemberProposal({ ...input, edits: secondEdits }, h.ctx)).rejects.toThrow(/latest selection changed/i);
+    await expect(previewMemberSelection({ ...input, edits: secondEdits, expectedSequence: null }, h.ctx)).rejects.toThrow(/latest selection changed/i);
+  });
+
+  it("removes members and unused Roles, refuses invalid removal sets, and approves only the retained generated set", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    const directory = proposalDirectoryFor(h);
+    const base = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null as number | null };
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ removedMemberIds: ["rev-1", "run-1"] }) }, h.ctx)).rejects.toThrow(/at least one member/i);
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ removedRoleIds: ["reviewer"] }) }, h.ctx)).rejects.toThrow(/still uses the removed Role/i);
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { anchor: { name: "Nope" } } }) }, h.ctx)).rejects.toThrow(/Only Roles authored in this proposal/i);
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ removedRoleIds: ["anchor"] }) }, h.ctx)).rejects.toThrow(/Only Roles authored in this proposal/i);
+    expect(await readdir(directory)).toEqual([`${proposalId}.json`]);
+
+    const selection = await selectMemberProposal({ ...base, edits: asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }) }, h.ctx);
+    const view = memberView(h, (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals, proposalId);
+    expect(view.selection?.edits).toEqual(asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }));
+    const approved = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selection.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    expect(approved.memberIds).toEqual(["rev-1"]);
+    expect(h.f.creates.filter(create => create.labels[MEMBER_LABEL] === "rev-1")).toHaveLength(1);
+    expect(h.f.creates.filter(create => create.labels[MEMBER_LABEL] === "run-1")).toHaveLength(0);
+  });
+
+  it("edits a proposal Role name and prompt and narrows grants, then copies the edited prompt", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    const edits = asEdits({ roleOverrides: { reviewer: {
+      name: "Edited Reviewer", promptBody: "Edited prompt.",
+      grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }],
+    } } });
+    const selection = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, edits, expectedSequence: null }, h.ctx);
+    const view = memberView(h, (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals, proposalId);
+    const approved = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selection.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    expect(approved.memberIds).toEqual(["rev-1", "run-1"]);
+
+    const genDir = join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/generated`);
+    expect(await readFile(join(genDir, `roles/${proposalId}.${selection.sequence}/reviewer.md`), "utf8")).toBe("Edited prompt.");
+    expect(await readFile(join(genDir, `roles/${proposalId}.${selection.sequence}/runner.md`), "utf8")).toBe("Run tests in shell.");
+    const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, false);
+    if (!store) throw new Error("generated store missing");
+    const entry = (await generatedEntries(store)).find(candidate => candidate.intent.proposalId === proposalId)!;
+    const reviewer = entry.intent.roles.find(role => role.id === "reviewer")!;
+    expect(reviewer.name).toBe("Edited Reviewer");
+    expect(reviewer.grants).toEqual((edits as MemberSelectionEdits).roleOverrides!.reviewer!.grants);
+    expect(h.f.creates.filter(create => create.labels[MEMBER_LABEL] === "rev-1" || create.labels[MEMBER_LABEL] === "run-1")).toHaveLength(2);
+  });
+
+  it("rejects widening and adding grants, including file and host scopes, and edits to configured Roles", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    const base = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null as number | null };
+    const reviewer = claudeProposal().roles[0]!;
+    const addGrant = asEdits({ roleOverrides: { reviewer: { grants: [...reviewer.grants, { capability: "shell" }] } } });
+    const widenFile = asEdits({ roleOverrides: { reviewer: { grants: reviewer.grants.map(grant =>
+      grant.capability === "files.read" ? { ...grant, scope: ["src/**", "lib/**"] } : grant) } } });
+    const widenHost = asEdits({ roleOverrides: { reviewer: { grants: reviewer.grants.map(grant =>
+      grant.capability === "web.fetch" ? { ...grant, scope: ["docs.anthropic.com", "evil.example"] } : grant) } } });
+    const widenMessage = asEdits({ roleOverrides: { reviewer: { grants: reviewer.grants.map(grant =>
+      grant.capability === "team.message" ? { ...grant, scope: ["lead", "other"] } : grant) } } });
+    for (const edits of [addGrant, widenFile, widenHost, widenMessage]) {
+      await expect(previewMemberSelection({ ...base, edits }, h.ctx)).rejects.toThrow(/narrowed or removed/i);
+    }
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { anchor: { name: "Nope" } } }) }, h.ctx)).rejects.toThrow(/Only Roles authored in this proposal/i);
+    expect(await readdir(proposalDirectoryFor(h))).toEqual([`${proposalId}.json`]);
+  });
+
+  it("applies prompt secret and size limits to edited Roles without writing a selection", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    const base = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null as number | null };
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { reviewer: { promptBody: "sk-" + "a".repeat(24) } } }) }, h.ctx))
+      .rejects.toThrow(/secret/i);
+    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { reviewer: { promptBody: "x".repeat(64 * 1024 + 1) } } }) }, h.ctx))
+      .rejects.toThrow(/64|invalid/i);
+    const boundary = await previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { reviewer: { promptBody: "x".repeat(64 * 1024) } } }) }, h.ctx);
+    expect(boundary.id).toBe("economy");
+    expect(await readdir(proposalDirectoryFor(h))).toEqual([`${proposalId}.json`]);
+  });
+
+  it("recomputes route-aware cost for the retained edited members", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    await mkdir(join(h.f.root, ".agents/swarm-knowledge"), { recursive: true });
+    await writeFile(join(h.f.root, MODEL_GUIDE_FILE), [
+      "version: 2", "staleAfterDays: 90", "entries:",
+      "  - provider: claude", "    model: claude-sonnet-4-5", "    vendor: Anthropic",
+      "    strengths: [coding]", "    weaknesses: [writing]",
+      "    costTier: { value: 2, basis: inferred }", "    speedTier: { value: 4, basis: inferred }",
+      "    sources: []", "    verifiedAt: 2026-12-03", "",
+    ].join("\n"));
+    const full = await previewMemberSelection({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null }, h.ctx);
+    const edited = await previewMemberSelection({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
+      edits: asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }), expectedSequence: null }, h.ctx);
+    expect(full.knownSum).toBe(4);
+    expect(edited.knownSum).toBe(2);
+    expect(edited.missingMemberIds).toEqual([]);
+    expect(edited.knowledge).toEqual([{ reference: "claude/claude-sonnet-4-5", status: "current" }]);
+  });
+
+  it("rejects edited grants above the current Orchestrator ceiling", async () => {
+    const h = await setupPhase1Harness(team => ({ ...team, roles: team.roles.map(role => role.id === "anchor"
+      ? { ...role, grants: [
+        { capability: "swarm.propose" }, { capability: "team.message", scope: "*" },
+        { capability: "files.read", scope: ["src/**", "README.md"] }, { capability: "files.write", scope: ["tests/*.ts"] },
+        { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" },
+      ] }
+      : role) }));
+    const proposalId = await submitMemberProposal(h);
+    const narrowed = { ...h.team, roles: h.team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.propose" }] } : role) };
+    await applyResearch({ workspaceId: "wks", team: narrowed as typeof h.team, bindings: {} }, h.ctx);
+    await expect(previewMemberSelection({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
+      edits: asEdits({ roleOverrides: { reviewer: { name: "Edited" } } }), expectedSequence: null }, h.ctx))
+      .rejects.toThrow(/exceeds the current Orchestrator Swarm grants/i);
+  });
+
+  it("rejects stale approvals and preserves earlier selection/proposal bytes", async () => {
+    const h = await setupPhase1Harness();
+    const proposalId = await submitMemberProposal(h);
+    const directory = proposalDirectoryFor(h);
+    const proposalPath = join(directory, `${proposalId}.json`);
+    const proposalBefore = await readFile(proposalPath, "utf8");
+    const first = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
+      edits: asEdits({ removedMemberIds: ["run-1"] }), expectedSequence: null }, h.ctx);
+    const firstHash = generatedHash(first);
+    const firstBytes = await readFile(join(directory, `${proposalId}.selection.1.json`), "utf8");
+    const second = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
+      edits: asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }), expectedSequence: 1 }, h.ctx);
+    expect(second.sequence).toBe(2);
+    expect(await readFile(join(directory, `${proposalId}.selection.1.json`), "utf8")).toBe(firstBytes);
+    expect(await readFile(proposalPath, "utf8")).toBe(proposalBefore);
+    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence: first.sequence, selectionHash: firstHash }, h.ctx))
+      .rejects.toThrow(/latest selection changed/i);
+  });
+
+  it("exposes review edit controls, preview RPC, and all four locale keys", () => {
+    const source = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
+    expect(source).toContain("researchMemberSelectionPreviewRpc");
+    expect(source).toContain("TextInput");
+    expect(source).toContain('accessibilityRole="checkbox"');
+    expect(source).toContain("keepMember");
+    expect(source).toContain("editRole");
+    expect(source).toContain("removeGrant");
+    expect(source).toContain("previewEdits");
+    expect(source).toContain("expectedSequence: draftSequence");
+    for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
+      expect(Object.keys(resource.memberProposal).sort(), locale).toEqual(Object.keys(en.memberProposal).sort());
+      for (const key of ["keepMember", "keepRole", "editRole", "roleName", "rolePrompt", "scope", "scopeHint", "removeGrant", "resetRole", "previewEdits", "previewError"] as const) {
+        expect(resource.memberProposal[key].trim().length, `${locale}.${key}`).toBeGreaterThan(0);
+      }
     }
   });
 });

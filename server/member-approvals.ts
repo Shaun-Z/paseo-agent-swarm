@@ -120,11 +120,11 @@ export async function approveMemberProposal(
     const { team, roleOwners } = effectiveGenerated(own.team, active);
     const record = await readMemberProposal(root, directory, proposalId);
     if (selection.proposalHash !== generatedHash(record.proposal)) throw new Error("The proposal changed or the saved selection predates approval support. Save the selection again.");
-    const { choice, launches, estimates, parentGrants, modelGuideHash } = await validateSelectionLaunches(root, paseo, team, record, selection.compositionId, selection.overrides);
+    const { choice, launches, roles: editedRoles, estimates, parentGrants, modelGuideHash } = await validateSelectionLaunches(root, paseo, team, record, selection.compositionId, selection.overrides, selection.edits);
     if (selection.modelGuideHash !== modelGuideHash) throw new Error("The model guide changed after the selection was saved. Review and save the selection again.");
-    if (canonical(estimates) !== canonical(record.estimates)) throw new Error("The model guide estimates changed. Ask the Orchestrator to re-propose.");
-    const proposed = new Map(record.proposal.roles.map(role => [role.id, role]));
-    const roles: GeneratedIntent["roles"] = record.proposal.roles.map(role => ({
+    if (!selection.edits && canonical(estimates) !== canonical(record.estimates)) throw new Error("The model guide estimates changed. Ask the Orchestrator to re-propose.");
+    const proposed = new Map(editedRoles.map(role => [role.id, role]));
+    const roles: GeneratedIntent["roles"] = editedRoles.map(role => ({
       id: role.id, name: role.name, grants: role.grants,
       promptFiles: prior?.intent.roles.find(previous => previous.id === role.id)?.promptFiles ??
         [generatedPromptFile(store, role.id, `${proposalId}.${sequence}`)],

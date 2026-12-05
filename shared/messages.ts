@@ -34,6 +34,10 @@ export const en = {
     remains: "Package paths that remain. Remove them manually if needed.",
   },
   memberProposal: {
+    keepMember: "Keep {{member}}", keepRole: "Keep Role {{role}}", editRole: "Edit {{role}}",
+    roleName: "Role name", rolePrompt: "Role prompt", scope: "{{capability}} scope",
+    scopeHint: "Comma-separated scope entries", removeGrant: "Remove {{capability}}", resetRole: "Restore proposed Role",
+    previewEdits: "Preview edited cost", previewError: "Could not preview these edits. Check the retained members, scopes and launch settings.",
     legacy: "Needs resubmission (v1)", economy: "Economy", balanced: "Balanced", premium: "Premium", custom: "Custom",
     recommended: "Recommended", relativeCost: "Relative cost · {{cost}}", partialCost: "Partially unknown cost · Known subtotal {{cost}}",
     current: "Current knowledge", stale: "Stale knowledge", missing: "Missing knowledge",
@@ -425,6 +429,10 @@ export const ko: Shape<typeof en> = {
     remains: "패키지 경로가 남습니다. 필요한 경우 직접 삭제하세요.",
   },
   memberProposal: {
+    keepMember: "{{member}} 유지", keepRole: "{{role}} 역할 유지", editRole: "{{role}} 편집",
+    roleName: "역할 이름", rolePrompt: "역할 프롬프트", scope: "{{capability}} 범위",
+    scopeHint: "쉼표로 구분한 범위 항목", removeGrant: "{{capability}} 제거", resetRole: "제안된 역할로 복원",
+    previewEdits: "수정 후 비용 미리 보기", previewError: "수정 내용을 미리 볼 수 없습니다. 남은 멤버, 권한 범위 및 실행 설정을 확인하세요.",
     legacy: "재제출 필요 (v1)", economy: "절약형", balanced: "균형형", premium: "고성능형", custom: "사용자 지정",
     recommended: "추천", relativeCost: "상대 비용 · {{cost}}", partialCost: "일부 비용 미확인 · 확인된 비용 합계 {{cost}}",
     current: "최신 정보", stale: "오래된 정보", missing: "정보 없음",
@@ -814,6 +822,10 @@ export const ja: Shape<typeof en> = {
     remains: "残るパッケージのパスです。必要に応じて手動で削除してください。",
   },
   memberProposal: {
+    keepMember: "{{member}} を残す", keepRole: "ロール {{role}} を残す", editRole: "{{role}} を編集",
+    roleName: "ロール名", rolePrompt: "ロールのプロンプト", scope: "{{capability}} の範囲",
+    scopeHint: "範囲の項目をコンマ区切りで入力", removeGrant: "{{capability}} を削除", resetRole: "提案時のロールに戻す",
+    previewEdits: "編集後のコストをプレビュー", previewError: "編集をプレビューできません。残したメンバー、権限の範囲、起動設定を確認してください。",
     legacy: "再提出が必要 (v1)", economy: "エコノミー", balanced: "バランス", premium: "プレミアム", custom: "カスタム",
     recommended: "推奨", relativeCost: "相対コスト · {{cost}}", partialCost: "一部のコストが不明 · 判明分の合計 {{cost}}",
     current: "現在の情報", stale: "古い情報", missing: "情報なし",
@@ -1203,6 +1215,10 @@ export const zh: Shape<typeof en> = {
     remains: "以下包路径将保留。如有需要，请手动移除。",
   },
   memberProposal: {
+    keepMember: "保留 {{member}}", keepRole: "保留角色 {{role}}", editRole: "编辑 {{role}}",
+    roleName: "角色名称", rolePrompt: "角色提示词", scope: "{{capability}} 的范围",
+    scopeHint: "用逗号分隔范围条目", removeGrant: "移除 {{capability}}", resetRole: "恢复提案中的角色",
+    previewEdits: "预览编辑后的成本", previewError: "无法预览这些编辑。请检查保留的成员、权限范围和启动设置。",
     legacy: "需要重新提交 (v1)", economy: "经济型", balanced: "均衡型", premium: "高配型", custom: "自定义",
     recommended: "推荐", relativeCost: "相对成本 · {{cost}}", partialCost: "部分成本未知 · 已知小计 {{cost}}",
     current: "知识有效", stale: "知识已过期", missing: "知识缺失",

@@ -48,11 +48,22 @@ export const SelectionOverrideSchema = z.strictObject({
   modeId: text.nullable().optional(), thinkingOptionId: text.nullable().optional(),
   featureValues: z.record(z.string(), z.union([z.string(), z.boolean(), z.number()])).nullable().optional(),
 });
+export const SelectionRoleOverrideSchema = z.strictObject({
+  name: roleFields.name.optional(),
+  promptBody: roleFields.promptBody.refine(body => body.trim().length > 0, "Role prompt cannot be blank").optional(),
+  grants: SwarmGrantsSchema.optional(),
+});
+export const MemberSelectionEditsSchema = z.strictObject({
+  removedMemberIds: z.array(id).max(8).optional(),
+  removedRoleIds: z.array(id).max(8).optional(),
+  roleOverrides: z.record(id, SelectionRoleOverrideSchema).optional(),
+});
+export type MemberSelectionEdits = z.infer<typeof MemberSelectionEditsSchema>;
 export const MemberSelectionSchema = z.object({
   proposalId: z.uuid(), sequence: z.number().int().positive(), compositionId: id,
   proposalHash: z.hash("sha256").optional(),
   modelGuideHash: z.hash("sha256").optional(),
-  overrides: z.record(id, SelectionOverrideSchema), createdAt: z.iso.datetime(),
+  overrides: z.record(id, SelectionOverrideSchema), edits: MemberSelectionEditsSchema.optional(), createdAt: z.iso.datetime(),
 });
 export const StoredMemberProposalV2Schema = z.object({
   kind: z.literal("members"), schemaVersion: z.literal(2), id: z.uuid(), createdAt: z.iso.datetime(), fromMemberId: id, fromAgentId: text,
@@ -62,6 +73,7 @@ export const MemberProposalV2ViewSchema = StoredMemberProposalV2Schema.extend({
   status: z.enum(["valid", "stale", "unavailable"]), issues: z.array(issueSchema),
   selection: MemberSelectionSchema.nullable(),
   selectionHash: z.hash("sha256").optional(),
+  selectionEstimate: CompositionEstimateSchema.optional(),
   approval: z.enum(["approved", "failed"]).optional(),
   memberLimits: z.array(z.object({
     compositionId: id, memberId: id, limit: GeneratedLimitSchema,
@@ -202,4 +214,54 @@ export function diffLaunch(base: Launch, next: Launch): SelectionOverride {
     diff.featureValues = SelectionOverrideSchema.shape.featureValues.parse(next.featureValues ?? null);
   }
   return diff;
+}
+
+/** Compare literal scope entries. An unscoped grant may be narrowed to a typed scope. */
+export function narrowsProposalGrant(grant: SwarmGrant, original: readonly SwarmGrant[]) {
+  const matching = original.filter(item => item.capability === grant.capability);
+  if (matching.some(item => !("scope" in item) || item.scope === undefined || item.scope === "*")) return true;
+  return "scope" in grant && Array.isArray(grant.scope) && grant.scope.every(value =>
+    matching.some(item => "scope" in item && Array.isArray(item.scope) && (item.scope as string[]).includes(value)));
+}
+
+export function projectMemberSelection(proposal: MemberProposalV2, compositionId: string,
+  overrides: Record<string, SelectionOverride>, edits?: MemberSelectionEdits) {
+  const original = proposal.compositions.find(item => item.id === compositionId);
+  if (!original) throw new Error("Composition not found.");
+  const { removedMemberIds = [], removedRoleIds = [], roleOverrides = {} } = edits ?? {};
+  const removed = new Set(removedMemberIds);
+  const removedRoles = new Set(removedRoleIds);
+  if (removed.size !== removedMemberIds.length || removedRoles.size !== removedRoleIds.length) {
+    throw new Error("Remove each member or Role only once.");
+  }
+  if (removedMemberIds.some(id => !original.members.some(member => member.id === id))) throw new Error("Remove only members of the selected composition.");
+  const members = original.members.filter(member => !removed.has(member.id));
+  if (!members.length) throw new Error("Keep at least one member in the composition.");
+  if (Object.keys(overrides).some(id => !members.some(member => member.id === id))) {
+    throw new Error("Launch overrides must refer to a retained member of the selected composition.");
+  }
+  if ([...removedRoles, ...Object.keys(roleOverrides)].some(id => !proposal.roles.some(role => role.id === id))) {
+    throw new Error("Only Roles authored in this proposal can be edited.");
+  }
+  if (members.some(member => removedRoles.has(member.roleId))) throw new Error("A retained member still uses the removed Role.");
+  if (Object.keys(roleOverrides).some(id => removedRoles.has(id))) throw new Error("Role overrides must refer to a retained Role.");
+  const roles = proposal.roles.filter(role => !removedRoles.has(role.id)).map(role => {
+    const changes = Object.hasOwn(roleOverrides, role.id) ? roleOverrides[role.id] : undefined;
+    if (changes?.grants?.some(grant => !narrowsProposalGrant(grant, role.grants))) {
+      throw new Error("Role grants can only be narrowed or removed.");
+    }
+    return { ...role, ...changes };
+  });
+  const launches = members.map(member => ({
+    member, settings: applySelectionOverride(member.launchSnapshot, Object.hasOwn(overrides, member.id) ? overrides[member.id] : undefined),
+  }));
+  return { choice: { ...original, members }, roles, launches };
+}
+
+export function estimateMemberSelection(proposal: MemberProposalV2, projected: ReturnType<typeof projectMemberSelection>,
+  guide: ModelGuide | undefined, now: Date) {
+  const choice = { ...projected.choice, members: projected.launches.map(({ member, settings }) => ({
+    ...member, launchSnapshot: settings,
+  })) };
+  return estimateCompositions({ ...proposal, compositions: [choice] }, guide, now)[0]!;
 }

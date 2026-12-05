@@ -12,6 +12,7 @@ import { readGeneratedEvents } from "../server/generated-events";
 import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { applyResearch, readResearch } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
+import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { allowsSwarmTool } from "../shared/swarm-grants";
 import { SpawnMemberInputSchema, generatedCodexPaseoTools } from "../shared/swarm-spawn";
@@ -1170,5 +1171,22 @@ describe("TASK-041 E. cross-receipt Role ownership", () => {
     ] as never);
     expect(allRemoved.team.roles.some(candidate => candidate.id === "shared-role")).toBe(false);
     expect(allRemoved.roleOwners.size).toBe(0);
+  });
+});
+describe("TASK-043 spawn proposal isolation", () => {
+  it("rejects member-edit preview/save against a spawn proposal and leaves it unchanged", async () => {
+    const h = await setupTeam();
+    const spawn = await pending(h);
+    const path = join(proposalsDir(h), `${spawn.proposalId}.json`);
+    const before = await readFile(path, "utf8");
+    const input = { workspaceId: "wks", proposalId: spawn.proposalId, compositionId: "economy", overrides: {},
+      edits: { removedMemberIds: ["child-1"] }, expectedSequence: null };
+    await expect(previewMemberSelection(input, h.ctx)).rejects.toThrow(/Only version 2 member proposals can be selected/i);
+    await expect(selectMemberProposal(input, h.ctx)).rejects.toThrow(/Only version 2 member proposals can be selected/i);
+    expect(await readFile(path, "utf8")).toBe(before);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(proposal => proposal.id === spawn.proposalId);
+    expect(view?.kind).toBe("spawn");
+    if (view?.kind === "spawn") expect(view.status).toBe("pending");
+    expect(await proposalFiles(h)).toEqual([`${spawn.proposalId}.json`]);
   });
 });
