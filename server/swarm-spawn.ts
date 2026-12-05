@@ -15,7 +15,7 @@ import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED
 import { recordGeneratedEvent } from "./generated-events";
 import { assertNoPendingMigration } from "./migration-guard";
 import { launchCatalog } from "./launch-catalog";
-import { applyGeneratedIntent, archiveGenerated, generatedAgents, generatedMemberProfile, requireAcknowledgements } from "./member-approvals";
+import { applyGeneratedIntent, generatedAgents, generatedAgentsByReceipt, generatedMemberProfile, pruneGeneratedRuntime, requireAcknowledgements } from "./member-approvals";
 import { validateSelectedLaunch } from "./member-selections";
 import { allPages } from "./pagination";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
@@ -394,22 +394,51 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
     (target === undefined || id === target || descendsFrom(nodes, id, target)));
   const depths = new Map(matches.map(([id]) => [id, generationDepth(nodes, id)]));
   matches.sort(([a], [b]) => depths.get(b)! - depths.get(a)! || a.localeCompare(b));
-  for (const [memberId, { receipt }] of matches) {
-    try {
-      const agents = await generatedAgents(paseo, root, receipt.intent);
-      const session = agents.find(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === memberId) ??
-        agents.findLast(agent => agent.labels[MEMBER_LABEL] === memberId);
-      await archiveGenerated(paseo, root, receipt.intent, memberId);
-      await recordGeneratedEvent(root, own.team.id, {
-        kind: "generated-member-terminated", eventId: generatedHash([receipt.key, memberId, "terminated"]),
-        at: new Date().toISOString(), memberId, agentId: session?.id ?? "", byMemberId, cause: target ? "tool" : "stop-all",
-      });
-      await finishGeneratedApproval(store, receipt.key, `removed.${memberId}`);
-      const removed = removedByReceipt.get(receipt.key)!;
-      removed.push(memberId);
-      await writeGeneratedMirror(root, store, receipt.intent, "approved", removed);
-      terminated.push(memberId);
-    } catch { failed.push(memberId); }
+  if (!matches.length) return { terminated, failed };
+  // Reuse one listing in the normal case. If the host listing fails, try each member independently.
+  const agentsByReceipt = await generatedAgentsByReceipt(paseo, state.receipts).catch(() => null);
+
+  const archiveConcurrency = 4;
+  for (let offset = 0; offset < matches.length;) {
+    const depth = depths.get(matches[offset][0]);
+    const batch = matches.slice(offset, offset + archiveConcurrency).filter(([id]) => depths.get(id) === depth);
+    offset += batch.length;
+
+    // Bound native archives across sessions, including multiple reservations for one member.
+    const outcomes = await Promise.allSettled(batch.map(async ([memberId, { receipt }]) => {
+      const candidates = agentsByReceipt ? agentsByReceipt.get(receipt.key) ?? [] : await generatedAgents(paseo, root, receipt.intent);
+      const agents = candidates.filter(agent => agent.labels[MEMBER_LABEL] === memberId);
+      const active = agents.filter(agent => !agent.archivedAt);
+      let archiveFailed = false;
+      for (const agent of active) {
+        try { await paseo.agents.ref(agent.id).archive(); }
+        catch { archiveFailed = true; }
+      }
+      if (archiveFailed) throw new Error("Could not archive generated sessions.");
+      return { agentIds: agents.map(agent => agent.id), agentId: (active[0] ?? agents.at(-1))?.id ?? "" };
+    }));
+
+    // The runtime file and approval mirrors can be shared. Persist each success serially.
+    for (const [index, [memberId, { receipt }]] of batch.entries()) {
+      const outcome = outcomes[index];
+      if (outcome.status === "rejected") {
+        failed.push(memberId);
+        continue;
+      }
+      try {
+        const { agentIds, agentId } = outcome.value;
+        await pruneGeneratedRuntime(root, receipt.intent, agentIds);
+        await recordGeneratedEvent(root, own.team.id, {
+          kind: "generated-member-terminated", eventId: generatedHash([receipt.key, memberId, "terminated"]),
+          at: new Date().toISOString(), memberId, agentId, byMemberId, cause: target ? "tool" : "stop-all",
+        });
+        await finishGeneratedApproval(store, receipt.key, `removed.${memberId}`);
+        const removed = removedByReceipt.get(receipt.key)!;
+        removed.push(memberId);
+        await writeGeneratedMirror(root, store, receipt.intent, "approved", removed);
+        terminated.push(memberId);
+      } catch { failed.push(memberId); }
+    }
   }
   return { terminated, failed };
 }

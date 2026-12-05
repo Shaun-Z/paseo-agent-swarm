@@ -28,16 +28,37 @@ const currentAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({
 export async function generatedAgents(paseo: Api, root: string, intent: GeneratedIntent) {
   const key = generatedKey(intent);
   const sessions = await reservedGeneratedSessions(root, intent);
-  return (await currentAgents(paseo)).map(({ agent }) => agent).filter(agent =>
-    agent.workspaceId === intent.workspaceId && agent.labels[TEAM_LABEL] === intent.teamId &&
-    agent.labels[GENERATED_LABEL] === key && sessions.has(agent.id) && sessions.get(agent.id) === agent.labels[MEMBER_LABEL]);
+  return (await generatedAgentsByReceipt(paseo, [{ key, intent, sessions }])).get(key) ?? [];
 }
 
-export async function archiveGenerated(paseo: Api, root: string, intent: GeneratedIntent, memberId?: string) {
-  const agents = (await generatedAgents(paseo, root, intent)).filter(agent => !memberId || agent.labels[MEMBER_LABEL] === memberId);
+export async function generatedAgentsByReceipt(paseo: Api, receipts: readonly {
+  key: string; intent: GeneratedIntent; sessions: ReadonlyMap<string, string>;
+}[]) {
+  const byKey = new Map(receipts.map(receipt => [receipt.key, receipt]));
+  const agents = await currentAgents(paseo);
+  const matches = new Map<string, (typeof agents)[number]["agent"][]>();
+  for (const { agent } of agents) {
+    const key = agent.labels[GENERATED_LABEL];
+    const receipt = byKey.get(key);
+    const memberId = receipt?.sessions.get(agent.id);
+    if (!receipt || memberId === undefined || memberId !== agent.labels[MEMBER_LABEL] ||
+        agent.workspaceId !== receipt.intent.workspaceId || agent.labels[TEAM_LABEL] !== receipt.intent.teamId) continue;
+    const group = matches.get(key);
+    if (group) group.push(agent);
+    else matches.set(key, [agent]);
+  }
+  return matches;
+}
+
+async function archiveGenerated(paseo: Api, root: string, intent: GeneratedIntent) {
+  const agents = await generatedAgents(paseo, root, intent);
   const failures = await Promise.allSettled(agents.filter(agent => !agent.archivedAt).map(agent => paseo.agents.ref(agent.id).archive()));
   if (failures.some(outcome => outcome.status === "rejected")) throw new Error("Some generated sessions could not be archived. Retry after they are available.");
-  const archived = new Set(agents.map(agent => agent.id));
+  await pruneGeneratedRuntime(root, intent, agents.map(agent => agent.id));
+}
+
+export async function pruneGeneratedRuntime(root: string, intent: GeneratedIntent, agentIds: string[]) {
+  const archived = new Set(agentIds);
   const file = await existingRuntimeFile(root, intent.teamId);
   if (file && archived.size) {
     const runtime = await readResearchRuntimeFile(root, file);

@@ -22,7 +22,7 @@ import { SpawnPolicySchema, spawnPolicyReasons } from "../shared/spawn-policy";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
-import { flush } from "./fixtures/async";
+import { flush, hold } from "./fixtures/async";
 
 const originalPaseoHome = process.env.PASEO_HOME;
 const cleanups: Array<() => Promise<void>> = [];
@@ -404,6 +404,67 @@ describe("TASK-037 5. termination authorization, cascade and stop-all idempotenc
     await expect(stopGenerated({ workspaceId: "wks" }, h.ctx)).resolves.toEqual({ terminated: [], failed: [] });
     expect((await readGeneratedEvents(h.f.root, h.team.id)).length).toBe(before);
     expect(h.f.agents.filter(a => ["lead", "coder-a", "coder-b"].includes(a.labels[MEMBER_LABEL] ?? "")).every(a => !a.archivedAt)).toBe(true);
+  });
+
+  it("bounds Stop All archives to four siblings and waits for their attempts before archiving the parent", async () => {
+    const h = await setupTeam({ policy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] } });
+    const parent = await spawnFrom(h, { id: h.lead.id, memberId: "lead" }, "parallel-parent", [{ capability: "swarm.spawn" }]);
+    expect(parent.isError, parent.text).toBeUndefined();
+    const parentAgent = h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "parallel-parent")!;
+    const children = ["parallel-a", "parallel-b", "parallel-c", "parallel-d", "parallel-e"];
+    for (const id of children) {
+      const result = await spawnFrom(h, { id: parentAgent.id, memberId: "parallel-parent" }, id, []);
+      expect(result.isError, result.text).toBeUndefined();
+    }
+
+    const gate = hold();
+    const ref = h.ctx.paseo.agents.ref;
+    const started: string[] = [];
+    const finished: string[] = [];
+    let active = 0, peak = 0;
+    h.ctx.paseo.agents.ref = input => {
+      const id = typeof input === "string" ? input : input.id;
+      const agent = ref(id);
+      const memberId = h.f.agents.find(candidate => candidate.id === id)?.labels[MEMBER_LABEL] ?? id;
+      return { ...agent, archive: async () => {
+        started.push(memberId);
+        if (id === parentAgent.id) {
+          expect(finished).toEqual(expect.arrayContaining(children));
+          return agent.archive();
+        }
+        active++;
+        peak = Math.max(peak, active);
+        gate.markReached();
+        try {
+          await gate.wait;
+          if (memberId === "parallel-b") throw new Error("Archive failed");
+          return await agent.archive();
+        } finally {
+          active--;
+          finished.push(memberId);
+        }
+      } };
+    };
+    const stopping = stopGenerated({ workspaceId: "wks" }, h.ctx);
+    try {
+      await gate.reached;
+      expect(started).toEqual(children.slice(0, 4));
+      expect((await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy?.autoApprove).toBe(false);
+    } finally {
+      gate.release();
+      await stopping;
+      h.ctx.paseo.agents.ref = ref;
+    }
+    expect(peak).toBe(4);
+    expect(started).toEqual([...children, "parallel-parent"]);
+    expect(await stopping).toEqual({
+      terminated: ["parallel-a", "parallel-c", "parallel-d", "parallel-e", "parallel-parent"],
+      failed: ["parallel-b"],
+    });
+    const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id);
+    const removed = (await generatedEntries(store!)).flatMap(entry => entry.removed).sort();
+    expect(removed).toEqual(["parallel-a", "parallel-c", "parallel-d", "parallel-e", "parallel-parent"]);
+    await expect(stopGenerated({ workspaceId: "wks" }, h.ctx)).resolves.toEqual({ terminated: ["parallel-b"], failed: [] });
   });
 });
 
