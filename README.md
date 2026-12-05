@@ -256,6 +256,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 npm install
 npm run typecheck
 npm test
+PASEO_STRESS=1 npx vitest run tests/task-046-stress.test.ts   # opt-in stress tests; mocked providers, no prompts
 ```
 
 ### Development instance
