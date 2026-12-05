@@ -52,6 +52,8 @@ All projects use this workflow. Earlier `version: 1` definitions are ignored and
 - **Design members with the Orchestrator.** Ask it to propose a team. Edit and approve a composition in **Proposals**, then promote the approved members in **Members** to make them fixed. See [Orchestrator proposals](#orchestrator-proposals).
 - **Let members spawn members.** Enable automatic approval in **General** and grant `swarm.spawn` to a Role. Its members can create and terminate descendants within the Swarm's limits. Requests outside the limits go to **Proposals**.
 
+The team panel offers contextual hints for requesting an Orchestrator proposal, promoting generated members, and configuring spawn grants.
+
 Provider-native subagents, such as Claude's Agent tool, stay inside one member's session and are not Swarm members.
 
 ## Team configuration and activity

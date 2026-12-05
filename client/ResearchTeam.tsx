@@ -22,6 +22,8 @@ import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
 import { MemberConnectionCounts, MemberConnectionPaths } from "./MemberConnections";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
+import { ProposalNextStep } from "./ProposalNextStep";
+import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { SwarmProposals } from "./SwarmProposals";
 import { TeamAction } from "./TeamControls";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
@@ -356,6 +358,11 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const proposalWorkspace = "workspaceId" in target && data.team ? target.workspaceId : undefined;
   const tabs = proposalWorkspace ? (["team", "roles", "members", "proposals"] as const) : (["team", "roles", "members"] as const);
   const visibleSection = section === "proposals" && !proposalWorkspace ? "team" : section;
+  const orchestrator = data.team?.orchestratorMemberId;
+  const canRequestProposals = !!data.team && data.members.some(member => member.id === orchestrator && !!member.agentId) &&
+    allowsSwarmTool(memberRole(data.team, data.team.orchestratorMemberId), "swarm.propose");
+  const activeGeneratedMembers = data.generatedMembers?.filter(member =>
+    data.members.some(state => state.id === member.id && state.agentId !== null)) ?? [];
   const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: surface.layout.compact ? 12 : 20, paddingTop: 14, paddingBottom: 12, gap: 14, borderBottomWidth: 1, borderColor: c.border }}>
@@ -375,6 +382,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     <ScrollView contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
     {(visibleSection === "team" || visibleSection === "roles") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")}</Text>}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
+    {canRequestProposals && data.team && proposalWorkspace && visibleSection !== "proposals" &&
+      <ProposalNextStep workspaceId={proposalWorkspace} projectId={data.project.id} teamId={data.team.id} colors={c} />}
     {visibleSection === "proposals" && proposalWorkspace && <SwarmProposals workspaceId={proposalWorkspace} cwd={data.project.root} colors={c} />}
     {visibleSection === "team" && <View style={card}>
       {field(t("research.teamId"), draft.id, id => changeDraft(current => packageDirectory
@@ -390,7 +399,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.file && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.fileHint")}</Text>}
     </View>}
     {visibleSection === "team" && proposalWorkspace && <SpawnControls key={proposalWorkspace} workspaceId={proposalWorkspace}
-      saved={data.team?.spawnPolicy} hasMembers={!!data.generatedMembers?.length} colors={c} />}
+      saved={data.team?.spawnPolicy} roles={data.team?.roles ?? []} hasMembers={!!data.generatedMembers?.length} colors={c} />}
     {visibleSection === "roles" && <>
     {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
     {draft.roles.map((role, index) => <View key={role.rowKey} style={card}>
@@ -479,8 +488,10 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
     {!!data.generatedMembers?.length && <View style={card}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
+      {"workspaceId" in target && activeGeneratedMembers.length > 0 &&
+        <Text accessibilityLabel={t("guidance.promote")} style={{ color: c.foregroundMuted }}>{t("guidance.promote")}</Text>}
       {"workspaceId" in target && data.team && <MemberPromotion workspaceId={target.workspaceId} colors={c}
-        members={data.generatedMembers.filter(member => data.members.some(state => state.id === member.id && state.agentId !== null))}
+        members={activeGeneratedMembers}
         disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}
         onPromoted={async () => {
           await invalidateTeamQueries(cache);

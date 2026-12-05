@@ -7,6 +7,8 @@ import type { z } from "zod";
 import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
 import { generatedLimit, requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
 import { SpawnPolicySchema, SpawnProviderSchema, type SpawnPolicy } from "../shared/spawn-policy";
+import { allowsSwarmTool } from "../shared/swarm-grants";
+import type { ResearchTeam } from "../shared/research-team";
 import type { SpawnProposalViewSchema } from "../shared/swarm-spawn";
 import { messages } from "./i18n";
 import { invalidateTeamQueries } from "./team-cache";
@@ -19,8 +21,8 @@ const limitKeys = {
   unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
-export function SpawnControls({ workspaceId, saved, hasMembers, colors }: {
-  workspaceId: string; saved?: SpawnPolicy; hasMembers: boolean; colors: Colors;
+export function SpawnControls({ workspaceId, saved, hasMembers, roles, colors }: {
+  workspaceId: string; saved?: SpawnPolicy; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
 }) {
   const { t } = useTranslation(messages);
   const update = useRpc(researchSpawnPolicyRpc);
@@ -30,6 +32,12 @@ export function SpawnControls({ workspaceId, saved, hasMembers, colors }: {
   const [draft, setDraft] = useState<SpawnPolicy | null>(null);
   const [confirmingProvider, setConfirmingProvider] = useState<SpawnPolicy["allowedProviders"][number]>();
   const current = draft ?? policy;
+  const spawningRoles = roles.filter(role => allowsSwarmTool(role, "swarm.spawn"));
+  const roleHint = spawningRoles.length
+    ? t("guidance.spawnRoles", { roles: spawningRoles.map(role => `${role.name} (${role.id})`).join(", ") })
+    : t("guidance.noSpawnRoles");
+  const policyHint = policy.autoApprove && !spawningRoles.length ? t("guidance.autoWithoutSpawn")
+    : !policy.autoApprove && spawningRoles.length ? t("guidance.manualSpawn") : undefined;
   const save = useMutation({
     mutationFn: () => update({ workspaceId, policy: current }),
     onSuccess: async () => { await invalidateTeamQueries(cache); setDraft(null); },
@@ -41,6 +49,9 @@ export function SpawnControls({ workspaceId, saved, hasMembers, colors }: {
   const busy = save.isPending || stopAll.isPending;
   return <View style={{ padding: 14, gap: 10, borderColor: colors.border, borderWidth: 1, borderRadius: 10 }}>
     <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("spawn.policy")}</Text>
+    <Text accessibilityLabel={t("guidance.spawnGrant")} style={{ color: colors.foregroundMuted }}>{t("guidance.spawnGrant")}</Text>
+    <Text accessibilityLabel={roleHint} style={{ color: colors.foregroundMuted }}>{roleHint}</Text>
+    {policyHint && <Text accessibilityLabel={policyHint} style={{ color: policy.autoApprove ? colors.statusWarning : colors.foregroundMuted }}>{policyHint}</Text>}
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <Switch accessibilityLabel={t("spawn.auto")} disabled={busy} value={current.autoApprove} onValueChange={autoApprove => setDraft({ ...current, autoApprove })} />
       <Text style={{ color: colors.foreground }}>{t("spawn.auto")}</Text>

@@ -25,16 +25,29 @@ function ProposalRole({ role, colors }: { role: SwarmProposal["roles"][number]; 
   </View>;
 }
 
+export function useSwarmProposals(workspaceId: string, { enabled = true, hint = false } = {}) {
+  const list = useRpc(researchProposalsRpc);
+  return useQuery({
+    queryKey: ["research", "proposals", workspaceId], queryFn: () => list({ workspaceId }), enabled,
+    refetchInterval: query => {
+      if (!hint) return 5000;
+      return query.state.data?.proposals.some(record => record.kind === "members") ? false : 30_000;
+    },
+  });
+}
+
 export function SwarmProposals({ workspaceId, cwd, colors }: { workspaceId: string; cwd: string; colors: Colors }) {
   const { t } = useTranslation(messages);
-  const list = useRpc(researchProposalsRpc);
-  const query = useQuery({ queryKey: ["research", "proposals", workspaceId], queryFn: () => list({ workspaceId }), refetchInterval: 5000 });
+  const query = useSwarmProposals(workspaceId);
   if (query.isPending) return <Text style={{ color: colors.foregroundMuted }}>{t("loading")}</Text>;
   if (query.isError) return <Text style={{ color: colors.statusDanger }}>{t("proposals.readError")}</Text>;
   const proposals = query.data.proposals;
   const conflicts = query.data.migrationConflicts ?? [];
-  if (!proposals.length && !conflicts.length) return <Text style={{ color: colors.foregroundMuted }}>{t("proposals.empty")}</Text>;
   return <View style={{ gap: 12 }}>
+    {!proposals.length && !conflicts.length && <View style={{ gap: 5 }}>
+      <Text style={{ color: colors.foreground }}>{t("proposals.empty")}</Text>
+      <Text accessibilityLabel={t("guidance.proposalsEmpty")} style={{ color: colors.foregroundMuted }}>{t("guidance.proposalsEmpty")}</Text>
+    </View>}
     <ModelGuideConflicts conflicts={conflicts} colors={colors} />
     {proposals.map(record => {
       if (record.kind === "spawn") return <SpawnProposal key={record.id} record={record} workspaceId={workspaceId} colors={colors} />;
