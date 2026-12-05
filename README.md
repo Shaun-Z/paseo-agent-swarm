@@ -214,6 +214,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 
 ## Limitations
 
+- Paseo's daemon-wide `daemon.appendSystemPrompt` applies to every agent, including Swarm members. The plugin cannot suppress it. Put instructions shared by one Swarm in `commonPromptFiles` in the team definition. Reserve `daemon.appendSystemPrompt` for instructions intended for every agent on the daemon.
 - In General, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue. Deferred messages expire after 30 minutes by default, and resume on the next team activity or panel refresh after a plugin reload. Native sends, human turns and provider subagents bypass the cap.
 - Paseo can resume an archived session, including after a reset during a turn. Apply keeps the runtime-bound spec session and rearchives eligible duplicates from the same Swarm and Workspace.
 - Optional Role `grants` restrict the plugin's own team messaging, model guide and proposal tools. An omitted policy keeps the existing defaults, and an empty list denies those operations. The plugin rechecks the saved Role on every call. Roles with `swarm.propose` or `paseo.read` can use `swarm_model_guide`. The `paseo.read` scope still selects native Paseo provider tools.

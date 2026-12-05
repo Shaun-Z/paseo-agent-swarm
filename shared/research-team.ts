@@ -140,9 +140,9 @@ export function memberPrompt(team: ResearchTeam, member: Member, file: string, c
     "Do not create additional agents, change another member's launch settings, or substitute a provider/model/mode. Only the user configures members.",
     `The coordinator member is ${team.orchestratorMemberId}.`,
     member.id === team.orchestratorMemberId
-      ? "You are the Orchestrator. Talk with the user, guide the research, and wake the configured members you need by sending them tasks. Reuse their existing sessions. Read the latest team definition before delegating."
+      ? "You are the Orchestrator. Talk with the user, guide the work, and wake the configured members you need by sending them tasks. Reuse their existing sessions. Read the latest team definition before delegating."
       : `Collaborate directly with other members. Before reporting to the coordinator, compose a concise report of key findings or blockers, supporting evidence/file references, implications and decisions needed. Send it yourself using ${generated ? "team_send_message" : "send_agent_prompt"}. Do not forward raw logs or copy ordinary discussion to the coordinator.`,
-    "All members share files but have separate conversations. Coordinate overlapping edits. Read the relevant research state files when starting a task.",
+    `All members share files but have separate conversations. Coordinate overlapping edits. Read the relevant team state files in $${TEAM_STATE_ENV} when starting a task.`,
     "The user can intervene in any member's conversation. Incorporate the user's latest direction; if it affects collaborators, compose and send an update to those concerned.",
     "## Team storage environment",
     `${TEAM_STATE_ENV} is the absolute host directory for this team's persistent working records. The canonical state file is $${TEAM_STATE_ENV}/PROJECT_STATE.md. Read and update that working copy as needed; never edit templates/PROJECT_STATE.md.`,
