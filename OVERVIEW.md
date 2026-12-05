@@ -12,6 +12,16 @@ Users start work in the Orchestrator's native conversation and can enter any mem
 
 There is one team workflow. Earlier version 1 definitions are ignored and remain on disk. Old planner, editor and configuration conversion flows are not exposed.
 
+## Ways to build a team
+
+Every team starts from one Orchestrator in a saved team definition. Members are added in these ways:
+
+- **Configure them yourself.** Create configuration in the UI, load a JSON/YAML file, start from a template, or import a definition from a Git repository. These members are fixed: they cannot be terminated and the definition can be versioned.
+- **Design them with the Orchestrator.** The Orchestrator proposes two to four compositions with Roles, grants, launch settings and relative costs from the Project model guide. In **Proposals**, choose a composition, remove members or Roles, edit proposed prompts, narrow grants and adjust launch settings, then approve. Approved members join the generated layer. In **Members**, promote them into the definition to make them fixed members.
+- **Let members spawn members.** With automatic approval enabled, a member whose Role grants `swarm.spawn` can create and terminate descendants on allowed providers within the count and depth limits. Requests outside the limits wait in **Proposals** for human approval.
+
+Provider-native subagents, such as Claude's Agent tool, run inside one member's session. They are not Swarm members and are outside these limits.
+
 ## Orchestrator proposals
 
 Interactive sessions for the configured Orchestrator receive `swarm_propose_members` from the first launch. Version 2 member proposals include canonical Role grants and two to four compositions. The server validates launch settings against the current catalog and computes relative costs from the Project's model guide. In **Proposals**, users compare compositions, fine-tune launch settings using host catalog choices, and approve the latest saved selection to create Claude, OpenCode, Pi, Codex, or agy members. The comparison shows provider-specific limits, and each Pi, Codex, and agy member needs a separate human acknowledgement. Earlier member proposals remain readable and require resubmission before selection. With the Swarm’s automatic approval policy enabled, a Role with `swarm.spawn` can create generated descendants on the allowed providers within the configured count and depth. Out-of-policy requests go to Proposals. An identical retry from the same parent session reuses its pending proposal, and the Role prompt is collapsed until expanded. Termination archives generated descendants and retains their history. Released member and Role IDs can be reused once no active generated member uses them. If an identical pending request is later spawned automatically, the proposal shows that the member was already spawned. Stop All turns off automatic approval and then archives generated sessions deepest first.

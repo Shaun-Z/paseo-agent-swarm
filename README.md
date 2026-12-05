@@ -46,6 +46,14 @@ Prompt paths are relative to the Project root. Common prompts, the member's Role
 
 All projects use this workflow. Earlier `version: 1` definitions are ignored and remain on disk; there is no legacy editor, automatic conversion or planner flow. New team files avoid existing filenames.
 
+## Ways to build a team
+
+- **Configure members yourself** as described above, from the UI, a JSON/YAML file, a template or a Git import. These members are fixed.
+- **Design members with the Orchestrator.** Ask it to propose a team. Edit and approve a composition in **Proposals**, then promote the approved members in **Members** to make them fixed. See [Orchestrator proposals](#orchestrator-proposals).
+- **Let members spawn members.** Enable automatic approval in **General** and grant `swarm.spawn` to a Role. Its members can create and terminate descendants within the Swarm's limits. Requests outside the limits go to **Proposals**.
+
+Provider-native subagents, such as Claude's Agent tool, stay inside one member's session and are not Swarm members.
+
 ## Team configuration and activity
 
 **Agent team** loads team definitions from configuration files into one editor. Without a matching definition the Workspace panel offers Create configuration and the Load/Export controls, without a separate file-loading instructions box. The single editor has **General**, **Roles** and **Members** sections, expands one Role or member at a time, and shows editable member launch settings. General contains common prompts and the team definition path; Roles contains Role prompt files; Members contains optional Profile selection, editable launch settings, saved/current parameters, native conversation links and explicit per-member reset. Apply stays in the editor. Cancel discards draft changes and reloads the saved configuration without writing files or changing sessions. **Open dashboard** opens team activity.
