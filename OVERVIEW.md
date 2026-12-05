@@ -151,6 +151,7 @@ The plugin reads Project, Workspace, provider, Profile and agent metadata; local
 - Approval reviewers may require a user-authorized task scope in a member's conversation. The plugin does not grant that authorization or substitute permission settings.
 - Shared files require coordination for overlapping edits. Role prompts do not enforce filesystem isolation.
 - Timeline ordering depends on Paseo timestamps, which some providers reconstruct. Equal times do not establish cross-session ordering. Graph counts cover current sessions and exclude callbacks. Removed members' history remains accessible in Paseo archives.
+- If archived session history is unavailable, Overview and Feed show a single summary with the affected members. Those sessions are checked again when the dashboard is reopened.
 - Long histories are backfilled on opening and displayed 20 matching records at a time. Navigation opens conversations rather than individual messages.
 - The generic All agents view reads one page of Workspace and agent lists. Team management follows pagination. Historical sub-agent discovery reads the latest 200 timeline items per unarchived agent and may show stale status until new activity arrives.
 - Native conversation links require client navigation. Paseo controls sidebar ordering.

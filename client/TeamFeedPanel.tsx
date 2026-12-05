@@ -16,6 +16,7 @@ import { FeedMessageRow, formatShortTime } from "./FeedMessageRow";
 import { messages } from "./i18n";
 import { StickyAvatarRail, useProviderIcons } from "./MemberAvatar";
 import type { useTeamHistory } from "./useTeamHistory";
+import { TeamHistoryStatus } from "./TeamHistoryStatus";
 import { bindFeedJump, feedArrivalId, matchesFeedJump, observeFeedArrivals, type FeedArrivals, type FeedJump, type FeedLayoutGeneration } from "./team-feed-state";
 
 export const FeedTabStateSchema = z.object({
@@ -1082,14 +1083,7 @@ export function TeamFeedPanel({
           <Text key={err} style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text>
         ))}
 
-        {Object.entries(history.errors).map(([agentId, error]) => (
-          <Text key={agentId} style={{ color: c.statusDanger, fontSize: 11 }}>{nameOf(identities.get(agentId) ?? agentId)}: {error}</Text>
-        ))}
-        {!!Object.keys(history.errors).length ? (
-          <Pressable accessibilityRole="button" onPress={history.retry}>
-            <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.retryMessages")}</Text>
-          </Pressable>
-        ) : null}
+        <TeamHistoryStatus history={history} data={data} colors={c} fontSize={11} />
       </View>
 
       <View style={{ flex: 1, minHeight: 0, flexDirection: showSplitDrawer ? "row" : "column" }}>

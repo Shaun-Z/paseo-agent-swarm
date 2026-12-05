@@ -251,6 +251,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 - Automatic approval review can reject peer-requested tool calls without a recognized user-authorized task scope. The plugin preserves the selected Profile and does not grant that authorization automatically.
 - All members share one checkout. Coordinate overlapping edits. Role prompts do not enforce filesystem isolation.
 - Timeline ordering uses Paseo timestamps; restored history may have reconstructed times. Equal timestamps do not establish order across sessions. Current-session graph counts exclude callbacks and archived sessions. Removed members' history remains in Paseo archives.
+- If archived session history is unavailable, Overview and Feed show a single summary with the affected members. Those sessions are checked again when the dashboard is reopened.
 - If delivery succeeds and the ledger confirmation cannot be written, the tool reports both outcomes. The recipient's timeline can still supply the message to the feed.
 - The panel backfills configured members' histories on opening. Very long histories may take time to load. Navigation opens a conversation, since the plugin API does not expose jumping to an individual message.
 - Current-session parameters reflect Paseo's reported snapshot. A harness may report a change after it takes effect; unreported values remain unknown. Session changes are not automatically saved as future launch defaults.

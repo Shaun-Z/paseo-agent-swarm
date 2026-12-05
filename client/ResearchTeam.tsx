@@ -19,7 +19,8 @@ import { messages } from "./i18n";
 import { teamHistory } from "../shared/team-history";
 import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
 import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel } from "./TeamFeedPanel";
-import { useTeamHistory } from "./useTeamHistory";
+import { teamHistorySources, useTeamHistory } from "./useTeamHistory";
+import { TeamHistoryStatus } from "./TeamHistoryStatus";
 import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
 import { MemberConnectionCounts, MemberConnectionPaths } from "./MemberConnections";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
@@ -93,8 +94,7 @@ export function ResearchGraph({
   const [graphViewportWidth, setGraphViewportWidth] = useState(0);
   const [edgeFilter, setEdgeFilter] = useState<{ from: string; to: string } | null>(null);
   const activeIds = new Set(data.members.flatMap(member => member.agentId ? [member.agentId] : []));
-  const sources = [...new Set([...Object.keys(data.identities), ...activeIds])].sort().map(agentId => ({ agentId, live: activeIds.has(agentId) }));
-  const history = useTeamHistory(sources);
+  const history = useTeamHistory(teamHistorySources(data.identities, data.members));
   const providerIcons = useProviderIcons();
   const pages = history.pages.filter(page => activeIds.has(page.recipient));
   if (!data.team) return null;
@@ -246,8 +246,7 @@ export function ResearchGraph({
     </View>
     </View>
     {history.loading && <Text style={{ color: c.foregroundMuted }}>{t("research.history.loading")}</Text>}
-    {Object.entries(history.errors).map(([agentId, error]) => <Text key={agentId} style={{ color: c.statusDanger }}>{memberName(data.identities[agentId] ?? agentId)}: {error}</Text>)}
-    {!!Object.keys(history.errors).length && <Pressable accessibilityRole="button" onPress={history.retry}><Text style={{ color: c.accent }}>{t("research.retryMessages")}</Text></Pressable>}
+    <TeamHistoryStatus history={history} data={data} colors={c} />
     </ScrollView>
     )}
   </View>;
