@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { TEAM_ID_PATTERN } from "./team-storage";
 
+export const MODEL_GUIDE_TOOL = "swarm_model_guide";
 export const PROPOSE_MODEL_GUIDE_TOOL = "swarm_propose_model_guide";
 export const PASEO_READ_TOOLS = ["list_providers", "list_models", "inspect_provider"] as const;
 const memberId = z.string().trim().regex(TEAM_ID_PATTERN);
@@ -46,6 +47,26 @@ export function allowsSwarmTool(role: RoleGrantSource | undefined, capability: "
 /** Only the Orchestrator inherits the legacy default for guide proposals. */
 export function canProposeModelGuide(role: RoleGrantSource | undefined, isOrchestrator: boolean) {
   return (isOrchestrator || !!role?.grants) && allowsSwarmTool(role, "swarm.propose");
+}
+
+export function canReadModelGuide(role: RoleGrantSource | undefined, isOrchestrator: boolean) {
+  return canProposeModelGuide(role, isOrchestrator) ||
+    ((isOrchestrator || !!role?.grants) && allowsSwarmTool(role, "paseo.read"));
+}
+
+export function missingGrantInstruction(grant: SwarmGrant, roleId: string, allows: (grant: SwarmGrant) => boolean) {
+  if (allows(grant)) return;
+  const scope = "scope" in grant ? grant.scope : undefined;
+  // Use the same ceiling per literal so values already covered by the parent are omitted.
+  const missing = Array.isArray(scope)
+    ? [...new Set(scope.filter(value => !allows({ ...grant, scope: [value] } as SwarmGrant)))].sort().join(", ")
+    : scope;
+  const suffix = missing === undefined ? "" : ` (${missing})`;
+  return `Add ${grant.capability}${suffix} to Role ${roleId}.`;
+}
+
+export function missingGrantInstructions(grants: readonly SwarmGrant[], roleId: string, allows: (grant: SwarmGrant) => boolean) {
+  return [...new Set(grants.map(grant => missingGrantInstruction(grant, roleId, allows)).filter(message => message !== undefined))].sort();
 }
 
 export function deniedCapabilityIssue(value: unknown) {

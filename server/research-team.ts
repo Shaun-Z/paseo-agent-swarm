@@ -23,7 +23,7 @@ import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from 
 import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
-import { GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
+import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
@@ -282,13 +282,13 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
         const bound = previous?.members.filter(entry => entry.id === member.id) ?? [];
         if (!options.archiveStaleSessions || expected || bound.length !== 1 ||
             current.filter(agent => agent.id === bound[0].agentId).length !== 1) {
-          throw new Error(`Multiple sessions for member ${member.id}`);
+          throw new ApplySessionConflictError("Multiple", member.id);
         }
         for (const agent of current) if (agent.id !== bound[0].agentId) staleSessions.add(agent.id);
       }
       if (current.some(agent => !promotedSession(generated, candidateWorkspaceId, member.id, agent) &&
         (agent.labels[GENERATED_LABEL] !== expected?.key || (expected && expected.sessions.get(agent.id) !== member.id)))) {
-        throw new Error(`Conflicting sessions for member ${member.id}`);
+        throw new ApplySessionConflictError("Conflicting", member.id);
       }
     }
     if (approval && !candidates(entries, leadWorkspace.id, team.id, team.orchestratorMemberId).length) throw new Error("Apply the saved configuration before approving generated members.");

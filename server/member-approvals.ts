@@ -7,6 +7,7 @@ import type { researchMemberApprovalRpc } from "../shared/research-rpc";
 import { codexSandbox, type CodexStartup } from "./codex-startup";
 import { requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
 import { withinSwarmGrant } from "../shared/member-proposal-v2";
+import { missingGrantInstructions } from "../shared/swarm-grants";
 import { canonical, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { activeGenerated, claudeLimits, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
   generatedEntries, generatedHash, readGeneratedCodexStartup, generatedKey, generatedPromptFile, generatedStore, reservedGeneratedSessions,
@@ -15,7 +16,7 @@ import { latestMemberSelection, readMemberProposal, validateSelectionLaunches } 
 import { allPages } from "./pagination";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { applyResearchUnlocked, readResearchRuntimeFile, researchContext, withProjectWriteLock } from "./research-team";
-import { codexLimits, isAgy, generatedHarnessName, generatedHarnessVersion, generatedMode, GeneratedStartupError, openCodeLimits } from "./generated-providers";
+import { ApplySessionConflictError, codexLimits, isAgy, generatedHarnessName, generatedHarnessVersion, generatedMode, GeneratedStartupError, openCodeLimits } from "./generated-providers";
 import { existingRuntimeFile } from "./swarm-paths";
 import { proposalDirectory } from "./swarm-proposal-store";
 import { projectOf, teamFileErrors } from "./team-directory";
@@ -142,7 +143,7 @@ export async function approveMemberProposal(
     const { team, roleOwners } = effectiveGenerated(own.team, active);
     const record = await readMemberProposal(root, directory, proposalId);
     if (selection.proposalHash !== generatedHash(record.proposal)) throw new Error("The proposal changed or the saved selection predates approval support. Save the selection again.");
-    const { choice, launches, roles: editedRoles, estimates, parentGrants, modelGuideHash } = await validateSelectionLaunches(root, paseo, team, record, selection.compositionId, selection.overrides, selection.edits);
+    const { choice, launches, roles: editedRoles, estimates, parentGrants, parentRoleId, modelGuideHash } = await validateSelectionLaunches(root, paseo, team, record, selection.compositionId, selection.overrides, selection.edits);
     if (selection.modelGuideHash !== modelGuideHash) throw new Error("The model guide changed after the selection was saved. Review and save the selection again.");
     if (!selection.edits && canonical(estimates) !== canonical(record.estimates)) throw new Error("The model guide estimates changed. Ask the Orchestrator to re-propose.");
     const proposed = new Map(editedRoles.map(role => [role.id, role]));
@@ -157,7 +158,8 @@ export async function approveMemberProposal(
     const versions = new Map<string, Promise<string>>();
     const members = await Promise.all(launches.map(({ member, settings }) => {
       const grants = proposed.get(member.roleId)?.grants ?? team.roles.find(role => role.id === member.roleId)?.grants ?? [];
-      if (grants.some(grant => !withinSwarmGrant(grant, parentGrants))) throw new Error("A selected Role exceeds the current Orchestrator Swarm grants.");
+      const missing = missingGrantInstructions(grants, parentRoleId, grant => withinSwarmGrant(grant, parentGrants));
+      if (missing.length) throw new Error(`A selected Role exceeds the current Orchestrator Swarm grants. ${missing.join(" ")}`);
       return generatedMemberProfile(paseo, member, settings, grants, versions,
         !!prior && !prior.intent.members.find(entry => entry.id === member.id)?.profile);
     }));
@@ -269,7 +271,8 @@ export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof re
     const cleanup = await Promise.allSettled([archiveGenerated(paseo, root, intent),
       ...(restoring ? [] : [finishGeneratedApproval(store, key, "failed")])]);
     if (!restoring) await writeGeneratedMirror(root, store, intent, "failed").catch(() => {});
-    const reason = ` ${error instanceof GeneratedStartupError ? error.message : stage}`;
+    const reason = error instanceof ApplySessionConflictError ? ` Apply preflight: ${error.message}.`
+      : error instanceof GeneratedStartupError ? ` ${error.harness === "Pi" ? `${stage} ` : ""}${error.message}` : ` ${stage}`;
     if (cleanup.some(outcome => outcome.status === "rejected")) throw new Error(`Approval failed and cleanup is incomplete.${reason} Retry to finish cleanup.`);
     throw new Error(`Approval failed.${reason} Generated sessions were archived. Retry approval after checking the Project and provider.`);
   }

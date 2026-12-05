@@ -37,7 +37,7 @@ function catalog() {
     { provider: "test", enabled: true, status: "ready", modes: [{ id: "plan" }, { id: "ask" }], models: [{ id: "m", label: "M", isSelectable: true }] },
     { provider: "other", enabled: true, status: "ready", modes: [{ id: "auto" }], models: [{ id: "m", label: "Other", isSelectable: true }] },
     { provider: "claude", enabled: true, status: "ready", modes: [{ id: "default" }], models: [{ id: "sonnet", label: "Sonnet", isSelectable: true }] },
-    { provider: "codex", enabled: true, status: "ready", modes: [{ id: "auto" }], models: [{ id: "gpt-codex", label: "Codex", isSelectable: true }] },
+    { provider: "codex", enabled: true, status: "ready", modes: [{ id: "auto" }, { id: "auto-review" }], models: [{ id: "gpt-codex", label: "Codex", isSelectable: true }] },
     { provider: "opencode", enabled: true, status: "ready", modes: [{ id: "build" }], models: [{ id: "deepseek-free", label: "OC", isSelectable: true }] },
     { provider: "antigravity", enabled: true, status: "ready", modes: [{ id: "default" }], models: [{ id: "agy", label: "Agy", isSelectable: true }] },
     { provider: "antigravity-cli", enabled: true, status: "ready", modes: [{ id: "default" }], models: [{ id: "agy-cli", label: "Agy CLI", isSelectable: true }] },
@@ -497,6 +497,17 @@ describe("TASK-037 6. failed idle, scope escalation, codex ack and gate", () => 
     expect(ok.isError, ok.text).toBeUndefined();
     const broadFile = await spawnFrom(h, { id: h.lead.id, memberId: "lead" }, "scope-3", [{ capability: "files.read", scope: ["src/**", "tests/**"] }]);
     expect(broadFile.isError).toBe(true);
+  });
+
+  it("rejects a catalog-listed disallowed Codex generated mode before writing a pending proposal", async () => {
+    const h = await setupTeam({ policy: { autoApprove: false, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["codex"] } });
+    const before = await proposalFiles(h);
+    const result = await h.spawnTool!.execute(args({ memberId: "bad-codex-mode", launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto-review" } }),
+      { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Accepted modeId: auto\./);
+    expect(await proposalFiles(h)).toEqual(before);
+    expect(h.f.agents.some(agent => agent.labels[MEMBER_LABEL] === "bad-codex-mode")).toBe(false);
   });
 
   it("requires a Codex acknowledgement before approving a pending Codex spawn", async () => {

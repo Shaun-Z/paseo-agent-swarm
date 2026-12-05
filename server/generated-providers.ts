@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { Member } from "../shared/research-team";
 import type { SwarmGrant } from "../shared/swarm-grants";
+import { generatedRequestMode } from "../shared/generated-profiles";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -43,14 +44,13 @@ export function openCodeLimits(grants: readonly SwarmGrant[]) {
 
 export function generatedMode(settings: Member["launchSnapshot"]) {
   const { provider, modeId } = settings;
-  if (provider === "codex" && (!modeId || modeId === "auto")) return "auto";
-  if (isAgy(provider) && (!modeId || modeId === "default")) return "default";
+  const requiredMode = generatedRequestMode(provider);
+  if (requiredMode && (!modeId || modeId === requiredMode)) return provider === "pi" ? undefined : requiredMode;
   if (provider === "claude") {
     if (/^(?:bypass|dontAsk)/i.test(modeId ?? "")) throw new Error("Generated Claude members cannot use bypass or dontAsk modes.");
     return modeId ?? "default";
   }
   if (provider === "opencode" && (!modeId || modeId === "build" || modeId === "plan")) return modeId ?? "build";
-  if (provider === "pi" && (!modeId || modeId === "default")) return undefined;
   if (provider === "opencode" || provider === "pi" || provider === "codex" || isAgy(provider)) {
     throw new Error(`Generated ${generatedHarnessName(provider)} members cannot use the selected mode.`);
   }
@@ -104,7 +104,7 @@ export function generatedHarnessName(provider?: "claude" | VersionedProvider) {
 }
 
 export class GeneratedStartupError extends Error {
-  constructor(memberId: string, harness: string, error: unknown) {
+  constructor(memberId: string, readonly harness: string, error: unknown) {
     const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
     const code = /\bexit(?:ed with)? code[ :]+(\d{1,3})\b/i.exec(detail)?.[1];
     const reason = detail.includes("sandbox policy could not be verified") ? "Codex sandbox policy could not be verified"
@@ -114,5 +114,11 @@ export class GeneratedStartupError extends Error {
       : /timed? ?out|deadline exceeded/i.test(detail) ? `${harness} initialization timed out`
       : `${harness} did not initialize`;
     super(`Generated member ${memberId}: ${reason}.`);
+  }
+}
+
+export class ApplySessionConflictError extends Error {
+  constructor(reason: "Multiple" | "Conflicting", memberId: string) {
+    super(`${reason} sessions for member ${memberId}`);
   }
 }

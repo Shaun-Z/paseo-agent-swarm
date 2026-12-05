@@ -50,6 +50,13 @@ function claudeAndOtherCatalog() {
         models: [{ id: "m", label: "Other M", isSelectable: true }],
       },
       {
+        provider: "codex",
+        enabled: true,
+        status: "ready",
+        modes: [{ id: "auto" }, { id: "auto-review" }],
+        models: [{ id: "gpt-codex", label: "GPT Codex", isSelectable: true }],
+      },
+      {
         provider: "claude",
         enabled: true,
         status: "ready",
@@ -560,6 +567,21 @@ function memberView(h: Awaited<ReturnType<typeof setupPhase1Harness>>, proposals
   if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
   return view;
 }
+
+describe("TASK-050 entry-point mode validation", () => {
+  it("rejects a catalog-listed disallowed Codex mode at member-proposal submission without a review record", async () => {
+    const h = await setupPhase1Harness();
+    const base = claudeProposal();
+    const compositions = base.compositions.map(choice => ({ ...choice,
+      members: choice.members.map((member, index) => index === 0
+        ? { ...member, launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto-review" } }
+        : member) }));
+    const submitted = await h.proposeTool.execute(claudeProposal({ compositions }), h.toolCtx(h.lead.id));
+    expect(submitted.isError).toBe(true);
+    expect(submitted.text).toMatch(/Accepted modeId: auto\./);
+    expect((await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals).toEqual([]);
+  });
+});
 
 describe("TASK-043 editable review", () => {
   it("previews and saves edits append-only, preserves the proposal, and exposes the edited estimate", async () => {

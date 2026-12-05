@@ -8,7 +8,7 @@ import {
   proposalLaunchIssues, SelectionOverrideSchema, StoredMemberProposalV2Schema, validateMemberProposalV2, withinSwarmGrant,
   type MemberSelectionEdits, type SelectionOverride,
 } from "../shared/member-proposal-v2";
-import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
+import { allowsSwarmTool, memberRole, missingGrantInstructions, type SwarmGrant } from "../shared/swarm-grants";
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { ResearchIdSchema, type ResearchTeam } from "../shared/research-team";
 import type { researchMemberSelectionPreviewRpc, researchMemberSelectionRpc } from "../shared/research-rpc";
@@ -55,8 +55,13 @@ export async function readMemberProposal(root: string, directory: string, id: st
 }
 
 export async function validateSelectedLaunch(root: string, paseo: PluginHandlerContext["paseo"],
-  catalog: Awaited<ReturnType<typeof launchCatalog>>, memberId: string, settings: ResearchTeam["members"][number]["launchSnapshot"]) {
-  if (proposalLaunchIssues(settings, catalog, memberId).length) throw new Error(`Choose available launch settings for member ${memberId}.`);
+  catalog: Awaited<ReturnType<typeof launchCatalog>>, memberId: string, settings: ResearchTeam["members"][number]["launchSnapshot"],
+  generatedRequest = false) {
+  const issues = proposalLaunchIssues(settings, catalog, memberId, generatedRequest);
+  if (issues.length) {
+    const details = issues.map(issue => `${issue.path}: ${issue.message}`).join(" ");
+    throw new Error(`Choose available launch settings for member ${memberId}. ${details}`);
+  }
   const { featureValues, provider, model } = settings;
   if (!featureValues || !Object.keys(featureValues).length) return;
   const controls = await paseo.providers.listFeatures({ ...settings, provider: `${provider}/${model}`, cwd: root });
@@ -72,7 +77,7 @@ export async function validateSelectionLaunches(root: string, paseo: PluginHandl
   edits?: MemberSelectionEdits) {
   const { proposal, fromMemberId } = record;
   const role = memberRole(team, fromMemberId);
-  if (team.orchestratorMemberId !== fromMemberId || !allowsSwarmTool(role, "swarm.propose")) throw new Error("The proposal no longer belongs to the authorized Orchestrator Role.");
+  if (team.orchestratorMemberId !== fromMemberId || !role || !allowsSwarmTool(role, "swarm.propose")) throw new Error("The proposal no longer belongs to the authorized Orchestrator Role.");
   if (proposalSecretIssues([overrides, edits]).length) throw new Error("The member selection contains possible secrets.");
   const projected = projectMemberSelection(proposal, compositionId, overrides, edits);
   const requested = projected.launches.map(entry => entry.settings.provider);
@@ -85,14 +90,16 @@ export async function validateSelectionLaunches(root: string, paseo: PluginHandl
     const roles = new Map<string, Pick<ResearchTeam["roles"][number], "grants">>(team.roles.map(role => [role.id, role]));
     const roleIds = new Set(team.roles.map(role => role.id.toLowerCase()));
     const memberIds = new Set(team.members.map(member => member.id.toLowerCase()));
+    const requireWithinCeiling = (grants: readonly SwarmGrant[]) => {
+      const missing = missingGrantInstructions(grants, role.id, grant => withinSwarmGrant(grant, role.grants));
+      if (missing.length) throw new Error(`A retained Role exceeds the current Orchestrator Swarm grants. ${missing.join(" ")}`);
+    };
     for (const candidate of projected.roles) {
       const key = candidate.id.toLowerCase();
       if (roleIds.has(key)) throw new Error("A retained Role ID already exists.");
       roleIds.add(key);
       roles.set(candidate.id, candidate);
-      if (candidate.grants.some(grant => !withinSwarmGrant(grant, role?.grants))) {
-        throw new Error("A retained Role exceeds the current Orchestrator Swarm grants.");
-      }
+      requireWithinCeiling(candidate.grants);
     }
     for (const { member } of projected.launches) {
       const key = member.id.toLowerCase();
@@ -100,20 +107,21 @@ export async function validateSelectionLaunches(root: string, paseo: PluginHandl
       memberIds.add(key);
       const source = roles.get(member.roleId);
       if (!source) throw new Error("A retained member's Role is unavailable.");
-      if (source.grants?.some(grant => !withinSwarmGrant(grant, role?.grants))) {
-        throw new Error("A retained Role exceeds the current Orchestrator Swarm grants.");
-      }
+      requireWithinCeiling(source.grants ?? []);
     }
   } else {
-    const validation = validateMemberProposalV2(proposal, team, catalog, guide, new Date(), role?.grants);
-    if (!validation.proposal) throw new Error("Member proposal is no longer valid. Ask the Orchestrator to submit a new proposal.");
+    const validation = validateMemberProposalV2(proposal, team, catalog, guide, new Date(), role?.grants, { parentRoleId: role?.id });
+    if (!validation.proposal) {
+      const details = validation.issues.map(issue => `${issue.path}: ${issue.message}`).join("\n");
+      throw new Error(`Member proposal is no longer valid. Ask the Orchestrator to submit a new proposal.\n${details}`);
+    }
     estimates = validation.estimates;
   }
   for (const { member, settings } of projected.launches) {
     await validateSelectedLaunch(root, paseo, catalog, member.id, settings);
   }
   return { ...projected, estimates, estimate: estimateMemberSelection(proposal, projected, guide, new Date()),
-    parentGrants: role?.grants, modelGuideHash: generatedHash(guide) };
+    parentGrants: role.grants, parentRoleId: role.id, modelGuideHash: generatedHash(guide) };
 }
 
 async function withMemberSelection<T>(input: RpcInput<typeof researchMemberSelectionRpc>, paseo: PluginHandlerContext["paseo"],

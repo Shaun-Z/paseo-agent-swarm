@@ -658,7 +658,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect(corrupt.isError).toBe(true);
   });
 
-  it("enforces swarm.propose on propose tools and paseo.read on swarm_model_guide across live definition revocations", async () => {
+  it("enforces swarm.propose on propose tools and either read grant on swarm_model_guide across live revocations", async () => {
     const { f, team, lead, proposeTool, guideTool, proposeGuideTool, toolCtx } = await setupTeam();
     expect(ResearchTeamSchema.safeParse({
       ...team,
@@ -679,12 +679,12 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
       }],
     }, toolCtx(lead.id))).isError).toBe(true);
 
-    // Switch to only swarm.propose -> propose tools pass, swarm_model_guide denied (no session reset).
+    // Switch to only swarm.propose -> both proposal and guide reads pass without a reset.
     await writeFile(join(f.root, ".agents/swarms/research.yaml"), serializeTeamConfig("research.yaml", {
       ...team,
       roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.propose" }] } : role),
     }));
-    expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBe(true);
+    expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBeUndefined();
     // Proposing team.message / paseo.read exceeds the Orchestrator's swarm.propose-only grant ceiling:
     expect((await proposeTool.execute(makeV2Proposal(), toolCtx(lead.id))).isError).toBe(true);
     // Proposing only advisory native capabilities succeeds under swarm.propose:

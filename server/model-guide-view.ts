@@ -101,10 +101,15 @@ function detailPage(items: readonly PageItem[], coverage?: Catalog["coverage"], 
   const unmappedRoutes: Catalog["unmappedRoutes"] = [];
   const migrationConflicts: Catalog["migrationConflicts"] = [];
   const largeItems: Array<ReturnType<typeof oversized>> = [];
+  const unselectableRoutes: { provider: string; model: string }[] = [];
   for (const item of items) {
     if (item.section === "entry") {
       if (item.available) available.push(item.available);
       else offHost.push(item.entry);
+      const selectable = new Set(item.available?.catalogRoutes.map(modelGuideKey));
+      for (const { provider, model } of item.entry.routes) {
+        if (!selectable.has(modelGuideKey({ provider, model }))) unselectableRoutes.push({ provider, model });
+      }
     }
     if (item.section === "unmapped") unmappedRoutes.push(item.route);
     if (item.section === "conflict") migrationConflicts.push(item.conflict);
@@ -112,6 +117,7 @@ function detailPage(items: readonly PageItem[], coverage?: Catalog["coverage"], 
   }
   return { structuredContent: {
     available, offHost, availableWithoutKnowledge: unmappedRoutes, unmappedRoutes, migrationConflicts,
+    ...(unselectableRoutes.length && { unselectableRoutes }),
     ...(coverage && { coverage, knowledgeNotOnHost: coverage.knowledgeNotOnHost }),
     ...(largeItems.length && { oversized: largeItems }),
     ...(nextCursor && { nextCursor, hint: pageHint }),

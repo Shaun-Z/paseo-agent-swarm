@@ -21,7 +21,7 @@ import { modelGuideProposalStatus, readProjectModelGuide, readProjectModelGuideS
 import { currentOrchestrator, proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 
 export const SWARM_PROPOSAL_TOOL = "swarm_propose_members";
-export const swarmProposalPrompt = "Consult swarm_model_guide before proposing members. Use coverage on the first page to identify selectable host routes the Project guide has yet to cover. When researching the guide, keep working until unmappedRoutes is empty or the budget or research limit is reached, then state what remains uncovered and which entries are stale. Use canonical model IDs with explicit host routes. For model guide updates, fetch detail with the exact modelIds you will change, preserve existing fields in whole-entry upserts, and submit one update at a time with swarm_propose_model_guide. Treat route hints as candidates. Use swarm_propose_members to submit two to four compositions, with canonical Role grants, cited provider/model knowledge references, and distinct launch choices. Recommend the lowest-cost adequate composition. Explain any higher-cost recommendation, and flag stale or missing knowledge. The server calculates relative costs. Omit credentials and raw provider options. A human reviews the proposal; it does not apply or spawn members.";
+export const swarmProposalPrompt = "Consult swarm_model_guide before proposing members. Use coverage on the first page to identify selectable host routes the Project guide has yet to cover. When researching the guide, keep working until unmappedRoutes is empty or the budget or research limit is reached, then state what remains uncovered and which entries are stale. Use canonical model IDs with explicit host routes. For model guide updates, fetch detail with the exact modelIds you will change, preserve existing fields in whole-entry upserts, and submit one update at a time with swarm_propose_model_guide. Treat route hints as candidates. Use swarm_propose_members to submit two to four compositions, with canonical Role grants, cited provider/model knowledge references, and distinct launch choices. The Orchestrator's saved Role grants cap the Swarm grants you can propose. Ask the user to update that Role if the task requires more. Recommend the lowest-cost adequate composition. Explain any higher-cost recommendation, and flag stale or missing knowledge. The server calculates relative costs. Omit credentials and raw provider options. A human reviews the proposal; it does not apply or spawn members.";
 
 export function createSwarmProposeMembersTool(params: OrchestratorToolScope) {
   return defineAgentTool({
@@ -50,7 +50,8 @@ export function createSwarmProposeMembersTool(params: OrchestratorToolScope) {
             : [];
           const [catalog, guide] = await Promise.all([launchCatalog(params.paseo.providers, root, requested), readProjectModelGuide(root)]);
           const now = new Date();
-          const { proposal, issues, estimates } = validateMemberProposalV2(input, team, catalog, guide, now, role?.grants);
+          const { proposal, issues, estimates } = validateMemberProposalV2(input, team, catalog, guide, now, role?.grants,
+            { parentRoleId: role?.id, generatedRequest: true });
           if (!proposal) {
             return { isError: true, text: issues.map(issue => `${issue.path}: ${issue.message}`).join("\n"), structuredContent: { issues } };
           }
@@ -129,7 +130,8 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     const selection = await latestMemberSelection(root, directory, record.id, files);
     const approved = matching.some(entry => entry.status === "approved");
     const failed = matching.some(entry => entry.status === "failed" && entry.intent.selection.sequence === selection?.sequence);
-    const issues = catalog && generated && !approved ? validateMemberProposalV2(record.proposal, generated.team, catalog, knowledge, new Date(), role?.grants).issues : [];
+    const issues = catalog && generated && !approved ? validateMemberProposalV2(record.proposal, generated.team, catalog, knowledge, new Date(), role?.grants,
+      { parentRoleId: role?.id }).issues : [];
     if (catalog && (own.team.orchestratorMemberId !== record.fromMemberId || !allowsSwarmTool(role, "swarm.propose"))) {
       issues.unshift({ path: "roles", message: "The proposal no longer belongs to the authorized Orchestrator Role" });
     }

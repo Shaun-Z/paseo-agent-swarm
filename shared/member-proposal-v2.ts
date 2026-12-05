@@ -1,9 +1,9 @@
-import { GeneratedLimitSchema } from "./generated-profiles";
+import { GeneratedLimitSchema, generatedRequestMode } from "./generated-profiles";
 import { z } from "zod";
 import { type ModelGuide, modelGuideKey, modelGuideRouteEntries, modelGuideRouteMetrics } from "./model-guide";
 import { providerCatalogEntries, type ProviderCatalogSnapshot } from "./provider-catalog";
 import { canonical, LaunchSchema, ResearchIdSchema, type ResearchTeam } from "./research-team";
-import { deniedCapabilityIssue, SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
+import { deniedCapabilityIssue, missingGrantInstruction, SwarmGrantsSchema, type SwarmGrant } from "./swarm-grants";
 import { proposalIssuePath, proposalSecretIssues, utf8Bytes } from "./swarm-proposal";
 import { providerReadinessError } from "./validate";
 
@@ -107,15 +107,20 @@ export function estimateCompositions(proposal: MemberProposalV2, guide: ModelGui
   });
 }
 
-export function proposalLaunchIssues(launch: Launch, snapshot: ProviderCatalogSnapshot | undefined, path: string): Issue[] {
+export function proposalLaunchIssues(launch: Launch, snapshot: ProviderCatalogSnapshot | undefined, path: string, generatedRequest = false): Issue[] {
   const provider = providerCatalogEntries(snapshot).find(entry => entry.provider === launch.provider);
   const error = providerReadinessError(provider);
   if (error) return [{ path: `${path}.provider`, message: `Provider ${error}` }];
   const model = provider?.models?.find(model => model.id === launch.model && model.isSelectable !== false);
   const issues: Issue[] = [];
   if (!model) issues.push({ path: `${path}.model`, message: "Model is unavailable or not selectable" });
-  if (launch.modeId && !provider?.modes?.some(entry => entry.id === launch.modeId)) issues.push({ path: `${path}.modeId`, message: "Mode is not available for this provider" });
-  if (launch.thinkingOptionId && model && !model.thinkingOptions?.some(entry => entry.id === launch.thinkingOptionId)) issues.push({ path: `${path}.thinkingOptionId`, message: "Thinking option is not available for this model" });
+  const requiredMode = generatedRequest ? generatedRequestMode(launch.provider) : undefined;
+  const modes = (provider?.modes ?? []).map(entry => entry.id).filter(id => !requiredMode || id === requiredMode).sort();
+  if (launch.modeId && !modes.includes(launch.modeId)) issues.push({ path: `${path}.modeId`,
+    message: `Mode is not available for ${requiredMode ? "generated members on " : ""}${launch.provider}${model ? `/${model.id}` : ""}. ${modes.length ? `Accepted modeId: ${modes.join(", ")}.` : "Omit modeId."}` });
+  const thinking = model?.thinkingOptions?.map(entry => entry.id).sort() ?? [];
+  if (launch.thinkingOptionId && model && !thinking.includes(launch.thinkingOptionId)) issues.push({ path: `${path}.thinkingOptionId`,
+    message: `Thinking option is not available for ${launch.provider}/${model.id}. ${thinking.length ? `Accepted thinkingOptionId: ${thinking.join(", ")}.` : "Omit thinkingOptionId."}` });
   return issues;
 }
 
@@ -146,6 +151,7 @@ export function withinSwarmGrant(child: SwarmGrant, parent: readonly SwarmGrant[
 export function validateMemberProposalV2(
   input: unknown, team: Pick<ResearchTeam, "roles" | "members">, snapshot: ProviderCatalogSnapshot | undefined,
   guide?: ModelGuide, now = new Date(), parentGrants?: readonly SwarmGrant[],
+  options: { parentRoleId?: string; generatedRequest?: boolean } = {},
 ) {
   const rejected = proposalSecretIssues(input);
   if (rejected.length) return { issues: rejected };
@@ -165,7 +171,8 @@ export function validateMemberProposalV2(
     if (roleIds.has(key)) add(`roles.${index}.id`, "Role ID already exists");
     roleIds.add(key);
     role.grants.forEach((grant, grantIndex) => {
-      if (!withinSwarmGrant(grant, parentGrants)) add(`roles.${index}.grants.${grantIndex}`, "Swarm grant exceeds the Orchestrator's current grant");
+      const missing = missingGrantInstruction(grant, options.parentRoleId ?? "Orchestrator", value => withinSwarmGrant(value, parentGrants));
+      if (missing) add(`roles.${index}.grants.${grantIndex}`, `Swarm grant exceeds the Orchestrator's current grant. ${missing}`);
     });
   });
 
@@ -180,7 +187,7 @@ export function validateMemberProposalV2(
       if (memberIds.has(memberKey)) add(`${memberPath}.id`, "Member ID already exists");
       memberIds.add(memberKey);
       if (!roleReferences.has(entry.roleId)) add(`${memberPath}.roleId`, "Role ID is unknown");
-      issues.push(...proposalLaunchIssues(entry.launchSnapshot, snapshot, `${memberPath}.launchSnapshot`));
+      issues.push(...proposalLaunchIssues(entry.launchSnapshot, snapshot, `${memberPath}.launchSnapshot`, options.generatedRequest));
     });
   });
 

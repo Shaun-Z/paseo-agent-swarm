@@ -12,7 +12,7 @@ import {
 import { canonical } from "../shared/research-team";
 import type { ApplyWarningSchema, researchModelGuideReviewRpc } from "../shared/research-rpc";
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
-import { allowsSwarmTool, canProposeModelGuide, memberRole, PROPOSE_MODEL_GUIDE_TOOL } from "../shared/swarm-grants";
+import { canProposeModelGuide, canReadModelGuide, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "../shared/swarm-grants";
 import { MODEL_GUIDE_BASELINE } from "./model-guide-baseline";
 import { activeGenerated, effectiveGenerated } from "./generated-layer";
 import { swarmActor } from "./swarm-spawn";
@@ -21,12 +21,11 @@ import { modelGuideToolView } from "./model-guide-view";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";
 import { parseTeamConfig, serializeCommentedConfig } from "./team-config";
-import { projectOf, teamFileErrors } from "./team-directory";
-import { currentOrchestrator, proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
+import { projectOf, teamFileErrors, type Project } from "./team-directory";
+import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 
-export const MODEL_GUIDE_TOOL = "swarm_model_guide";
-export { PROPOSE_MODEL_GUIDE_TOOL };
-const denied = { isError: true, text: "Only the current Orchestrator can use the model guide tools." };
+export { MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL };
+const denied = { isError: true, text: "The current Role requires swarm.propose or paseo.read to read the model guide." };
 const proposalDenied = { isError: true, text: "The current Role requires the swarm.propose grant to propose a model guide update." };
 const stale = "The model guide changed since proposal; re-propose with the current guide.";
 const SIZE_LIMIT = 512 * 1024;
@@ -141,21 +140,30 @@ function yamlEntryIdentity(value: unknown) {
   return "vendor" in value ? JSON.stringify(["entry", value.model.trim()]) : modelGuideKey({ provider: value.provider.trim(), model: value.model.trim() });
 }
 
+async function guideActor(scope: OrchestratorToolScope, project: Project) {
+  const { own, workspace, listing } = await researchContext({ workspaceId: scope.workspaceId }, scope.paseo, project);
+  if (!own || own.team.id !== scope.teamId || teamFileErrors(listing, own.file).length ||
+      !workspace || await realpath(workspace.workspaceDirectory).catch(() => null) !== project.root) return;
+  const entries = await activeGenerated(project.root, project.id, own.team, scope.workspaceId);
+  const effective = effectiveGenerated(own.team, entries);
+  const auth = await swarmActor({ paseo: scope.paseo, own, effective, workspaceId: scope.workspaceId },
+    scope.senderMemberId, scope.senderAgentId).catch(() => null);
+  if (auth) return { team: own.team, chain: auth.chain };
+}
+
 export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
   return defineAgentTool({
     name: MODEL_GUIDE_TOOL,
     title: "Read the Swarm model guide",
-    description: "Read the Swarm model guide as compact lines by default. Filter with exact modelIds, providers or routes (provider/model pairs), or by task tags. Coverage on the first page counts the whole host. For another page, repeat your filters and pass the returned cursor. Before proposing an update, use detail: true with the exact modelIds you will change to fetch the complete saved entries and evidence. Preserve existing fields and omit derived catalogRoutes, stale and confidence from upserts.",
+    description: "Read the Swarm model guide as compact lines by default. Filter with exact modelIds, providers or routes (provider/model pairs), or by task tags. Coverage on the first page counts the whole host. Routes marked selectable: false in compact view or listed under unselectableRoutes in detail cannot be launched on this host. For another page, repeat your filters and pass the returned cursor. Before proposing an update, use detail: true with the exact modelIds you will change to fetch the complete saved entries and evidence. Preserve existing authored fields and omit derived fields from upserts.",
     input: ModelGuideFilterSchema,
     async execute(input, context) {
       try {
         const project = await toolProject(scope, context);
         if (!project) return denied;
-        const team = await currentOrchestrator(scope, project);
-        if (!team) return denied;
-        if (!allowsSwarmTool(memberRole(team, scope.senderMemberId), "paseo.read")) {
-          return { isError: true, text: "The current Role requires the paseo.read grant to read the model guide." };
-        }
+        const actor = await guideActor(scope, project);
+        if (!actor || !actor.chain.every(({ memberId, role }) =>
+          canReadModelGuide(role, actor.team.orchestratorMemberId === memberId))) return denied;
         const guide = await readProjectModelGuide(project.root);
         const catalog = await launchCatalog(scope.paseo.providers, project.root);
         return modelGuideToolView(guide, catalog, input ?? {}, new Date(), project.root);
@@ -177,16 +185,10 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
         const project = await toolProject(scope, context);
         if (!project) return proposalDenied;
         return await withProjectWriteLock(project.root, async () => {
-          const { own, workspace, listing } = await researchContext({ workspaceId: scope.workspaceId }, scope.paseo, project);
-          if (!own || own.team.id !== scope.teamId || teamFileErrors(listing, own.file).length ||
-              !workspace || await realpath(workspace.workspaceDirectory).catch(() => null) !== project.root) return proposalDenied;
-          const entries = await activeGenerated(project.root, project.id, own.team, scope.workspaceId);
-          const effective = effectiveGenerated(own.team, entries);
-          const auth = await swarmActor({ paseo: scope.paseo, own, effective, workspaceId: scope.workspaceId },
-            scope.senderMemberId, scope.senderAgentId).catch(() => null);
-          if (!auth || !auth.chain.every(({ memberId, role }) =>
-            canProposeModelGuide(role, own.team.orchestratorMemberId === memberId))) return proposalDenied;
-          const team = own.team;
+          const actor = await guideActor(scope, project);
+          if (!actor || !actor.chain.every(({ memberId, role }) =>
+            canProposeModelGuide(role, actor.team.orchestratorMemberId === memberId))) return proposalDenied;
+          const { team } = actor;
           const { proposal, issues } = validateModelGuideUpdate(input);
           if (!proposal) return { isError: true, text: issues.map(issue => `${issue.path}: ${issue.message}`).join("\n"), structuredContent: { issues } };
           const source = await projectImportText(project.root, MODEL_GUIDE_FILE);

@@ -12,3 +12,9 @@ export function requiresGeneratedAcknowledgement(provider: string) {
   const limit = generatedLimit(provider);
   return limit === "pi" || limit === "codex" || limit === "agy";
 }
+
+export function generatedRequestMode(provider: string) {
+  const limit = generatedLimit(provider);
+  if (limit === "codex") return "auto";
+  if (limit === "agy" || limit === "pi") return "default";
+}

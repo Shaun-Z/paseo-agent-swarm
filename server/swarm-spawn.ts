@@ -7,7 +7,7 @@ import { z } from "zod";
 import { canonical, MEMBER_LABEL, TEAM_LABEL, ResearchIdSchema } from "../shared/research-team";
 import type { researchGeneratedRemoveRpc, researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
 import { SpawnPolicySchema, spawnPolicyReasons, spawnPolicyReasonText, type SpawnPolicy } from "../shared/spawn-policy";
-import { allowsSwarmTool, memberRole, type SwarmGrant } from "../shared/swarm-grants";
+import { allowsSwarmTool, memberRole, missingGrantInstructions, type SwarmGrant } from "../shared/swarm-grants";
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { SpawnMemberInputSchema, SpawnProposalSchema, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, type SpawnMemberInput } from "../shared/swarm-spawn";
 import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
@@ -123,8 +123,10 @@ function proposalInput(raw: unknown) {
 async function authorizeSpawn(state: SwarmState, grants: SwarmGrant[], parentMemberId: string, parentAgentId: string) {
   const auth = await swarmActor(state, parentMemberId, parentAgentId);
   if (auth.chain.some(({ role }) => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
-  if (grants.some(grant => auth.chain.some(({ role }) => role.grants && !allowsDelegation(grant, role.grants)))) {
-    throw new Error("A child grant exceeds the current parent Swarm grants.");
+  const missing = new Set(auth.chain.flatMap(({ role }) =>
+    missingGrantInstructions(grants, role.id, value => !role.grants || allowsDelegation(value, role.grants))));
+  if (missing.size) {
+    throw new Error(`A child grant exceeds the current parent Swarm grants. ${[...missing].sort().join(" ")}`);
   }
   return { memberId: parentMemberId, agentId: parentAgentId, depth: auth.depth + 1 };
 }
@@ -135,7 +137,7 @@ async function checkSpawn(state: SwarmState, request: SpawnMemberInput, parentMe
   if (team.members.some(member => member.id.toLowerCase() === request.memberId.toLowerCase())) throw new Error("The requested member ID already exists.");
   if (team.roles.some(role => role.id.toLowerCase() === request.role.id.toLowerCase())) throw new Error("The requested Role ID already exists.");
   const catalog = await launchCatalog(paseo.providers, root, [request.launchSnapshot.provider]);
-  await validateSelectedLaunch(root, paseo, catalog, request.memberId, request.launchSnapshot);
+  await validateSelectedLaunch(root, paseo, catalog, request.memberId, request.launchSnapshot, true);
   return parent;
 }
 

@@ -263,10 +263,10 @@ describe("TASK-038 3. swarm_propose_model_guide grant path", () => {
     expect(denied.text).toMatch(/requires the swarm\.propose grant/i);
   });
 
-  it("adds only swarm_propose_model_guide to the Codex union for swarm.propose", () => {
-    expect(generatedCodexPaseoTools([{ capability: "swarm.propose" }])).toEqual([PROPOSE_MODEL_GUIDE_TOOL]);
+  it("adds only the Project model guide tools to the Codex union for swarm.propose", () => {
+    expect(generatedCodexPaseoTools([{ capability: "swarm.propose" }])).toEqual(["swarm_model_guide", PROPOSE_MODEL_GUIDE_TOOL]);
     expect(generatedCodexPaseoTools([{ capability: "swarm.propose" }, { capability: "team.message" }]))
-      .toEqual([PROPOSE_MODEL_GUIDE_TOOL, "team_send_message"]);
+      .toEqual(["swarm_model_guide", PROPOSE_MODEL_GUIDE_TOOL, "team_send_message"]);
     const base = { sandbox: "readOnly", networkAccess: false, approvalPolicy: "never" };
     expect(CodexObservationSchema.safeParse({ ...base, paseoTools: [PROPOSE_MODEL_GUIDE_TOOL] }).success).toBe(true);
   });

@@ -1,5 +1,5 @@
 import { createSpawnMemberTool, createTerminateMemberTool } from "./swarm-spawn";
-import { allowsSwarmTool, canProposeModelGuide, memberRole } from "../shared/swarm-grants";
+import { allowsSwarmTool, canProposeModelGuide, canReadModelGuide, memberRole } from "../shared/swarm-grants";
 import { generatedCodexPaseoTools, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL } from "../shared/swarm-spawn";
 import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { mkdir, realpath } from "node:fs/promises";
@@ -94,12 +94,13 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       projectRoot: project.root, workspaceId: request.workspaceId, teamId: team.id,
       senderMemberId: memberId, senderAgentId: request.agentId, paseo,
     };
-    const orchestratorTools = isOrchestrator ? [
-      createSwarmProposeMembersTool(scope), createSwarmModelGuideTool(scope),
-    ] : [];
+    const orchestratorTools = isOrchestrator ? [createSwarmProposeMembersTool(scope)] : [];
     const role = memberRole(team, memberId);
     const mayProposeGuide = canProposeModelGuide(role, isOrchestrator);
-    const guideProposalTools = mayProposeGuide ? [createSwarmProposeModelGuideTool(scope)] : [];
+    const guideTools = [
+      ...(canReadModelGuide(role, isOrchestrator) ? [createSwarmModelGuideTool(scope)] : []),
+      ...(mayProposeGuide ? [createSwarmProposeModelGuideTool(scope)] : []),
+    ];
     const maySpawn = allowsSwarmTool(role, "swarm.spawn");
     const lifecycleTools = [
       ...(maySpawn ? [createSpawnMemberTool(scope)] : []),
@@ -124,7 +125,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       ...request,
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
-      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...orchestratorTools, ...guideProposalTools, ...lifecycleTools],
+      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...orchestratorTools, ...guideTools, ...lifecycleTools],
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []), ...(isOrchestrator ? [swarmProposalPrompt] : []),
         ...(mayProposeGuide && !isOrchestrator ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
         ...(maySpawn ? ["To add a Swarm member, call swarm_spawn_member. Use swarm_terminate_member to stop a generated descendant. Native Agent and Task run in the provider’s own subagent system. For a member the Swarm can message or terminate, call swarm_spawn_member directly."] : [])],
