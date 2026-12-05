@@ -20,6 +20,7 @@ export const StructuredFeedMessageSchema = z.object({
   body: z.string().min(1),
   tag: FeedTagSchema.optional(),
   timestamp: z.number(),
+  deliveryStatus: z.enum(["queued", "delivered", "expired", "uncertain"]).optional(),
 });
 
 export type StructuredFeedMessage = z.infer<typeof StructuredFeedMessageSchema>;
@@ -503,6 +504,7 @@ export function buildTeamFeed(input: {
       threadTitle: record.threadTitle,
       explicitTag: record.tag,
       explicitSummary: record.summary,
+      status: record.deliveryStatus,
       bodyOverride: record.body,
       structured: true,
     });

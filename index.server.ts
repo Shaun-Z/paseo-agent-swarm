@@ -17,11 +17,15 @@ import { confirmMemberPromotion, previewMemberPromotion } from "./server/member-
 import { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "./shared/research-rpc";
 import { previewMemberSelection, selectMemberProposal } from "./server/member-selections";
 import { approveMemberProposal, removeGeneratedMember } from "./server/member-approvals";
-import { readTeamFeed } from "./server/team-messenger";
-import { researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
+import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTeamConcurrency } from "./server/team-messenger";
+import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
-  server.addHook("agent.open.before", teamSessionEnvironment);
+  const stopConcurrency = registerConcurrencyHooks(server);
+  server.addHook("agent.open.before", (input, context) => {
+    void resumeConcurrencyOnOpen(input.request, context.paseo).catch(() => {});
+    return teamSessionEnvironment(input, context);
+  });
   server.handle(researchReadRpc, readResearch);
   server.handle(researchProposalsRpc, readSwarmProposals);
   server.handle(researchModelGuideReviewRpc, reviewModelGuideProposal);
@@ -36,6 +40,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMigrationConfirmRpc, confirmMemberMigration);
   server.handle(researchSpawnApprovalRpc, approveSpawnProposal);
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
+  server.handle(researchConcurrencySetRpc, setTeamConcurrency);
   server.handle(researchStopGeneratedRpc, stopGenerated);
   server.handle(researchFeedRpc, readTeamFeed);
   server.handle(researchApplyRpc, applyResearch);
@@ -52,5 +57,5 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamDeleteRpc, deleteTeam);
   server.handle(teamReconnectRpc, reconnectTeam);
   server.handle(teamRestoreRpc, restoreTeam);
-  return cleanupGitImports;
+  return async () => { stopConcurrency(); await cleanupGitImports(); };
 }

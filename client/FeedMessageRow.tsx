@@ -75,6 +75,9 @@ export function FeedMessageRow({
   const { t } = useTranslation(messages);
   const toast = useToast();
 
+  const delivery = message.structured && ["queued", "delivered", "expired", "uncertain"].includes(message.status ?? "")
+    ? t(`concurrency.${message.status as "queued" | "delivered" | "expired" | "uncertain"}`) : undefined;
+  const summary = delivery ? `${delivery} · ${message.summary}` : message.summary;
   const isBlocker = message.tags.includes("blocker");
   const isRight = align === "right";
   const senderVisual = visualOf(message.from);
@@ -181,6 +184,7 @@ export function FeedMessageRow({
           minWidth: 0,
         }}
       >
+        {delivery && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{delivery}</Text>}
         <Markdown>{message.body}</Markdown>
         {message.details ? (
           <Text selectable style={{ color: c.foregroundMuted, fontSize: 11 }}>
@@ -361,7 +365,7 @@ export function FeedMessageRow({
           {!expanded ? (
             <View pointerEvents="none" style={{ flex: 1, minWidth: 40 }}>
               <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12.5 }}>
-                {message.summary}
+                {summary}
               </Text>
             </View>
           ) : (
@@ -536,7 +540,7 @@ export function FeedMessageRow({
         {!expanded ? (
           <View pointerEvents="none" style={{ position: "relative", zIndex: 1, minWidth: 0 }}>
             <Text style={{ color: c.foreground, fontSize: 13, lineHeight: 18.5 }}>
-              {message.summary}
+              {summary}
             </Text>
           </View>
         ) : expandedBodyBlock}

@@ -8,7 +8,7 @@ Originally forked from `gyuha/paseo-agent-team`; this repository is now maintain
 
 ## Requirements
 
-- Paseo 0.18.2 or later, with plugins enabled.
+- Paseo 0.19.0 or later, with plugins enabled.
 - Configured providers/models on the Host; Paseo Agent Profiles are optional templates.
 - Paseo tools available to each selected provider for native agent communication.
 - A Workspace using the Project checkout; all members share its files.
@@ -214,6 +214,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 
 ## Limitations
 
+- In General, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue. Deferred messages expire after 30 minutes by default, and resume on the next team activity or panel refresh after a plugin reload. Native sends, human turns and provider subagents bypass the cap.
 - Paseo can resume an archived session, including after a reset during a turn. Apply keeps the runtime-bound spec session and rearchives eligible duplicates from the same Swarm and Workspace.
 - Optional Role `grants` restrict the plugin's own team messaging, model guide and proposal tools. An omitted policy keeps the existing defaults, and an empty list denies those operations. The plugin rechecks the saved Role on every call. Roles with `swarm.propose` or `paseo.read` can use `swarm_model_guide`. The `paseo.read` scope still selects native Paseo provider tools.
 - Out-of-policy spawns and manual member proposals require human approval. Claude native tool restrictions are best effort and come with no guarantee. The plugin requests strict MCP, connector opt-out, a grant-derived native tool list, and denial of native subagents. Strict MCP excludes standard Project MCP discovery. Claude still loads user, Project and local settings, which can add permission allows, and managed policy can take precedence. An unrestricted host shell is outside the daemon approval-store boundary. Automatic spawning uses the Swarm provider allowlist and the human’s standing acknowledgement.

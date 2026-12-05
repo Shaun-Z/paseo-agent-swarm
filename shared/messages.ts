@@ -1,6 +1,22 @@
 // UI text. English is the default; Paseo picks the resource for the app's language.
 
 export const en = {
+  concurrency: {
+    title: "Provider concurrency",
+    hint: "Leave a provider blank for unlimited plugin-delivered turns.",
+    unavailable: "Paseo concurrency hooks are unavailable.",
+    cap: "{{provider}} running limit",
+    counts: "{{running}} running · {{queued}} queued",
+    unlimited: "Unlimited",
+    expiry: "Message expiry in minutes",
+    invalid: "Use positive whole numbers or leave fields blank.",
+    save: "Save concurrency",
+    queued: "Queued",
+    delivered: "Delivered",
+    expired: "Expired",
+    uncertain: "Delivery unconfirmed",
+    timeline: "#{{seq}} to {{recipient}} · {{state}}",
+  },
   applyWarnings: {
     "model-guide-invalid": "The Project model guide is invalid. Check .agents/swarm-knowledge/models.yaml.",
     "model-guide-seed-failed": "Apply succeeded. The Project model guide could not be seeded. Check .agents/swarm-knowledge and try Apply again.",
@@ -448,6 +464,22 @@ export const en = {
 type Shape<T> = { readonly [K in keyof T]: T[K] extends string ? string : Shape<T[K]> };
 
 export const ko: Shape<typeof en> = {
+  concurrency: {
+    title: "제공자별 동시 실행",
+    hint: "플러그인으로 전달하는 턴에 제한을 두지 않으려면 제공자 항목을 비워 두세요.",
+    unavailable: "Paseo 동시 실행 후크를 사용할 수 없습니다.",
+    cap: "{{provider}} 동시 실행 한도",
+    counts: "실행 중 {{running}}개 · 대기 중 {{queued}}개",
+    unlimited: "제한 없음",
+    expiry: "메시지 만료 시간(분)",
+    invalid: "양의 정수를 입력하거나 비워 두세요.",
+    save: "동시 실행 설정 저장",
+    queued: "대기 중",
+    delivered: "전달됨",
+    expired: "만료됨",
+    uncertain: "전달 확인 안 됨",
+    timeline: "#{{seq}} → {{recipient}} · {{state}}",
+  },
   applyWarnings: {
     "model-guide-invalid": "프로젝트 모델 가이드가 올바르지 않습니다. .agents/swarm-knowledge/models.yaml을 확인하세요.",
     "model-guide-seed-failed": "적용했습니다. 프로젝트 모델 가이드의 초기 파일을 만들지 못했습니다. .agents/swarm-knowledge를 확인하고 다시 적용하세요.",
@@ -893,6 +925,22 @@ export const ko: Shape<typeof en> = {
 };
 
 export const ja: Shape<typeof en> = {
+  concurrency: {
+    title: "プロバイダー別の同時実行",
+    hint: "プラグイン経由のターンを制限しない場合は、プロバイダーの欄を空欄にします。",
+    unavailable: "Paseo の同時実行フックを利用できません。",
+    cap: "{{provider}} の同時実行上限",
+    counts: "実行中 {{running}} 件 · 待機中 {{queued}} 件",
+    unlimited: "無制限",
+    expiry: "メッセージの有効期間（分）",
+    invalid: "正の整数を入力するか、空欄にしてください。",
+    save: "同時実行設定を保存",
+    queued: "待機中",
+    delivered: "配信済み",
+    expired: "期限切れ",
+    uncertain: "配信未確認",
+    timeline: "#{{seq}} → {{recipient}} · {{state}}",
+  },
   applyWarnings: {
     "model-guide-invalid": "プロジェクトのモデルガイドが無効です。.agents/swarm-knowledge/models.yaml を確認してください。",
     "model-guide-seed-failed": "適用しました。プロジェクトのモデルガイドの初期ファイルを作成できませんでした。.agents/swarm-knowledge を確認して、もう一度適用してください。",
@@ -1338,6 +1386,22 @@ export const ja: Shape<typeof en> = {
 };
 
 export const zh: Shape<typeof en> = {
+  concurrency: {
+    title: "提供方并发",
+    hint: "留空表示不限制经插件发送的轮次。",
+    unavailable: "Paseo 并发生命周期钩子不可用。",
+    cap: "{{provider}} 并发上限",
+    counts: "运行中 {{running}} · 排队中 {{queued}}",
+    unlimited: "不限",
+    expiry: "消息过期时间（分钟）",
+    invalid: "请输入正整数或留空。",
+    save: "保存并发设置",
+    queued: "排队中",
+    delivered: "已送达",
+    expired: "已过期",
+    uncertain: "送达未确认",
+    timeline: "#{{seq}} 发给 {{recipient}} · {{state}}",
+  },
   applyWarnings: {
     "model-guide-invalid": "项目模型指南无效。请检查 .agents/swarm-knowledge/models.yaml。",
     "model-guide-seed-failed": "已应用，但未能创建项目模型指南的初始文件。请检查 .agents/swarm-knowledge 后重试应用。",

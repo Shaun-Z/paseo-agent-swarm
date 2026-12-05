@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import { DeliveryTimeline, DeliveryTimelineSchema } from "./client/ConcurrencyControls";
 import { AgentDashboard } from "./client/AgentDashboard";
 import { messages } from "./client/i18n";
 import { TeamHeaderIcon, TeamHeaderPopover } from "./client/TeamHeaderButton";
@@ -8,6 +9,7 @@ import { SCREEN_ID, TeamScreen, TeamSidebarItem } from "./client/TeamScreen";
 import { teamProjectsRpc } from "./shared/research-rpc";
 
 export default function contribute(client: PluginClientContext) {
+  client.addTimelineRenderer({ kind: "swarm-message-delivery", version: 1, schema: DeliveryTimelineSchema, Component: DeliveryTimeline });
   client.addWorkspacePanel({
     id: "agent-dashboard",
     title: messages.message("dashboardTitle"),

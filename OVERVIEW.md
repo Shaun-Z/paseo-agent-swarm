@@ -104,7 +104,7 @@ Common and Role prompt fields offer a dropdown to browse Project directories on 
 
 ## Requirements
 
-- Paseo 0.18.2 or later with plugins enabled.
+- Paseo 0.19.0 or later with plugins enabled.
 - Ready providers with available models. Agent Profiles are optional templates.
 - Native Paseo tools available in each selected harness.
 - One shared Workspace in the Project checkout.
@@ -119,6 +119,7 @@ The plugin reads Project, Workspace, provider, Profile and agent metadata; local
 
 ## Limitations
 
+- In General, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue. Deferred messages expire after 30 minutes by default, and resume on the next team activity or panel refresh after a plugin reload. Native sends, human turns and provider subagents bypass the cap.
 - Paseo can resume an archived session, including after a reset during a turn. Apply preserves the runtime-bound spec session and rearchives eligible duplicates in the same Swarm and Workspace.
 
 - Optional Role grants govern the plugin's own messaging, model guide, and proposal tools. Roles with `swarm.propose` or `paseo.read` can read the Project model guide. The `paseo.read` scope still selects native Paseo provider tools. Phase 1 native tool restrictions are best effort and come with no guarantee. Strict MCP excludes standard Project MCP discovery. User, Project and local Claude settings can add permission allows, and managed policy can take precedence. An unrestricted host shell is outside the approval-store boundary. Automatic approval uses the saved provider allowlist as standing acknowledgement. Manual approval retains the per-member acknowledgement.

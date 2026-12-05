@@ -1,5 +1,6 @@
 import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
+import { ConcurrencyControls } from "./ConcurrencyControls";
 import { SpawnControls } from "./SpawnControls";
 import { fitMemberGraph, MEMBER_CARD_HEIGHT, MEMBER_CARD_WIDTH, memberCommunicationGraph } from "../shared/member-graph";
 import type { RpcOutput } from "@getpaseo/plugin";
@@ -401,6 +402,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     </View>}
     {visibleSection === "team" && proposalWorkspace && <SpawnControls key={proposalWorkspace} workspaceId={proposalWorkspace}
       saved={data.team?.spawnPolicy} roles={data.team?.roles ?? []} hasMembers={!!data.generatedMembers?.length} colors={c} />}
+    {visibleSection === "team" && proposalWorkspace && data.team && <ConcurrencyControls key={`concurrency:${proposalWorkspace}`}
+      workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} colors={c} />}
     {visibleSection === "roles" && <>
     {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
     {draft.roles.map((role, index) => <View key={role.rowKey} style={card}>

@@ -107,6 +107,11 @@ async function mirrorDirectory(root: string, teamId: string) {
 
 const projectPluginDirectory = (projectId: string) => `plugin-data/paseo-agent-swarm/${generatedHash(projectId)}`;
 
+export async function messageOutboxStore(root: string, projectId: string, teamId: string, workspaceId: string, required = false) {
+  const store = await hostStore(root, projectId, teamId, required);
+  return store && { home: store.home, file: `${projectPluginDirectory(projectId)}/outbox/${generatedHash([teamId, workspaceId])}.json` };
+}
+
 async function hostStore(root: string, projectId: string, teamId: string, required = false): Promise<HostStore | null> {
   const suppliedHome = process.env.PASEO_HOME;
   if (!suppliedHome || !isAbsolute(suppliedHome)) {

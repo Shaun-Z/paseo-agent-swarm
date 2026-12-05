@@ -647,9 +647,9 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     expect((await readResearch({ workspaceId: "wks" }, h.ctx)).generatedMembers?.map(m => m.id)).toEqual(["oc-1", "pi-1"]);
   });
 
-  it("checks UI limit badges and Pi checkboxes, docs for OpenCode gaps & Pi ack, paseo-plugin >=0.18.2, and all 4 locales", () => {
+  it("checks UI limit badges and Pi checkboxes, docs for OpenCode gaps & Pi ack, and all 4 locales", () => {
     const manifest = JSON.parse(readFileSync(resolve(__dirname, "../paseo-plugin.json"), "utf8")) as { requirements: { paseo: string } };
-    expect(manifest.requirements.paseo).toBe(">=0.18.2");
+    expect(manifest.requirements.paseo).toBe(">=0.19.0");
 
     const view = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
     expect(view).toContain("limitOpencode");

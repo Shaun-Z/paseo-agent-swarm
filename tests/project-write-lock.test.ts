@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { applyResearch, exportResearch, loadResearch, resetResearchMember } from "../server/research-team";
 import { parseTeamConfig, serializeTeamConfig } from "../server/team-config";
 import { deleteTeam, reconnectTeam, restoreTeam } from "../server/team-directory";
-import { createTeamSendMessageTool } from "../server/team-messenger";
+import { createTeamSendMessageTool, drainTeamQueue, registerConcurrencyHooks, setTeamConcurrency } from "../server/team-messenger";
 import { ensureTeamStorage } from "../server/team-environment";
 import { TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
@@ -189,5 +189,34 @@ describe("#5 team messaging keeps its own lock", () => {
 
     gate.release();
     await applying.promise;
+  }, 15000);
+
+  it("queues and drains a capped team message while Apply holds the Project write lock", async () => {
+    const { f, team } = await setup();
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    const stop = registerConcurrencyHooks({ addHook() {}, notifications: {} } as never);
+    await setTeamConcurrency({ workspaceId: "wks", policy: { perProvider: { test: 1 } } }, f.ctx);
+    const { gate, applying } = await holdApply(f, team);
+    try {
+      const lead = f.agents.find(agent => agent.id === applied.orchestratorAgentId)!;
+      lead.status = "running";
+      const scope = { root: f.root, projectId: "prj_1", workspaceId: "wks", teamId: team.id };
+      const tool = createTeamSendMessageTool({ ...scope, projectRoot: f.root, projectName: "Demo",
+        senderMemberId: "lead", senderAgentId: lead.id, paseo: f.ctx.paseo, ensureStorage: ensureTeamStorage });
+      const queued = await tool.execute({ toMemberId: "coder-a", threadId: "lock-separation", summary: "Send", body: "Body" },
+        { agent: { id: lead.id, workspaceId: "wks" } } as never);
+      expect(queued.isError, queued.text).toBeUndefined();
+      expect(queued.structuredContent).toMatchObject({ deliveryStatus: "queued", seq: 1 });
+      expect(f.sends).toHaveLength(0);
+      lead.status = "idle";
+      await drainTeamQueue(scope, f.ctx.paseo);
+      expect(f.sends).toHaveLength(1);
+      expect(f.sends[0]?.agentId).toBe("agent-2");
+      expect(applying.state.done).toBe(false);
+    } finally {
+      stop();
+      gate.release();
+      await applying.promise;
+    }
   }, 15000);
 });

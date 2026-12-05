@@ -1,4 +1,5 @@
 import { MemberMigrationRequestSchema, MigrationConfirmSchema, MigrationPreviewSchema, MigrationResultSchema, MigrationTargetSchema } from "./member-migration";
+import { ConcurrencyPolicySchema, ConcurrencyStatusSchema } from "./concurrency-policy";
 import { SpawnPolicySchema } from "./spawn-policy";
 import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
@@ -54,6 +55,9 @@ export const researchMemberApprovalRpc = defineRpc({ name: "research.member-prop
 export const researchSpawnPolicyRpc = defineRpc({ name: "research.spawn-policy.set", input: z.object({
   workspaceId: z.string(), policy: SpawnPolicySchema,
 }), output: SpawnPolicySchema });
+export const researchConcurrencySetRpc = defineRpc({ name: "research.concurrency.set", input: z.object({
+  workspaceId: z.string(), policy: ConcurrencyPolicySchema.nullable(),
+}), output: ConcurrencyPolicySchema.nullable() });
 export const researchStopGeneratedRpc = defineRpc({ name: "research.generated.stop-all", input: z.object({
   workspaceId: z.string(),
 }), output: z.object({ terminated: z.array(ResearchIdSchema), failed: z.array(ResearchIdSchema) }) });
@@ -89,6 +93,7 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   project: z.object({ id: z.string(), name: z.string(), root: z.string() }), workspace: z.string().nullable(),
   file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
   generatedMembers: z.array(MemberSchema).optional(),
+  concurrencyStatus: ConcurrencyStatusSchema.optional(),
   teamIdEditable: z.boolean().optional(),
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),

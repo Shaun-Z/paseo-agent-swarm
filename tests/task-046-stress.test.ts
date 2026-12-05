@@ -21,6 +21,8 @@ import { confirmMemberPromotion, previewMemberPromotion } from "../server/member
 import { confirmMemberMigration, memberMigrationTargets, previewMemberMigration } from "../server/member-migration";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
+import { drainTeamQueue, registerConcurrencyHooks } from "../server/team-messenger";
+import { openMessageOutbox } from "../server/provider-queue";
 
 const fault = vi.hoisted(() => ({ code: null as string | null, match: null as string | null }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -66,6 +68,72 @@ const args = (id: string, grants: unknown[] = []) => ({ memberId: id, role: { id
   launchSnapshot: { provider: "claude", model: "k", modeId: "default" } });
 
 describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
+  it("drains provider FIFO once under concurrent completions and reload after a lost acknowledgement", async () => {
+    const f = await createServerFixture();
+    cleanups.push(f.cleanup);
+    const home = await mkdtemp(join(tmpdir(), "paseo-queue-stress-"));
+    cleanups.push(() => rm(home, { recursive: true, force: true }));
+    process.env.PASEO_HOME = home;
+    const ids = Array.from({ length: 12 }, (_, i) => `recipient-${i}`);
+    const team = teamFixture();
+    team.roles = [{ id: "anchor", name: "Anchor", promptFiles: ["lead.md"] }];
+    team.commonPromptFiles = [];
+    team.members = ["lead", ...ids].map(id => ({ id, roleId: "anchor", launchSnapshot: { provider: id === "lead" ? "other" : "test", model: "m" } }));
+    team.concurrency = { perProvider: { test: 2 } };
+    await writeFile(join(f.root, "lead.md"), "Lead");
+    const { orchestratorAgentId } = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    const scope = { root: f.root, teamId: team.id, workspaceId: "wks", projectId: f.projects[0]!.id };
+    const outbox = await openMessageOutbox(scope, true);
+    const now = Date.now();
+    const recipients = ids.map(id => f.agents.find(agent => agent.labels[MEMBER_LABEL] === id)!);
+    for (const [i, agent] of recipients.entries()) {
+      outbox.items.push({ provider: "test", status: "queued", expiresAt: now + 30 * 60_000, message: {
+        seq: i + 1, deliveryId: `queued-${i + 1}`, threadId: "stress", fromMemberId: "lead", fromAgentId: orchestratorAgentId,
+        toMemberId: ids[i]!, toAgentId: agent.id, summary: "Queued work", body: "Work.", timestamp: now,
+      } });
+    }
+    await outbox.save();
+    const accepted: string[] = [];
+    const attempts: string[] = [];
+    let peak = 0;
+    const originalRef = f.ctx.paseo.agents.ref;
+    f.ctx.paseo.agents.ref = input => {
+      const id = typeof input === "string" ? input : input.id;
+      const base = originalRef(id);
+      return { ...base, queue: { ...base.queue, list: async () => ({ items: [], held: false }) },
+        timeline: { ...base.timeline, append: async () => ({ seq: 1, epoch: "stress" }) },
+        send: async (_text: string, options?: { messageId?: string }) => {
+          const key = options?.messageId;
+          expect(key).toBeTruthy();
+          attempts.push(key!);
+          if (accepted.includes(key!)) return;
+          accepted.push(key!);
+          recipients.find(agent => agent.id === id)!.status = "running";
+          peak = Math.max(peak, recipients.filter(agent => agent.status === "running").length);
+          if (key === "queued-1") throw new Error("Lost acknowledgement after daemon acceptance");
+        } };
+    };
+    const hooks = { addHook() {}, notifications: {} } as never;
+    let stop = registerConcurrencyHooks(hooks);
+    cleanups.push(async () => stop());
+    await drainTeamQueue(scope, f.ctx.paseo);
+    expect(accepted).toEqual(["queued-1"]);
+    expect((await openMessageOutbox(scope)).items[0]?.status).toBe("sending");
+    stop();
+    stop = registerConcurrencyHooks(hooks);
+    await Promise.all(Array.from({ length: 8 }, () => drainTeamQueue(scope, f.ctx.paseo)));
+    expect(accepted).toEqual(["queued-1", "queued-2"]);
+    for (let i = 0; i < recipients.length; i += 2) {
+      for (const agent of recipients.slice(i, i + 2)) agent.status = "idle";
+      await Promise.all(Array.from({ length: 8 }, () => drainTeamQueue(scope, f.ctx.paseo)));
+    }
+    expect(accepted).toEqual(ids.map((_, index) => `queued-${index + 1}`));
+    expect(attempts.filter(id => id === "queued-1")).toHaveLength(2);
+    expect(attempts).toHaveLength(accepted.length + 1);
+    expect(peak).toBe(2);
+    expect((await openMessageOutbox(scope)).items.every(item => item.status === "delivered" && !item.reserved)).toBe(true);
+  }, 120_000);
+
   it("keeps 100 concurrent spawns within the cap and leaves a usable Swarm", async () => {
     const h = await fixture();
     const results = await Promise.all(Array.from({ length: 100 }, (_, index) =>

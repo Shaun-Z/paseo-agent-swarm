@@ -23,6 +23,7 @@ import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from 
 import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
+import { teamConcurrencyStatus } from "./team-messenger";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
 
@@ -173,6 +174,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   const members: RpcOutput<typeof researchReadRpc>["members"] = [];
   let generatedMembers: ResearchTeam["members"] = [];
   let teamIdEditable = false;
+  let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
   if (team && workspace && own) {
     const entries = await allAgents(paseo);
     try { teamIdEditable = !await hasAppliedTeam(project, team.id, workspaces, entries); }
@@ -183,6 +185,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       generated = effectiveGenerated(team, await activeGenerated(await realpath(project.root), project.id, team, workspace.id));
       effective = generated.team;
       generatedMembers = generated.members;
+      concurrencyStatus = await teamConcurrencyStatus({ root: await realpath(project.root), projectId: project.id,
+        workspaceId: workspace.id, teamId: team.id }, paseo, generated, entries.map(entry => entry.agent)).catch(() => ({ available: false, providers: [] }));
     } catch (error) { errors.push(String(error)); }
     const belongs = (agent: Awaited<ReturnType<typeof allAgents>>[number]["agent"]) => {
       const memberId = agent.labels[MEMBER_LABEL];
@@ -219,7 +223,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
         error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}) });
     }
   }
-  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors };
+  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
+    ...(concurrencyStatus ? { concurrencyStatus } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */
 export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
@@ -382,7 +387,7 @@ export async function applyResearch({ team: input, bindings, storageOriginId, ..
     const context = await researchContext(target, paseo, project);
     const existing = context.own?.team;
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
-    const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy } : team;
+    const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy, concurrency: existing.concurrency } : team;
     return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true, archiveStaleSessions: true });
   });
 }
