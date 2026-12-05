@@ -43,6 +43,15 @@ export const en = {
     current: "Current knowledge", stale: "Stale knowledge", missing: "Missing knowledge",
     fineTune: "Fine-tune {{label}}", save: "Save selection", saved: "Selection saved", saveError: "Could not save the selection. Check the current choices and try again.",
   },
+  promotion: {
+    start: "Promote generated members", saveDraft: "Apply or reload your Swarm edits before promoting.",
+    memberId: "Spec member ID", roleId: "Spec Role ID",
+    preview: "Preview promotion", member: "Add member {{id}}",
+    role: "Add Role {{name}} ({{id}})", prompt: "Copy prompt to {{path}}",
+    launch: "Keep launch settings", keepSession: "Keep the current session and its launch settings.",
+    newSession: "Archive the current session. The next Apply starts a new session. Check grants that reference the old ID.", confirm: "Confirm promotion",
+    error: "Could not promote these members.",
+  },
   generatedMembers: {
     title: "Generated members",
     bestEffort: "Native tool restrictions are best effort and come with no guarantee. User, Project and local Claude settings can add permissions. Managed policy can take precedence.",
@@ -438,6 +447,15 @@ export const ko: Shape<typeof en> = {
     current: "최신 정보", stale: "오래된 정보", missing: "정보 없음",
     fineTune: "{{label}} 세부 조정", save: "선택 저장", saved: "선택을 저장했습니다", saveError: "선택을 저장할 수 없습니다. 현재 옵션을 확인하고 다시 시도하세요.",
   },
+  promotion: {
+    start: "생성된 멤버를 설정에 추가", saveDraft: "추가하기 전에 Swarm 변경 사항을 적용하거나 다시 불러오세요.",
+    memberId: "설정 멤버 ID", roleId: "설정 역할 ID",
+    preview: "추가 미리 보기", member: "멤버 {{id}} 추가",
+    role: "역할 {{name}} ({{id}}) 추가", prompt: "프롬프트를 {{path}}에 복사",
+    launch: "실행 설정 유지", keepSession: "현재 세션과 실행 설정을 유지합니다.",
+    newSession: "현재 세션을 보관합니다. 다음 적용 시 새 세션이 시작됩니다. 이전 ID를 참조하는 권한을 확인하세요.", confirm: "추가 확인",
+    error: "선택한 멤버를 추가할 수 없습니다.",
+  },
   generatedMembers: {
     title: "생성된 멤버",
     bestEffort: "네이티브 도구 제한은 최선의 노력으로 적용되며 보장되지 않습니다. 사용자, 프로젝트 및 로컬 Claude 설정에서 권한을 추가할 수 있습니다. 관리형 정책이 우선할 수 있습니다.",
@@ -831,6 +849,15 @@ export const ja: Shape<typeof en> = {
     current: "現在の情報", stale: "古い情報", missing: "情報なし",
     fineTune: "{{label}} を微調整", save: "選択を保存", saved: "選択を保存しました", saveError: "選択を保存できませんでした。現在の選択肢を確認して再試行してください。",
   },
+  promotion: {
+    start: "生成されたメンバーを設定に追加", saveDraft: "追加する前に Swarm の編集内容を適用するか、再読み込みしてください。",
+    memberId: "設定のメンバー ID", roleId: "設定のロール ID",
+    preview: "追加内容をプレビュー", member: "メンバー {{id}} を追加",
+    role: "ロール {{name}} ({{id}}) を追加", prompt: "プロンプトを {{path}} にコピー",
+    launch: "起動設定を保持", keepSession: "現在のセッションと起動設定を保持します。",
+    newSession: "現在のセッションをアーカイブします。次の適用で新しいセッションを作成します。旧 ID を参照する権限を確認してください。", confirm: "追加を確定",
+    error: "選択したメンバーを追加できませんでした。",
+  },
   generatedMembers: {
     title: "生成されたメンバー",
     bestEffort: "ネイティブツールの制限はベストエフォートであり、保証されません。ユーザー、プロジェクト、ローカルの Claude 設定で権限が追加される場合があります。管理ポリシーが優先される場合があります。",
@@ -1223,6 +1250,15 @@ export const zh: Shape<typeof en> = {
     recommended: "推荐", relativeCost: "相对成本 · {{cost}}", partialCost: "部分成本未知 · 已知小计 {{cost}}",
     current: "知识有效", stale: "知识已过期", missing: "知识缺失",
     fineTune: "微调 {{label}}", save: "保存选择", saved: "选择已保存", saveError: "无法保存选择。请检查当前选项后重试。",
+  },
+  promotion: {
+    start: "将生成成员加入配置", saveDraft: "请先应用或重新加载 Swarm 编辑。",
+    memberId: "配置成员 ID", roleId: "配置角色 ID",
+    preview: "预览配置变更", member: "添加成员 {{id}}",
+    role: "添加角色 {{name}} ({{id}})", prompt: "将提示词复制到 {{path}}",
+    launch: "保留启动设置", keepSession: "保留当前会话及其启动设置。",
+    newSession: "归档当前会话。下次应用时会启动新会话。请检查引用旧 ID 的权限。", confirm: "确认加入配置",
+    error: "无法将这些成员加入配置。",
   },
   generatedMembers: {
     title: "生成的成员",

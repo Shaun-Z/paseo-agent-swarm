@@ -13,7 +13,7 @@ import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger
 import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { codexLaunchWrap, codexSandbox } from "./codex-startup";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexStartupFile, generatedStore, pendingGeneratedOpen } from "./generated-layer";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexStartupFile, generatedStore, pendingGeneratedOpen, promotedSession } from "./generated-layer";
 
 import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
@@ -67,13 +67,15 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     }
     const generated = effectiveGenerated(own.team, entries);
     const team = generated.team, approved = generated.launch.get(memberId);
-    if (labels?.[GENERATED_LABEL] && (!approved || approved.sessions.get(request.agentId) !== memberId)) return;
-    if (!team.members.some(member => member.id === memberId) || labels?.[GENERATED_LABEL] !== approved?.key) {
+    const promoted = agent && promotedSession(generated, request.workspaceId, memberId, agent);
+    const providerProfile = approved?.member ?? promoted?.member;
+    if (labels?.[GENERATED_LABEL] && !promoted && (!approved || approved.sessions.get(request.agentId) !== memberId)) return;
+    if (!team.members.some(member => member.id === memberId) || (!promoted && labels?.[GENERATED_LABEL] !== approved?.key)) {
       throw new Error("The team or member is no longer configured.");
     }
     if (workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The team definition does not match the Workspace title.");
     // Apply can open a session while holding the Project write lock, so this hook must stay outside it.
-    const env: Record<string, string> = { ...await ensureTeamStorage(project.root, team.id), ...approved?.member.env };
+    const env: Record<string, string> = { ...await ensureTeamStorage(project.root, team.id), ...providerProfile?.env };
     const tool = createTeamSendMessageTool({
       projectRoot: project.root,
       projectId: project.id,
@@ -106,16 +108,16 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL];
     let wrap = request.wrap;
     let messaging = true;
-    if (request.provider === "codex" && approved && approved.member.profile?.provider === "codex" &&
-        "sandbox_mode" in approved.member.options && approved.member.options.sandbox_mode) {
+    if (request.provider === "codex" && providerProfile?.profile?.provider === "codex" &&
+        "sandbox_mode" in providerProfile.options && providerProfile.options.sandbox_mode) {
       if (wrap) throw new Error("The Codex sandbox gate cannot share another launch wrap.");
       const store = request.reason === "create" ? await generatedStore(root, project.id, team.id, true) : undefined;
-      const receipt = store && generatedCodexStartupFile(store, approved.key, request.agentId);
+      const receipt = store && key && generatedCodexStartupFile(store, key, request.agentId);
       if (store && receipt) await projectFileInfo(store.home, receipt);
       const observation = store && receipt ? join(store.home, receipt) : undefined;
-      messaging = approved.member.grants.some(grant => grant.capability === "team.message");
-      const enabled = generatedCodexPaseoTools(approved.member.grants);
-      wrap = codexLaunchWrap(codexSandbox(approved.member.options.sandbox_mode), observation, enabled.length ? request.agentId : undefined,
+      messaging = providerProfile.grants.some(grant => grant.capability === "team.message");
+      const enabled = generatedCodexPaseoTools(providerProfile.grants);
+      wrap = codexLaunchWrap(codexSandbox(providerProfile.options.sandbox_mode), observation, enabled.length ? request.agentId : undefined,
         enabled.length ? enabled : undefined);
     }
     return {

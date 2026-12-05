@@ -23,7 +23,7 @@ import { isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDir
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -85,7 +85,7 @@ export async function readPrompt(root: string, path: string): Promise<string> {
   if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) throw new Error(`Prompt is outside the project: ${path}`);
   return readFile(file, "utf8");
 }
-async function compiled(root: string, team: ResearchTeam, file: string, copies?: ReadonlyMap<string, Buffer>, generated?: ReturnType<typeof effectiveGenerated>) {
+export async function compiled(root: string, team: ResearchTeam, file: string, copies?: ReadonlyMap<string, Buffer>, generated?: ReturnType<typeof effectiveGenerated>) {
   const canonicalRoot = await realpath(root);
   const store = await resolveTeamStorageRoot(canonicalRoot, team.id, [...copies?.keys() ?? []]);
   const env = teamEnvironment(canonicalRoot, team.id, store);
@@ -99,7 +99,7 @@ async function compiled(root: string, team: ResearchTeam, file: string, copies?:
       return contents;
     }
     const destination = directory ? `${directory}/${ProjectPathSchema.parse(path)}` : path;
-    if (directory && !await projectFileInfo(canonicalRoot, destination)) throw new Error(`Required package prompt is missing: ${destination}`);
+    if (directory && !copies?.has(path) && !await projectFileInfo(canonicalRoot, destination)) throw new Error(`Required package prompt is missing: ${destination}`);
     return copies?.get(path)?.toString("utf8") ?? readPrompt(root, destination);
   };
   let promptTeam = team;
@@ -187,7 +187,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const memberId = agent.labels[MEMBER_LABEL];
       if (!memberId) return false;
       const approval = generated?.launch.get(memberId);
-      return agent.labels[GENERATED_LABEL] === approval?.key && (!approval || approval.sessions.get(agent.id) === memberId);
+      return (agent.labels[GENERATED_LABEL] === approval?.key && (!approval || approval.sessions.get(agent.id) === memberId)) ||
+        (!!generated && !!promotedSession(generated, workspace.id, memberId, agent));
     };
     for (const { agent } of entries) if (agent.workspaceId === workspace.id && agent.labels[TEAM_LABEL] === team.id &&
       effective.members.some(member => member.id === agent.labels[MEMBER_LABEL]) && belongs(agent)) identities[agent.id] = agent.labels[MEMBER_LABEL]!;
@@ -198,7 +199,13 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
       const agent = agents[0];
       const orchestratorLabelMismatch = (agent?.labels[LABEL] === "orchestrator") !== (member.id === team.orchestratorMemberId);
-      const pending = !!agent && (orchestratorLabelMismatch || !prompts || agent.labels[CONFIG_LABEL] !== prompts.get(member.id)?.fingerprint);
+      const fingerprint = prompts?.get(member.id)?.fingerprint;
+      const promotion = agent && generated && promotedSession(generated, workspace.id, member.id, agent);
+      const fingerprintMatches = promotion
+        ? promotion.item.oldFingerprint === agent.labels[CONFIG_LABEL] && promotion.item.newFingerprint === fingerprint &&
+          promotion.item.specConfigHash === generatedHash([member, effective.roles.find(role => role.id === member.roleId)])
+        : agent?.labels[CONFIG_LABEL] === fingerprint;
+      const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
       members.push({ id: member.id, agentId: agent?.id ?? null, status: agent?.requiresAttention ? "attention" : agent?.status ?? "missing", pending,
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
         error: agents.length > 1 ? "Multiple active sessions for this member; resolve them before applying." : null });
@@ -251,11 +258,13 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   let prompts = await compiled(root, team, file, copies, generated);
   let leadWorkspace = activeWorkspace;
   if (leadWorkspace) {
+    const candidateWorkspaceId = leadWorkspace.id;
     for (const member of team.members) {
       const current = candidates(entries, leadWorkspace.id, team.id, member.id);
       const expected = generated.launch.get(member.id);
       if (current.length > 1) throw new Error(`Multiple sessions for member ${member.id}`);
-      if (current.some(agent => agent.labels[GENERATED_LABEL] !== expected?.key || (expected && expected.sessions.get(agent.id) !== member.id))) {
+      if (current.some(agent => !promotedSession(generated, candidateWorkspaceId, member.id, agent) &&
+        (agent.labels[GENERATED_LABEL] !== expected?.key || (expected && expected.sessions.get(agent.id) !== member.id)))) {
         throw new Error(`Conflicting sessions for member ${member.id}`);
       }
     }

@@ -2,7 +2,7 @@ import { SpawnPolicySchema } from "./spawn-policy";
 import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "./research-team";
+import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
 import { SessionSettingsSchema } from "./member-settings";
 import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
@@ -59,6 +59,24 @@ export const researchSpawnApprovalRpc = defineRpc({ name: "research.spawn-propos
   workspaceId: z.string(), proposalId: z.uuid(), proposalHash: z.hash("sha256"),
   acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
 }), output: z.object({ status: z.literal("spawned"), memberId: ResearchIdSchema, agentId: z.string() }) });
+const promotionSelection = z.array(z.strictObject({
+  memberId: ResearchIdSchema, specMemberId: ResearchIdSchema.optional(), specRoleId: ResearchIdSchema.optional(),
+})).min(1).max(32);
+const promotionRequest = z.object({ workspaceId: z.string(), members: promotionSelection });
+export const researchPromotionPreviewRpc = defineRpc({
+  name: "research.generated-member.promotion-preview", input: promotionRequest, output: z.object({
+    promotionId: z.uuid(), previewHash: z.hash("sha256"),
+    items: z.array(z.object({
+      memberId: ResearchIdSchema, role: ResearchRoleSchema, member: MemberSchema,
+      promptPath: z.string(), keepsSession: z.boolean(),
+    })),
+  }),
+});
+export const researchPromotionConfirmRpc = defineRpc({
+  name: "research.generated-member.promote",
+  input: promotionRequest.extend({ promotionId: z.uuid(), previewHash: z.hash("sha256") }),
+  output: z.object({ memberIds: z.array(ResearchIdSchema) }),
+});
 export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-member.remove", input: z.object({
   workspaceId: z.string(), memberId: ResearchIdSchema,
 }), output: z.object({ memberId: ResearchIdSchema }) });

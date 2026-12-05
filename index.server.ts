@@ -11,6 +11,8 @@ import { teamSessionEnvironment } from "./server/team-environment";
 import { readSwarmProposals } from "./server/swarm-proposals";
 import { researchGeneratedRemoveRpc, researchMemberApprovalRpc, researchMemberSelectionPreviewRpc, researchMemberSelectionRpc, researchModelGuideReviewRpc, researchProposalsRpc } from "./shared/research-rpc";
 import { reviewModelGuideProposal } from "./server/model-guide";
+import { confirmMemberPromotion, previewMemberPromotion } from "./server/member-promotion";
+import { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "./shared/research-rpc";
 import { previewMemberSelection, selectMemberProposal } from "./server/member-selections";
 import { approveMemberProposal, removeGeneratedMember } from "./server/member-approvals";
 import { readTeamFeed } from "./server/team-messenger";
@@ -25,6 +27,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMemberSelectionPreviewRpc, previewMemberSelection);
   server.handle(researchMemberApprovalRpc, approveMemberProposal);
   server.handle(researchGeneratedRemoveRpc, removeGeneratedMember);
+  server.handle(researchPromotionPreviewRpc, previewMemberPromotion);
+  server.handle(researchPromotionConfirmRpc, confirmMemberPromotion);
   server.handle(researchSpawnApprovalRpc, approveSpawnProposal);
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
   server.handle(researchStopGeneratedRpc, stopGenerated);

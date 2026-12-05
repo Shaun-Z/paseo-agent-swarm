@@ -12,6 +12,7 @@ import { selectMemberProposal } from "../server/member-selections";
 import { applyResearch } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { teamSessionEnvironment } from "../server/team-environment";
+import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
@@ -714,6 +715,23 @@ describe("TASK-034 2. Generated Codex open-hook attachment, receipts, and non-Co
     expect(receipt.codexStartup?.["cx-r"]?.paseoTools).toEqual([MESSAGE_TOOL]);
     expect(receipt.codexStartup?.["cx-n"]?.paseoTools).toEqual([]);
     expect(h.f.agents.some(agent => agent.labels[GENERATED_LABEL])).toBe(true);
+  });
+
+  it("reopens a promoted Codex member with the adopted Codex wrap and messenger", async () => {
+    const h = await setupGeneratedHarness();
+    const { proposalId, selection } = await submitMixedProposal(h);
+    await approveMixed(h, proposalId, selection);
+    const agent = h.f.agents.find(candidate => !candidate.archivedAt && candidate.labels[MEMBER_LABEL] === "cx-r")!;
+    const request = { workspaceId: "wks", members: [{ memberId: "cx-r" }] };
+    const preview = await previewMemberPromotion(request, h.ctx);
+    await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    const session = await teamSessionEnvironment({ request: {
+      agentId: agent.id, workspaceId: "wks", cwd: h.f.root, provider: "codex", purpose: "interactive", reason: "resume",
+      title: "cx-r", background: false, labels: agent.labels, metadata: {}, tools: [], mcpServers: {}, env: {},
+    } }, h.ctx as never);
+    expect(session).toBeDefined();
+    expect(session!.wrap!.slice(4)).toEqual(["readOnly", MESSAGE_TOOL, agent.id, ""]);
+    expect(session!.tools.some(tool => tool.name === MESSAGE_TOOL)).toBe(true);
   });
 
   it("keeps an older committed receipt without paseoTools readable and rejects a tampered inventory list", async () => {

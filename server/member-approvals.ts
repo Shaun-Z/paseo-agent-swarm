@@ -115,7 +115,8 @@ export async function approveMemberProposal(
     if (previousApproval) {
       requireAcknowledgements(previousApproval.intent.members.map(member => ({ id: member.id, provider: member.launchSnapshot.provider })), acknowledgements, piAcknowledgements);
       await writeGeneratedMirror(root, store, previousApproval.intent, "approved", previousApproval.removed);
-      return { status: "approved", memberIds: previousApproval.intent.members.filter(member => !previousApproval.removed.includes(member.id)).map(member => member.id) };
+      const inactive = active.find(entry => entry.key === previousApproval.key)?.removed ?? previousApproval.removed;
+      return { status: "approved", memberIds: previousApproval.intent.members.filter(member => !inactive.includes(member.id)).map(member => member.id) };
     }
     const { team, roleOwners } = effectiveGenerated(own.team, active);
     const record = await readMemberProposal(root, directory, proposalId);

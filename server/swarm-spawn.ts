@@ -11,7 +11,7 @@ import { allowsSwarmTool, memberRole, type SwarmGrant } from "../shared/swarm-gr
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { SpawnMemberInputSchema, SpawnProposalSchema, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL, type SpawnMemberInput } from "../shared/swarm-spawn";
 import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
-  generatedEntries, generatedHash, generatedPromptFile, generatedStore, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
+  generatedEntries, generatedHash, generatedPromptFile, generatedStore, promotedSession, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
 import { recordGeneratedEvent } from "./generated-events";
 import { launchCatalog } from "./launch-catalog";
 import { applyGeneratedIntent, archiveGenerated, generatedAgents, generatedMemberProfile, requireAcknowledgements } from "./member-approvals";
@@ -70,17 +70,20 @@ export async function swarmActor(state: Pick<SwarmState, "paseo" | "own" | "effe
   const seen = new Set<string>();
   const chain = [];
   let current = { memberId, agentId };
+  let depth = 0;
   for (;;) {
     if (seen.has(current.memberId)) throw new Error("The generated parent chain is invalid.");
     seen.add(current.memberId);
     const agent = (await paseo.agents.ref(current.agentId).refresh())?.agent;
     const launch = effective.launch.get(current.memberId);
     if (!agent || agent.archivedAt || agent.workspaceId !== workspaceId || agent.labels[TEAM_LABEL] !== own.team.id ||
-      agent.labels[MEMBER_LABEL] !== current.memberId || agent.labels[GENERATED_LABEL] !== launch?.key ||
+      agent.labels[MEMBER_LABEL] !== current.memberId ||
+      (agent.labels[GENERATED_LABEL] !== launch?.key && !promotedSession(effective, workspaceId, current.memberId, agent)) ||
       (launch && launch.sessions.get(agent.id) !== current.memberId)) throw new Error("The caller must have an active Swarm session and approval.");
     const role = memberRole(effective.team, current.memberId);
     if (!role) throw new Error("The caller's Role is no longer configured.");
     chain.push({ memberId: current.memberId, role });
+    if (launch) depth++;
     if (!launch?.parent) {
       if (launch) {
         if (launch.orchestratorMemberId !== own.team.orchestratorMemberId) throw new Error("The generated Orchestrator changed.");
@@ -88,7 +91,7 @@ export async function swarmActor(state: Pick<SwarmState, "paseo" | "own" | "effe
         if (!orchestrator) throw new Error("The generated Orchestrator is no longer configured.");
         chain.push({ memberId: launch.orchestratorMemberId, role: orchestrator });
       }
-      return { chain, depth: effective.launch.get(memberId)?.parent?.depth ?? (effective.launch.has(memberId) ? 1 : 0) };
+      return { chain, depth };
     }
     current = launch.parent;
   }
@@ -183,7 +186,8 @@ async function admit(state: SwarmState, proposal: Proposal, acknowledgements?: R
 async function spawnPlacement(state: SwarmState, committed: SwarmState["receipts"][number], memberId: string) {
   const { paseo, root, own } = state;
   const parent = committed.intent.parent;
-  if (!parent || committed.removed.includes(memberId)) throw new Error("The generated member is no longer active.");
+  if (!parent || committed.removed.includes(memberId) ||
+      state.receipts.some(entry => entry.key === committed.key && entry.promotions?.some(item => item.memberId === memberId))) throw new Error("The generated member is no longer active.");
   const liveAgent = async () => (await generatedAgents(paseo, root, committed.intent)).find(agent =>
     !agent.archivedAt && agent.labels[MEMBER_LABEL] === memberId);
   let agent = await liveAgent();
@@ -316,12 +320,12 @@ export function setSpawnPolicy({ workspaceId, policy }: RpcInput<typeof research
 }
 
 function generatedNodes(state: SwarmState) {
-  const nodes = new Map<string, { receipt: SwarmState["receipts"][number]; depth: number; parent: string }>();
+  const nodes = new Map<string, { receipt: SwarmState["receipts"][number]; parent: string }>();
   for (const receipt of state.receipts) {
     for (const member of receipt.intent.members) {
       if (receipt.removed.includes(member.id) && nodes.has(member.id)) continue;
       nodes.set(member.id, {
-        receipt, depth: receipt.intent.parent?.depth ?? 1,
+        receipt,
         parent: receipt.intent.parent?.memberId ?? receipt.intent.orchestratorMemberId,
       });
     }
@@ -330,6 +334,21 @@ function generatedNodes(state: SwarmState) {
 }
 
 type Nodes = ReturnType<typeof generatedNodes>;
+function generationDepth(nodes: Nodes, memberId: string) {
+  const seen = new Set<string>();
+  let node = nodes.get(memberId);
+  while (node && !seen.has(memberId)) {
+    seen.add(memberId);
+    const edge = node.receipt.intent.parent;
+    const parent = nodes.get(node.parent);
+    if (!edge || !parent || parent.receipt.sessions.get(edge.agentId) !== node.parent ||
+        parent.receipt.promotions?.some(item => item.agentId === edge.agentId)) break;
+    memberId = node.parent;
+    node = parent;
+  }
+  return seen.size;
+}
+
 function descendsFrom(nodes: Nodes, target: string, ancestor: string, agentId?: string) {
   const seen = new Set<string>();
   let id = target;
@@ -344,6 +363,7 @@ function descendsFrom(nodes: Nodes, target: string, ancestor: string, agentId?: 
     }
     const parent = nodes.get(node.parent);
     if (!parent || (node.receipt.intent.parent && parent.receipt.sessions.get(node.receipt.intent.parent.agentId) !== node.parent)) return false;
+    if (parent.receipt.promotions?.some(item => item.agentId === node.receipt.intent.parent?.agentId)) return false;
     id = node.parent;
   }
   return false;
@@ -366,10 +386,12 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
   const store = await generatedStore(root, context.project.id, own.team.id);
   const { terminated, failed } = { terminated: [] as string[], failed: [] as string[] };
   if (!store) return { terminated, failed };
-  const removedByReceipt = new Map(state.receipts.map(receipt => [receipt.key, [...receipt.removed]]));
+  const removedByReceipt = new Map(state.receipts.map(receipt => [receipt.key,
+    receipt.removed.filter(id => !receipt.promotions?.some(item => item.memberId === id))]));
   const matches = [...nodes].filter(([id, node]) => !node.receipt.removed.includes(id) &&
     (target === undefined || id === target || descendsFrom(nodes, id, target)));
-  matches.sort(([a, left], [b, right]) => right.depth - left.depth || a.localeCompare(b));
+  const depths = new Map(matches.map(([id]) => [id, generationDepth(nodes, id)]));
+  matches.sort(([a], [b]) => depths.get(b)! - depths.get(a)! || a.localeCompare(b));
   for (const [memberId, { receipt }] of matches) {
     try {
       const agents = await generatedAgents(paseo, root, receipt.intent);
@@ -393,6 +415,7 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
 export function removeGeneratedMember({ workspaceId, memberId }: RpcInput<typeof researchGeneratedRemoveRpc>, { paseo }: PluginHandlerContext) {
   return inSwarm(workspaceId, paseo, async state => {
     if (!generatedNodes(state).has(memberId)) throw new Error("Unknown generated member.");
+    if (state.own.team.members.some(member => member.id === memberId)) throw new Error("Spec members cannot be terminated.");
     const result = await terminate(state, memberId);
     if (result.failed.length) throw new Error(`Could not terminate: ${result.failed.join(", ")}. Retry to finish cleanup.`);
     return { memberId };

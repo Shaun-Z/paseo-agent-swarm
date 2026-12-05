@@ -3,13 +3,15 @@ import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 import { MemberSelectionSchema } from "../shared/member-proposal-v2";
-import { canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type ResearchTeam } from "../shared/research-team";
+import { MEMBER_LABEL, TEAM_LABEL, canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type ResearchTeam } from "../shared/research-team";
 import { utf8Bytes } from "../shared/swarm-proposal";
 import { SpawnParentSchema } from "../shared/swarm-spawn";
 import { teamStateDirectory } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { CodexObservationSchema, CodexStartupSchema, type CodexStartup } from "./codex-startup";
 import { resolveTeamStorageRoot } from "./swarm-paths";
+
+import { preparedPromotions, type PromotionRecord } from "./promotion-records";
 
 export const GENERATED_LABEL = "paseo-agent-swarm.approval";
 export const GENERATED_POLICY = 1;
@@ -78,7 +80,7 @@ export type GeneratedIntent = z.infer<typeof IntentSchema>;
 export type GeneratedMember = GeneratedIntent["members"][number];
 type HostStore = { home: string; dir: string; projectId: string; teamId: string };
 type Store = HostStore & { mirror: string };
-type Entry = { key: string; intent: GeneratedIntent; status: "approved" | "failed" | "applying"; removed: string[]; sessions: Map<string, string> };
+type Entry = { key: string; intent: GeneratedIntent; status: "approved" | "failed" | "applying"; removed: string[]; sessions: Map<string, string>; promotions?: PromotionRecord["items"] };
 
 const intentName = (key: string) => key + ".json";
 const intentFile = /^[0-9a-f-]{36}\.[1-9]\d*\.json$/;
@@ -250,6 +252,16 @@ export async function activeGenerated(root: string, projectId: string, team: Res
       }
     }
   }
+  for (const promotion of await preparedPromotions(store, workspaceId, generatedHash(team))) {
+    for (const item of promotion.items) {
+      const entry = entries.find(row => row.key === item.key);
+      // Destroy retires the original approval. Its promotion history must not attach to a rebuilt Swarm.
+      if (!entry) continue;
+      if (entry.sessions.get(item.agentId) !== item.memberId) throw new Error("The promoted member does not match its approved session.");
+      if (!entry.removed.includes(item.memberId)) entry.removed.push(item.memberId);
+      (entry.promotions ??= []).push(item);
+    }
+  }
   return entries;
 }
 
@@ -273,6 +285,15 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
   const addedRoles: ResearchTeam["roles"] = [];
   const addedMembers: ResearchTeam["members"] = [];
   const promptHashes = new Map<string, string>();
+  const promoted = new Map<string, { item: PromotionRecord["items"][number]; member: GeneratedMember }>();
+  for (const entry of entries) {
+    for (const item of entry.promotions ?? []) {
+      const member = entry.intent.members.find(member => member.id === item.memberId);
+      if (member && item.memberId === item.specMemberId && team.members.some(spec => spec.id === item.specMemberId)) {
+        promoted.set(item.agentId, { item, member });
+      }
+    }
+  }
   const roleOwners = new Map<string, string>();
   const byKey = new Map(entries.map(entry => [entry.key, entry.intent]));
   // Older approvals used one prompt path per Role ID. New approvals bind shared Roles to their receipt.
@@ -318,8 +339,17 @@ export function effectiveGenerated(team: ResearchTeam, entries: readonly Entry[]
   }
   return {
     team: { ...team, roles: combinedRoles, members: [...team.members, ...addedMembers] },
-    members: addedMembers, launch, promptHashes, roleOwners, roleIds: new Set(addedRoles.map(role => role.id)),
+    members: addedMembers, launch, promoted, promptHashes, roleOwners, roleIds: new Set(addedRoles.map(role => role.id)),
   };
+}
+
+/** The layer is loaded from the host store for the specific Project, Swarm and Workspace. */
+export function promotedSession(effective: ReturnType<typeof effectiveGenerated>, workspaceId: string,
+  memberId: string, agent: { id: string; workspaceId?: string | null; labels: Record<string, string> }) {
+  const promotion = effective.promoted.get(agent.id);
+  if (promotion && promotion.item.specMemberId === memberId && agent.workspaceId === workspaceId &&
+      agent.labels[TEAM_LABEL] === effective.team.id && agent.labels[MEMBER_LABEL] === memberId &&
+      agent.labels[GENERATED_LABEL] === promotion.item.key) return promotion;
 }
 
 // Claude checks path rules through Read and Edit, including the built-in search and write tools.

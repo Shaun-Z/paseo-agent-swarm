@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveMemberProposal, removeGeneratedMember } from "../server/member-approvals";
+import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
 import { GENERATED_LABEL, generatedEntries, generatedHash, generatedStore } from "../server/generated-layer";
 import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
-import { applyResearch, loadResearch, readResearch, readResearchRuntime } from "../server/research-team";
+import { applyResearch, loadResearch, readResearch, readResearchRuntime, resetResearchMember } from "../server/research-team";
 import { deleteTeam } from "../server/team-directory";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { serializeTeamConfig } from "../server/team-config";
@@ -742,4 +743,341 @@ describe("TASK-043 editable review", () => {
       }
     }
   });
+});
+
+async function createGeneratedMembers(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
+  const selected = await h.proposeAndSelect();
+  const approved = await approveMemberProposal({ workspaceId: "wks", proposalId: selected.proposalId,
+    sequence: selected.sequence, selectionHash: selected.selectionHash }, h.ctx);
+  return { ...selected, approved };
+}
+
+function promotionRequest(workspaceId: string, members: Array<{ memberId: string; specMemberId?: string; specRoleId?: string }>) {
+  return { workspaceId, members };
+}
+
+describe("TASK-042 promotion", () => {
+  it("promotes an unchanged member with the same session and preserves comments, definition data and prompt", async () => {
+    const h = await setupPhase1Harness();
+    const created = await createGeneratedMembers(h);
+    const agent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const createsBefore = h.f.creates.length;
+    const readBefore = await readResearch({ workspaceId: "wks" }, h.ctx);
+    const file = readBefore.file!;
+    const path = join(h.f.root, file);
+    const source = await readFile(path, "utf8");
+    await writeFile(path, "# keep this team comment\n" + source);
+
+    const request = promotionRequest("wks", [{ memberId: "rev-1" }]);
+    await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1", specMemberId: "lead" }]), h.ctx))
+      .rejects.toThrow(/already exists/i);
+    await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1", specRoleId: "anchor" }]), h.ctx))
+      .rejects.toThrow(/already exists/i);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    expect(preview.items).toHaveLength(1);
+    const promptPath = preview.items[0]!.promptPath;
+    expect(preview.items[0]).toMatchObject({ memberId: "rev-1", keepsSession: true });
+    expect(promptPath).toMatch(/(^|\/)roles\/reviewer\.md$/);
+    const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect(confirmed.memberIds).toEqual(["rev-1"]);
+    expect(await readFile(join(h.f.root, promptPath), "utf8")).toBe("Review changes with file and web bounds.");
+
+    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(after.team?.roles.find(role => role.id === "reviewer")?.promptFiles).toEqual(["roles/reviewer.md"]);
+    expect(after.team?.members.find(member => member.id === "rev-1")?.launchSnapshot).toEqual({ provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits", thinkingOptionId: "low" });
+    expect(after.members.find(member => member.id === "rev-1")?.agentId).toBe(agent.id);
+    expect(after.members.find(member => member.id === "rev-1")?.pending).toBe(false);
+    expect(after.generatedMembers?.some(member => member.id === "rev-1")).toBe(false);
+    expect(await readFile(path, "utf8")).toContain("# keep this team comment");
+    expect(h.f.agents.find(candidate => candidate.id === agent.id)?.archivedAt).toBeFalsy();
+    expect(h.f.creates).toHaveLength(createsBefore);
+    const host = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}/promotions`);
+    expect(await readdir(host)).toEqual(expect.arrayContaining([`${preview.promotionId}.json`, `${preview.promotionId}.json.committed`]));
+    const retry = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect(retry.memberIds).toEqual(["rev-1"]);
+    expect(h.f.creates).toHaveLength(createsBefore);
+    expect(await readFile(path, "utf8")).toContain("# keep this team comment");
+  });
+
+  it("gives an unselected shared-Role holder a distinct spec Role and prompt copy", async () => {
+    const h = await setupPhase1Harness();
+    const base = claudeProposal();
+    const member = (choice: typeof base.compositions[number], index: number) => ({
+      ...choice.members[index]!, id: `rev-${index + 1}`, roleId: "reviewer", name: `Reviewer ${index + 1}`,
+    });
+    const proposal = { ...base, roles: [base.roles[0]!],
+      compositions: base.compositions.map(choice => ({ ...choice, members: [member(choice, 0), member(choice, 1)] })) };
+    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
+    expect(submitted.isError, submitted.text).toBeUndefined();
+    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
+    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
+    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+
+    await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1" }]), h.ctx))
+      .rejects.toThrow(/already exists or is shared/i);
+    const request = promotionRequest("wks", [{ memberId: "rev-1", specRoleId: "reviewer-promoted" }]);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    const promptPath = preview.items[0]!.promptPath;
+    await mkdir(dirname(join(h.f.root, promptPath)), { recursive: true });
+    await writeFile(join(h.f.root, promptPath), "conflicting prompt");
+    await expect(previewMemberPromotion(request, h.ctx)).rejects.toThrow(/prompt destination already exists/i);
+    await rm(join(h.f.root, promptPath));
+    const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect(confirmed.memberIds).toEqual(["rev-1"]);
+    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(after.team?.roles.find(role => role.id === "reviewer-promoted")?.promptFiles).toEqual(["roles/reviewer-promoted.md"]);
+    expect(after.generatedMembers?.find(member => member.id === "rev-2")?.roleId).toBe("reviewer");
+    expect(after.generatedMembers?.some(member => member.id === "rev-2")).toBe(true);
+    expect(after.members.find(member => member.id === "rev-2")?.agentId).toBeTruthy();
+    expect(await readFile(join(h.f.root, promptPath), "utf8")).toBe("Review changes with file and web bounds.");
+  });
+
+  it("promotes a renamed parent and its dependent child in the same group", async () => {
+    const h = await setupPhase1Harness(team => ({
+      ...team,
+      spawnPolicy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] },
+      roles: team.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [
+          { capability: "swarm.propose" }, { capability: "swarm.spawn" }, { capability: "team.message", scope: "*" },
+          { capability: "files.read", scope: ["src/**", "README.md"] }, { capability: "files.write", scope: ["tests/*.ts"] },
+          { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" },
+        ] }
+        : role),
+    }));
+    const base = claudeProposal();
+    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
+      ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
+      : role) };
+    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
+    expect(submitted.isError, submitted.text).toBeUndefined();
+    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
+    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
+    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
+    const parentSession = await h.openSession(parent.id, "rev-1");
+    const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
+    const child = await spawn.execute({ memberId: "child-1", role: { id: "child-role", name: "Child", promptBody: "Child work.", grants: [] },
+      launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits" } }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(child.isError, child.text).toBeUndefined();
+    const childAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "child-1")!;
+
+    const request = promotionRequest("wks", [
+      { memberId: "rev-1", specMemberId: "parent-new", specRoleId: "reviewer-new" },
+      { memberId: "child-1", specMemberId: "child-new", specRoleId: "child-role-new" },
+    ]);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    expect(preview.items.map(item => item.member.id).sort()).toEqual(["child-new", "parent-new"]);
+    const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect(confirmed.memberIds.sort()).toEqual(["child-new", "parent-new"]);
+    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(after.team?.members.map(member => member.id).sort()).toEqual(expect.arrayContaining(["child-new", "parent-new"]));
+    expect(after.generatedMembers?.some(member => ["rev-1", "child-1"].includes(member.id))).toBe(false);
+    expect(h.f.agents.find(candidate => candidate.id === parent.id)?.archivedAt).toBeTruthy();
+    expect(h.f.agents.find(candidate => candidate.id === childAgent.id)?.archivedAt).toBeTruthy();
+  });
+
+  it("keeps a promoted parent's live child working for messages, termination and spawning", async () => {
+    const h = await setupPhase1Harness(team => ({
+      ...team,
+      spawnPolicy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] },
+      roles: team.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [
+          { capability: "swarm.propose" }, { capability: "swarm.spawn" }, { capability: "team.message", scope: "*" },
+          { capability: "files.read", scope: ["src/**", "README.md"] }, { capability: "files.write", scope: ["tests/*.ts"] },
+          { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" },
+        ] }
+        : role),
+    }));
+    const base = claudeProposal();
+    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
+      ? { ...role, grants: [...role.grants.filter(grant => grant.capability !== "team.message"),
+        { capability: "team.message", scope: "*" }, { capability: "swarm.spawn" }] }
+      : role) };
+    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
+    expect(submitted.isError, submitted.text).toBeUndefined();
+    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
+    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
+    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
+    const parentSession = await h.openSession(parent.id, "rev-1");
+    const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
+    const child = await spawn.execute({ memberId: "child-1", role: { id: "child-role", name: "Child", promptBody: "Child work.",
+      grants: [{ capability: "team.message", scope: ["rev-1"] }] },
+      launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits" } }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(child.isError, child.text).toBeUndefined();
+    const childAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "child-1")!;
+
+    const request = promotionRequest("wks", [{ memberId: "rev-1" }]);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).members.find(member => member.id === "rev-1")?.pending).toBe(false);
+
+    const promotedSession = await h.openSession(parent.id, "rev-1");
+    expect(promotedSession?.tools.map(tool => tool.name)).toEqual(expect.arrayContaining(["team_send_message", "swarm_spawn_member", "swarm_terminate_member"]));
+    const childSession = await h.openSession(childAgent.id, "child-1");
+    const send = childSession?.tools.find(tool => tool.name === "team_send_message");
+    const message = await send!.execute({ toMemberId: "rev-1", threadId: "child-parent", summary: "Child report", body: "Parent is still reachable." },
+      { agent: { id: childAgent.id, workspaceId: "wks" } } as never);
+    expect(message.isError, message.text).toBeUndefined();
+
+    const terminate = promotedSession!.tools.find(tool => tool.name === "swarm_terminate_member")!;
+    const stopped = await terminate.execute({ memberId: "child-1" }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(stopped.isError, stopped.text).toBeUndefined();
+    expect(h.f.agents.find(candidate => candidate.id === childAgent.id)?.archivedAt).toBeTruthy();
+
+    const spawnAgain = promotedSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
+    const next = await spawnAgain.execute({ memberId: "child-2", role: { id: "child-role-2", name: "Child 2", promptBody: "Child 2 work.", grants: [] },
+      launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits" } }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(next.isError, next.text).toBeUndefined();
+    expect(next.structuredContent).toMatchObject({ status: "spawned", memberId: "child-2" });
+
+    h.f.addAgent({ id: "fake-parent", workspaceId: "wks", labels: { ...parent.labels } });
+    expect(await h.openSession("fake-parent", "rev-1")).toBeUndefined();
+    const fakeTerminate = promotedSession!.tools.find(tool => tool.name === "swarm_terminate_member")!;
+    const refused = await fakeTerminate.execute({ memberId: "child-2" }, { agent: { id: "fake-parent", workspaceId: "wks" } } as never);
+    expect(refused.isError).toBe(true);
+    expect(h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "child-2" && !candidate.archivedAt)).toBeTruthy();
+  });
+
+  it("invalidates the promotion alias after a reset so the new session is not the promoted one", async () => {
+    const h = await setupPhase1Harness();
+    await createGeneratedMembers(h);
+    const oldAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const request = promotionRequest("wks", [{ memberId: "rev-1" }]);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).members.find(member => member.id === "rev-1")?.agentId).toBe(oldAgent.id);
+    const promptPath = preview.items[0]!.promptPath;
+    const originalPrompt = await readFile(join(h.f.root, promptPath), "utf8");
+    await writeFile(join(h.f.root, promptPath), "Changed spec prompt.");
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).members.find(member => member.id === "rev-1")?.pending).toBe(true);
+    await writeFile(join(h.f.root, promptPath), originalPrompt);
+
+    const reset = await resetResearchMember({ workspaceId: "wks", memberId: "rev-1" }, h.ctx);
+    expect(reset.agentId).not.toBe(oldAgent.id);
+    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(after.members.find(member => member.id === "rev-1")?.agentId).toBe(reset.agentId);
+    expect(after.members.find(member => member.id === "rev-1")?.pending).toBe(false);
+    expect(after.members.find(member => member.id === "rev-1")?.agentId).not.toBe(oldAgent.id);
+  });
+
+  it("refuses a parent rename while a live generated child depends on it, and allows it after termination", async () => {
+    const h = await setupPhase1Harness(team => ({
+      ...team,
+      spawnPolicy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] },
+      roles: team.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [
+          { capability: "swarm.propose" }, { capability: "swarm.spawn" }, { capability: "team.message", scope: "*" },
+          { capability: "files.read", scope: ["src/**", "README.md"] }, { capability: "files.write", scope: ["tests/*.ts"] },
+          { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" },
+        ] }
+        : role),
+    }));
+    const base = claudeProposal();
+    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
+      ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
+      : role) };
+    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
+    expect(submitted.isError, submitted.text).toBeUndefined();
+    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
+    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
+    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
+    const parentSession = await h.openSession(parent.id, "rev-1");
+    const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
+    const child = await spawn.execute({ memberId: "child-1", role: { id: "child-role", name: "Child", promptBody: "Child work.", grants: [] },
+      launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits" } }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(child.isError, child.text).toBeUndefined();
+    expect(child.structuredContent).toMatchObject({ status: "spawned", memberId: "child-1" });
+
+    await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1", specMemberId: "rev-renamed" }]), h.ctx))
+      .rejects.toThrow(/children depend on it: child-1/i);
+    const keep = await previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1" }]), h.ctx);
+    expect(keep.items[0]?.keepsSession).toBe(true);
+
+    const terminate = parentSession!.tools.find(tool => tool.name === "swarm_terminate_member")!;
+    const stopped = await terminate.execute({ memberId: "child-1" }, { agent: { id: parent.id, workspaceId: "wks" } } as never);
+    expect(stopped.isError, stopped.text).toBeUndefined();
+    const rename = await previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1", specMemberId: "rev-renamed" }]), h.ctx);
+    expect(rename.items[0]?.member.id).toBe("rev-renamed");
+  });
+
+  it("does not let a same-ID different agent inherit the promoted session, and keeps lifecycle on the spec member", async () => {
+    const h = await setupPhase1Harness();
+    await createGeneratedMembers(h);
+    const promotedAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const request = promotionRequest("wks", [{ memberId: "rev-1" }]);
+    await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1", specMemberId: "lead" }]), h.ctx))
+      .rejects.toThrow(/already exists/i);
+    await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1", specRoleId: "anchor" }]), h.ctx))
+      .rejects.toThrow(/already exists/i);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    const labels = { ...promotedAgent.labels };
+    h.f.addAgent({ id: "fake-rev-1", workspaceId: "wks", labels });
+    const fake = h.f.agents.find(candidate => candidate.id === "fake-rev-1")!;
+    expect(fake).toBeDefined();
+
+    const read = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(read.members.find(member => member.id === "rev-1")?.agentId).toBe(promotedAgent.id);
+    expect(read.identities["fake-rev-1"]).toBeUndefined();
+    expect(await h.openSession("fake-rev-1", "rev-1")).toBeUndefined();
+    const promotedSession = await h.openSession(promotedAgent.id, "rev-1");
+    const send = promotedSession?.tools.find(tool => tool.name === "team_send_message");
+    expect(send).toBeDefined();
+    const sent = await send!.execute({ toMemberId: "lead", threadId: "promotion", summary: "Promoted member message", body: "Still active." },
+      { agent: { id: promotedAgent.id, workspaceId: "wks" } } as never);
+    expect(sent.isError, sent.text).toBeUndefined();
+    await expect(removeGeneratedMember({ workspaceId: "wks", memberId: "rev-1" }, h.ctx))
+      .rejects.toThrow(/Spec members cannot be terminated/i);
+  });
+
+  it("renames a member by archiving the generated session and starts one new session on the next Apply", async () => {
+    const h = await setupPhase1Harness();
+    await createGeneratedMembers(h);
+    const oldAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
+    const createsBefore = h.f.creates.length;
+    const request = promotionRequest("wks", [{ memberId: "rev-1", specMemberId: "rev-spec", specRoleId: "reviewer-spec" }]);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    expect(preview.items[0]).toMatchObject({ memberId: "rev-1", keepsSession: false, promptPath: "roles/reviewer-spec.md" });
+    const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    expect(confirmed.memberIds).toEqual(["rev-spec"]);
+    expect(h.f.agents.find(candidate => candidate.id === oldAgent.id)?.archivedAt).toBeTruthy();
+    expect(h.f.creates).toHaveLength(createsBefore);
+
+    const read = await readResearch({ workspaceId: "wks" }, h.ctx);
+    const next = await applyResearch({ workspaceId: "wks", team: read.team as typeof h.team, bindings: {} }, h.ctx);
+    expect(next.workspaceId).toBe("wks");
+    const newAgent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-spec" && !candidate.archivedAt)!;
+    expect(newAgent.id).not.toBe(oldAgent.id);
+    expect(h.f.creates).toHaveLength(createsBefore + 1);
+    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(after.team?.members.find(member => member.id === "rev-spec")?.roleId).toBe("reviewer-spec");
+    expect(after.members.find(member => member.id === "rev-spec")?.agentId).toBe(newAgent.id);
+    expect(after.members.find(member => member.id === "rev-spec")?.pending).toBe(false);
+  });
+  it("exposes promotion preview/confirm controls and all four locale keys", () => {
+    const source = readFileSync(resolve(__dirname, "../client/MemberPromotion.tsx"), "utf8");
+    expect(source).toContain("researchPromotionPreviewRpc");
+    expect(source).toContain("researchPromotionConfirmRpc");
+    expect(source).toContain('accessibilityRole="checkbox"');
+    expect(source).toContain("promotion.preview");
+    expect(source).toContain("promotion.confirm");
+    expect(source).toContain("promotion.newSession");
+    for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
+      expect(Object.keys(resource.promotion).sort(), locale).toEqual(Object.keys(en.promotion).sort());
+      for (const key of ["start", "saveDraft", "memberId", "roleId", "preview", "member", "role", "prompt", "launch", "keepSession", "newSession", "confirm", "error"] as const) {
+        expect(resource.promotion[key].trim().length, `${locale}.${key}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
 });

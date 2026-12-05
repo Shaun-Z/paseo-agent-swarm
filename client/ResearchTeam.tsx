@@ -1,3 +1,4 @@
+import { MemberPromotion } from "./MemberPromotion";
 import { SpawnControls } from "./SpawnControls";
 import { fitMemberGraph, MEMBER_CARD_HEIGHT, MEMBER_CARD_WIDTH, memberCommunicationGraph } from "../shared/member-graph";
 import type { RpcOutput } from "@getpaseo/plugin";
@@ -478,6 +479,14 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
     {!!data.generatedMembers?.length && <View style={card}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
+      {"workspaceId" in target && data.team && <MemberPromotion workspaceId={target.workspaceId} colors={c}
+        members={data.generatedMembers.filter(member => data.members.some(state => state.id === member.id && state.agentId !== null))}
+        disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}
+        onPromoted={async () => {
+          await invalidateTeamQueries(cache);
+          await reload.mutateAsync();
+          setSection("members");
+        }} />}
       {data.generatedMembers.map(member => <View key={member.id} style={{ gap: 6 }}>
         <Text style={{ color: c.foreground }}>{member.name ?? member.id} · {member.roleId}</Text>
         <SettingsLine settings={member.launchSnapshot} saved colors={c} />

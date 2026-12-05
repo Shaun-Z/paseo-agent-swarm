@@ -18,7 +18,7 @@ import { projectFileInfo } from "./project-files";
 import { exclusive, researchContext } from "./research-team";
 import { projectTeams, resolveProjectTeam } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL } from "./generated-layer";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "./generated-layer";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -151,8 +151,13 @@ export function createTeamSendMessageTool(params: {
         }
         const team = generated.team;
         const senderApproval = generated.launch.get(params.senderMemberId);
-        if (params.generatedKey && (params.generatedKey !== senderApproval?.key ||
-            senderApproval.sessions.get(params.senderAgentId) !== params.senderMemberId)) {
+        const promotionActor = generated.promoted.has(params.senderAgentId)
+          ? (await params.paseo.agents.ref(params.senderAgentId).refresh().catch(() => null))?.agent
+          : undefined;
+        const promotion = promotionActor && !promotionActor.archivedAt &&
+          promotedSession(generated, params.workspaceId, params.senderMemberId, promotionActor);
+        if (params.generatedKey && params.generatedKey !== (promotion ? promotion.item.key : undefined) &&
+            (params.generatedKey !== senderApproval?.key || senderApproval.sessions.get(params.senderAgentId) !== params.senderMemberId)) {
           return { isError: true, text: "The generated member approval is not committed or no longer active. An active approval is required." };
         }
         const role = senderApproval ? { grants: senderApproval.member.grants } : memberRole(team, params.senderMemberId);
@@ -174,7 +179,8 @@ export function createTeamSendMessageTool(params: {
           const active = agentResult?.agent;
           if (actor.id !== params.senderAgentId || actor.workspaceId !== params.workspaceId || !active || active.archivedAt ||
             active.workspaceId !== params.workspaceId || active.labels[TEAM_LABEL] !== params.teamId || active.labels[MEMBER_LABEL] !== params.senderMemberId ||
-            active.labels[GENERATED_LABEL] !== senderApproval?.key ||
+            (active.labels[GENERATED_LABEL] !== senderApproval?.key &&
+              !promotedSession(generated, params.workspaceId, params.senderMemberId, active)) ||
             (senderApproval && senderApproval.sessions.get(active.id) !== params.senderMemberId) ||
             !workspace || workspace.archivingAt || workspace.projectId !== params.projectId || await realpath(workspace.projectRootPath).catch(() => null) !== root) {
             return { isError: true, text: "The team.message grant could not be verified for this session." };
@@ -217,8 +223,9 @@ export function createTeamSendMessageTool(params: {
         const targets = entries
           .map(entry => entry.agent)
           .filter(agent => !agent.archivedAt && agent.workspaceId === params.workspaceId && agent.labels[TEAM_LABEL] === params.teamId &&
-            agent.labels[MEMBER_LABEL] === input.toMemberId && agent.labels[GENERATED_LABEL] === targetApproval?.key &&
-            (!targetApproval || targetApproval.sessions.get(agent.id) === input.toMemberId));
+            agent.labels[MEMBER_LABEL] === input.toMemberId &&
+            ((agent.labels[GENERATED_LABEL] === targetApproval?.key && (!targetApproval || targetApproval.sessions.get(agent.id) === input.toMemberId)) ||
+              !!promotedSession(generated, params.workspaceId, input.toMemberId, agent)));
         if (targets.length === 0) {
           return { isError: true, text: `Teammate "${input.toMemberId}" has no active session. Ask the user to Apply or reset that member.` };
         }
