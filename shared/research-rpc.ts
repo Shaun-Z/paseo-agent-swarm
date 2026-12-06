@@ -89,14 +89,18 @@ export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-
 export const researchModelGuideReviewRpc = defineRpc({ name: "research.model-guide.review", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), decision: z.enum(["approve", "reject"]),
 }), output: z.object({ status: z.enum(["approved", "rejected"]) }) });
-export const HINT_IDS = ["proposal-next-step", "proposals-empty", "promote", "spawn-grant", "spawn-roles", "auto-without-spawn", "manual-spawn"] as const;
+export const HINT_IDS = ["proposal-next-step", "proposals-empty", "promote", "spawn-grant", "spawn-roles", "manual-spawn"] as const;
 export const HintIdSchema = z.enum(HINT_IDS, { error: "Unknown hint ID." });
 export type HintId = z.infer<typeof HintIdSchema>;
+export const HintRoleIdsSchema = z.array(ResearchIdSchema).max(64).transform(ids => [...new Set(ids)].sort());
 export const DismissedHintsSchema = z.array(HintIdSchema).max(HINT_IDS.length)
   .refine(hints => new Set(hints).size === hints.length);
 export const researchDismissHintRpc = defineRpc({
   name: "research.hint.dismiss",
-  input: z.object({ workspaceId: z.string(), teamId: ResearchIdSchema, hintId: HintIdSchema }),
+  input: z.object({ workspaceId: z.string(), teamId: ResearchIdSchema, hintId: HintIdSchema, roleIds: HintRoleIdsSchema.optional() })
+    .refine(input => (input.hintId === "spawn-roles") === (input.roleIds !== undefined), {
+      path: ["roleIds"], error: "Role IDs are required for spawn-roles and are only accepted for that hint.",
+    }),
   output: z.object({ hintId: HintIdSchema }),
 });
 export const researchReadRpc = defineRpc({ name: "research.read", input: target, output: z.object({

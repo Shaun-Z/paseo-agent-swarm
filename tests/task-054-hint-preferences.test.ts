@@ -27,8 +27,8 @@ async function load(f: ServerFixture, team = teamFixture(), workspaceId = "wks",
 }
 
 const read = (f: ServerFixture, workspaceId = "wks") => readResearch({ workspaceId }, f.ctx);
-const dismiss = (f: ServerFixture, teamId: string, hintId: string, workspaceId = "wks") =>
-  dismissResearchHint({ workspaceId, teamId, hintId: hintId as never }, f.ctx);
+const dismiss = (f: ServerFixture, teamId: string, hintId: string, options: { workspaceId?: string; roleIds?: string[] } = {}) =>
+  dismissResearchHint({ workspaceId: options.workspaceId ?? "wks", teamId, hintId: hintId as never, ...(options.roleIds ? { roleIds: options.roleIds } : {}) }, f.ctx);
 
 describe("TASK-054 persistent hint preferences", () => {
   it("stores dismissals for an unapplied team without a runtime file or definition change", async () => {
@@ -86,12 +86,12 @@ describe("TASK-054 persistent hint preferences", () => {
     await load(f, second, "wks2", "swarm-second.json");
 
     await dismiss(f, first.id, "spawn-grant");
-    await dismiss(f, first.id, "spawn-roles");
-    await dismiss(f, second.id, "promote", "wks2");
+    await dismiss(f, first.id, "proposals-empty");
+    await dismiss(f, second.id, "promote", { workspaceId: "wks2" });
 
-    expect((await read(f, "wks")).dismissedHints).toEqual(["spawn-grant", "spawn-roles"]);
+    expect((await read(f, "wks")).dismissedHints).toEqual(["spawn-grant", "proposals-empty"]);
     expect((await read(f, "wks2")).dismissedHints).toEqual(["promote"]);
-    expect(JSON.parse(await readFile(join(f.root, hintPreferencesFile(first.id)), "utf8"))).toEqual(["spawn-grant", "spawn-roles"]);
+    expect(JSON.parse(await readFile(join(f.root, hintPreferencesFile(first.id)), "utf8"))).toEqual(["spawn-grant", "proposals-empty"]);
     expect(JSON.parse(await readFile(join(f.root, hintPreferencesFile(second.id)), "utf8"))).toEqual(["promote"]);
   });
 
@@ -104,9 +104,9 @@ describe("TASK-054 persistent hint preferences", () => {
 
     const invalid = [
       "{not json",
-      JSON.stringify(["spawn-grant", "spawn-grant"]),
+      JSON.stringify({ dismissed: ["spawn-grant"] }),
+      JSON.stringify("spawn-grant"),
       JSON.stringify(["unknown-hint"]),
-      JSON.stringify([...HINT_IDS, HINT_IDS[0]]),
     ];
     for (const text of invalid) {
       await writeFile(path, text);
@@ -130,12 +130,13 @@ describe("TASK-054 persistent hint preferences", () => {
     const team = teamFixture();
     await load(f, team);
 
-    await Promise.all(HINT_IDS.map(hintId => dismiss(f, team.id, hintId)));
+    await Promise.all(HINT_IDS.map(hintId => dismiss(f, team.id, hintId, { roleIds: hintId === "spawn-roles" ? [] : undefined })));
     const state = await read(f);
     expect(state.dismissedHints).toHaveLength(HINT_IDS.length);
     expect(new Set(state.dismissedHints)).toEqual(new Set(HINT_IDS));
     const path = join(f.root, hintPreferencesFile(team.id));
-    expect(new Set(JSON.parse(await readFile(path, "utf8")) as string[])).toEqual(new Set(HINT_IDS));
+    const stored = (JSON.parse(await readFile(path, "utf8")) as (string | { hintId: string })[]).map(entry => typeof entry === "string" ? entry : entry.hintId);
+    expect(new Set(stored)).toEqual(new Set(HINT_IDS));
 
     const bytes = await readFile(path, "utf8");
     await Promise.all(Array.from({ length: 8 }, () => dismiss(f, team.id, "promote")));

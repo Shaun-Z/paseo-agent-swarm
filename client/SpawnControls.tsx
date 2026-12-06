@@ -7,7 +7,7 @@ import type { z } from "zod";
 import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
 import { generatedLimit, requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
 import { SpawnPolicySchema, SpawnProviderSchema, type SpawnPolicy } from "../shared/spawn-policy";
-import { allowsSwarmTool } from "../shared/swarm-grants";
+import { rolesWithSpawnGrant } from "../shared/swarm-grants";
 import type { ResearchTeam } from "../shared/research-team";
 import type { SpawnProposalViewSchema } from "../shared/swarm-spawn";
 import { messages } from "./i18n";
@@ -34,13 +34,10 @@ export function SpawnControls({ preferences, saved, hasMembers, roles, colors }:
   const [draft, setDraft] = useState<SpawnPolicy | null>(null);
   const [confirmingProvider, setConfirmingProvider] = useState<SpawnPolicy["allowedProviders"][number]>();
   const current = draft ?? policy;
-  const spawningRoles = roles.filter(role => allowsSwarmTool(role, "swarm.spawn"));
+  const spawningRoles = rolesWithSpawnGrant(roles);
   const roleHint = spawningRoles.length
     ? t("guidance.spawnRoles", { roles: spawningRoles.map(role => `${role.name} (${role.id})`).join(", ") })
     : t("guidance.noSpawnRoles");
-  const policyHint = policy.autoApprove && !spawningRoles.length
-    ? { id: "auto-without-spawn", text: t("guidance.autoWithoutSpawn") } as const
-    : !policy.autoApprove && spawningRoles.length ? { id: "manual-spawn", text: t("guidance.manualSpawn") } as const : undefined;
   const save = useMutation({
     mutationFn: () => update({ workspaceId, policy: current }),
     onSuccess: async () => { await invalidateTeamQueries(cache); setDraft(null); },
@@ -55,11 +52,12 @@ export function SpawnControls({ preferences, saved, hasMembers, roles, colors }:
     <DismissibleHint preferences={preferences} hintId="spawn-grant" colors={colors}>
       <Text style={{ color: colors.foregroundMuted }}>{t("guidance.spawnGrant")}</Text>
     </DismissibleHint>
-    <DismissibleHint preferences={preferences} hintId="spawn-roles" colors={colors}>
+    <DismissibleHint preferences={preferences} hintId="spawn-roles" roleIds={spawningRoles.map(role => role.id).sort()} colors={colors}>
       <Text style={{ color: colors.foregroundMuted }}>{roleHint}</Text>
     </DismissibleHint>
-    {policyHint && <DismissibleHint key={policyHint.id} preferences={preferences} hintId={policyHint.id} colors={colors}>
-      <Text style={{ color: policy.autoApprove ? colors.statusWarning : colors.foregroundMuted }}>{policyHint.text}</Text>
+    {policy.autoApprove && !spawningRoles.length && <Text style={{ color: colors.statusWarning }}>{t("guidance.autoWithoutSpawn")}</Text>}
+    {!policy.autoApprove && spawningRoles.length > 0 && <DismissibleHint preferences={preferences} hintId="manual-spawn" colors={colors}>
+      <Text style={{ color: colors.foregroundMuted }}>{t("guidance.manualSpawn")}</Text>
     </DismissibleHint>}
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <Switch accessibilityLabel={t("spawn.auto")} disabled={busy} value={current.autoApprove} onValueChange={autoApprove => setDraft({ ...current, autoApprove })} />

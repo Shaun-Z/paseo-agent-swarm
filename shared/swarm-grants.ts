@@ -44,6 +44,10 @@ export function allowsSwarmTool(role: RoleGrantSource | undefined, capability: "
     (grant.capability !== "team.message" || grant.scope === undefined || grant.scope === "*" || (!!recipient && grant.scope.includes(recipient))));
 }
 
+export function rolesWithSpawnGrant<Role extends RoleGrantSource>(roles: readonly Role[]) {
+  return roles.filter(role => allowsSwarmTool(role, "swarm.spawn"));
+}
+
 /** Only the Orchestrator inherits the legacy default for guide proposals. */
 export function canProposeModelGuide(role: RoleGrantSource | undefined, isOrchestrator: boolean) {
   return (isOrchestrator || !!role?.grants) && allowsSwarmTool(role, "swarm.propose");

@@ -13,8 +13,8 @@ export type HintPreferences = {
   dismissedHints?: HintId[];
 };
 
-export function DismissibleHint({ preferences, hintId, colors, children }: {
-  preferences: HintPreferences; hintId: HintId; colors: TeamColors; children: ReactNode;
+export function DismissibleHint({ preferences, hintId, roleIds, colors, children }: {
+  preferences: HintPreferences; hintId: HintId; roleIds?: string[]; colors: TeamColors; children: ReactNode;
 }) {
   const { t } = useTranslation(messages);
   const dismiss = useRpc(researchDismissHintRpc);
@@ -23,6 +23,10 @@ export function DismissibleHint({ preferences, hintId, colors, children }: {
     mutationFn: dismiss,
     onSuccess: async ({ hintId }, { workspaceId, teamId }) => {
       const queryKey = ["research", { workspaceId }];
+      if (hintId === "spawn-roles") {
+        await cache.invalidateQueries({ queryKey, exact: true });
+        return;
+      }
       await cache.cancelQueries({ queryKey, exact: true });
       cache.setQueryData<RpcOutput<typeof researchReadRpc>>(queryKey, state => {
         if (state?.team?.id !== teamId) return state;
@@ -37,7 +41,7 @@ export function DismissibleHint({ preferences, hintId, colors, children }: {
       <View style={{ flex: 1 }}>{children}</View>
       <TeamAction colors={colors} label={t("guidance.dismiss")} icon="X" iconOnly
         disabled={mutation.isPending}
-        onPress={() => mutation.mutate({ workspaceId: preferences.workspaceId, teamId: preferences.teamId, hintId })} />
+        onPress={() => mutation.mutate({ workspaceId: preferences.workspaceId, teamId: preferences.teamId, hintId, ...(roleIds ? { roleIds } : {}) })} />
     </View>
     {mutation.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{t("guidance.dismissError")}</Text>}
   </View>;

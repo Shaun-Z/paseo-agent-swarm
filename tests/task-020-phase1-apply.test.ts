@@ -166,10 +166,11 @@ async function setupPhase1Harness(teamOverride?: (team: ResearchTeam) => Researc
   process.env.PASEO_HOME = paseoHome;
 
   f.setProvidersSnapshot(claudeAndOtherCatalog());
-  await mkdir(join(f.root, "prompts"), { recursive: true });
-  await writeFile(join(f.root, "prompts/common.md"), "Common");
-  await writeFile(join(f.root, "prompts/anchor.md"), "Anchor");
-  await writeFile(join(f.root, "prompts/programmer.md"), "Programmer");
+  await Promise.all([
+    writeFile(join(f.root, "prompts/common.md"), "Common"),
+    writeFile(join(f.root, "prompts/anchor.md"), "Anchor"),
+    writeFile(join(f.root, "prompts/programmer.md"), "Programmer"),
+  ]);
 
   const reloads: string[] = [];
   const createHookResults: Array<{ memberId: string | undefined; result: unknown }> = [];
@@ -249,10 +250,7 @@ async function setupPhase1Harness(teamOverride?: (team: ResearchTeam) => Researc
     expect(submit.isError, submit.text).toBeUndefined();
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
     const sel = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: comp, overrides: overrides as never }, ctx);
-    const list = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    const view = list.proposals.find(p => p.id === proposalId)!;
-    const selectionHash = view.kind === "members" && view.schemaVersion === 2 ? view.selectionHash! : "";
-    return { proposalId, sequence: sel.sequence, selectionHash };
+    return { proposalId, sequence: sel.sequence, selectionHash: generatedHash(sel) };
   };
 
   return {
@@ -264,46 +262,48 @@ async function setupPhase1Harness(teamOverride?: (team: ResearchTeam) => Researc
 }
 
 describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, additive generated layer, and Claude limits", () => {
-  it("refuses approval when PASEO_HOME is missing, symlinked, or inside the Project checkout, or when non-Claude/bypass/stale", async () => {
-    const { f, ctx, paseoHome, team, lead, proposeTool, toolCtx, proposeAndSelect } = await setupPhase1Harness();
-    const { proposalId } = await proposeAndSelect({}, {}, "balanced");
-    await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, ctx);
-    const listBefore = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    const viewBefore = listBefore.proposals.find(p => p.id === proposalId)!;
-    const sequence = 2;
-    const selectionHash = viewBefore.kind === "members" && viewBefore.schemaVersion === 2 ? viewBefore.selectionHash! : "";
+  it("refuses approval when PASEO_HOME is missing, symlinked, or inside the Project checkout", async () => {
+    const { f, ctx, paseoHome, proposeAndSelect } = await setupPhase1Harness();
+    const selected = await proposeAndSelect();
 
-    // Missing or inside-checkout or symlinked PASEO_HOME -> rejected.
     delete process.env.PASEO_HOME;
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx)).rejects.toThrow(/daemon home/i);
+    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/daemon home/i);
 
     process.env.PASEO_HOME = join(f.root, ".agents");
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx)).rejects.toThrow(/outside the Project checkout/i);
+    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/outside the Project checkout/i);
 
-    const symHome = join(tmpdir(), `paseo-sym-${Date.now()}`);
+    const symHome = join(f.root, "daemon-home-link");
     await symlink(paseoHome, symHome);
-    cleanups.push(() => rm(symHome, { force: true }));
     process.env.PASEO_HOME = symHome;
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx)).rejects.toThrow(/real daemon home/i);
+    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/real daemon home/i);
+  });
 
-    process.env.PASEO_HOME = paseoHome;
+  it.each([
+    { name: "an unavailable provider", override: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
+      error: /provider is unavailable for generated members/i },
+    { name: "bypassPermissions", override: { modeId: "bypassPermissions" }, error: /bypass or dontAsk/i },
+    { name: "dontAsk", override: { modeId: "dontAsk" }, error: /bypass or dontAsk/i },
+  ])("refuses approval for $name", async ({ override, error }) => {
+    const { ctx, proposeAndSelect } = await setupPhase1Harness();
+    const selected = await proposeAndSelect({}, { "rev-1": override });
+    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(error);
+  });
 
-    // Unsupported provider refused under Phase-1 admission rules.
-    const nonClaude = await proposeAndSelect({}, { "rev-1": { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" } });
-    await expect(approveMemberProposal({ workspaceId: "wks", ...nonClaude }, ctx)).rejects.toThrow(/provider is unavailable for generated members/i);
-
-    // bypassPermissions / dontAsk mode refused.
-    const bypass = await proposeAndSelect({}, { "rev-1": { modeId: "bypassPermissions" } });
-    await expect(approveMemberProposal({ workspaceId: "wks", ...bypass }, ctx)).rejects.toThrow(/bypass or dontAsk/i);
-    const dontAsk = await proposeAndSelect({}, { "rev-1": { modeId: "dontAsk" } });
-    await expect(approveMemberProposal({ workspaceId: "wks", ...dontAsk }, ctx)).rejects.toThrow(/bypass or dontAsk/i);
-
-    // Corrupt newest selection refuses approval (even if selection.1.json is valid).
+  it("refuses approval when the newest selection is corrupt even if the older selection is valid", async () => {
+    const { f, ctx, team, proposeAndSelect } = await setupPhase1Harness();
+    const { proposalId } = await proposeAndSelect({}, {}, "balanced");
+    const newest = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, ctx);
+    const { sequence } = newest;
+    expect(sequence).toBe(2);
     const propDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
-    await writeFile(join(propDir, `${proposalId}.selection.2.json`), "{corrupt");
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx)).rejects.toThrow(/latest selection changed/i);
+    await writeFile(join(propDir, `${proposalId}.selection.${sequence}.json`), "{corrupt");
+    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash: generatedHash(newest) }, ctx))
+      .rejects.toThrow(/latest selection changed/i);
+  });
 
-    // Old selection predating proposalHash/modelGuideHash refused.
+  it("refuses approval for a selection that predates approval support", async () => {
+    const { f, ctx, team, proposeAndSelect } = await setupPhase1Harness();
+    const propDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
     const oldSel = await proposeAndSelect();
     const oldPath = join(propDir, `${oldSel.proposalId}.selection.${oldSel.sequence}.json`);
     const oldJson = JSON.parse(await readFile(oldPath, "utf8"));
@@ -312,8 +312,10 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
     await expect(approveMemberProposal({
       workspaceId: "wks", proposalId: oldSel.proposalId, sequence: oldSel.sequence, selectionHash: generatedHash(oldJson),
     }, ctx)).rejects.toThrow(/predates approval support/i);
+  });
 
-    // Stale selectionHash or changed models.yaml refuses approval.
+  it("refuses approval when the selection hash or model guide changes", async () => {
+    const { f, ctx, proposeAndSelect } = await setupPhase1Harness();
     const forKb = await proposeAndSelect();
     await expect(approveMemberProposal({
       workspaceId: "wks", proposalId: forKb.proposalId, sequence: forKb.sequence, selectionHash: "0".repeat(64),
@@ -336,8 +338,10 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
       "",
     ].join("\n"));
     await expect(approveMemberProposal({ workspaceId: "wks", ...forKb }, ctx)).rejects.toThrow(/model guide changed/i);
+  });
 
-    // Colliding with spec role ID is already rejected at proposal/approval validation.
+  it("refuses a proposed Role ID that collides with a spec Role", async () => {
+    const { lead, proposeTool, toolCtx } = await setupPhase1Harness();
     const collide = await proposeTool.execute(claudeProposal({
       roles: [{ id: "ANCHOR", name: "Dup", promptBody: "Dup", grants: [{ capability: "files.read" }] }],
       compositions: [
@@ -789,8 +793,8 @@ async function addTestTeam(h: Awaited<ReturnType<typeof setupPhase1Harness>>, op
   return team;
 }
 
-async function createGeneratedMembers(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
-  const selected = await h.proposeAndSelect();
+async function createGeneratedMembers(h: Awaited<ReturnType<typeof setupPhase1Harness>>, proposalOverrides?: Record<string, unknown>) {
+  const selected = await h.proposeAndSelect(proposalOverrides);
   const approved = await approveMemberProposal({ workspaceId: "wks", proposalId: selected.proposalId,
     sequence: selected.sequence, selectionHash: selected.selectionHash }, h.ctx);
   return { ...selected, approved };
@@ -1471,7 +1475,13 @@ describe("TASK-045 member migration", () => {
 
   it("does not archive prematurely and resumes an interrupted archive with the same migration ID", async () => {
     const h = await setupPhase1Harness();
-    await createGeneratedMembers(h);
+    const proposal = claudeProposal();
+    await createGeneratedMembers(h, {
+      roles: proposal.roles.filter(role => role.id === "reviewer"),
+      compositions: proposal.compositions.map(composition => ({
+        ...composition, members: composition.members.filter(member => member.id === "rev-1"),
+      })),
+    });
     const agent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
     const request = migrationRequest({ kind: "new", name: "retry-target", workspace: "retry-workspace" }, [{ memberId: "rev-1" }],
       { roles: { reviewer: { messageRecipients: [] } } });

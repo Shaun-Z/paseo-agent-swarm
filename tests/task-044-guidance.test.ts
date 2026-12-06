@@ -51,9 +51,12 @@ describe("TASK-044 contextual guidance", () => {
     const spawn = source("SpawnControls.tsx");
     const team = source("ResearchTeam.tsx");
     expect(spawn).toContain('roles: ResearchTeam["roles"]');
-    expect(spawn).toContain('const spawningRoles = roles.filter(role => allowsSwarmTool(role, "swarm.spawn"));');
+    expect(spawn).toContain("const spawningRoles = rolesWithSpawnGrant(roles);");
+    expect(spawn).toContain("roleIds={spawningRoles.map(role => role.id).sort()}");
     expect(spawn).toContain("policy.autoApprove && !spawningRoles.length");
     expect(spawn).toContain("!policy.autoApprove && spawningRoles.length");
+    // TASK-057: the condition-only auto-without-spawn hint is not dismissible.
+    expect(spawn).not.toContain('hintId="auto-without-spawn"');
     expect(spawn).toContain("guidance.spawnGrant");
     expect(spawn).toContain("guidance.spawnRoles");
     expect(spawn).toContain("guidance.noSpawnRoles");

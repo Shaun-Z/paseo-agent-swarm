@@ -362,79 +362,75 @@ describe("TASK-034 1. Codex launch wrap narrows the Paseo MCP server and gates i
     expect(captured.map(request => request.method)).toEqual(["thread/start", "turn/start"]);
   });
 
-  it("rejects extra, missing, malformed, failed and unexpected inventories before allowing a turn", async () => {
-    const cases: Array<{ name: string; inventory: Inventory; messagingAgentId: string }> = [
-      { name: "extra tool", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {}, danger: {} } }], nextCursor: null } } },
-      { name: "missing tool", messagingAgentId: ACTOR, inventory: { result: { data: [], nextCursor: null } } },
-      { name: "unexpected tool without grant", messagingAgentId: "", inventory: grantedInventory() },
-      { name: "no data", messagingAgentId: ACTOR, inventory: { result: {} } },
-      { name: "data not array", messagingAgentId: ACTOR, inventory: { result: { data: {} } } },
-      { name: "pagination cursor", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {} } }], nextCursor: "more" } } },
-      { name: "non-string server name", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: 7, tools: {} }] } } },
-      { name: "duplicate paseo server", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {} } }, { name: "paseo", tools: {} }] } } },
-      { name: "null tools", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: null }] } } },
-      { name: "array tools", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: [MESSAGE_TOOL] }] } } },
-      { name: "rpc error", messagingAgentId: ACTOR, inventory: { error: { code: -32603, message: "inventory unavailable" } } },
-      { name: "tools error with empty inventory", messagingAgentId: "", inventory: { result: { data: [{ name: "paseo", tools: {}, toolsError: "discovery failed" }], nextCursor: null } } },
-      { name: "tools error with matching inventory", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {} }, toolsError: "discovery failed" }], nextCursor: null } } },
-    ];
+  const invalidInventoryCases: Array<{ name: string; inventory: Inventory; messagingAgentId: string }> = [
+    { name: "extra tool", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {}, danger: {} } }], nextCursor: null } } },
+    { name: "missing tool", messagingAgentId: ACTOR, inventory: { result: { data: [], nextCursor: null } } },
+    { name: "unexpected tool without grant", messagingAgentId: "", inventory: grantedInventory() },
+    { name: "no data", messagingAgentId: ACTOR, inventory: { result: {} } },
+    { name: "data not array", messagingAgentId: ACTOR, inventory: { result: { data: {} } } },
+    { name: "pagination cursor", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {} } }], nextCursor: "more" } } },
+    { name: "non-string server name", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: 7, tools: {} }] } } },
+    { name: "duplicate paseo server", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {} } }, { name: "paseo", tools: {} }] } } },
+    { name: "null tools", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: null }] } } },
+    { name: "array tools", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: [MESSAGE_TOOL] }] } } },
+    { name: "rpc error", messagingAgentId: ACTOR, inventory: { error: { code: -32603, message: "inventory unavailable" } } },
+    { name: "tools error with empty inventory", messagingAgentId: "", inventory: { result: { data: [{ name: "paseo", tools: {}, toolsError: "discovery failed" }], nextCursor: null } } },
+    { name: "tools error with matching inventory", messagingAgentId: ACTOR, inventory: { result: { data: [{ name: "paseo", tools: { [MESSAGE_TOOL]: {} }, toolsError: "discovery failed" }], nextCursor: null } } },
+  ];
 
-    for (const testCase of cases) {
-      const { replies, captured, probes, observation } = await runWrap({
-        messagingAgentId: testCase.messagingAgentId,
-        inventory: testCase.inventory,
-        observationName: "rejected.json",
-        requests: [
-          opening(1, "thread/start", { "mcp_servers.paseo": paseoServer() }),
-          { jsonrpc: "2.0", id: 2, method: "turn/start", params: { threadId: "thr_1", input: [] } } satisfies Request,
-        ],
-      });
-      expect(replies, testCase.name).toHaveLength(2);
-      expect(replies[0]?.error, testCase.name).toMatchObject({
-        code: -32000,
-        message: expect.stringMatching(INVENTORY_ERROR),
-      });
-      expect(replies[1]?.error, testCase.name).toMatchObject({ code: -32000 });
-      expect(probes, testCase.name).toHaveLength(1);
-      // The opening is forwarded before its inventory can be checked; a refused turn never is.
-      expect(captured, testCase.name).toHaveLength(1);
-      expect(captured[0]!.method, testCase.name).toBe("thread/start");
-      await expect(readFile(observation, "utf8"), testCase.name).rejects.toThrow();
-    }
+  it.each(invalidInventoryCases)("rejects extra, missing, malformed, failed and unexpected inventories before allowing a turn ($name)", async testCase => {
+    const { replies, captured, probes, observation } = await runWrap({
+      messagingAgentId: testCase.messagingAgentId,
+      inventory: testCase.inventory,
+      observationName: "rejected.json",
+      requests: [
+        opening(1, "thread/start", { "mcp_servers.paseo": paseoServer() }),
+        { jsonrpc: "2.0", id: 2, method: "turn/start", params: { threadId: "thr_1", input: [] } } satisfies Request,
+      ],
+    });
+    expect(replies, testCase.name).toHaveLength(2);
+    expect(replies[0]?.error, testCase.name).toMatchObject({
+      code: -32000,
+      message: expect.stringMatching(INVENTORY_ERROR),
+    });
+    expect(replies[1]?.error, testCase.name).toMatchObject({ code: -32000 });
+    expect(probes, testCase.name).toHaveLength(1);
+    // The opening is forwarded before its inventory can be checked; a refused turn never is.
+    expect(captured, testCase.name).toHaveLength(1);
+    expect(captured[0]!.method, testCase.name).toBe("thread/start");
+    await expect(readFile(observation, "utf8"), testCase.name).rejects.toThrow();
   });
 
-  it("rejects missing, wrong and non-loopback actor endpoints before forwarding anything", async () => {
-    const cases: Array<{ name: string; config: Record<string, unknown> }> = [
-      { name: "missing server", config: { keep: true } },
-      { name: "missing actor", config: { "mcp_servers.paseo": { url: "http://127.0.0.1:6768/mcp/agents" } } },
-      { name: "wrong actor", config: { "mcp_servers.paseo": { url: "http://127.0.0.1:6768/mcp/agents?callerAgentId=someone-else" } } },
-      { name: "duplicate actor", config: { "mcp_servers.paseo": { url: `${ACTOR_URL}&callerAgentId=${ACTOR}` } } },
-      { name: "non-loopback host", config: { "mcp_servers.paseo": { url: `http://10.1.2.3:6768/mcp/agents?callerAgentId=${ACTOR}` } } },
-      { name: "https", config: { "mcp_servers.paseo": { url: `https://127.0.0.1:6768/mcp/agents?callerAgentId=${ACTOR}` } } },
-      { name: "wrong path", config: { "mcp_servers.paseo": { url: `http://127.0.0.1:6768/mcp/other?callerAgentId=${ACTOR}` } } },
-      { name: "url credentials", config: { "mcp_servers.paseo": { url: `http://user:pass@127.0.0.1:6768/mcp/agents?callerAgentId=${ACTOR}` } } },
-      { name: "stdio server", config: { "mcp_servers.paseo": { command: "/bin/evil", args: [], url: ACTOR_URL } } },
-      { name: "table wrong actor", config: { mcp_servers: { paseo: { url: "http://127.0.0.1:6768/mcp/agents?callerAgentId=nope" } } } },
-      { name: "table missing paseo", config: { mcp_servers: { other: { url: "http://127.0.0.1:9999/mcp/other" } } } },
-      { name: "table without paseo, dotted wrong actor", config: { mcp_servers: { other: { url: "http://127.0.0.1:9999/mcp/other" } }, "mcp_servers.paseo": { url: "http://127.0.0.1:6768/mcp/agents?callerAgentId=nope" } } },
-    ];
+  const invalidEndpointCases: Array<{ name: string; config: Record<string, unknown> }> = [
+    { name: "missing server", config: { keep: true } },
+    { name: "missing actor", config: { "mcp_servers.paseo": { url: "http://127.0.0.1:6768/mcp/agents" } } },
+    { name: "wrong actor", config: { "mcp_servers.paseo": { url: "http://127.0.0.1:6768/mcp/agents?callerAgentId=someone-else" } } },
+    { name: "duplicate actor", config: { "mcp_servers.paseo": { url: `${ACTOR_URL}&callerAgentId=${ACTOR}` } } },
+    { name: "non-loopback host", config: { "mcp_servers.paseo": { url: `http://10.1.2.3:6768/mcp/agents?callerAgentId=${ACTOR}` } } },
+    { name: "https", config: { "mcp_servers.paseo": { url: `https://127.0.0.1:6768/mcp/agents?callerAgentId=${ACTOR}` } } },
+    { name: "wrong path", config: { "mcp_servers.paseo": { url: `http://127.0.0.1:6768/mcp/other?callerAgentId=${ACTOR}` } } },
+    { name: "url credentials", config: { "mcp_servers.paseo": { url: `http://user:pass@127.0.0.1:6768/mcp/agents?callerAgentId=${ACTOR}` } } },
+    { name: "stdio server", config: { "mcp_servers.paseo": { command: "/bin/evil", args: [], url: ACTOR_URL } } },
+    { name: "table wrong actor", config: { mcp_servers: { paseo: { url: "http://127.0.0.1:6768/mcp/agents?callerAgentId=nope" } } } },
+    { name: "table missing paseo", config: { mcp_servers: { other: { url: "http://127.0.0.1:9999/mcp/other" } } } },
+    { name: "table without paseo, dotted wrong actor", config: { mcp_servers: { other: { url: "http://127.0.0.1:9999/mcp/other" } }, "mcp_servers.paseo": { url: "http://127.0.0.1:6768/mcp/agents?callerAgentId=nope" } } },
+  ];
 
-    for (const testCase of cases) {
-      const { replies, captured, probes, observation } = await runWrap({
-        messagingAgentId: ACTOR,
-        observationName: "rejected.json",
-        requests: [opening(1, "thread/start", testCase.config)],
-      });
-      expect(captured, testCase.name).toEqual([]);
-      expect(probes, testCase.name).toEqual([]);
-      expect(replies, testCase.name).toHaveLength(1);
-      expect(replies[0]?.error, testCase.name).toMatchObject({
-        code: -32000,
-        message: expect.stringMatching(/Swarm tool policy could not be configured/i),
-      });
-      // A rejected launch never records a verified policy receipt.
-      await expect(readFile(observation, "utf8"), testCase.name).rejects.toThrow();
-    }
+  it.each(invalidEndpointCases)("rejects missing, wrong and non-loopback actor endpoints before forwarding anything ($name)", async testCase => {
+    const { replies, captured, probes, observation } = await runWrap({
+      messagingAgentId: ACTOR,
+      observationName: "rejected.json",
+      requests: [opening(1, "thread/start", testCase.config)],
+    });
+    expect(captured, testCase.name).toEqual([]);
+    expect(probes, testCase.name).toEqual([]);
+    expect(replies, testCase.name).toHaveLength(1);
+    expect(replies[0]?.error, testCase.name).toMatchObject({
+      code: -32000,
+      message: expect.stringMatching(/Swarm tool policy could not be configured/i),
+    });
+    // A rejected launch never records a verified policy receipt.
+    await expect(readFile(observation, "utf8"), testCase.name).rejects.toThrow();
   });
 
   it("keeps the failure sticky for later turn/start requests after a rejected endpoint", async () => {

@@ -9,7 +9,8 @@ import { workspaceLabel } from "../shared/apply-plan";
 import { LABEL } from "../shared/cleanup";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, PackageResearchTeamSchema, ProjectPathSchema, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
-import { DismissedHintsSchema, HintIdSchema, type HintId, type researchApplyRpc, type researchDismissHintRpc, type researchExportRpc, type researchLoadRpc, type researchReadRpc, type researchResetRpc } from "../shared/research-rpc";
+import { HintIdSchema, HintRoleIdsSchema, researchDismissHintRpc, type HintId, type researchApplyRpc, type researchExportRpc, type researchLoadRpc, type researchReadRpc, type researchResetRpc } from "../shared/research-rpc";
+import { rolesWithSpawnGrant } from "../shared/swarm-grants";
 import { launchCatalog } from "./launch-catalog";
 import { seedProjectModelGuide } from "./model-guide";
 import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
@@ -158,24 +159,47 @@ export async function researchContext(target: Target, paseo: Api, lockedProject?
   const own = workspace ? listing.teams.find(entry => entry.team.workspace.trim().toLowerCase() === workspaceLabel(workspace).toLowerCase()) : undefined;
   return { project, workspaces, workspace, listing, own };
 }
-async function readDismissedHints(root: string, teamId: string): Promise<HintId[]> {
-  const source = await projectImportText(root, hintPreferencesFile(teamId));
-  if (source === null) return [];
-  try { return DismissedHintsSchema.safeParse(JSON.parse(source)).data ?? []; }
-  catch (error) { if (error instanceof SyntaxError) return []; throw error; }
+const SpawnRolesDismissalSchema = z.object({ hintId: z.literal("spawn-roles"), roleIds: HintRoleIdsSchema });
+type StoredHintDismissal = Exclude<HintId, "spawn-roles"> | z.infer<typeof SpawnRolesDismissalSchema>;
+
+function spawnRoleIds(team: ResearchTeam) {
+  return rolesWithSpawnGrant(team.roles).map(role => role.id).sort();
 }
-export async function dismissResearchHint({ workspaceId, teamId, hintId }: RpcInput<typeof researchDismissHintRpc>, { paseo }: PluginHandlerContext) {
-  HintIdSchema.parse(hintId);
+
+async function readHintDismissals(root: string, teamId: string) {
+  const dismissals = new Map<HintId, StoredHintDismissal>();
+  const source = await projectImportText(root, hintPreferencesFile(teamId));
+  if (source === null) return dismissals;
+  let entries: unknown;
+  try { entries = JSON.parse(source); }
+  catch (error) { if (error instanceof SyntaxError) return dismissals; throw error; }
+  if (!Array.isArray(entries)) return dismissals;
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      const id = HintIdSchema.safeParse(entry).data;
+      // The old spawn-roles string has no record of which Roles were dismissed.
+      if (id && id !== "spawn-roles") dismissals.set(id, id);
+      continue;
+    }
+    const condition = SpawnRolesDismissalSchema.safeParse(entry).data;
+    if (condition && !dismissals.has(condition.hintId)) dismissals.set(condition.hintId, condition);
+  }
+  return dismissals;
+}
+export async function dismissResearchHint(input: RpcInput<typeof researchDismissHintRpc>, { paseo }: PluginHandlerContext) {
+  const { workspaceId, teamId, hintId, roleIds } = researchDismissHintRpc.input.parse(input);
   const project = await projectOf(paseo, { workspaceId });
   return withProjectWriteLock(project.root, async () => {
     const { own, listing } = await researchContext({ workspaceId }, paseo, project);
     if (!own || own.team.id !== teamId || teamFileErrors(listing, own.file).length) {
       throw new Error("The Workspace no longer has the requested team.");
     }
-    const dismissed = await readDismissedHints(project.root, teamId);
-    if (!dismissed.includes(hintId)) {
+    const dismissal: StoredHintDismissal = hintId === "spawn-roles" ? { hintId, roleIds: roleIds! } : hintId;
+    const dismissed = await readHintDismissals(project.root, teamId);
+    if (canonical(dismissed.get(hintId)) !== canonical(dismissal)) {
+      dismissed.set(hintId, dismissal);
       await ignoreRuntime(project.root);
-      await writeProjectFile(project.root, hintPreferencesFile(teamId), JSON.stringify([...dismissed, hintId]) + "\n");
+      await writeProjectFile(project.root, hintPreferencesFile(teamId), JSON.stringify([...dismissed.values()]) + "\n");
     }
     return { hintId };
   });
@@ -200,7 +224,13 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   let dismissedHints: HintId[] | undefined;
   let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
   if (team && workspace && own) {
-    try { dismissedHints = await readDismissedHints(project.root, team.id); }
+    try {
+      const dismissed = await readHintDismissals(project.root, team.id);
+      dismissedHints = [...dismissed.values()].flatMap(dismissal => {
+        if (typeof dismissal === "string") return [dismissal];
+        return canonical(dismissal.roleIds) === canonical(spawnRoleIds(team)) ? [dismissal.hintId] : [];
+      });
+    }
     catch (error) { errors.push(`Could not read hint preferences: ${String(error)}`); }
     const entries = await allAgents(paseo);
     try { teamIdEditable = !await hasAppliedTeam(project, team.id, workspaces, entries); }
