@@ -26,8 +26,10 @@ export function deriveConstellation(members: readonly ConstellationMember[], com
     }
     edges.set(key, pair);
   }
+  const satelliteParents = new Map<string, string>();
   for (const { id, generated, spawnParentMemberId } of members) {
     if (generated && spawnParentMemberId && id !== spawnParentMemberId && known.has(spawnParentMemberId)) {
+      satelliteParents.set(id, spawnParentMemberId);
       const edge: ConstellationEdge = { kind: "spawn", from: spawnParentMemberId, to: id };
       edges.set(edgeId(edge), edge);
     }
@@ -42,7 +44,7 @@ export function deriveConstellation(members: readonly ConstellationMember[], com
     neighbours.get(to)!.add(from);
   }
   const key = JSON.stringify([ids, orderedEdges.map(edgeId)]);
-  return { ids, links, edges: orderedEdges, neighbours, key };
+  return { ids, links, edges: orderedEdges, neighbours, satelliteParents, key };
 }
 
 export type Constellation = ReturnType<typeof deriveConstellation>;
@@ -63,36 +65,50 @@ export type Camera = Point & { scale: number };
 export type ForcePin = Point & { id: string };
 export const SETTLED_ENERGY = 0.003;
 
-type Body = Point & { id: string; vx: number; vy: number; anchor?: Point };
+type Body = Point & { id: string; vx: number; vy: number; anchor?: Point; parentId?: string };
 const goldenAngle = Math.PI * (3 - Math.sqrt(5));
 
-export function nodeRadius(degree: number, orchestrator: boolean) {
-  return 16 + Math.min(8, Math.sqrt(degree) * 2) + (orchestrator ? 5 : 0);
+export function nodeRadius(degree: number, orchestrator: boolean, satellite = false) {
+  const radius = 16 + Math.min(8, Math.sqrt(degree) * 2) + (orchestrator ? 5 : 0);
+  return satellite ? radius * 0.46 : radius;
 }
 
 export class ForceLayout {
   readonly positions: ReadonlyMap<string, Body>;
   private readonly bodies: Body[];
-  private readonly springs: { from: number; to: number; length: number }[];
+  private readonly springs: { from: number; to: number; length: number; stiffness: number }[];
   private readonly fx: Float64Array;
   private readonly fy: Float64Array;
   private readonly radii: number[];
 
   constructor(graph: Constellation, coordinator: string, previous?: ReadonlyMap<string, Point>) {
-    this.bodies = graph.ids.map((id, index) => {
-      const prior = previous?.get(id);
-      const parent = [...graph.neighbours.get(id)!].sort().map(neighbour => previous?.get(neighbour)).find(Boolean);
+    const seeds = new Map(graph.ids.map((id, index) => {
       const angle = index * goldenAngle;
-      const radius = parent ? 75 : 43 * Math.sqrt(index);
-      const position = prior ?? { x: (parent?.x ?? 0) + Math.cos(angle) * radius, y: (parent?.y ?? 0) + Math.sin(angle) * radius };
-      return { id, ...position, vx: 0, vy: 0, anchor: prior && { x: prior.x, y: prior.y } };
+      const radius = 43 * Math.sqrt(index);
+      return [id, { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius }];
+    }));
+    this.bodies = graph.ids.map((id, index) => {
+      const parentId = graph.satelliteParents.get(id);
+      const prior = previous?.get(id);
+      const neighbour = parentId ? previous?.get(parentId) ?? seeds.get(parentId)
+        : [...graph.neighbours.get(id)!].sort().map(other => previous?.get(other)).find(Boolean);
+      const offset = parentId ? 42 : 75;
+      const angle = index * goldenAngle;
+      const position = prior ?? (neighbour
+        ? { x: neighbour.x + Math.cos(angle) * offset, y: neighbour.y + Math.sin(angle) * offset }
+        : seeds.get(id)!);
+      return { id, x: position.x, y: position.y, vx: 0, vy: 0, parentId,
+        anchor: prior && !parentId ? { x: prior.x, y: prior.y } : undefined };
     });
     this.positions = new Map(this.bodies.map(body => [body.id, body]));
-    this.radii = graph.ids.map(id => nodeRadius(graph.neighbours.get(id)!.size, id === coordinator));
+    this.radii = graph.ids.map(id => nodeRadius(graph.neighbours.get(id)!.size, id === coordinator, graph.satelliteParents.has(id)));
     const index = new Map(graph.ids.map((id, i) => [id, i]));
     this.springs = graph.links.map(link => {
       const from = index.get(link.from)!, to = index.get(link.to)!;
-      return { from, to, length: 72 + this.radii[from] + this.radii[to] };
+      const spawn = graph.satelliteParents.get(link.from) === link.to || graph.satelliteParents.get(link.to) === link.from;
+      const satellite = graph.satelliteParents.has(link.from) || graph.satelliteParents.has(link.to);
+      return { from, to, length: (spawn ? 17 : 72) + this.radii[from] + this.radii[to],
+        stiffness: spawn ? 0.22 : satellite ? 0.018 : 0.08 };
     });
     this.fx = new Float64Array(this.bodies.length);
     this.fy = new Float64Array(this.bodies.length);
@@ -109,9 +125,10 @@ export class ForceLayout {
     }
 
     for (let i = 0; i < bodies.length; i++) {
-      const { x, y, anchor } = bodies[i];
-      fx[i] = anchor ? (anchor.x - x) * 0.13 : -x * 0.017;
-      fy[i] = anchor ? (anchor.y - y) * 0.13 : -y * 0.017;
+      const { x, y, anchor, parentId } = bodies[i];
+      const anchoring = parentId ? 0.035 : 0.13;
+      fx[i] = anchor ? (anchor.x - x) * anchoring : parentId ? 0 : -x * 0.017;
+      fy[i] = anchor ? (anchor.y - y) * anchoring : parentId ? 0 : -y * 0.017;
     }
     for (let i = 0; i < bodies.length; i++) {
       for (let j = i + 1; j < bodies.length; j++) {
@@ -119,7 +136,10 @@ export class ForceLayout {
         const dy = bodies[i].y - bodies[j].y;
         const distance = Math.sqrt(dx * dx + dy * dy);
         const minDistance = radii[i] + radii[j] + 9;
-        const force = 10_000 / Math.max(100, distance * distance) + Math.max(0, minDistance - distance) * 0.55;
+        const a = bodies[i], b = bodies[j];
+        const parentPair = a.parentId === b.id || b.parentId === a.id;
+        const repulsion = (a.parentId || b.parentId) && !parentPair ? 2600 : 10_000;
+        const force = repulsion / Math.max(100, distance * distance) + Math.max(0, minDistance - distance) * 0.55;
         const x = distance ? dx / distance * force : force;
         const y = distance ? dy / distance * force : 0;
         fx[i] += x;
@@ -128,10 +148,10 @@ export class ForceLayout {
         fy[j] -= y;
       }
     }
-    for (const { from, to, length } of this.springs) {
+    for (const { from, to, length, stiffness } of this.springs) {
       const dx = bodies[to].x - bodies[from].x, dy = bodies[to].y - bodies[from].y;
       const distance = Math.sqrt(dx * dx + dy * dy) || 1;
-      const force = (distance - length) * 0.08 / distance;
+      const force = (distance - length) * stiffness / distance;
       fx[from] += dx * force;
       fy[from] += dy * force;
       fx[to] -= dx * force;

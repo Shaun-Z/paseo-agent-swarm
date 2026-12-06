@@ -207,8 +207,9 @@ export const en = {
     goal: "Team goal",
     constellation: {
       fit: "Fit", clearSelection: "Clear graph selection", selectMember: "Select {{member}}",
-      communication: "Messages", spawn: "Spawn links", latestRequest: "Latest request",
+      communication: "Messages", spawn: "Swarm-spawned members", latestRequest: "Latest request",
       noRequest: "No request recorded.", openChat: "Open chat", viewMessages: "View messages",
+      nativeSubagents: "Native subagents", spawnedBy: "Spawned by {{parent}}", moreSubagents_one: "{{count}} more native subagent", moreSubagents_other: "{{count}} more native subagents", running: "Running", finished: "Finished", subagentListMore: "and {{count}} more",
     },
     ui: {
       help: "Details", emptyRoles: "Add Roles and assign their local prompt files.", emptyMembers: "Add members, configure launch settings and choose the Orchestrator.",
@@ -687,8 +688,9 @@ export const ko: Shape<typeof en> = {
     goal: "팀 목표",
     constellation: {
       fit: "화면에 맞추기", clearSelection: "그래프 선택 해제", selectMember: "{{member}} 선택",
-      communication: "메시지", spawn: "생성 관계", latestRequest: "최근 요청",
+      communication: "메시지", spawn: "Swarm이 생성한 팀원", latestRequest: "최근 요청",
       noRequest: "기록된 요청이 없습니다.", openChat: "대화 열기", viewMessages: "메시지 보기",
+      nativeSubagents: "프로바이더 하위 에이전트", spawnedBy: "{{parent}}님이 생성함", moreSubagents_one: "프로바이더 하위 에이전트 {{count}}개 더", moreSubagents_other: "프로바이더 하위 에이전트 {{count}}개 더", running: "실행 중", finished: "종료됨", subagentListMore: "외 {{count}}개",
     },
     ui: {
       help: "자세히", emptyRoles: "Role을 추가하고 로컬 프롬프트 파일을 지정하세요.", emptyMembers: "팀원을 추가하고 시작 설정을 구성한 뒤 Orchestrator를 선택하세요.",
@@ -1165,8 +1167,9 @@ export const ja: Shape<typeof en> = {
     goal: "チームの目標",
     constellation: {
       fit: "全体を表示", clearSelection: "グラフの選択を解除", selectMember: "{{member}} を選択",
-      communication: "メッセージ", spawn: "生成元とのリンク", latestRequest: "最新のリクエスト",
+      communication: "メッセージ", spawn: "Swarm が生成したメンバー", latestRequest: "最新のリクエスト",
       noRequest: "リクエストは記録されていません。", openChat: "会話を開く", viewMessages: "メッセージを表示",
+      nativeSubagents: "プロバイダーのサブエージェント", spawnedBy: "{{parent}} が生成", moreSubagents_one: "ほか {{count}} 件のサブエージェント", moreSubagents_other: "ほか {{count}} 件のサブエージェント", running: "実行中", finished: "終了", subagentListMore: "ほか {{count}} 件",
     },
     ui: {
       help: "詳細", emptyRoles: "Role を追加し、ローカルのプロンプトファイルを指定してください。", emptyMembers: "メンバーを追加し、起動設定と Orchestrator を指定してください。",
@@ -1643,8 +1646,9 @@ export const zh: Shape<typeof en> = {
     goal: "团队目标",
     constellation: {
       fit: "适应视图", clearSelection: "清除关系图选择", selectMember: "选择 {{member}}",
-      communication: "消息", spawn: "派生关系", latestRequest: "最近请求",
+      communication: "消息", spawn: "Swarm 派生的成员", latestRequest: "最近请求",
       noRequest: "暂无请求记录。", openChat: "打开会话", viewMessages: "查看消息",
+      nativeSubagents: "原生子智能体", spawnedBy: "由 {{parent}} 派生", moreSubagents_one: "另有 {{count}} 个原生子智能体", moreSubagents_other: "另有 {{count}} 个原生子智能体", running: "运行中", finished: "已结束", subagentListMore: "以及其他 {{count}} 个",
     },
     ui: {
       help: "详细说明", emptyRoles: "添加 Role，并指定对应的本地 Prompt 文件。", emptyMembers: "添加成员，配置启动参数并指定 Orchestrator。",

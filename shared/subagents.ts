@@ -14,7 +14,8 @@ export type ProviderSubagent = {
 const record = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const nullableText = (value: unknown): string | null => typeof value === "string" ? value : null;
 const statusOf = (value: unknown): ProviderSubagent["status"] => value === "running" || value === "failed" || value === "canceled" ? value : "completed";
-const keyOf = (agent: ProviderSubagent) => `${agent.parentAgentId}:${agent.id}`;
+export const subagentKey = (parentAgentId: string, id: string) => `${parentAgentId}:${id}`;
+const keyOf = (agent: ProviderSubagent) => subagentKey(agent.parentAgentId, agent.id);
 const dashboardId = (parentAgentId: string, id: string) => `subagent:${parentAgentId}:${id}`;
 
 /** Tool-call history is a fallback until live sub-agent updates arrive. */
@@ -28,6 +29,15 @@ export function subagentsFromTimeline(parentAgentId: string, entries: readonly u
   });
 }
 
+export function subagentEventIdentity(payload: unknown) {
+  const event = record(payload);
+  const agent = event?.kind === "upsert" ? record(event.subagent) : event;
+  const id = event?.kind === "upsert" ? agent?.id : agent?.subagentId;
+  return typeof agent?.parentAgentId === "string" && typeof id === "string"
+    ? { parentAgentId: agent.parentAgentId, key: subagentKey(agent.parentAgentId, id), removed: event?.kind === "remove" }
+    : null;
+}
+
 /** Applies a provider sub-agent event without mutating the previous snapshot. */
 export function applySubagentUpdate(current: Record<string, ProviderSubagent>, payload: unknown): Record<string, ProviderSubagent> {
   const value = record(payload);
@@ -38,7 +48,7 @@ export function applySubagentUpdate(current: Record<string, ProviderSubagent>, p
     return { ...current, [keyOf(next)]: next };
   }
   if (typeof value?.parentAgentId !== "string" || typeof value.subagentId !== "string") return current;
-  const key = `${value.parentAgentId}:${value.subagentId}`;
+  const key = subagentKey(value.parentAgentId, value.subagentId);
   if (value.kind === "remove") {
     if (!Object.hasOwn(current, key)) return current;
     const next = { ...current };
@@ -55,7 +65,16 @@ export function applySubagentUpdate(current: Record<string, ProviderSubagent>, p
 
 /** Live status takes precedence over the tool-call fallback. */
 export function mergeSubagents(bootstrap: ProviderSubagent[], live: Record<string, ProviderSubagent>): ProviderSubagent[] {
-  return Object.values({ ...Object.fromEntries(bootstrap.map((agent) => [keyOf(agent), agent])), ...live });
+  const merged = new Map(bootstrap.map(agent => [keyOf(agent), agent]));
+  for (const [key, agent] of Object.entries(live)) {
+    const fallback = merged.get(key);
+    merged.set(key, fallback ? {
+      ...agent,
+      title: agent.title ?? fallback.title,
+      description: agent.description ?? fallback.description,
+    } : agent);
+  }
+  return [...merged.values()];
 }
 
 /** Adapts provider sessions to dashboard children of their Paseo agent. */

@@ -33,6 +33,7 @@ import {
   type ProviderSubagent,
 } from "../shared/subagents";
 import { messages } from "./i18n";
+import { useProviderSubagentEvents } from "./useProviderSubagentEvents";
 
 const stateSchema = z.object({
   showClosed: z.boolean(),
@@ -1198,6 +1199,7 @@ export function useDashboardData(showClosed: boolean) {
     onSuccess: () => void client.invalidateQueries({ queryKey: ["dashboard", "agents"] }),
   });
   const [live, setLive] = useState<Record<string, ProviderSubagent>>({});
+  useProviderSubagentEvents(payload => setLive(current => applySubagentUpdate(current, payload)));
   const flow = useRef(new Animated.Value(0)).current;
   const glow = useRef(new Animated.Value(0)).current;
   const packet = useRef(new Animated.Value(0)).current;
@@ -1275,14 +1277,6 @@ export function useDashboardData(showClosed: boolean) {
       paseo.projects.subscribe(refreshWorkspaces),
       paseo.providers.subscribe(refreshProviders),
     ];
-    const events = paseo.observeEvents(["agent.provider_subagents.update"]);
-    events.subscribe({
-      snapshot() {},
-      update(message) {
-        if (message.type === "agent.provider_subagents.update")
-          setLive((current) => applySubagentUpdate(current, message.payload));
-      },
-    });
     let active = true;
     const releases: Array<() => void> = [];
     void paseo.agents
@@ -1308,7 +1302,6 @@ export function useDashboardData(showClosed: boolean) {
     return () => {
       active = false;
       timers.forEach(clearTimeout);
-      void events.release();
       off.forEach((f) => f());
       releases.forEach((f) => f());
     };

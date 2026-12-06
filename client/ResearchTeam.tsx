@@ -23,6 +23,8 @@ import { teamHistorySources, useTeamHistory } from "./useTeamHistory";
 import { TeamHistoryStatus } from "./TeamHistoryStatus";
 import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
 import { MemberConstellation } from "./MemberConstellation";
+import { useOverviewSubagents } from "./useOverviewSubagents";
+import { subagentKey } from "../shared/subagents";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
 import { ProposalNextStep } from "./ProposalNextStep";
@@ -109,6 +111,7 @@ export function ResearchGraph({
   // Refresh the rolling window with the existing ledger poll, even when its messages are unchanged.
   const now = useMemo(() => Date.now(), [range, source.merged, source.updatedAt]);
   const window = useMemo(() => overviewWindow(range, now), [range, now]);
+  const nativeSubagents = useOverviewSubagents(historySources, history.pages, window);
   const filterRange = overviewFilter?.timeRange ?? "all";
   const filterWindow = useMemo(() => overviewWindow(filterRange, now), [filterRange, now]);
   const { edges, recent, hasOlderMessages } = useMemo(
@@ -166,6 +169,8 @@ export function ResearchGraph({
   const selectedSettings = selectedState?.sessionSettings;
   const selectedAgent = selectedState?.agentId;
   const selectedRequest = selectedAgent ? requests.get(selectedAgent) : undefined;
+  const selectedParent = selected ? graph.satelliteParents.get(selected) : undefined;
+  const selectedSubagents = selected ? nativeSubagents.get(selected) : undefined;
   const graphNodes = team.members.map(member => ({
     id: member.id,
     name: memberName(member.id),
@@ -232,7 +237,7 @@ export function ResearchGraph({
     </View>
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
     <View style={{ flex: wide ? 1 : undefined, width: wide ? undefined : "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", gap: 8 }}>
-    <MemberConstellation key={`${workspaceId}:${team.id}`} graph={graph} nodes={graphNodes} lead={lead.id} selected={selected}
+    <MemberConstellation key={`${workspaceId}:${team.id}`} graph={graph} nodes={graphNodes} nativeSubagents={nativeSubagents} lead={lead.id} selected={selected}
       onSelect={selectMember} onScrollLock={lockScroll} colors={c} rangeWindow={window} now={now} />
     {selectedMember && <View testID="constellation-info-card" style={{ gap: 7, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, backgroundColor: c.surface1 }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
@@ -244,6 +249,9 @@ export function ResearchGraph({
         {selectedMember.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === selectedMember.roleId)?.name ?? selectedMember.roleId}
         {" · "}{selectedSettings?.provider ?? selectedMember.launchSnapshot.provider}{" / "}{selectedSettings?.model ?? selectedMember.launchSnapshot.model}
       </Text>
+      {selectedParent && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+        {t("research.constellation.spawnedBy", { parent: memberName(selectedParent) })}
+      </Text>}
       <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.latestRequest")}</Text>
       <Text numberOfLines={3} style={{ color: c.foreground, fontSize: 12 }}>{selectedRequest || t("research.constellation.noRequest")}</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
@@ -256,6 +264,24 @@ export function ResearchGraph({
           <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.viewMessages")}</Text>
         </Pressable>
       </View>
+      {selectedSubagents ? <View testID="constellation-native-list" style={{ gap: 6, paddingTop: 7, borderTopWidth: 1, borderColor: c.border }}>
+        <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.nativeSubagents")}</Text>
+        {selectedSubagents.recent.map(agent => {
+          const updated = new Date(agent.updatedAt);
+          const date = Number.isFinite(updated.getTime())
+            ? updated.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+            : t("research.history.noTime");
+          const status = agent.status === "running" || agent.status === "finished"
+            ? t(`research.constellation.${agent.status}`) : t(`research.history.${agent.status}`);
+          return <View key={subagentKey(agent.parentAgentId, agent.id)} style={{ gap: 2 }}>
+            <Text numberOfLines={2} style={{ color: c.foreground, fontSize: 12 }}>{agent.description?.trim() || agent.title?.trim() || t("subagent")}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{status} · {date}</Text>
+          </View>;
+        })}
+        {selectedSubagents.count > selectedSubagents.recent.length && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+          {t("research.constellation.subagentListMore", { count: selectedSubagents.count - selectedSubagents.recent.length })}
+        </Text>}
+      </View> : null}
     </View>}
     <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.graphHint")}</Text>
     </View>
