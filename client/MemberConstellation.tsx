@@ -1,9 +1,9 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  AccessibilityInfo, Animated, PanResponder, Platform, Pressable, Text, View,
+  AccessibilityInfo, Animated, Modal, PanResponder, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, Text, View,
   type GestureResponderEvent, type ViewStyle,
 } from "react-native";
 import {
@@ -50,11 +50,9 @@ type Gesture = {
   pinch: ReturnType<typeof pinchMetrics>;
   multi: boolean;
   touch: boolean;
-  dragArmed: boolean;
   moved: boolean;
 };
 
-const HOLD_MS = 350;
 const MOVE_SLOP = 5;
 
 function isTouch(event: GestureResponderEvent) {
@@ -110,7 +108,6 @@ export function MemberConstellation({
   const [touchSeen, setTouchSeen] = useState(Platform.OS !== "web");
   const [touchHintDismissed, dismissTouchHint] = useState(false);
   const hintDismissed = useRef(false);
-  const [armedMember, setArmedMember] = useState<string | null>(null);
   const [, redraw] = useState(0);
   const viewport = useRef({ width: 0, height: 0, x: 0, y: 0 });
   const wasExpanded = useRef(expanded);
@@ -123,7 +120,6 @@ export function MemberConstellation({
   const iteration = useRef(0);
   const pin = useRef<ForcePin | undefined>(undefined);
   const gesture = useRef<Gesture | null>(null);
-  const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const owned = useRef(false);
   const suppressPress = useRef(false);
   const suppressNodePress = useRef(false);
@@ -244,18 +240,6 @@ export function MemberConstellation({
     return closest;
   }
 
-  function cancelHold() {
-    clearTimeout(hold.current);
-    hold.current = undefined;
-  }
-
-  function clearArmedNode() {
-    const active = gesture.current;
-    if (!active?.dragArmed) return;
-    active.dragArmed = false;
-    setArmedMember(null);
-  }
-
   function hideTouchHint() {
     if (hintDismissed.current) return;
     hintDismissed.current = true;
@@ -263,13 +247,11 @@ export function MemberConstellation({
   }
 
   function newGesture(start: Point, touch: boolean): Gesture {
-    return { start, touch, id: null, grab: { x: 0, y: 0 }, camera: { ...cameraValue.current }, multi: false, pinch: null, dragArmed: false, moved: false };
+    return { start, touch, id: null, grab: { x: 0, y: 0 }, camera: { ...cameraValue.current }, multi: false, pinch: null, moved: false };
   }
 
   function arm(event: GestureResponderEvent) {
     const points = touches(event);
-    cancelHold();
-    clearArmedNode();
     const touch = isTouch(event);
     if (touch) setTouchSeen(true);
     if (points.length > 1) return true;
@@ -288,16 +270,6 @@ export function MemberConstellation({
         next.grab = { x: body.x - point.x, y: body.y - point.y };
       }
     });
-    if (touch && !current.current.expanded) {
-      hold.current = setTimeout(() => {
-        hold.current = undefined;
-        if (gesture.current !== next || !next.id || !scene.current.positions.has(next.id)) return;
-        next.dragArmed = true;
-        suppressPress.current = true;
-        suppressNodePress.current = true;
-        setArmedMember(next.id);
-      }, HOLD_MS);
-    }
     return current.current.expanded;
   }
 
@@ -306,8 +278,7 @@ export function MemberConstellation({
     if (points.length > 1) return true;
     const active = gesture.current;
     if (!active || Math.hypot(points[0].x - active.start.x, points[0].y - active.start.y) <= MOVE_SLOP) return false;
-    cancelHold();
-    if (current.current.expanded || !active.touch || active.dragArmed && !!active.id) return true;
+    if (current.current.expanded || !active.touch) return true;
     suppressPress.current = true;
     suppressNodePress.current = true;
     return false;
@@ -317,8 +288,6 @@ export function MemberConstellation({
     const active = gesture.current;
     const pinch = pinchMetrics(touches(event).map(local));
     if (active && pinch) {
-      cancelHold();
-      clearArmedNode();
       active.multi = true;
       active.pinch = pinch;
       pin.current = undefined;
@@ -347,7 +316,6 @@ export function MemberConstellation({
     if (active.id && scene.current.positions.has(active.id)) {
       const position = world(points[0]);
       pin.current = { id: active.id, x: position.x + active.grab.x, y: position.y + active.grab.y };
-      if (active.dragArmed && !current.current.expanded) hideTouchHint();
       wake();
     } else {
       paint({ ...active.camera, x: active.camera.x + dx, y: active.camera.y + dy });
@@ -355,8 +323,6 @@ export function MemberConstellation({
   }
 
   function release() {
-    cancelHold();
-    clearArmedNode();
     gesture.current = null;
     if (pin.current) {
       pin.current = undefined;
@@ -435,7 +401,6 @@ export function MemberConstellation({
     return () => {
       active = false;
       preference?.remove();
-      cancelHold();
       stopFrames();
       fitAnimation.current?.stop();
       camera.x.removeListener(x);
@@ -477,7 +442,7 @@ export function MemberConstellation({
     };
     const leave = () => setHovered(null);
     const touchMove = (event: TouchMove) => {
-      if (event.cancelable && (gesture.current?.dragArmed || owned.current && gesture.current?.touch)) {
+      if (event.cancelable && owned.current && gesture.current?.touch) {
         event.preventDefault();
       }
     };
@@ -507,26 +472,33 @@ export function MemberConstellation({
   }, [hasRunning, reducedMotion, pulse]);
 
   const highlighted = constellationSelection(graph, selected);
+  const close = () => onExpandedChange?.(false);
+  const iconButton = { padding: 10, borderWidth: 1, borderRadius: 6, borderColor: colors.border };
   const graphView = <View style={{ gap: 6, ...(expanded ? { flex: 1, minHeight: 0 } : {}) }}>
-    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-      <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{t("research.graph")}</Text>
+    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: expanded ? "flex-start" : "center", gap: 8 }}>
+      {expanded
+        ? <View style={{ flex: 1, minWidth: 0 }}>{rangeControls}</View>
+        : <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{t("research.graph")}</Text>}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Pressable accessibilityRole="button" onPress={() => fit(true)} style={{ paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, borderRadius: 6, borderColor: colors.border }}>
         <Text style={{ color: colors.accent, fontSize: 12 }}>{t("research.constellation.fit")}</Text>
       </Pressable>
       {!expanded && onExpandedChange && <Pressable accessibilityRole="button"
         accessibilityLabel={t("research.constellation.expand")} accessibilityHint={t("research.constellation.expandHint")}
-        onPress={() => onExpandedChange(true)} style={{ padding: 8, borderWidth: 1, borderRadius: 6, borderColor: colors.border }}>
+        onPress={() => onExpandedChange(true)} style={iconButton}>
         <Icon name="Maximize2" size={16} color={colors.accent} />
+      </Pressable>}
+      {expanded && <Pressable accessibilityRole="button" accessibilityLabel={t("research.constellation.close")}
+        onPress={close} style={iconButton}>
+        <Icon name="X" size={18} color={colors.accent} />
       </Pressable>}
       </View>
     </View>
     <View ref={bindSurface} collapsable={false} testID="constellation-viewport" {...responder.panHandlers}
       onTouchMove={event => {
         const active = gesture.current;
-        if (active?.touch && !active.dragArmed && !owned.current) shouldClaim(event);
+        if (active?.touch && !owned.current) shouldClaim(event);
       }}
-      onTouchEnd={() => { cancelHold(); if (!owned.current) clearArmedNode(); }}
       onTouchCancel={release}
       onLayout={event => {
         const { width, height } = event.nativeEvent.layout;
@@ -606,8 +578,6 @@ export function MemberConstellation({
                 backgroundColor: satellite ? withAlpha(node.visual.avatarBg, 0.57) : colors.surface0,
                 alignItems: "center", justifyContent: "center", opacity,
                 borderWidth: running ? 0 : unread ? 1 : selected === node.id ? 3 : satellite ? 1 : 2, borderColor: ring }}>
-              {armedMember === node.id && <View testID={`constellation-armed-${node.id}`} pointerEvents="none"
-                style={{ position: "absolute", left: -4, top: -4, right: -4, bottom: -4, borderRadius: r + 4, borderWidth: 2, borderColor: colors.accent }} />}
               {running && <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0,
                 borderWidth: selected === node.id ? 3 : 2, borderColor: ring, borderRadius: r, opacity: pulse }} />}
               {!satellite && <NodeAvatar visual={node.visual} size={r * 2 - 8} showOrchestratorRing={false} />}
@@ -635,12 +605,23 @@ export function MemberConstellation({
       : <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{t("research.ui.graphHint")}</Text>)}
   </View>;
   if (!expanded) return graphView;
-  return <Modal title={t("research.graph")} open onOpenChange={open => onExpandedChange?.(open)}>
-    <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, minHeight: 0, padding: 12, gap: 8 }}>
-      {rangeControls}
-      {graphView}
-      {memberDetails && <ScrollView style={{ flexGrow: 0, maxHeight: "40%" }}>{memberDetails}</ScrollView>}
-    </Modal.Content>
+  const android = Platform.OS === "android";
+  return <Modal visible animationType={reducedMotion === false ? "fade" : "none"} presentationStyle="fullScreen"
+    statusBarTranslucent={android} navigationBarTranslucent={android}
+    accessibilityLabel={t("research.graph")} onRequestClose={close}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
+      <View style={{ flex: 1, padding: 12,
+        ...(android ? { paddingTop: (StatusBar.currentHeight ?? 0) + 12, paddingBottom: 32 } : {}),
+      }}>
+        <View style={{ flex: 1, minHeight: 0 }}>
+          {graphView}
+          {memberDetails && <View pointerEvents="box-none"
+            style={{ position: "absolute", left: 0, right: 0, bottom: 24, maxHeight: "42%", alignItems: "center" }}>
+            <ScrollView style={{ width: "100%", maxWidth: 720, flexGrow: 0 }}>{memberDetails}</ScrollView>
+          </View>}
+        </View>
+      </View>
+    </SafeAreaView>
   </Modal>;
 }
 

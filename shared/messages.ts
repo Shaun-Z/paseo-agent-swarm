@@ -207,7 +207,7 @@ export const en = {
     goal: "Team goal",
     constellation: {
       fit: "Fit",
-      expand: "Expand constellation", expandHint: "Opens an expanded graph with drag and zoom controls.", touchHint: "Two fingers to move · long-press a member to drag · expand for full control", clearSelection: "Clear graph selection", selectMember: "Select {{member}}",
+      expand: "Expand constellation", expandHint: "Opens the full-screen graph.", close: "Close constellation", touchHint: "Two fingers to move · Expand to drag members", clearSelection: "Clear graph selection", selectMember: "Select {{member}}",
       communication: "Messages", spawn: "Swarm-spawned members", latestRequest: "Latest request",
       noRequest: "No request recorded.", openChat: "Open chat", viewMessages: "View messages",
       nativeSubagents: "Native subagents", spawnedBy: "Spawned by {{parent}}", moreSubagents_one: "{{count}} more native subagent", moreSubagents_other: "{{count}} more native subagents", running: "Running", finished: "Finished", subagentListMore: "and {{count}} more",
@@ -695,7 +695,7 @@ export const ko: Shape<typeof en> = {
     goal: "팀 목표",
     constellation: {
       fit: "화면에 맞추기",
-      expand: "별자리 그래프 확대", expandHint: "끌기와 확대·축소를 사용할 수 있는 큰 그래프를 엽니다.", touchHint: "두 손가락으로 이동 · 멤버를 길게 눌러 끌기 · 그래프를 확대해 모든 조작 사용", clearSelection: "그래프 선택 해제", selectMember: "{{member}} 선택",
+      expand: "별자리 그래프 확대", expandHint: "그래프를 전체 화면으로 엽니다.", close: "별자리 그래프 닫기", touchHint: "두 손가락으로 이동 · 확대 후 멤버 끌기", clearSelection: "그래프 선택 해제", selectMember: "{{member}} 선택",
       communication: "메시지", spawn: "Swarm이 생성한 팀원", latestRequest: "최근 요청",
       noRequest: "기록된 요청이 없습니다.", openChat: "대화 열기", viewMessages: "메시지 보기",
       nativeSubagents: "프로바이더 하위 에이전트", spawnedBy: "{{parent}}님이 생성함", moreSubagents_one: "프로바이더 하위 에이전트 {{count}}개 더", moreSubagents_other: "프로바이더 하위 에이전트 {{count}}개 더", running: "실행 중", finished: "종료됨", subagentListMore: "외 {{count}}개",
@@ -1177,7 +1177,7 @@ export const ja: Shape<typeof en> = {
     goal: "チームの目標",
     constellation: {
       fit: "全体を表示",
-      expand: "関係図を拡大", expandHint: "ドラッグやズームができる拡大表示を開きます。", touchHint: "2本指で移動 · メンバーを長押ししてドラッグ · 拡大表示ですべての操作", clearSelection: "グラフの選択を解除", selectMember: "{{member}} を選択",
+      expand: "関係図を拡大", expandHint: "関係図を全画面で表示します。", close: "関係図を閉じる", touchHint: "2本指で移動 · 全画面でメンバーをドラッグ", clearSelection: "グラフの選択を解除", selectMember: "{{member}} を選択",
       communication: "メッセージ", spawn: "Swarm が生成したメンバー", latestRequest: "最新のリクエスト",
       noRequest: "リクエストは記録されていません。", openChat: "会話を開く", viewMessages: "メッセージを表示",
       nativeSubagents: "プロバイダーのサブエージェント", spawnedBy: "{{parent}} が生成", moreSubagents_one: "ほか {{count}} 件のサブエージェント", moreSubagents_other: "ほか {{count}} 件のサブエージェント", running: "実行中", finished: "終了", subagentListMore: "ほか {{count}} 件",
@@ -1659,7 +1659,7 @@ export const zh: Shape<typeof en> = {
     goal: "团队目标",
     constellation: {
       fit: "适应视图",
-      expand: "展开关系图", expandHint: "打开展开的关系图，可拖动和缩放。", touchHint: "双指移动 · 长按成员后拖动 · 展开使用完整操作", clearSelection: "清除关系图选择", selectMember: "选择 {{member}}",
+      expand: "展开关系图", expandHint: "全屏打开关系图。", close: "关闭关系图", touchHint: "双指移动 · 展开后拖动成员", clearSelection: "清除关系图选择", selectMember: "选择 {{member}}",
       communication: "消息", spawn: "Swarm 派生的成员", latestRequest: "最近请求",
       noRequest: "暂无请求记录。", openChat: "打开会话", viewMessages: "查看消息",
       nativeSubagents: "原生子智能体", spawnedBy: "由 {{parent}} 派生", moreSubagents_one: "另有 {{count}} 个原生子智能体", moreSubagents_other: "另有 {{count}} 个原生子智能体", running: "运行中", finished: "已结束", subagentListMore: "以及其他 {{count}} 个",
