@@ -17,6 +17,7 @@ import type { OverviewSubagentGroup } from "./useOverviewSubagents";
 import type { overviewWindow } from "../shared/team-overview";
 import { messages } from "./i18n";
 import { MemberAvatar } from "./MemberAvatar";
+import { ConstellationMotion } from "./constellation-motion";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 export type ConstellationNode = {
@@ -73,6 +74,11 @@ export function MemberConstellation({
   const { t } = useTranslation(messages);
   const [initialScene] = useState(() => warmLayout(graph, lead));
   const scene = useRef(initialScene);
+  const motion = useRef<ConstellationMotion | null>(null);
+  if (!motion.current) {
+    motion.current = new ConstellationMotion();
+    motion.current.sync(graph, lead, initialScene.positions);
+  }
   const [camera] = useState(() => new Animated.ValueXY({ x: 0, y: 0 }));
   const [scale] = useState(() => new Animated.Value(1));
   const [pulse] = useState(() => new Animated.Value(1));
@@ -104,7 +110,7 @@ export function MemberConstellation({
     let energy = scene.current.step(pin.current, cooling);
     if (!pin.current) energy = scene.current.step(undefined, cooling);
     iteration.current++;
-    redraw(value => value + 1);
+    motion.current?.applyPositions(scene.current.positions);
     if (pin.current || energy >= SETTLED_ENERGY) frame.current = requestAnimationFrame(tick);
   }
 
@@ -309,10 +315,14 @@ export function MemberConstellation({
     previousTopology.current = topology;
     stopFrames();
     scene.current = warmLayout(graph, lead, scene.current);
+    motion.current?.sync(graph, lead, scene.current.positions);
     if (pin.current && !scene.current.positions.has(pin.current.id)) pin.current = undefined;
     redraw(value => value + 1);
     wake();
   }, [topology]);
+
+  // Publish positions to new host refs and after reduced motion's single redraw.
+  useLayoutEffect(() => motion.current?.applyPositions(scene.current.positions));
 
   useEffect(() => {
     if (reducedMotion === undefined) return;
@@ -423,33 +433,24 @@ export function MemberConstellation({
       <Animated.View pointerEvents="none" style={{ position: "absolute", width: "100%", height: "100%", transformOrigin: "top left",
         transform: [{ translateX: camera.x }, { translateY: camera.y }, { scale }] }}>
         {graph.edges.map(edge => {
-          const a = scene.current.positions.get(edge.from), b = scene.current.positions.get(edge.to);
-          if (!a || !b) return null;
-          const dx = b.x - a.x, dy = b.y - a.y;
-          const distance = Math.hypot(dx, dy);
-          const fromRadius = radius(edge.from) + 4, toRadius = radius(edge.to) + 4;
-          if (distance <= fromRadius + toRadius) return null;
-          const ux = dx / distance, uy = dy / distance, angle = Math.atan2(dy, dx);
+          const position = motion.current?.edges.get(edgeId(edge));
+          if (!position) return null;
           const spawn = edge.kind === "spawn";
           const satelliteEdge = graph.satelliteParents.has(edge.from) || graph.satelliteParents.has(edge.to);
-          const offset = spawn ? 6 : 0;
-          const from = { x: a.x + ux * fromRadius - uy * offset, y: a.y + uy * fromRadius + ux * offset };
-          const to = { x: b.x - ux * toRadius - uy * offset, y: b.y - uy * toRadius + ux * offset };
           const color = spawn ? colors.statusSuccess : colors.foregroundMuted;
           const alpha = spawn ? 0.82 : communicationOpacity(edge.latestTimestamp, rangeWindow, now);
           const opacity = selected && selected !== edge.from && selected !== edge.to ? alpha * 0.2 : alpha;
           return <Fragment key={edgeId(edge)}>
-            <View testID={`constellation-${edge.kind}-${edge.from}-${edge.to}`} style={{
+            <View ref={position.line.bind} collapsable={false} testID={`constellation-${edge.kind}-${edge.from}-${edge.to}`} style={{
               position: "absolute", width: 100, height: spawn || satelliteEdge ? 1 : 2, left: -50, top: -1, backgroundColor: color, opacity,
-              transform: [...moveStyle({ x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }), { rotate: `${angle}rad` }, { scaleX: (distance - fromRadius - toRadius) / 100 }],
             }} />
-            {(spawn || edge.forward) && <Arrow point={to} angle={angle} color={color} opacity={opacity} small={satelliteEdge} />}
-            {!spawn && edge.reverse && <Arrow point={from} angle={angle + Math.PI} color={color} opacity={opacity} small={satelliteEdge} />}
+            {(spawn || edge.forward) && <Arrow bind={position.forward.bind} color={color} opacity={opacity} />}
+            {!spawn && edge.reverse && <Arrow bind={position.reverse.bind} color={color} opacity={opacity} />}
           </Fragment>;
         })}
         {nodes.map(node => {
-          const point = scene.current.positions.get(node.id);
-          if (!point) return null;
+          const position = motion.current?.nodes.get(node.id);
+          if (!position) return null;
           const r = radius(node.id);
           const satellite = graph.satelliteParents.has(node.id);
           const agents = nativeSubagents.get(node.id);
@@ -457,15 +458,16 @@ export function MemberConstellation({
           const running = node.status === "running";
           const ring = node.status === "error" ? colors.statusDanger : node.status === "attention" ? colors.statusWarning
             : running || node.status === "initializing" || selected === node.id ? colors.accent : colors.border;
-          return <Fragment key={node.id}>
-            {agents ? <NativeSubagentDots parentId={node.id} group={agents} point={point} radius={r}
+          return <View key={node.id} ref={position.target.bind} collapsable={false}
+            style={{ position: "absolute", left: 0, top: 0, width: 1, height: 1, overflow: "visible" }}>
+            {agents ? <NativeSubagentDots parentId={node.id} group={agents} radius={r}
               dimmed={opacity < 1} pulse={pulse} colors={colors} rangeWindow={rangeWindow} now={now} /> : null}
             <Pressable accessibilityRole="button" accessibilityLabel={t("research.constellation.selectMember", { member: node.name })}
               accessibilityState={{ selected: selected === node.id }} testID={`constellation-node-${node.id}`}
               onPress={() => { gesture.current = null; onSelect(node.id); }}
               style={{ position: "absolute", left: -r, top: -r, width: r * 2, height: r * 2, borderRadius: r,
                 backgroundColor: satellite ? withAlpha(node.visual.avatarBg, 0.57) : colors.surface0,
-                alignItems: "center", justifyContent: "center", opacity, transform: moveStyle(point),
+                alignItems: "center", justifyContent: "center", opacity,
                 borderWidth: running ? 0 : selected === node.id ? 3 : satellite ? 1 : 2, borderColor: ring }}>
               {running && <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0,
                 borderWidth: selected === node.id ? 3 : 2, borderColor: ring, borderRadius: r, opacity: pulse }} />}
@@ -478,9 +480,9 @@ export function MemberConstellation({
               <Text numberOfLines={1} testID={`constellation-label-${node.id}`} style={{
                 position: "absolute", left: -46, top: r + 4, width: 92, maxWidth: 92, opacity,
                 fontSize: satellite ? 9 : 11, fontWeight: selected === node.id ? "700" : "500", textAlign: "center",
-                color: satellite ? colors.foregroundMuted : colors.foreground, transform: moveStyle(point),
+                color: satellite ? colors.foregroundMuted : colors.foreground,
               }}>{node.name}</Text>}
-          </Fragment>;
+          </View>;
         })}
       </Animated.View>
     </View>
@@ -492,17 +494,16 @@ export function MemberConstellation({
   </View>;
 }
 
-function Arrow({ point, angle, color, opacity, small }: { point: Point; angle: number; color: string; opacity: number; small: boolean }) {
-  return <View style={{ position: "absolute", left: -5, top: -4, width: 0, height: 0, opacity,
+function Arrow({ bind, color, opacity }: { bind(view: View | null): void; color: string; opacity: number }) {
+  return <View ref={bind} collapsable={false} style={{ position: "absolute", left: -5, top: -4, width: 0, height: 0, opacity,
     borderLeftWidth: 9, borderLeftColor: color, borderTopWidth: 4, borderBottomWidth: 4,
     borderTopColor: "transparent", borderBottomColor: "transparent",
-    transform: [...moveStyle(point), { rotate: `${angle}rad` }, { scale: small ? 0.68 : 1 }] }} />;
+  }} />;
 }
 
-function NativeSubagentDots({ parentId, group, point, radius, dimmed, pulse, colors, rangeWindow, now }: {
+function NativeSubagentDots({ parentId, group, radius, dimmed, pulse, colors, rangeWindow, now }: {
   parentId: string;
   group: OverviewSubagentGroup;
-  point: Point;
   radius: number;
   dimmed: boolean;
   pulse: Animated.Value;
@@ -522,13 +523,13 @@ function NativeSubagentDots({ parentId, group, point, radius, dimmed, pulse, col
       return <Animated.View key={subagentKey(agent.parentAgentId, agent.id)} testID={`constellation-subagent-${parentId}-${agent.id}`}
         style={{ position: "absolute", left: -2.5, top: -2.5, width: 5, height: 5, borderRadius: 2.5,
           backgroundColor: colors.foregroundMuted, opacity: running && !dimmed ? pulse : (running ? 0.7 : alpha) * (dimmed ? 0.3 : 1),
-          transform: moveStyle({ x: point.x + Math.cos(angle) * orbit, y: point.y + Math.sin(angle) * orbit }),
+          transform: moveStyle({ x: Math.cos(angle) * orbit, y: Math.sin(angle) * orbit }),
         }} />;
     })}
     {overflow > 0 && <View testID={`constellation-native-overflow-${parentId}`} accessibilityLabel={t("research.constellation.moreSubagents", { count: overflow })}
       style={{ position: "absolute", top: -7, left: 0, minWidth: 17, paddingHorizontal: 3, borderRadius: 5,
         borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface2, opacity: dimmed ? 0.3 : 1,
-        transform: moveStyle({ x: point.x + orbit + 14, y: point.y - orbit / 2 }),
+        transform: moveStyle({ x: orbit + 14, y: -orbit / 2 }),
       }}>
       <Text style={{ fontSize: 8, textAlign: "center", color: colors.foregroundMuted }}>+{overflow}</Text>
     </View>}
