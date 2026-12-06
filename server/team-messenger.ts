@@ -39,7 +39,7 @@ const ToolInputSchema = z.object({
 });
 
 // A pending record precedes its terminal marker. Legacy records are delivered by default.
-// Only delivered records appear in the feed. Delivered and pending records can be cited.
+// A persisted "delivered" marker records Paseo's acceptance. Accepted and pending records can be cited.
 type DeliveryStatus = "delivered" | "failed";
 const deliveryKey = (seq: number, deliveryId: string) => JSON.stringify([seq, deliveryId]);
 const ExpiryNoticeSchema = z.object({
@@ -211,7 +211,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
   return defineAgentTool({
     name: TEAM_SEND_MESSAGE_TOOL,
     title: "Send structured team message",
-    description: "Send a tracked message to another configured member of this Paseo team with mandatory threadId and concise summary.",
+    description: "Send a tracked team message with a threadId and summary. Accepted means Paseo queued the message for the recipient, who may still be mid-turn. Queued means the message is waiting for a Swarm provider slot.",
     input: ToolInputSchema,
     async execute(input, context) {
       let root: string;
@@ -285,6 +285,9 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         if (capped && !outboxLocked) return acquireOutboxLock;
         const seq = ledger.maxSeq + 1;
         if (!Number.isSafeInteger(seq)) return { isError: true, text: "The team feed has run out of message numbers. The message was not delivered." };
+        const recipientBusy = targetAgent.status === "running";
+        const acceptedText = `Paseo accepted #${seq} for ${input.toMemberId} in thread "${input.threadId}".`;
+        const busyHint = recipientBusy ? "\nThe recipient is mid-turn; it will see this when its current turn ends." : "";
         const deliveryId = `teammsg:${params.teamId}:${seq}:${randomUUID().slice(0, 8)}`;
         const record: StructuredFeedMessage & { threadId: string } = {
           seq,
@@ -317,16 +320,19 @@ export function createTeamSendMessageTool(params: MessengerScope) {
             return { async drain() {
               await drainForSwarm(scope, params.paseo, own, generated, outbox, entries.map(entry => entry.agent)).catch(logQueueError);
               if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, params.paseo);
-              const deliveryStatus = deliveryStatusOf(item);
+              const state = deliveryStatusOf(item);
+              const deliveryStatus = state === "delivered" ? "accepted" : state;
               const notice = await exclusive(`${root}:${params.teamId}:feed`,
                 () => takeExpiryNotices(root, rel, params.senderAgentId, item.message.seq)).catch(() => "");
               return {
-                text: (deliveryStatus === "delivered" ? `Delivered #${seq} to ${input.toMemberId}.`
+                text: (deliveryStatus === "accepted" ? acceptedText
                   : deliveryStatus === "expired" ? expiryNotice(item)
                   : deliveryStatus === "uncertain" ? `Delivery of #${seq} could not be confirmed.`
-                  : `Message #${seq} queued until a ${provider} slot frees.`) + notice,
+                  : `Message #${seq} queued until a ${provider} slot frees.`) + notice
+                  + (deliveryStatus === "accepted" ? busyHint : ""),
                 structuredContent: { seq, messageId: `#${seq}`, threadId: input.threadId, toMemberId: input.toMemberId,
-                  toAgentId: targetAgent.id, ...(replyToSeq !== undefined ? { replyTo: `#${replyToSeq}` } : {}), deliveryStatus },
+                  toAgentId: targetAgent.id, ...(replyToSeq !== undefined ? { replyTo: `#${replyToSeq}` } : {}), deliveryStatus,
+                  ...(deliveryStatus === "accepted" && recipientBusy ? { recipientBusy: true } : {}) },
               };
             } };
           } catch { return { isError: true, text: "The message could not be recorded in the outbox. It was not sent." }; }
@@ -362,7 +368,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
 
         const notice = await takeExpiryNotices(root, rel, params.senderAgentId, undefined, ledger).catch(() => "");
         return {
-          text: `Delivered #${seq} to ${input.toMemberId} in thread "${input.threadId}".${warning}${notice}`,
+          text: acceptedText + warning + notice + busyHint,
           structuredContent: {
             seq,
             messageId: `#${seq}`,
@@ -370,6 +376,8 @@ export function createTeamSendMessageTool(params: MessengerScope) {
             ...(replyToSeq !== undefined ? { replyTo: `#${replyToSeq}` } : {}),
             toMemberId: input.toMemberId,
             toAgentId: targetAgent.id,
+            deliveryStatus: "accepted",
+            ...(recipientBusy ? { recipientBusy: true } : {}),
           },
         };
       });

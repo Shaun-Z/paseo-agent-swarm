@@ -64,7 +64,7 @@ Timeline combines current and archived sessions of configured members. It defaul
 
 The two panels link to each other in the same Workspace. An additional **Team feed** panel is available in the right Explorer sidebar and Workspace tabs. It presents a top-to-bottom chat feed combining structured messages sent through the plugin-injected `team_send_message` tool with causal reconstruction across member timelines (including archived sessions, user directives and Orchestrator replies). Messages default to concise one- or two-line summaries with clickable cite references (`↩`) that jump to the cited message and highlight it, plus collapsible peer discussion threads and a Threads index. Wide containers place the active thread beside the channel.
 
-The tool records each send attempt before delivery and appends its outcome afterward. The feed shows confirmed ledger messages and can reconstruct delivered messages from the recipient's timeline. Pending and failed ledger attempts still reserve their message numbers.
+The tool records each attempt before sending. The sender sees **Accepted by Paseo** once Paseo takes the message into its queue, with a best-effort hint if the recipient was running. A message waiting for a Swarm provider slot is **Queued**. The persisted `delivered` status records Paseo's acceptance. Recipient timeline events show when messages reach a session. Pending and failed ledger attempts still reserve their message numbers.
 
 Each member receives a theme-calibrated circular avatar and color identity (auto-assigned or explicitly selected per member in **Agent team**) shared consistently across **Agent team**, **Agent dashboard** and **Team feed**. Changing a member's color updates its visual identity without resetting its session.
 
