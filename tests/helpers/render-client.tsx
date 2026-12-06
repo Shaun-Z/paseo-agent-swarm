@@ -62,7 +62,12 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     ScrollView,
     TextInput,
     Modal: Object.assign(
-      ({ open, title, children }: ModalProps) => open ? <div role="dialog" aria-label={title}>{children}</div> : null,
+      ({ open, onOpenChange, title, children }: ModalProps) => open ? (
+        <div role="dialog" aria-label={title}>
+          <button type="button" data-testid="paseo-modal-close" aria-label="Close modal" onClick={() => onOpenChange(false)} />
+          {children}
+        </div>
+      ) : null,
       { Content: ({ children }: ModalContentProps) => <View>{children}</View> },
     ),
     copyText: mocks.copyText,

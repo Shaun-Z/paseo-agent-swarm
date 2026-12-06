@@ -95,6 +95,7 @@ export function ResearchGraph({
   const [contentWidth, setContentWidth] = useState(0);
   const [selected, selectMember] = useState<string | null>(null);
   const [scrollLocked, lockScroll] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [overviewFilter, setOverviewFilter] = useState<OverviewFeedFilter | null>(null);
   const setTab = (section: "overview" | "feed") => {
     if (section === "feed") setOverviewFilter(null);
@@ -142,6 +143,7 @@ export function ResearchGraph({
   const rangeLabel = (value: OverviewRange) => t(`research.messageRange.${value}`);
   const messagesLoading = history.loading || source.loading;
   const openFilteredFeed = (filter: OverviewFeedFilter) => {
+    setExpanded(false);
     setOverviewFilter(filter);
     setTabState({ ...tabState, section: "feed", mode: "all" });
   };
@@ -179,6 +181,66 @@ export function ResearchGraph({
     visual: visuals.get(member.id, memberName(member.id)),
     status: memberStates.get(member.id)?.error ? "error" : memberStates.get(member.id)?.status ?? "missing",
   }));
+  const rangeControls = <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12, marginRight: 3 }}>{t("research.messageRange.label")}</Text>
+      {OverviewRangeSchema.options.map(value => (
+        <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: value === range }}
+          onPress={() => setRange(value)}
+          style={{ paddingHorizontal: 10, paddingVertical: 5, borderWidth: 1, borderRadius: 6, borderColor: value === range ? c.accent : c.border }}>
+          <Text style={{ color: value === range ? c.accent : c.foregroundMuted, fontSize: 12 }}>{rangeLabel(value)}</Text>
+        </Pressable>
+      ))}
+    </View>;
+  const memberDetails = selectedMember && <View testID="constellation-info-card" style={{ gap: 7, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, backgroundColor: c.surface1 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <MemberAvatar visual={visuals.get(selectedMember.id, memberName(selectedMember.id))} size={26} />
+        <Text style={{ color: c.foreground, fontWeight: "700" }}>{memberName(selectedMember.id)}</Text>
+        <Text style={{ color: c[memberStatusTone(selectedStatus) ?? "foregroundMuted"], fontSize: 12 }}>{t(memberStatusLabel(selectedStatus))}</Text>
+      </View>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+        {selectedMember.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === selectedMember.roleId)?.name ?? selectedMember.roleId}
+      </Text>
+      {selectedSettings
+        ? <SettingsLine settings={selectedSettings} launchSnapshot={selectedMember.launchSnapshot} colors={c} />
+        : <SettingsLine settings={selectedMember.launchSnapshot} saved colors={c} />}
+      {selectedParent && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+        {t("research.constellation.spawnedBy", { parent: memberName(selectedParent) })}
+      </Text>}
+      <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.latestRequest")}</Text>
+      <Text numberOfLines={3} style={{ color: c.foreground, fontSize: 12 }}>{selectedRequest || t("research.constellation.noRequest")}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Pressable accessibilityRole="button" disabled={!selectedAgent || !navigation} onPress={() => {
+          if (!selectedAgent || !navigation) return;
+          setExpanded(false);
+          navigation.openAgent({ agentId: selectedAgent });
+        }}
+          style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border, opacity: selectedAgent && navigation ? 1 : 0.55 }}>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.openChat")}</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => openFilteredFeed({ kind: "member", memberId: selectedMember.id, timeRange: range })}
+          style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border }}>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.viewMessages")}</Text>
+        </Pressable>
+      </View>
+      {selectedSubagents ? <View testID="constellation-native-list" style={{ gap: 6, paddingTop: 7, borderTopWidth: 1, borderColor: c.border }}>
+        <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.nativeSubagents")}</Text>
+        {selectedSubagents.recent.map(agent => {
+          const updated = new Date(agent.updatedAt);
+          const date = Number.isFinite(updated.getTime())
+            ? updated.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+            : t("research.history.noTime");
+          const status = agent.status === "running" || agent.status === "finished"
+            ? t(`research.constellation.${agent.status}`) : t(`research.history.${agent.status}`);
+          return <View key={subagentKey(agent.parentAgentId, agent.id)} style={{ gap: 2 }}>
+            <Text numberOfLines={2} style={{ color: c.foreground, fontSize: 12 }}>{agent.description?.trim() || agent.title?.trim() || t("subagent")}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{status} · {date}</Text>
+          </View>;
+        })}
+        {selectedSubagents.count > selectedSubagents.recent.length && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+          {t("research.constellation.subagentListMore", { count: selectedSubagents.count - selectedSubagents.recent.length })}
+        </Text>}
+      </View> : null}
+    </View>;
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: 14, paddingTop: 9, gap: 4, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 10, rowGap: 4 }}>
@@ -225,69 +287,15 @@ export function ResearchGraph({
         />
       </View>
     ) : (
-    <ScrollView testID="constellation-overview-scroll" scrollEnabled={!scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
+    <ScrollView testID="constellation-overview-scroll" scrollEnabled={!expanded && !scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
-    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12, marginRight: 3 }}>{t("research.messageRange.label")}</Text>
-      {OverviewRangeSchema.options.map(value => (
-        <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: value === range }}
-          onPress={() => setRange(value)}
-          style={{ paddingHorizontal: 10, paddingVertical: 5, borderWidth: 1, borderRadius: 6, borderColor: value === range ? c.accent : c.border }}>
-          <Text style={{ color: value === range ? c.accent : c.foregroundMuted, fontSize: 12 }}>{rangeLabel(value)}</Text>
-        </Pressable>
-      ))}
-    </View>
+    {!expanded && rangeControls}
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
     <View style={{ flex: wide ? 1 : undefined, width: wide ? undefined : "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", gap: 8 }}>
     <MemberConstellation key={`${workspaceId}:${team.id}`} graph={graph} nodes={graphNodes} nativeSubagents={nativeSubagents} lead={lead.id} selected={selected}
-      onSelect={selectMember} onScrollLock={lockScroll} colors={c} rangeWindow={window} now={now} />
-    {selectedMember && <View testID="constellation-info-card" style={{ gap: 7, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, backgroundColor: c.surface1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-        <MemberAvatar visual={visuals.get(selectedMember.id, memberName(selectedMember.id))} size={26} />
-        <Text style={{ color: c.foreground, fontWeight: "700" }}>{memberName(selectedMember.id)}</Text>
-        <Text style={{ color: c[memberStatusTone(selectedStatus) ?? "foregroundMuted"], fontSize: 12 }}>{t(memberStatusLabel(selectedStatus))}</Text>
-      </View>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-        {selectedMember.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === selectedMember.roleId)?.name ?? selectedMember.roleId}
-      </Text>
-      {selectedSettings
-        ? <SettingsLine settings={selectedSettings} launchSnapshot={selectedMember.launchSnapshot} colors={c} />
-        : <SettingsLine settings={selectedMember.launchSnapshot} saved colors={c} />}
-      {selectedParent && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-        {t("research.constellation.spawnedBy", { parent: memberName(selectedParent) })}
-      </Text>}
-      <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.latestRequest")}</Text>
-      <Text numberOfLines={3} style={{ color: c.foreground, fontSize: 12 }}>{selectedRequest || t("research.constellation.noRequest")}</Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-        <Pressable accessibilityRole="button" disabled={!selectedAgent || !navigation} onPress={() => selectedAgent && navigation?.openAgent({ agentId: selectedAgent })}
-          style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border, opacity: selectedAgent && navigation ? 1 : 0.55 }}>
-          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.openChat")}</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" onPress={() => openFilteredFeed({ kind: "member", memberId: selectedMember.id, timeRange: range })}
-          style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border }}>
-          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.viewMessages")}</Text>
-        </Pressable>
-      </View>
-      {selectedSubagents ? <View testID="constellation-native-list" style={{ gap: 6, paddingTop: 7, borderTopWidth: 1, borderColor: c.border }}>
-        <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.nativeSubagents")}</Text>
-        {selectedSubagents.recent.map(agent => {
-          const updated = new Date(agent.updatedAt);
-          const date = Number.isFinite(updated.getTime())
-            ? updated.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-            : t("research.history.noTime");
-          const status = agent.status === "running" || agent.status === "finished"
-            ? t(`research.constellation.${agent.status}`) : t(`research.history.${agent.status}`);
-          return <View key={subagentKey(agent.parentAgentId, agent.id)} style={{ gap: 2 }}>
-            <Text numberOfLines={2} style={{ color: c.foreground, fontSize: 12 }}>{agent.description?.trim() || agent.title?.trim() || t("subagent")}</Text>
-            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{status} · {date}</Text>
-          </View>;
-        })}
-        {selectedSubagents.count > selectedSubagents.recent.length && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
-          {t("research.constellation.subagentListMore", { count: selectedSubagents.count - selectedSubagents.recent.length })}
-        </Text>}
-      </View> : null}
-    </View>}
-    <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.graphHint")}</Text>
+      onSelect={selectMember} onScrollLock={lockScroll} colors={c} rangeWindow={window} now={now}
+      expanded={expanded} onExpandedChange={setExpanded} rangeControls={rangeControls} memberDetails={memberDetails} />
+    {!expanded && memberDetails}
     </View>
     <View style={{ width: wide ? 340 : "100%", flexShrink: 0, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, gap: 10, backgroundColor: c.surface1 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><Text style={{ color: c.foreground, fontWeight: "600", flex: 1 }}>{t("research.ui.recent")}</Text><Pressable accessibilityRole="button" onPress={() => setTab("feed")}><Text style={{ color: c.accent, fontSize: 12 }}>{t("research.ui.viewHistory")}</Text></Pressable></View>

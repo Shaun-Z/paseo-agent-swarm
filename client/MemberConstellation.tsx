@@ -1,7 +1,7 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   AccessibilityInfo, Animated, PanResponder, Platform, Pressable, Text, View,
   type GestureResponderEvent, type ViewStyle,
@@ -30,6 +30,7 @@ export type ConstellationNode = {
 
 type WheelInput = { deltaMode: number; deltaY: number; pageX: number; pageY: number; preventDefault(): void };
 type PointerInput = { pageX: number; pageY: number; pointerType: string };
+type TouchMove = { cancelable: boolean; preventDefault(): void };
 type WebSurface = {
   getBoundingClientRect(): { left: number; top: number };
   ownerDocument: { defaultView: { scrollX: number; scrollY: number } | null };
@@ -37,6 +38,8 @@ type WebSurface = {
   removeEventListener(type: "wheel", handler: (event: WheelInput) => void): void;
   addEventListener(type: "pointermove" | "pointerleave", handler: (event: PointerInput) => void): void;
   removeEventListener(type: "pointermove" | "pointerleave", handler: (event: PointerInput) => void): void;
+  addEventListener(type: "touchmove", handler: (event: TouchMove) => void, options: { passive: boolean }): void;
+  removeEventListener(type: "touchmove", handler: (event: TouchMove) => void): void;
 };
 
 type Gesture = {
@@ -46,7 +49,20 @@ type Gesture = {
   grab: Point;
   pinch: ReturnType<typeof pinchMetrics>;
   multi: boolean;
+  touch: boolean;
+  dragArmed: boolean;
+  moved: boolean;
 };
+
+const HOLD_MS = 350;
+const MOVE_SLOP = 5;
+
+function isTouch(event: GestureResponderEvent) {
+  // React Native Web gives mouse responders an emulated touches array.
+  const nativeEvent = event.nativeEvent as GestureResponderEvent["nativeEvent"] & { type?: string; pointerType?: string };
+  return Platform.OS !== "web" || nativeEvent.pointerType === "touch"
+    || nativeEvent.type?.startsWith("touch") === true || (nativeEvent.touches?.length ?? 0) > 1;
+}
 
 function warmLayout(graph: Constellation, lead: string, previous?: ForceLayout) {
   const scene = new ForceLayout(graph, lead, previous?.positions);
@@ -60,6 +76,7 @@ const NodeAvatar = memo(MemberAvatar);
 
 export function MemberConstellation({
   graph, nodes, nativeSubagents, lead, selected, onSelect, onScrollLock, colors, rangeWindow, now,
+  expanded = false, onExpandedChange, rangeControls, memberDetails,
 }: {
   graph: Constellation;
   nodes: readonly ConstellationNode[];
@@ -71,6 +88,10 @@ export function MemberConstellation({
   colors: Colors;
   rangeWindow: ReturnType<typeof overviewWindow>;
   now: number;
+  expanded?: boolean;
+  onExpandedChange?(expanded: boolean): void;
+  rangeControls?: ReactNode;
+  memberDetails?: ReactNode;
 }) {
   const { t } = useTranslation(messages);
   const [initialScene] = useState(() => warmLayout(graph, lead));
@@ -86,19 +107,28 @@ export function MemberConstellation({
   const [reducedMotion, setReducedMotion] = useState<boolean>();
   const [hovered, setHovered] = useState<string | null>(null);
   const [zoomedIn, setZoomedIn] = useState(false);
+  const [touchSeen, setTouchSeen] = useState(Platform.OS !== "web");
+  const [touchHintDismissed, dismissTouchHint] = useState(false);
+  const hintDismissed = useRef(false);
+  const [armedMember, setArmedMember] = useState<string | null>(null);
   const [, redraw] = useState(0);
   const viewport = useRef({ width: 0, height: 0, x: 0, y: 0 });
+  const wasExpanded = useRef(expanded);
+  const refitEmbedded = useRef(false);
   const surface = useRef<View>(null);
+  const detachWebSurface = useRef<(() => void) | undefined>(undefined);
   const cameraValue = useRef<Camera>({ x: 0, y: 0, scale: 1 });
   const fitAnimation = useRef<Animated.CompositeAnimation | undefined>(undefined);
   const frame = useRef<number | null>(null);
   const iteration = useRef(0);
   const pin = useRef<ForcePin | undefined>(undefined);
   const gesture = useRef<Gesture | null>(null);
+  const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const owned = useRef(false);
   const suppressPress = useRef(false);
-  const current = useRef({ graph, lead, reducedMotion, onSelect, onScrollLock });
-  current.current = { graph, lead, reducedMotion, onSelect, onScrollLock };
+  const suppressNodePress = useRef(false);
+  const current = useRef({ graph, lead, reducedMotion, onSelect, onScrollLock, expanded });
+  current.current = { graph, lead, reducedMotion, onSelect, onScrollLock, expanded };
 
   function stopFrames() {
     if (frame.current !== null) cancelAnimationFrame(frame.current);
@@ -214,13 +244,40 @@ export function MemberConstellation({
     return closest;
   }
 
+  function cancelHold() {
+    clearTimeout(hold.current);
+    hold.current = undefined;
+  }
+
+  function clearArmedNode() {
+    const active = gesture.current;
+    if (!active?.dragArmed) return;
+    active.dragArmed = false;
+    setArmedMember(null);
+  }
+
+  function hideTouchHint() {
+    if (hintDismissed.current) return;
+    hintDismissed.current = true;
+    dismissTouchHint(true);
+  }
+
+  function newGesture(start: Point, touch: boolean): Gesture {
+    return { start, touch, id: null, grab: { x: 0, y: 0 }, camera: { ...cameraValue.current }, multi: false, pinch: null, dragArmed: false, moved: false };
+  }
+
   function arm(event: GestureResponderEvent) {
     const points = touches(event);
+    cancelHold();
+    clearArmedNode();
+    const touch = isTouch(event);
+    if (touch) setTouchSeen(true);
     if (points.length > 1) return true;
     suppressPress.current = false;
+    suppressNodePress.current = false;
     fitAnimation.current?.stop();
     const start = points[0];
-    const next: Gesture = { start, id: null, grab: { x: 0, y: 0 }, camera: { ...cameraValue.current }, multi: false, pinch: null };
+    const next = newGesture(start, touch);
     gesture.current = next;
     measureOrigin(() => {
       if (gesture.current !== next) return;
@@ -231,19 +288,37 @@ export function MemberConstellation({
         next.grab = { x: body.x - point.x, y: body.y - point.y };
       }
     });
-    return false;
+    if (touch && !current.current.expanded) {
+      hold.current = setTimeout(() => {
+        hold.current = undefined;
+        if (gesture.current !== next || !next.id || !scene.current.positions.has(next.id)) return;
+        next.dragArmed = true;
+        suppressPress.current = true;
+        suppressNodePress.current = true;
+        setArmedMember(next.id);
+      }, HOLD_MS);
+    }
+    return current.current.expanded;
   }
 
   function shouldClaim(event: GestureResponderEvent) {
     const points = touches(event);
-    const start = gesture.current?.start;
-    return points.length > 1 || !!start && Math.hypot(points[0].x - start.x, points[0].y - start.y) > 5;
+    if (points.length > 1) return true;
+    const active = gesture.current;
+    if (!active || Math.hypot(points[0].x - active.start.x, points[0].y - active.start.y) <= MOVE_SLOP) return false;
+    cancelHold();
+    if (current.current.expanded || !active.touch || active.dragArmed && !!active.id) return true;
+    suppressPress.current = true;
+    suppressNodePress.current = true;
+    return false;
   }
 
   function rememberPinch(event: GestureResponderEvent) {
     const active = gesture.current;
     const pinch = pinchMetrics(touches(event).map(local));
     if (active && pinch) {
+      cancelHold();
+      clearArmedNode();
       active.multi = true;
       active.pinch = pinch;
       pin.current = undefined;
@@ -258,6 +333,7 @@ export function MemberConstellation({
     if (pinch) {
       if (active.pinch && active.pinch.distance > 0) {
         paint(zoomAt(cameraValue.current, active.pinch.center, pinch.distance / active.pinch.distance, pinch.center));
+        if (!current.current.expanded) hideTouchHint();
       }
       active.multi = true;
       active.pinch = pinch;
@@ -265,16 +341,22 @@ export function MemberConstellation({
       return;
     }
     if (active.multi) return;
+    const dx = points[0].x - active.start.x, dy = points[0].y - active.start.y;
+    if (!active.moved && Math.hypot(dx, dy) <= MOVE_SLOP) return;
+    active.moved = true;
     if (active.id && scene.current.positions.has(active.id)) {
       const position = world(points[0]);
       pin.current = { id: active.id, x: position.x + active.grab.x, y: position.y + active.grab.y };
+      if (active.dragArmed && !current.current.expanded) hideTouchHint();
       wake();
     } else {
-      paint({ ...active.camera, x: active.camera.x + points[0].x - active.start.x, y: active.camera.y + points[0].y - active.start.y });
+      paint({ ...active.camera, x: active.camera.x + dx, y: active.camera.y + dy });
     }
   }
 
   function release() {
+    cancelHold();
+    clearArmedNode();
     gesture.current = null;
     if (pin.current) {
       pin.current = undefined;
@@ -293,9 +375,10 @@ export function MemberConstellation({
     onMoveShouldSetPanResponderCapture: shouldClaim,
     onPanResponderGrant: event => {
       if (!gesture.current) {
-        gesture.current = { start: touches(event)[0], camera: { ...cameraValue.current }, id: null, grab: { x: 0, y: 0 }, multi: false, pinch: null };
+        gesture.current = newGesture(touches(event)[0], isTouch(event));
       }
       suppressPress.current = true;
+      if (current.current.expanded || gesture.current.touch) suppressNodePress.current = true;
       owned.current = true;
       current.current.onScrollLock(true);
       rememberPinch(event);
@@ -303,7 +386,14 @@ export function MemberConstellation({
     },
     onPanResponderStart: rememberPinch,
     onPanResponderMove: move,
-    onPanResponderRelease: release,
+    onPanResponderRelease: () => {
+      const active = gesture.current;
+      release();
+      // The modal captures down before the node or background Pressable.
+      if (current.current.expanded && active && !active.multi && !active.moved) {
+        measureOrigin(() => current.current.onSelect(hit(active.start)));
+      }
+    },
     onPanResponderTerminate: release,
     onPanResponderTerminationRequest: () => !owned.current,
     onShouldBlockNativeResponder: () => true,
@@ -342,7 +432,37 @@ export function MemberConstellation({
       cameraValue.current.scale = value;
       setZoomedIn(value >= 1.65);
     });
-    const element = surface.current as unknown as WebSurface | null;
+    return () => {
+      active = false;
+      preference?.remove();
+      cancelHold();
+      stopFrames();
+      fitAnimation.current?.stop();
+      camera.x.removeListener(x);
+      camera.y.removeListener(y);
+      scale.removeListener(z);
+      if (owned.current) current.current.onScrollLock(false);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (wasExpanded.current === expanded) return;
+    wasExpanded.current = expanded;
+    refitEmbedded.current = !expanded;
+    if (expanded) hideTouchHint();
+    if (gesture.current || owned.current) release();
+  }, [expanded]);
+
+  const bindSurface = useCallback((view: View | null) => {
+    detachWebSurface.current?.();
+    detachWebSurface.current = undefined;
+    surface.current = view;
+    if (!view) return;
+    // The host can attach the modal body after the controller's layout effect.
+    motion.current?.applyPositions(scene.current.positions);
+    if (Platform.OS !== "web") return;
+    const element = view as unknown as WebSurface;
+    const embedded = !current.current.expanded;
     const wheel = (event: WheelInput) => {
       event.preventDefault();
       measureOrigin();
@@ -356,26 +476,21 @@ export function MemberConstellation({
       setHovered(id && current.current.graph.satelliteParents.has(id) ? id : null);
     };
     const leave = () => setHovered(null);
-    if (Platform.OS === "web" && element) {
-      // A non-passive listener keeps wheel zoom from also scrolling the Overview.
-      element.addEventListener("wheel", wheel, { passive: false });
-      element.addEventListener("pointermove", hover);
-      element.addEventListener("pointerleave", leave);
-    }
-    return () => {
-      active = false;
-      preference?.remove();
-      stopFrames();
-      fitAnimation.current?.stop();
-      camera.x.removeListener(x);
-      camera.y.removeListener(y);
-      scale.removeListener(z);
-      if (Platform.OS === "web" && element) {
-        element.removeEventListener("wheel", wheel);
-        element.removeEventListener("pointermove", hover);
-        element.removeEventListener("pointerleave", leave);
+    const touchMove = (event: TouchMove) => {
+      if (event.cancelable && (gesture.current?.dragArmed || owned.current && gesture.current?.touch)) {
+        event.preventDefault();
       }
-      if (owned.current) current.current.onScrollLock(false);
+    };
+    // Only graph gestures override native scrolling on the embedded web surface.
+    element.addEventListener("wheel", wheel, { passive: false });
+    element.addEventListener("pointermove", hover);
+    element.addEventListener("pointerleave", leave);
+    if (embedded) element.addEventListener("touchmove", touchMove, { passive: false });
+    detachWebSurface.current = () => {
+      element.removeEventListener("wheel", wheel);
+      element.removeEventListener("pointermove", hover);
+      element.removeEventListener("pointerleave", leave);
+      if (embedded) element.removeEventListener("touchmove", touchMove);
     };
   }, []);
 
@@ -392,31 +507,46 @@ export function MemberConstellation({
   }, [hasRunning, reducedMotion, pulse]);
 
   const highlighted = constellationSelection(graph, selected);
-  return <View style={{ gap: 6 }}>
+  const graphView = <View style={{ gap: 6, ...(expanded ? { flex: 1, minHeight: 0 } : {}) }}>
     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
       <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{t("research.graph")}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Pressable accessibilityRole="button" onPress={() => fit(true)} style={{ paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, borderRadius: 6, borderColor: colors.border }}>
         <Text style={{ color: colors.accent, fontSize: 12 }}>{t("research.constellation.fit")}</Text>
       </Pressable>
+      {!expanded && onExpandedChange && <Pressable accessibilityRole="button"
+        accessibilityLabel={t("research.constellation.expand")} accessibilityHint={t("research.constellation.expandHint")}
+        onPress={() => onExpandedChange(true)} style={{ padding: 8, borderWidth: 1, borderRadius: 6, borderColor: colors.border }}>
+        <Icon name="Maximize2" size={16} color={colors.accent} />
+      </Pressable>}
+      </View>
     </View>
-    <View ref={surface} collapsable={false} testID="constellation-viewport" {...responder.panHandlers}
+    <View ref={bindSurface} collapsable={false} testID="constellation-viewport" {...responder.panHandlers}
+      onTouchMove={event => {
+        const active = gesture.current;
+        if (active?.touch && !active.dragArmed && !owned.current) shouldClaim(event);
+      }}
+      onTouchEnd={() => { cancelHold(); if (!owned.current) clearArmedNode(); }}
+      onTouchCancel={release}
       onLayout={event => {
         const { width, height } = event.nativeEvent.layout;
-        if (!width || !height || (width === viewport.current.width && height === viewport.current.height)) return;
+        if (!width || !height) return;
         const previous = { ...viewport.current };
+        if (!refitEmbedded.current && width === previous.width && height === previous.height) return;
         Object.assign(viewport.current, { width, height });
         measureOrigin();
-        if (!previous.width) {
+        if (refitEmbedded.current || !previous.width) {
+          refitEmbedded.current = false;
           fit(false);
-          wake();
+          if (!previous.width) wake();
         } else if (!owned.current) {
           // Scroll locking can change the viewport width by one scrollbar. Keep the zoom.
           const view = cameraValue.current;
           paint({ ...view, x: view.x + (width - previous.width) / 2, y: view.y + (height - previous.height) / 2 });
         }
       }}
-      style={{ height: 390, overflow: "hidden", backgroundColor: colors.surface1, borderRadius: 9,
-        ...(Platform.OS === "web" ? { touchAction: "none", userSelect: "none" } : {}),
+      style={{ ...(expanded ? { flex: 1, minHeight: 0 } : { height: 390 }), overflow: "hidden", backgroundColor: colors.surface1, borderRadius: 9,
+        ...(Platform.OS === "web" ? { touchAction: expanded ? "none" : "pan-y", userSelect: "none" } : {}),
       } as ViewStyle}>
       <Pressable accessibilityRole="button" accessibilityLabel={t("research.constellation.clearSelection")}
         testID="constellation-background" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
@@ -467,11 +597,17 @@ export function MemberConstellation({
               dimmed={opacity < 1} pulse={pulse} colors={colors} rangeWindow={rangeWindow} now={now} /> : null}
             <Pressable accessibilityRole="button" accessibilityLabel={t("research.constellation.selectMember", { member: node.name })}
               accessibilityState={{ selected: selected === node.id }} testID={`constellation-node-${node.id}`}
-              onPress={() => { gesture.current = null; onSelect(node.id); }}
+              onPress={() => {
+                if (suppressNodePress.current) return;
+                gesture.current = null;
+                onSelect(node.id);
+              }}
               style={{ position: "absolute", left: -r, top: -r, width: r * 2, height: r * 2, borderRadius: r,
                 backgroundColor: satellite ? withAlpha(node.visual.avatarBg, 0.57) : colors.surface0,
                 alignItems: "center", justifyContent: "center", opacity,
                 borderWidth: running ? 0 : unread ? 1 : selected === node.id ? 3 : satellite ? 1 : 2, borderColor: ring }}>
+              {armedMember === node.id && <View testID={`constellation-armed-${node.id}`} pointerEvents="none"
+                style={{ position: "absolute", left: -4, top: -4, right: -4, bottom: -4, borderRadius: r + 4, borderWidth: 2, borderColor: colors.accent }} />}
               {running && <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0,
                 borderWidth: selected === node.id ? 3 : 2, borderColor: ring, borderRadius: r, opacity: pulse }} />}
               {!satellite && <NodeAvatar visual={node.visual} size={r * 2 - 8} showOrchestratorRing={false} />}
@@ -494,7 +630,18 @@ export function MemberConstellation({
       <Text style={{ color: colors.statusSuccess, fontSize: 11 }}>◌ {t("research.constellation.spawn")}</Text>
       <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>· {t("research.constellation.nativeSubagents")}</Text>
     </View>
+    {!expanded && (touchSeen
+      ? !touchHintDismissed && <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{t("research.constellation.touchHint")}</Text>
+      : <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{t("research.ui.graphHint")}</Text>)}
   </View>;
+  if (!expanded) return graphView;
+  return <Modal title={t("research.graph")} open onOpenChange={open => onExpandedChange?.(open)}>
+    <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, minHeight: 0, padding: 12, gap: 8 }}>
+      {rangeControls}
+      {graphView}
+      {memberDetails && <ScrollView style={{ flexGrow: 0, maxHeight: "40%" }}>{memberDetails}</ScrollView>}
+    </Modal.Content>
+  </Modal>;
 }
 
 function Arrow({ bind, color, opacity }: { bind(view: View | null): void; color: string; opacity: number }) {
