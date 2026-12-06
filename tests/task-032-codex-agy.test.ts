@@ -264,8 +264,7 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     expect(() => codexLimits([{ capability: "web.fetch", scope: ["docs.anthropic.com"] }])).toThrow(/host-scoped web\.fetch/i);
   });
 
-  it("requires Codex acknowledgement, refuses missing runtimeInfo.provider with rollback, skips reload, and gates dormant create-open messenger", async () => {
-    const h = await setupHarness();
+  async function proposeCodexPair(h: Awaited<ReturnType<typeof setupHarness>>) {
     const sub = await h.proposeTool.execute({
       title: "Codex sandbox pair",
       rationale: "Read-only and writer Codex members.",
@@ -299,9 +298,44 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
       ],
     }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
     expect(sub.isError, sub.text).toBeUndefined();
-    const proposalId = (sub.structuredContent as { proposalId: string }).proposalId;
-    const sel = await h.selectWith(proposalId, "codex-eco");
+    return (sub.structuredContent as { proposalId: string }).proposalId;
+  }
 
+  function attachCodexStartupProbe(h: Awaited<ReturnType<typeof setupHarness>>, mode: "missing" | "mismatch" | "valid") {
+    let cxPreCommitSession: Awaited<ReturnType<typeof teamSessionEnvironment>> | undefined;
+    h.setRuntimeInfo((_m, provider) => provider === "codex" ? { provider: "codex" } : undefined);
+    h.onReservedCreate.push(async (memberId, provider, session, agentId) => {
+      if (provider !== "codex") return;
+      const obsFile = session?.wrap?.at(-1);
+      expect(obsFile).toMatch(/\.startup\.[\da-f-]+\.json$/i);
+      const expectedSandbox = memberId === "cx-w" ? "workspaceWrite" : "readOnly";
+      const paseoTools = memberId === "cx-r" ? ["team_send_message"] : [];
+      if (mode === "mismatch" && obsFile) {
+        await writeFile(obsFile, JSON.stringify({ sandbox: "workspaceWrite", networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
+      } else if (mode === "valid" && obsFile) {
+        await writeFile(obsFile, JSON.stringify({ sandbox: expectedSandbox, networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
+      }
+      if (memberId !== "cx-r") return;
+      cxPreCommitSession = session;
+      const sendTool = session?.tools.find(t => t.name === "team_send_message");
+      expect(sendTool).toBeDefined();
+      const blocked = await sendTool!.execute({
+        toMemberId: "lead",
+        threadId: "cx-pre",
+        summary: "Blocked pre-commit Codex call",
+        body: "Should fail before approval receipt commits.",
+      }, { agent: { id: agentId, workspaceId: "wks" } } as never);
+      expect(blocked.isError).toBe(true);
+      expect(blocked.text).toMatch(/active approval/i);
+      expect(h.f.sends).toEqual([]);
+    });
+    return () => cxPreCommitSession;
+  }
+
+  it("refuses missing, partial, or Pi acknowledgements before writes, rejects invalid Codex mode and CLI < 0.173.0", async () => {
+    const h = await setupHarness();
+    const proposalId = await proposeCodexPair(h);
+    const sel = await h.selectWith(proposalId, "codex-eco");
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
 
     // Missing or partial Codex acknowledgements fail BEFORE writes; piAcknowledgements cannot acknowledge Codex.
@@ -321,57 +355,40 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     await expect(generatedHarnessVersion({
       ...h.ctx.paseo, providers: { ...h.ctx.paseo.providers, diagnostic: async () => ({ diagnostic: "  Version: codex-cli 0.172.9\n" }) },
     } as never, "codex")).rejects.toThrow(/Codex 0\.x installation \(0\.173\.0 or later\)/i);
+  });
 
-    // Even when commands() passes, missing agent.runtimeInfo.provider === "codex" fails startup and rolls back!
+  it("refuses missing runtimeInfo.provider and rolls back generated Codex members even when commands() passes", async () => {
+    const h = await setupHarness();
+    const proposalId = await proposeCodexPair(h);
     const validSel = await h.selectWith(proposalId, "codex-eco");
     h.setRuntimeInfo(() => undefined);
     await expect(approveMemberProposal({
       workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
     }, h.ctx)).rejects.toThrow(/Generated member cx-r: Codex did not initialize\./);
     expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
+  });
 
-    // Clear failure: check missing and mismatched wrap observation files roll back even with runtimeInfo and commands green.
-    h.setRuntimeInfo((_m, provider) => provider === "codex" ? { provider: "codex" } : undefined);
-    let observationMode: "missing" | "mismatch" | "valid" = "missing";
-    let cxPreCommitSession: Awaited<ReturnType<typeof teamSessionEnvironment>> | undefined;
-    h.onReservedCreate.push(async (memberId, provider, session, agentId) => {
-      if (provider !== "codex") return;
-      const obsFile = session?.wrap?.at(-1);
-      expect(obsFile).toMatch(/\.startup\.[\da-f-]+\.json$/i);
-      const expectedSandbox = memberId === "cx-w" ? "workspaceWrite" : "readOnly";
-      const paseoTools = memberId === "cx-r" ? ["team_send_message"] : [];
-      if (observationMode === "mismatch" && obsFile) {
-        await writeFile(obsFile, JSON.stringify({ sandbox: "workspaceWrite", networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
-      } else if (observationMode === "valid" && obsFile) {
-        await writeFile(obsFile, JSON.stringify({ sandbox: expectedSandbox, networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
-      }
-      if (memberId !== "cx-r") return;
-      cxPreCommitSession = session;
-      const sendTool = session?.tools.find(t => t.name === "team_send_message");
-      expect(sendTool).toBeDefined();
-      const blocked = await sendTool!.execute({
-        toMemberId: "lead",
-        threadId: "cx-pre",
-        summary: "Blocked pre-commit Codex call",
-        body: "Should fail before approval receipt commits.",
-      }, { agent: { id: agentId, workspaceId: "wks" } } as never);
-      expect(blocked.isError).toBe(true);
-      expect(blocked.text).toMatch(/active approval/i);
-      expect(h.f.sends).toEqual([]);
-    });
+  it.each(["missing", "mismatch"] as const)(
+    "rolls back generated Codex members on %s wrap observation file while gating dormant pre-commit messenger",
+    async mode => {
+      const h = await setupHarness();
+      const proposalId = await proposeCodexPair(h);
+      const validSel = await h.selectWith(proposalId, "codex-eco");
+      attachCodexStartupProbe(h, mode);
+      await expect(approveMemberProposal({
+        workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
+      }, h.ctx)).rejects.toThrow(/Generated member cx-r: Codex sandbox policy could not be verified\./);
+      expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
+    },
+  );
 
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
-    }, h.ctx)).rejects.toThrow(/Generated member cx-r: Codex sandbox policy could not be verified\./);
-    expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
+  it("approves valid Codex composition, skips reload, activates dormant create-open messenger, and blocks tampered receipts", async () => {
+    const h = await setupHarness();
+    const proposalId = await proposeCodexPair(h);
+    const validSel = await h.selectWith(proposalId, "codex-eco");
+    const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
+    const getPreCommitSession = attachCodexStartupProbe(h, "valid");
 
-    observationMode = "mismatch";
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
-    }, h.ctx)).rejects.toThrow(/Generated member cx-r: Codex sandbox policy could not be verified\./);
-    expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
-
-    observationMode = "valid";
     h.commandCalls.length = 0;
     h.reloadCalls.length = 0;
     const approved = await approveMemberProposal({
@@ -384,7 +401,7 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
 
     // Same dormant pre-commit tool works post-commit without calling reload!
     const cxAgent = h.f.agents.find(a => !a.archivedAt && a.labels[MEMBER_LABEL] === "cx-r")!;
-    const okSend = await cxPreCommitSession!.tools.find(t => t.name === "team_send_message")!.execute({
+    const okSend = await getPreCommitSession()!.tools.find(t => t.name === "team_send_message")!.execute({
       toMemberId: "lead",
       threadId: "cx-post",
       summary: "Codex works after commit without reload",
@@ -464,7 +481,11 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     }
 
     const matchObs = join(dir, "match.json");
-    const matchReplies = await runFakeServer("match", matchObs);
+    const badObs = join(dir, "mismatch.json");
+    const [matchReplies, badReplies] = await Promise.all([
+      runFakeServer("match", matchObs),
+      runFakeServer("mismatch", badObs),
+    ]);
     expect(matchReplies[0]?.result).toMatchObject({ thread: { id: "thr_1" } });
     expect(matchReplies[1]?.result).toEqual({ started: true });
     expect(matchReplies[2]?.error).toMatchObject({ code: -32000, message: expect.stringMatching(/policy could not be verified/i) });
@@ -472,8 +493,6 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
       sandbox: "readOnly", networkAccess: false, approvalPolicy: "never", paseoTools: [],
     });
 
-    const badObs = join(dir, "mismatch.json");
-    const badReplies = await runFakeServer("mismatch", badObs);
     expect(badReplies[0]?.error).toMatchObject({ code: -32000, message: expect.stringMatching(/policy could not be verified/i) });
     expect(badReplies[1]?.error).toMatchObject({ code: -32000, message: expect.stringMatching(/policy could not be verified/i) });
     await expect(readFile(badObs, "utf8")).rejects.toThrow();
@@ -481,8 +500,7 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
 });
 
 describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, reload attachment, and regression", () => {
-  it("requires per-member agy acknowledgement, verifies ACP sessionId, reopens via reload, keeps dormant tools absent pre-commit, and prevents unacknowledged receipts", async () => {
-    const h = await setupHarness();
+  async function proposeAgyAndAllProviders(h: Awaited<ReturnType<typeof setupHarness>>) {
     const sub = await h.proposeTool.execute({
       title: "Mixed agy + regressions",
       rationale: "Verify antigravity and antigravity-cli plus Claude/OpenCode/Pi alongside Codex.",
@@ -517,7 +535,12 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
       ],
     }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
     expect(sub.isError, sub.text).toBeUndefined();
-    const proposalId = (sub.structuredContent as { proposalId: string }).proposalId;
+    return (sub.structuredContent as { proposalId: string }).proposalId;
+  }
+
+  it("reports multi-provider limits, requires per-member agy acknowledgement before writes, and rejects non-default modes and agy < 1.5.1", async () => {
+    const h = await setupHarness();
+    const proposalId = await proposeAgyAndAllProviders(h);
 
     // Check proposal memberLimits shows agy for both antigravity and antigravity-cli, plus codex/claude/opencode/pi.
     const selView = await h.selectWith(proposalId, "agy-pair");
@@ -547,14 +570,23 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
     await expect(generatedHarnessVersion({
       ...h.ctx.paseo, providers: { ...h.ctx.paseo.providers, diagnostic: async () => ({ diagnostic: "  Version: agy 1.5.0\n" }) },
     } as never, "antigravity-cli")).rejects.toThrow(/Antigravity 1\.x installation \(1\.5\.1 or later\)/i);
+  });
 
-    // Missing ACP sessionId fails idle check and rolls back!
+  it("fails idle check and rolls back generated agy members when ACP sessionId is missing", async () => {
+    const h = await setupHarness();
+    const proposalId = await proposeAgyAndAllProviders(h);
     const validAgySel = await h.selectWith(proposalId, "agy-pair");
     h.setRuntimeInfo(() => ({}));
     await expect(approveMemberProposal({
       workspaceId: "wks", proposalId, ...validAgySel, acknowledgements: { "ag-1": true, "ag-2": true },
     }, h.ctx)).rejects.toThrow(/Generated member ag-1: agy did not initialize\./);
     expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
+  });
+
+  it("approves 5-provider composition, verifies reload/command/tool mix, and blocks unacknowledged tampered receipts", async () => {
+    const h = await setupHarness();
+    const proposalId = await proposeAgyAndAllProviders(h);
+    const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
 
     // Approve full 5-provider composition ("all-providers") verifying per-provider preflight/reload/tool-attachment mix!
     h.setRuntimeInfo((_m, provider) =>
