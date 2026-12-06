@@ -56,9 +56,9 @@ Configuration actions use a compact icon toolbar with hover/focus hints and acce
 
 The Load/Export dialog keeps a bounded size relative to the client window while folder contents and loading states scroll inside its directory viewport. Prompt dropdowns also keep a fixed list height, so navigating folders does not resize the picker.
 
-The **Agent dashboard** panel shows activity for that Workspace's team. Overview contains member status, a directed relationship graph and up to five recent messages. Both use the same deduplicated team ledger and native session history as Feed, so recorded exchanges survive member resets. Choose **1h**, **24h** (the default), **7d**, or **All**. Selecting an edge count opens Feed for that direction and time range. Clear the range chip in Feed to see older messages for the same pair. Wide panels place the graph and messages side by side. Members with the same Role remain separate nodes. Nodes open native conversations. Configured members without a session remain visible. Workspaces without a configured team show a configuration entry.
+The **Agent dashboard** panel shows activity for that Workspace’s team. **Overview** shows a constellation of the Workspace’s configured and generated members alongside up to five recent messages. It uses the same deduplicated team ledger and native session history as Feed, so recorded exchanges survive member resets. Choose **1h**, **24h** (the default), **7d**, or **All**. Arrows show communication direction, with newer exchanges drawn brighter. A distinct link marks the parent of each spawned member with a current approval. A Workspace without a team shows a configuration entry.
 
-Opposite message directions have separate paths and count badges. Filled arrowheads remain outside cards. Count badges include direction arrows, avoid cards and each other, and render above lines. Selecting a badge opens that direction in Timeline. Pairs without observed communication use a single structural link.
+Each communicating pair has one link. Arrows at both ends show two-way communication.
 
 Timeline combines current and archived sessions of configured members. It defaults to member messages, newest first; All activity adds user instructions, local replies, tools and events. Search stays visible while participant, activity and time filters expand on demand. Expanded records expose full text, tool details and native conversation links. Matching records are displayed 20 at a time. Timeline is a read-only user view and does not send history into the Orchestrator's conversation.
 
@@ -74,7 +74,7 @@ Provider, model, mode and thinking remain editable before and after choosing a P
 
 The member editor compares saved launch parameters with Current session settings. Model, explicit mode and thinking-selection changes receive a separate difference indicator. Dashboard cards display the current model and effective thinking level, refreshed through agent updates and polling. Unreported values remain unknown; default/automatic effort resolution alone is not marked as a manual change. Displaying differences does not overwrite settings: Apply retains the session and reset uses saved launch parameters.
 
-The relationship graph scales down uniformly to its measured available width. Cards, paths, arrowheads and count badges keep their relative positions and interaction targets. Its container reserves the scaled height, recalculates on resize or graph changes, and stays separate from Recent messages. Graphs that fit are not enlarged.
+Tap a member to highlight its neighbours and open details below the graph, including status, model and the latest request. **Open chat** opens the native session. **View messages** opens Feed for that member and the selected time range. Select a recent message to open the corresponding direction in Feed. Clear the range chip to see the full exchange. Drag nodes or the background, zoom with the wheel or a pinch, and use **Fit** to frame all members.
 
 ## Team definitions and changes
 
@@ -152,7 +152,7 @@ The plugin reads Project, Workspace, provider, Profile and agent metadata; local
 - Native communication has been verified with an Antigravity CLI coordinator and two Codex members using saved Profiles. Other provider combinations, active interruption and restart recovery need live validation.
 - Approval reviewers may require a user-authorized task scope in a member's conversation. The plugin does not grant that authorization or substitute permission settings.
 - Shared files require coordination for overlapping edits. Role prompts do not enforce filesystem isolation.
-- Timeline ordering depends on Paseo timestamps, which some providers reconstruct. Equal times do not establish cross-session ordering. Graph counts cover recorded messages between displayed members and exclude callbacks. Removed members' native sessions remain accessible in Paseo archives.
+- Timeline ordering depends on Paseo timestamps, which some providers reconstruct. Equal times do not establish cross-session ordering. Communication links show recorded messages between displayed members and exclude callbacks. Removed members' native sessions remain accessible in Paseo archives.
 - If archived session history is unavailable, Overview and Feed show a single summary with the affected members. Those sessions are checked again when the dashboard is reopened.
 - Long histories are backfilled on opening and displayed 20 matching records at a time. Navigation opens conversations rather than individual messages.
 - The generic All agents view reads one page of Workspace and agent lists. Team management follows pagination. Historical sub-agent discovery reads the latest 200 timeline items per unarchived agent and may show stale status until new activity arrives.

@@ -207,8 +207,9 @@ describe("TASK-059 Overview merged team ledger & range", () => {
       },
     })} />);
 
-    expect(await screen.findByRole("button", { name: "Show messages from Tester to Reviewer (1)" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Show messages from Anchor to Helper (1)" })).toBeDefined();
+    expect(await screen.findByTestId("constellation-communication-reviewer-tester")).toBeDefined();
+    expect(screen.getByTestId("constellation-communication-gen-helper-lead")).toBeDefined();
+    expect(screen.getByTestId("constellation-node-gen-helper")).toBeDefined();
     expect(screen.getByText("Archived session handoff summary")).toBeDefined();
     expect(screen.getByText("Generated helper task summary")).toBeDefined();
     expect(screen.queryByText(/No recorded member messages/)).toBeNull();
@@ -246,11 +247,13 @@ describe("TASK-059 Overview merged team ledger & range", () => {
 
     renderClient(<StatefulGraph data={makeState()} />);
 
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (1)" })).toBeDefined();
+    expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
     expect(screen.getAllByText("Same message summary")).toHaveLength(1);
+    fireEvent.click(screen.getByText("Same message summary"));
+    expect(await screen.findByRole("button", { name: "All (1)" })).toBeDefined();
   });
 
-  it("defaults to 24h, enforces inclusive boundaries for 1h/24h/7d/All (including future timestamps, excluding null until All), and shows newest 5 in Recent", async () => {
+  function renderBoundaryFixture() {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);
     const h = mockHost({
@@ -290,33 +293,53 @@ describe("TASK-059 Overview merged team ledger & range", () => {
         "agent-tester-archived": "tester",
       },
     })} />);
+  }
 
-    // Default 24h: future, 1h-edge, 1h-out, 24h-edge -> 4 messages
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (4)" })).toBeDefined();
+  it("defaults to 24h, includes future and exact 24h boundary, and excludes older/null messages", async () => {
+    renderBoundaryFixture();
+    expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
     expect(screen.getByText("msg-future")).toBeDefined();
     expect(screen.getByText("msg-24h-edge")).toBeDefined();
     expect(screen.queryByText("msg-24h-out")).toBeNull();
     expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
+    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    fireEvent.click(screen.getByRole("button", { name: "View messages" }));
+    expect(await screen.findByRole("button", { name: "All (4)" })).toBeDefined();
+  });
 
-    // 1h: future, 1h-edge -> 2 messages
+  it("enforces inclusive 1h boundary, includes future timestamps, and excludes 1h+1ms and null timestamps", async () => {
+    renderBoundaryFixture();
+    expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /^1h$/i }));
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (2)" })).toBeDefined();
-    expect(screen.getByText("msg-1h-edge")).toBeDefined();
+    expect(await screen.findByText("msg-1h-edge")).toBeDefined();
     expect(screen.queryByText("msg-1h-out")).toBeNull();
     expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
+    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    fireEvent.click(screen.getByRole("button", { name: "View messages" }));
+    expect(await screen.findByRole("button", { name: "All (2)" })).toBeDefined();
+  });
 
-    // 7d: 1..6 -> 6 messages on edge, newest 5 in Recent (msg-7d-edge is 6th so omitted from Recent)
+  it("enforces inclusive 7d boundary, excludes 7d+1ms/null timestamps, and caps Recent at newest 5", async () => {
+    renderBoundaryFixture();
+    expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /^7d$/i }));
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (6)" })).toBeDefined();
+    expect(await screen.findByText("msg-24h-out")).toBeDefined();
     expect(screen.getByText("msg-future")).toBeDefined();
-    expect(screen.getByText("msg-24h-out")).toBeDefined();
     expect(screen.queryByText("msg-7d-edge")).toBeNull();
     expect(screen.queryByText("msg-7d-out")).toBeNull();
     expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
+    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    fireEvent.click(screen.getByRole("button", { name: "View messages" }));
+    expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
+  });
 
-    // All: 1..7 + null timestamp -> 8 messages on edge
+  it("includes older, future, and undated messages in All", async () => {
+    renderBoundaryFixture();
+    expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /^All$/i }));
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (8)" })).toBeDefined();
+    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    fireEvent.click(screen.getByRole("button", { name: "View messages" }));
+    expect(await screen.findByRole("button", { name: "All (8)" })).toBeDefined();
   });
 
   it("persists range in tab state and loads legacy saved tab state without a range field as 24h", async () => {
@@ -341,11 +364,12 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     const view = renderClient(<StatefulGraph initialTabState={legacyTabState} data={makeState()} onTabStateChange={onTabStateChange} />);
 
     // Legacy state loads as default 24h (only 1 message)
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (1)" })).toBeDefined();
+    expect(await screen.findByText("Recent msg")).toBeDefined();
+    expect(screen.queryByText("Older msg")).toBeNull();
 
     // Switch to 7d and verify persisted in tab state
     fireEvent.click(screen.getByRole("button", { name: /^7d$/i }));
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (2)" })).toBeDefined();
+    expect(await screen.findByText("Older msg")).toBeDefined();
     expect(onTabStateChange).toHaveBeenCalled();
     const lastSaved = onTabStateChange.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     expect(lastSaved?.timeRange).toBe("7d");
@@ -353,7 +377,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
 
     // Remount with saved tab state -> stays on 7d (2 messages)
     renderClient(<StatefulGraph initialTabState={lastSaved} data={makeState()} />);
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (2)" })).toBeDefined();
+    expect(await screen.findByText("Older msg")).toBeDefined();
   });
 
   it("shows an empty-range hint with one-tap Show all when only older messages exist, and no Show all when empty everywhere", async () => {
@@ -371,7 +395,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     const showAllBtn = await screen.findByRole("button", { name: /show all/i });
     fireEvent.click(showAllBtn);
 
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (1)" })).toBeDefined();
+    expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
     expect(screen.getByText("Three days old message")).toBeDefined();
     first.unmount();
 
@@ -406,11 +430,12 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     const onTabStateChange = vi.fn();
     const view = renderClient(<StatefulGraph data={makeState()} onTabStateChange={onTabStateChange} />);
 
-    const edgeButton = await screen.findByRole("button", { name: "Show messages from Anchor to Tester (2)" });
-    fireEvent.click(edgeButton);
+    const recentPairItem = await screen.findByText("In-range one");
+    fireEvent.click(recentPairItem);
 
     // Feed shows the 2 in-range messages for Anchor -> Tester (not the 3 older ones, not the other pair)
-    expect(await screen.findByText("In-range one")).toBeDefined();
+    expect(await screen.findByRole("button", { name: "All (2)" })).toBeDefined();
+    expect(screen.getByText("In-range one")).toBeDefined();
     expect(screen.getByText("In-range two")).toBeDefined();
     expect(screen.queryByText("Old three")).toBeNull();
     expect(screen.queryByText("Other pair msg")).toBeNull();
@@ -418,22 +443,25 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     // Clearing the applied range chip in Feed reveals all 5 messages for Anchor -> Tester, leaving Overview timeRange at 24h
     const clearRangeBtn = screen.getByRole("button", { name: "Clear 24h range" });
     fireEvent.click(clearRangeBtn);
-    expect(await screen.findByText("Old three")).toBeDefined();
+    expect(await screen.findByRole("button", { name: "All (5)" })).toBeDefined();
+    expect(screen.getByText("Old three")).toBeDefined();
     expect(screen.getByText("Old four")).toBeDefined();
     expect(screen.getByText("Old five")).toBeDefined();
     expect(screen.queryByText("Other pair msg")).toBeNull();
 
     // Returning to Overview still uses 24h
     fireEvent.click(screen.getByRole("button", { name: "Overview" }));
-    expect(await screen.findByRole("button", { name: "Show messages from Anchor to Tester (2)" })).toBeDefined();
+    expect(await screen.findByText("In-range one")).toBeDefined();
+    expect(screen.queryByText("Old three")).toBeNull();
     expect((onTabStateChange.mock.calls.at(-1)?.[0] as Record<string, unknown>)?.timeRange).toBe("24h");
     view.unmount();
 
-    // Direct switch to Team feed without clicking an edge does not inherit Overview's 24h range
+    // Direct switch to Team feed without clicking a pair/node does not inherit Overview's 24h range
     renderClient(<StatefulGraph data={makeState()} />);
-    await screen.findByRole("button", { name: "Show messages from Anchor to Tester (2)" });
+    await screen.findByText("In-range one");
     fireEvent.click(screen.getByRole("button", { name: "Team feed" }));
-    expect(await screen.findByText("Old three")).toBeDefined();
+    expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
+    expect(screen.getByText("Old three")).toBeDefined();
     expect(screen.getByText("Other pair msg")).toBeDefined();
   });
 

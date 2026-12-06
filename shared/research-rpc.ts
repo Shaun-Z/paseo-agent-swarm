@@ -31,6 +31,7 @@ export const MemberStateSchema = z.object({
   id: z.string(), agentId: z.string().nullable(), status: z.string(), pending: z.boolean(), error: z.string().nullable(),
   sessionSettings: SessionSettingsSchema.nullable(), settingsChanged: z.boolean(),
   staleSessionIds: z.array(z.string()).optional(),
+  spawnParentMemberId: ResearchIdSchema.optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema, SpawnProposalViewSchema])),

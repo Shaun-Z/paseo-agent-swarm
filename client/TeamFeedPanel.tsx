@@ -30,6 +30,10 @@ export const FeedTabStateSchema = z.object({
 });
 
 export type FeedTabState = z.infer<typeof FeedTabStateSchema>;
+export type OverviewFeedFilter = { timeRange: OverviewRange } & (
+  | { kind: "pair"; from: string; to: string }
+  | { kind: "member"; memberId: string }
+);
 
 export const DEFAULT_FEED_STATE: FeedTabState = {
   mode: "channel",
@@ -109,30 +113,32 @@ export function TeamFeedPanel({
   history,
   team,
   source,
-  edgeWindow,
+  filterWindow,
   feedState,
   onFeedStateChange,
-  directionFilter,
-  onClearDirectionFilter,
-  onClearEdgeRange,
+  overviewFilter,
+  onClearOverviewFilter,
+  onClearOverviewRange,
   openConfiguration,
 }: Pick<PluginWorkspacePanelProps, "workspaceId" | "theme" | "layout" | "navigation"> & {
   data: RpcOutput<typeof researchReadRpc>;
   history: ReturnType<typeof useTeamHistory>;
   team: FeedTeam;
   source: ReturnType<typeof useTeamFeedMessages>;
-  edgeWindow: ReturnType<typeof overviewWindow>;
+  filterWindow: ReturnType<typeof overviewWindow>;
   feedState: FeedTabState;
   onFeedStateChange: (next: FeedTabState) => void;
-  directionFilter?: { from: string; to: string; timeRange: OverviewRange } | null;
-  onClearDirectionFilter?: () => void;
-  onClearEdgeRange: () => void;
+  overviewFilter: OverviewFeedFilter | null;
+  onClearOverviewFilter: () => void;
+  onClearOverviewRange: () => void;
   openConfiguration?(): void;
 }) {
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const tabState = feedState;
   const setTabState = onFeedStateChange;
+  const directionFilter = overviewFilter?.kind === "pair" ? overviewFilter : null;
+  const overviewMember = overviewFilter?.kind === "member" ? overviewFilter.memberId : null;
 
   const activeIds = useMemo(
     () => new Set(data.members.flatMap(member => (member.agentId ? [member.agentId] : []))),
@@ -221,12 +227,9 @@ export function TeamFeedPanel({
 
   const normalizedQuery = search.trim().toLowerCase();
   const matchesFilter = (msg: FeedMessage) => {
-    if (directionFilter && (
-      !isDirectedMessage(msg)
-      || msg.from !== directionFilter.from
-      || msg.to !== directionFilter.to
-      || !inOverviewWindow(msg.timestamp, edgeWindow)
-    )) return false;
+    if (overviewFilter && (!isDirectedMessage(msg) || !inOverviewWindow(msg.timestamp, filterWindow))) return false;
+    if (directionFilter && (msg.from !== directionFilter.from || msg.to !== directionFilter.to)) return false;
+    if (overviewMember && msg.from !== overviewMember && msg.to !== overviewMember) return false;
     if (memberFilter && msg.from !== memberFilter && msg.to !== memberFilter && msg.memberId !== memberFilter) return false;
     if (!normalizedQuery) return true;
     return [msg.shortId ?? "", msg.summary, msg.body, nameOf(msg.from), msg.to ? nameOf(msg.to) : "", msg.threadId ?? ""]
@@ -241,7 +244,7 @@ export function TeamFeedPanel({
       ? feed.mainItems
       : feed.allItems.map(message => ({ message, threadAnchor: undefined }));
     return base.filter(entry => matchesFilter(entry.message));
-  }, [feed, tabState.mode, directionFilter, edgeWindow, memberFilter, normalizedQuery]);
+  }, [feed, tabState.mode, overviewFilter, filterWindow, memberFilter, normalizedQuery]);
 
   const visibleItems = useMemo(() => {
     if (rawItems.length <= visibleCount) return rawItems;
@@ -253,7 +256,7 @@ export function TeamFeedPanel({
   const viewKeyFor = (mode: FeedTabState["mode"], thread: string | null) => JSON.stringify([
     feedScope, mode, thread, panelWidth >= 840, tabState.density, tabState.showOrchestratorReplies,
     tabState.showAllReplies, tabState.showEvents, normalizedQuery, memberFilter, directionFilter?.from, directionFilter?.to,
-    directionFilter?.timeRange,
+    overviewMember, overviewFilter?.timeRange,
   ]);
   const viewKey = viewKeyFor(tabState.mode, activeThreadId);
   const generation = useMemo<FeedLayoutGeneration>(() => ({ key: viewKey }), [viewKey]);
@@ -296,10 +299,10 @@ export function TeamFeedPanel({
   }, [workspaceId]);
 
   useEffect(() => {
-    if (!directionFilter) return;
+    if (!overviewFilter) return;
     setMemberFilter(null);
     setActiveThreadId(null);
-  }, [directionFilter?.from, directionFilter?.to]);
+  }, [overviewMember, directionFilter?.from, directionFilter?.to]);
 
   useEffect(() => {
     threadScrollYRef.current.setValue(0);
@@ -319,7 +322,7 @@ export function TeamFeedPanel({
   const jumpToMessage = (targetId: string) => {
     if (!feed) return;
     const targetMsg = feed.byId.get(targetId);
-    if (!targetMsg || (directionFilter && !matchesFilter(targetMsg))) return;
+    if (!targetMsg || (overviewFilter && !matchesFilter(targetMsg))) return;
     if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
     pendingJumpRef.current = null;
     const queueJump = (thread: boolean, destination = viewKey) => {
@@ -581,7 +584,7 @@ export function TeamFeedPanel({
                         message={entry.message}
                         threadAnchor={entry.threadAnchor}
                         byId={feed.byId}
-                        canCite={directionFilter ? matchesFilter : undefined}
+                        canCite={overviewFilter ? matchesFilter : undefined}
                         nameOf={nameOf}
                         visualOf={id => visuals.get(id, nameOf(id))}
                         activeIds={activeIds}
@@ -622,7 +625,7 @@ export function TeamFeedPanel({
                       message={entry.message}
                       threadAnchor={entry.threadAnchor}
                       byId={feed.byId}
-                      canCite={directionFilter ? matchesFilter : undefined}
+                      canCite={overviewFilter ? matchesFilter : undefined}
                       nameOf={nameOf}
                       visualOf={id => visuals.get(id, nameOf(id))}
                       activeIds={activeIds}
@@ -707,7 +710,7 @@ export function TeamFeedPanel({
                           message={entry.message}
                           threadAnchor={entry.threadAnchor}
                           byId={feed.byId}
-                          canCite={directionFilter ? matchesFilter : undefined}
+                          canCite={overviewFilter ? matchesFilter : undefined}
                           nameOf={nameOf}
                           visualOf={id => visuals.get(id, nameOf(id))}
                           activeIds={activeIds}
@@ -769,7 +772,7 @@ export function TeamFeedPanel({
   const renderThreadView = (thread: FeedThread) => {
     const threadMessages = thread.messageIds
       .map(id => feed.byId.get(id))
-      .filter((m): m is FeedMessage => !!m && (!directionFilter || matchesFilter(m)))
+      .filter((m): m is FeedMessage => !!m && (!overviewFilter || matchesFilter(m)))
       .map(message => ({ message }));
     return (
       <View style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: c.surface0 }}>
@@ -809,7 +812,7 @@ export function TeamFeedPanel({
   const renderThreadsIndex = () => {
     const filteredThreads = feed.threads.filter(thread => {
       if (memberFilter && !thread.participants.includes(memberFilter)) return false;
-      if (directionFilter && !thread.messageIds.some(id => {
+      if (overviewFilter && !thread.messageIds.some(id => {
         const message = feed.byId.get(id);
         return message && matchesFilter(message);
       })) return false;
@@ -905,7 +908,7 @@ export function TeamFeedPanel({
           ? t("research.feed.modeChannel")
           : mode === "threads"
             ? `${t("research.feed.modeThreads")} (${feed.threads.length})`
-            : `${t("research.feed.modeAll")} (${directionFilter ? feed.allItems.filter(matchesFilter).length : feed.allItems.length})`;
+            : `${t("research.feed.modeAll")} (${overviewFilter ? feed.allItems.filter(matchesFilter).length : feed.allItems.length})`;
         return (
           <Pressable
             key={mode}
@@ -932,7 +935,7 @@ export function TeamFeedPanel({
     </View>
   );
 
-  const memberPills = orderedMembers.length > 0 || directionFilter ? (
+  const memberPills = orderedMembers.length > 0 || overviewFilter ? (
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       {directionFilter ? (() => {
         const fromVisual = visuals.get(directionFilter.from, nameOf(directionFilter.from));
@@ -941,7 +944,7 @@ export function TeamFeedPanel({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("research.history.clear")}
-            onPress={() => onClearDirectionFilter?.()}
+            onPress={() => onClearOverviewFilter()}
             style={{
               height: 24,
               flexDirection: "row",
@@ -967,23 +970,23 @@ export function TeamFeedPanel({
           </Pressable>
         );
       })() : null}
-      {directionFilter && edgeWindow && chip(
-        `${t(`research.messageRange.${directionFilter.timeRange}`)} ×`,
+      {overviewFilter && filterWindow && chip(
+        `${t(`research.messageRange.${overviewFilter.timeRange}`)} ×`,
         true,
-        onClearEdgeRange,
-        "edge-range",
-        t("research.messageRange.clear", { range: t(`research.messageRange.${directionFilter.timeRange}`) }),
+        onClearOverviewRange,
+        "overview-range",
+        t("research.messageRange.clear", { range: t(`research.messageRange.${overviewFilter.timeRange}`) }),
       )}
       {orderedMembers.map(member => {
         const mv = visuals.get(member.id, member.name ?? member.id);
-        const active = memberFilter === member.id && !directionFilter;
+        const active = (overviewMember ?? memberFilter) === member.id && !directionFilter;
         return (
           <Pressable
             key={member.id}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             onPress={() => {
-              onClearDirectionFilter?.();
+              onClearOverviewFilter();
               setMemberFilter(active ? null : member.id);
             }}
             style={{
@@ -1092,17 +1095,17 @@ export function TeamFeedPanel({
               {chip(t("research.feed.showEvents"), tabState.showEvents, () => setTabState({ ...tabState, showEvents: !tabState.showEvents }))}
             </View>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-              {chip(t("research.feed.allParticipants"), memberFilter === null && !directionFilter, () => { onClearDirectionFilter?.(); setMemberFilter(null); }, "all-members")}
+              {chip(t("research.feed.allParticipants"), memberFilter === null && !overviewFilter, () => { onClearOverviewFilter(); setMemberFilter(null); }, "all-members")}
               {team.members.map(m => {
                 const mv = visuals.get(m.id, m.name ?? m.id);
-                const selected = memberFilter === m.id && !directionFilter;
+                const selected = (overviewMember ?? memberFilter) === m.id && !directionFilter;
                 return (
                   <Pressable
                     key={m.id}
                     accessibilityRole="button"
                     accessibilityState={{ selected }}
                     onPress={() => {
-                      onClearDirectionFilter?.();
+                      onClearOverviewFilter();
                       setMemberFilter(selected ? null : m.id);
                     }}
                     style={{

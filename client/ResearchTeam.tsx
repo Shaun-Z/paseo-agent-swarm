@@ -2,7 +2,7 @@ import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
 import { ConcurrencyControls } from "./ConcurrencyControls";
 import { SpawnControls } from "./SpawnControls";
-import { fitMemberGraph, MEMBER_CARD_HEIGHT, MEMBER_CARD_WIDTH, memberCommunicationGraph } from "../shared/member-graph";
+import { deriveConstellation } from "../shared/constellation";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTabState, useTranslation } from "@getpaseo/plugin/client";
@@ -18,11 +18,11 @@ import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { OverviewRangeSchema, overviewWindow, summarizeOverview, type OverviewRange } from "../shared/team-overview";
 import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
-import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel, useTeamFeedMessages } from "./TeamFeedPanel";
+import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel, useTeamFeedMessages, type OverviewFeedFilter } from "./TeamFeedPanel";
 import { teamHistorySources, useTeamHistory } from "./useTeamHistory";
 import { TeamHistoryStatus } from "./TeamHistoryStatus";
 import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
-import { MemberConnectionCounts, MemberConnectionPaths } from "./MemberConnections";
+import { MemberConstellation } from "./MemberConstellation";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
 import { ProposalNextStep } from "./ProposalNextStep";
@@ -90,10 +90,11 @@ export function ResearchGraph({
   const [tabState, setTabState] = useTabState(panelTab, DashboardTabStateSchema, DEFAULT_DASHBOARD_TAB_STATE);
   const tab = tabState.section;
   const [contentWidth, setContentWidth] = useState(0);
-  const [graphViewportWidth, setGraphViewportWidth] = useState(0);
-  const [edgeFilter, setEdgeFilter] = useState<{ from: string; to: string; timeRange: OverviewRange } | null>(null);
+  const [selected, selectMember] = useState<string | null>(null);
+  const [scrollLocked, lockScroll] = useState(false);
+  const [overviewFilter, setOverviewFilter] = useState<OverviewFeedFilter | null>(null);
   const setTab = (section: "overview" | "feed") => {
-    if (section === "feed") setEdgeFilter(null);
+    if (section === "feed") setOverviewFilter(null);
     setTabState({ ...tabState, section });
   };
   const historySources = useMemo(() => teamHistorySources(data.identities, data.members), [data.identities, data.members]);
@@ -108,15 +109,22 @@ export function ResearchGraph({
   // Refresh the rolling window with the existing ledger poll, even when its messages are unchanged.
   const now = useMemo(() => Date.now(), [range, source.merged, source.updatedAt]);
   const window = useMemo(() => overviewWindow(range, now), [range, now]);
-  const edgeRange = edgeFilter?.timeRange ?? "all";
-  const edgeWindow = useMemo(() => overviewWindow(edgeRange, now), [edgeRange, now]);
+  const filterRange = overviewFilter?.timeRange ?? "all";
+  const filterWindow = useMemo(() => overviewWindow(filterRange, now), [filterRange, now]);
   const { edges, recent, hasOlderMessages } = useMemo(
     () => summarizeOverview(source.merged?.orderedMessages ?? [], window),
     [source.merged, window],
   );
-  const graph = useMemo(() => team
-    ? memberCommunicationGraph(team.members.map(member => member.id), team.orchestratorMemberId, edges)
-    : null, [team, edges]);
+  const memberStates = useMemo(() => new Map(data.members.map(member => [member.id, member])), [data.members]);
+  const graph = useMemo(() => {
+    const generated = new Set(data.generatedMembers?.map(member => member.id));
+    return deriveConstellation((team?.members ?? []).map(({ id }) => ({
+      id, generated: generated.has(id), spawnParentMemberId: memberStates.get(id)?.spawnParentMemberId,
+    })), edges);
+  }, [team, data.generatedMembers, memberStates, edges]);
+  useEffect(() => {
+    if (selected && !graph.neighbours.has(selected)) selectMember(null);
+  }, [selected, graph.key]);
   const requests = useMemo(() => {
     const activeIds = new Set(data.members.flatMap(member => member.agentId ? [member.agentId] : []));
     return new Map(history.pages.filter(page => activeIds.has(page.recipient)).map(page => {
@@ -125,14 +133,12 @@ export function ResearchGraph({
       return [page.recipient, latest?.item?.text ?? latest?.item?.agentMessage?.text ?? ""];
     }));
   }, [history.pages, data.members]);
-  if (!team || !graph) return null;
+  if (!team) return null;
   const setRange = (timeRange: OverviewRange) => setTabState({ ...tabState, timeRange });
   const rangeLabel = (value: OverviewRange) => t(`research.messageRange.${value}`);
   const messagesLoading = history.loading || source.loading;
-  const selectedEdge = (from: string, to: string) => !edgeFilter || (edgeFilter.from === from && edgeFilter.to === to);
-  const focused = edgeFilter !== null;
-  const selectEdge = (from: string, to: string) => {
-    setEdgeFilter({ from, to, timeRange: range });
+  const openFilteredFeed = (filter: OverviewFeedFilter) => {
+    setOverviewFilter(filter);
     setTabState({ ...tabState, section: "feed", mode: "all" });
   };
   const memberName = (id: string, fallback?: string) => team.members.find(member => member.id === id)?.name
@@ -141,42 +147,31 @@ export function ResearchGraph({
   const visuals = buildMemberVisuals({
     members: team.members.map(member => ({
       ...member,
-      provider: data.members.find(entry => entry.id === member.id)?.sessionSettings?.provider ?? member.launchSnapshot.provider,
+      provider: memberStates.get(member.id)?.sessionSettings?.provider ?? member.launchSnapshot.provider,
     })),
     orchestratorMemberId: team.orchestratorMemberId,
     colors: c,
     providerIcons,
   });
-  const fittedGraph = fitMemberGraph(graph, graphViewportWidth);
-  const leadState = data.members.find(member => member.id === lead.id);
+  const leadState = memberStates.get(lead.id);
   const working = data.members.filter(member => member.status === "running" || member.status === "initializing").length;
   const attention = data.members.filter(member => member.status === "attention" || member.status === "error" || member.error).length;
   const pending = data.members.filter(member => member.pending).length;
   const wide = contentWidth >= 1040;
   const statusKeys = { missing: "research.status.missing", initializing: "research.status.initializing", idle: "research.status.idle", running: "research.status.running", closed: "research.status.closed", error: "research.status.error", attention: "research.status.attention" } as const;
-  const node = (member: ResearchTeam["members"][number]) => {
-    const state = data.members.find(entry => entry.id === member.id);
-    const current = state?.sessionSettings;
-    const thinking = current?.effectiveThinkingOptionId ?? current?.thinkingOptionId;
-    const mv = visuals.get(member.id, member.name ?? member.id);
-    const selected = edgeFilter !== null && (edgeFilter.from === member.id || edgeFilter.to === member.id);
-    return <Pressable key={member.id} disabled={!state?.agentId || !navigation} onPress={() => state?.agentId && navigation?.openAgent({ agentId: state.agentId })}
-      accessibilityRole="button" accessibilityLabel={t("research.openMember", { member: member.name ?? member.id })}
-      style={{ borderWidth: selected ? 1.5 : 1, borderColor: selected ? mv.avatarBg : mv.bubbleBorder, borderLeftWidth: mv.isOrchestrator ? 5 : 3.5, borderLeftColor: mv.avatarBg, borderRadius: 10, padding: 9, width: MEMBER_CARD_WIDTH, height: MEMBER_CARD_HEIGHT, overflow: "hidden", backgroundColor: selected ? mv.badgeBg : mv.bubbleBg, gap: 3 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <MemberAvatar visual={mv} size={26} />
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
-          {mv.isOrchestrator && <Icon name="Crown" size={11} color={mv.nameColor} />}
-          <Text numberOfLines={1} style={{ color: mv.nameColor, fontWeight: "700", fontSize: 13, flexShrink: 1 }}>{member.name ?? member.id}</Text>
-        </View>
-        <Text style={{ color: state?.status === "error" ? c.statusDanger : state?.status === "attention" ? c.statusWarning : state?.status === "running" ? c.accent : c.foregroundMuted, fontSize: 10 }}>{t(statusKeys[(state?.status ?? "missing") as keyof typeof statusKeys] ?? statusKeys.error)}</Text>
-      </View>
-      <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11 }}>{member.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === member.roleId)?.name} · {current?.provider ?? member.launchSnapshot.provider}</Text>
-      <Text numberOfLines={2} style={{ color: c.foregroundMuted, fontSize: 11 }}>{current ? `${current.model ?? t("research.ui.notReported")} · ${t("research.ui.thinkingLevel")}: ${thinking ?? t("research.ui.notReported")}` : `${t("research.ui.savedSettings")}: ${member.launchSnapshot.model}`}</Text>
-      {state?.settingsChanged && <Text numberOfLines={1} style={{ color: c.statusWarning, fontSize: 10 }}>{t("research.ui.settingsChanged")}</Text>}
-      {state?.pending ? <Text numberOfLines={1} style={{ color: c.accent, fontSize: 11 }}>{t("research.ui.pending")}</Text> : state?.error ? <Text numberOfLines={state.settingsChanged ? 1 : 2} style={{ color: c.statusDanger, fontSize: 11 }}>{state.error}</Text> : !state?.settingsChanged && state?.agentId && requests.get(state.agentId) ? <Text numberOfLines={2} style={{ color: c.foregroundMuted, fontSize: 11 }}>{requests.get(state.agentId)}</Text> : null}
-    </Pressable>;
-  };
+  const selectedMember = team.members.find(member => member.id === selected);
+  const selectedState = selectedMember && memberStates.get(selectedMember.id);
+  const selectedStatus = selectedState?.error ? "error" : selectedState?.status ?? "missing";
+  const selectedStatusKey = statusKeys[selectedStatus as keyof typeof statusKeys] ?? statusKeys.error;
+  const selectedSettings = selectedState?.sessionSettings;
+  const selectedAgent = selectedState?.agentId;
+  const selectedRequest = selectedAgent ? requests.get(selectedAgent) : undefined;
+  const graphNodes = team.members.map(member => ({
+    id: member.id,
+    name: memberName(member.id),
+    visual: visuals.get(member.id, memberName(member.id)),
+    status: memberStates.get(member.id)?.error ? "error" : memberStates.get(member.id)?.status ?? "missing",
+  }));
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: 14, paddingTop: 9, gap: 4, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 10, rowGap: 4 }}>
@@ -213,17 +208,17 @@ export function ResearchGraph({
           history={history}
           team={team}
           source={source}
-          edgeWindow={edgeWindow}
+          filterWindow={filterWindow}
           feedState={tabState}
           onFeedStateChange={next => setTabState({ ...tabState, ...next })}
-          directionFilter={edgeFilter}
-          onClearDirectionFilter={() => setEdgeFilter(null)}
-          onClearEdgeRange={() => setEdgeFilter(filter => filter && ({ ...filter, timeRange: "all" }))}
+          overviewFilter={overviewFilter}
+          onClearOverviewFilter={() => setOverviewFilter(null)}
+          onClearOverviewRange={() => setOverviewFilter(filter => filter && ({ ...filter, timeRange: "all" }))}
           openConfiguration={openConfiguration}
         />
       </View>
     ) : (
-    <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
+    <ScrollView testID="constellation-overview-scroll" scrollEnabled={!scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
       <Text style={{ color: c.foregroundMuted, fontSize: 12, marginRight: 3 }}>{t("research.messageRange.label")}</Text>
@@ -237,18 +232,31 @@ export function ResearchGraph({
     </View>
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
     <View style={{ flex: wide ? 1 : undefined, width: wide ? undefined : "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", gap: 8 }}>
-    <Text style={{ color: c.foreground, fontWeight: "600", fontSize: 14 }}>{t("research.graph")}</Text>
-    <View onLayout={event => setGraphViewportWidth(Math.floor(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, overflow: "hidden" }}>
-      <View style={{ width: fittedGraph.width, height: fittedGraph.height, alignSelf: "center" }}>
-      <View style={{ position: "absolute", left: fittedGraph.left, top: fittedGraph.top, width: graph.width, height: graph.height, backgroundColor: c.surface0, transform: [{ scale: fittedGraph.scale }] }}>
-        <MemberConnectionPaths connections={graph.connections} colors={c} selected={edge => selectedEdge(edge.from, edge.to)} focused={focused} colorOf={id => visuals.get(id, memberName(id)).avatarBg} />
-        {team.members.map(member => { const pos = graph.nodes.get(member.id)!; return <View key={member.id} style={{ position: "absolute", left: pos.x, top: pos.y }}>{node(member)}</View>; })}
-        <MemberConnectionCounts connections={graph.connections} colors={c} selected={edge => selectedEdge(edge.from, edge.to)} focused={focused}
-          colorOf={id => visuals.get(id, memberName(id)).avatarBg}
-          onSelect={edge => selectEdge(edge.from, edge.to)} label={edge => `${t("research.history.filterDirection", { from: memberName(edge.from), to: memberName(edge.to) })} (${edge.count})`} />
+    <MemberConstellation key={`${workspaceId}:${team.id}`} graph={graph} nodes={graphNodes} lead={lead.id} selected={selected}
+      onSelect={selectMember} onScrollLock={lockScroll} colors={c} rangeWindow={window} now={now} />
+    {selectedMember && <View testID="constellation-info-card" style={{ gap: 7, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, backgroundColor: c.surface1 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <MemberAvatar visual={visuals.get(selectedMember.id, memberName(selectedMember.id))} size={26} />
+        <Text style={{ color: c.foreground, fontWeight: "700" }}>{memberName(selectedMember.id)}</Text>
+        <Text style={{ color: selectedStatus === "error" ? c.statusDanger : selectedStatus === "attention" ? c.statusWarning : c.foregroundMuted, fontSize: 12 }}>{t(selectedStatusKey)}</Text>
       </View>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+        {selectedMember.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === selectedMember.roleId)?.name ?? selectedMember.roleId}
+        {" · "}{selectedSettings?.provider ?? selectedMember.launchSnapshot.provider}{" / "}{selectedSettings?.model ?? selectedMember.launchSnapshot.model}
+      </Text>
+      <Text style={{ color: c.foregroundMuted, fontWeight: "600", fontSize: 12 }}>{t("research.constellation.latestRequest")}</Text>
+      <Text numberOfLines={3} style={{ color: c.foreground, fontSize: 12 }}>{selectedRequest || t("research.constellation.noRequest")}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Pressable accessibilityRole="button" disabled={!selectedAgent || !navigation} onPress={() => selectedAgent && navigation?.openAgent({ agentId: selectedAgent })}
+          style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border, opacity: selectedAgent && navigation ? 1 : 0.55 }}>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.openChat")}</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => openFilteredFeed({ kind: "member", memberId: selectedMember.id, timeRange: range })}
+          style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: c.border }}>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>{t("research.constellation.viewMessages")}</Text>
+        </Pressable>
       </View>
-    </View>
+    </View>}
     <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.graphHint")}</Text>
     </View>
     <View style={{ width: wide ? 340 : "100%", flexShrink: 0, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, gap: 10, backgroundColor: c.surface1 }}>
@@ -258,7 +266,7 @@ export function ResearchGraph({
         const to = memberName(event.to);
         const fromVisual = visuals.get(event.from, from);
         const toVisual = visuals.get(event.to, to);
-        return <Pressable key={event.id} accessibilityRole="button" onPress={() => selectEdge(event.from, event.to)} style={{ paddingVertical: 8, gap: 5, borderBottomWidth: 1, borderColor: c.border }}>
+        return <Pressable key={event.id} accessibilityRole="button" onPress={() => openFilteredFeed({ kind: "pair", from: event.from, to: event.to, timeRange: range })} style={{ paddingVertical: 8, gap: 5, borderBottomWidth: 1, borderColor: c.border }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
             <MemberAvatar visual={fromVisual} size={22} />
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>

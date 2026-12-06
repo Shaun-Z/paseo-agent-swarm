@@ -277,9 +277,11 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
           promotion.item.specConfigHash === generatedHash([member, effective.roles.find(role => role.id === member.roleId)])
         : agent?.labels[CONFIG_LABEL] === fingerprint;
       const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
+      const spawnParentMemberId = generated?.launch.get(member.id)?.parent?.memberId;
       members.push({ id: member.id, agentId: agent?.id ?? null, status: agent?.requiresAttention ? "attention" : agent?.status ?? "missing", pending,
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
-        error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}) });
+        error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}),
+        ...(spawnParentMemberId ? { spawnParentMemberId } : {}) });
     }
   }
   return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,

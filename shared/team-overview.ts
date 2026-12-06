@@ -19,21 +19,23 @@ export function inOverviewWindow(timestamp: FeedMessage["timestamp"], window: Re
   return window === null || (timestamp !== null && timestamp >= window.start);
 }
 
+export type Communication = { from: string; to: string; latestTimestamp: number | null };
+
 export function summarizeOverview(messages: readonly FeedMessage[], window: ReturnType<typeof overviewWindow>) {
-  const edges = new Map<string, { from: string; to: string; count: number }>();
+  const edges = new Map<string, Communication>();
   const recent: (FeedMessage & { to: string })[] = [];
   let hasOlderMessages = false;
   for (const message of messages) {
     if (!isDirectedMessage(message)) continue;
     if (!inOverviewWindow(message.timestamp, window)) {
-      if (window && message.timestamp !== null && message.timestamp < window.start) hasOlderMessages = true;
+      if (message.timestamp !== null) hasOlderMessages = true;
       continue;
     }
 
     const key = JSON.stringify([message.from, message.to]);
     const edge = edges.get(key);
-    if (edge) edge.count++;
-    else edges.set(key, { from: message.from, to: message.to, count: 1 });
+    if (!edge) edges.set(key, { from: message.from, to: message.to, latestTimestamp: message.timestamp });
+    else if (message.timestamp !== null) edge.latestTimestamp = Math.max(edge.latestTimestamp ?? -Infinity, message.timestamp);
 
     const time = message.timestamp ?? -Infinity;
     const index = recent.findIndex(item => (item.timestamp ?? -Infinity) <= time);

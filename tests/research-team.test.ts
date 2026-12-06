@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canonical, changeLaunchProvider, launchFromProfile, messageEdges, ResearchTeamSchema } from "../shared/research-team";
-import { graphLine, memberGraph } from "../shared/member-graph";
+import { deriveConstellation, ForceLayout, nodeRadius, SETTLED_ENERGY } from "../shared/constellation";
 
 import { teamFixture } from "./fixtures/research";
 describe("research team identity", () => {
@@ -68,14 +68,22 @@ describe("observed member communication", () => {
   });
 });
 describe("member graph layout", () => {
-  it("keeps same-role members separately addressable and clips arrows to card boundaries", () => {
-    const graph = memberGraph(["lead", "coder-a", "coder-b", "review"], "lead");
-    expect(graph.nodes.size).toBe(4);
-    expect(graph.nodes.get("coder-a")).not.toEqual(graph.nodes.get("coder-b"));
-    const a = graph.nodes.get("coder-a")!, b = graph.nodes.get("coder-b")!;
-    const edge = graphLine(a, b)!;
-    expect(edge.x).toBe(a.x + a.width);
-    expect(edge.endX).toBe(b.x);
-    expect(edge.length).toBeGreaterThan(0);
+  it("keeps the orchestrator and same-role members separately addressable without overlapping", () => {
+    const graph = deriveConstellation(
+      [{ id: "lead" }, { id: "coder-a" }, { id: "coder-b" }, { id: "review" }],
+      [{ from: "coder-a", to: "coder-b", latestTimestamp: 1000 }],
+    );
+    expect(graph.ids).toEqual(["coder-a", "coder-b", "lead", "review"]);
+    const layout = new ForceLayout(graph, "lead");
+    for (let i = 0; i < 400; i++) {
+      if (layout.step() < SETTLED_ENERGY) break;
+    }
+    expect(layout.positions.size).toBe(4);
+    const a = layout.positions.get("coder-a")!;
+    const b = layout.positions.get("coder-b")!;
+    expect(a).not.toEqual(b);
+    expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(
+      nodeRadius(graph.neighbours.get("coder-a")!.size, false) + nodeRadius(graph.neighbours.get("coder-b")!.size, false),
+    );
   });
 });
