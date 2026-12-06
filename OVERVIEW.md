@@ -26,6 +26,8 @@ The team panel offers contextual hints for requesting an Orchestrator proposal, 
 
 The Team feed records each new session when a spawned member is restored or re-spawned.
 
+In **General**, turn on **Limit automatic spawns** to save a per-Swarm rolling limit in `spawnPolicy.rate`. Set `windowMinutes` (1–1,440) and `maxSpawns` (0–1,000). The panel shows usage for the saved window. Requests over the limit go to **Proposals**, and the tool reports when another rate slot opens. A maximum of zero sends every new spawn request to review. Manual approvals and restores are outside the rate count.
+
 Provider-native subagents, such as Claude's Agent tool, run inside one member's session. They are not Swarm members and are outside these limits.
 
 ## Orchestrator proposals

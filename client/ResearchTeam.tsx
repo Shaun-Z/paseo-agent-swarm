@@ -404,7 +404,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.file && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.fileHint")}</Text>}
     </View>}
     {visibleSection === "team" && hintPreferences && <SpawnControls key={proposalWorkspace} preferences={hintPreferences}
-      saved={data.team?.spawnPolicy} roles={data.team?.roles ?? []} hasMembers={!!data.generatedMembers?.length} colors={c} />}
+      saved={data.team?.spawnPolicy} rateStatus={data.spawnRateStatus} roles={data.team?.roles ?? []}
+      hasMembers={!!data.generatedMembers?.length} colors={c} />}
     {visibleSection === "team" && proposalWorkspace && data.team && <ConcurrencyControls key={`concurrency:${proposalWorkspace}`}
       workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} colors={c} />}
     {visibleSection === "roles" && <>

@@ -26,7 +26,7 @@ import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, type GeneratedIntent } from "./generated-layer";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
 
 type Api = PluginHandlerContext["paseo"];
@@ -223,6 +223,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   let teamIdEditable = false;
   let dismissedHints: HintId[] | undefined;
   let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
+  let rateStatus: RpcOutput<typeof researchReadRpc>["spawnRateStatus"];
   if (team && workspace && own) {
     try {
       const dismissed = await readHintDismissals(project.root, team.id);
@@ -238,7 +239,9 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     let effective = team;
     let generated: ReturnType<typeof effectiveGenerated> | undefined;
     try {
-      generated = effectiveGenerated(team, await activeGenerated(await realpath(project.root), project.id, team, workspace.id));
+      const { active, history } = await generatedApprovalState(await realpath(project.root), project.id, team, workspace.id);
+      generated = effectiveGenerated(team, active);
+      rateStatus = spawnRateStatus(team.spawnPolicy?.rate, history, Date.now());
       effective = generated.team;
       generatedMembers = generated.members;
       concurrencyStatus = await teamConcurrencyStatus({ root: await realpath(project.root), projectId: project.id,
@@ -281,6 +284,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   }
   return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
     ...(dismissedHints?.length ? { dismissedHints } : {}),
+    ...(rateStatus ? { spawnRateStatus: rateStatus } : {}),
     ...(concurrencyStatus ? { concurrencyStatus } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */

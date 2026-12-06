@@ -201,7 +201,10 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
 
     const launch = await chooseLaunch(api);
     const provider = SpawnProviderSchema.parse(launch.provider);
-    const spawnPolicy: SpawnPolicy = { autoApprove: true, maxGeneratedMembers: 2, maxDepth: 2, allowedProviders: [provider] };
+    const spawnPolicy: SpawnPolicy = {
+      autoApprove: true, maxGeneratedMembers: 2, maxDepth: 2, allowedProviders: [provider],
+      rate: { windowMinutes: 60, maxSpawns: 2 },
+    };
     team = {
       version: 2,
       id: teamId(),
@@ -365,12 +368,12 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
     workerAgentId = reset.agentId;
   }, 120_000);
 
-  it("spawns generated members within policy, terminates one with records kept, then Stop All", async () => {
+  it("spawns two members, sends an over-rate request to review, then stops generated members", async () => {
     const scope = {
       projectRoot: realRoot, workspaceId, teamId: team.id, senderMemberId: "lead", senderAgentId: leadAgentId,
       paseo: api as unknown as AgentToolContext["paseo"],
     };
-    const spawn = async (suffix: string) => {
+    const requestSpawn = async (suffix: string) => {
       const input = {
         memberId: `generated-${suffix}`,
         name: `Generated ${suffix}`,
@@ -383,7 +386,10 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
         signal: new AbortController().signal,
       });
       if (result.isError) throw new Error(result.text ?? "spawn failed");
-      const outcome = result.structuredContent as { status: string; memberId: string; agentId: string };
+      return result.structuredContent as { status: string; memberId: string; agentId: string };
+    };
+    const spawn = async (suffix: string) => {
+      const outcome = await requestSpawn(suffix);
       expect(outcome.status).toBe("spawned");
       await waitIdle(api, outcome.agentId);
       return outcome;
@@ -406,6 +412,14 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
     expect(existsSync(absolute(join(generatedDirectory, firstRecord!.file)))).toBe(true);
 
     const second = await spawn("two");
+    const pending = await requestSpawn("three");
+    expect(pending).toMatchObject({
+      status: "pending", reason: expect.stringContaining("rate limit"), nextAvailableAt: expect.any(String),
+    });
+    expect(await requestSpawn("three")).toEqual(pending);
+    const atCapacity = await readResearch({ workspaceId }, context());
+    expect(atCapacity.spawnRateStatus).toMatchObject({ used: 2, maxSpawns: 2, windowMinutes: 60 });
+    expect(atCapacity.generatedMembers?.map(member => member.id)).toEqual([second.memberId]);
     const stopped = await stopGenerated({ workspaceId }, context());
     expect(stopped.failed).toEqual([]);
     expect(stopped.terminated).toContain(second.memberId);
@@ -413,6 +427,7 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
     const afterStop = await readResearch({ workspaceId }, context());
     expect(afterStop.generatedMembers?.map(member => member.id)).not.toContain(second.memberId);
     expect(afterStop.team?.spawnPolicy?.autoApprove).toBe(false);
+    expect(afterStop.team?.spawnPolicy?.rate).toEqual(team.spawnPolicy?.rate);
     const stoppedRecord = (await generatedRecords(absolute(generatedDirectory))).find(record => record.intent.members.some(member => member.id === second.memberId));
     expect(stoppedRecord).toBeDefined();
     expect(stoppedRecord!.removed).toContain(second.memberId);

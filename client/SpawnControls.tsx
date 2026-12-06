@@ -6,7 +6,7 @@ import { Pressable, Switch, Text, TextInput, View } from "react-native";
 import type { z } from "zod";
 import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
 import { generatedLimit, requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
-import { SpawnPolicySchema, SpawnProviderSchema, type SpawnPolicy } from "../shared/spawn-policy";
+import { SpawnPolicySchema, SpawnProviderSchema, SpawnRateSchema, type SpawnPolicy, type SpawnRateStatus } from "../shared/spawn-policy";
 import { rolesWithSpawnGrant } from "../shared/swarm-grants";
 import type { ResearchTeam } from "../shared/research-team";
 import type { SpawnProposalViewSchema } from "../shared/swarm-spawn";
@@ -16,14 +16,15 @@ import { TeamAction } from "./TeamControls";
 import { DismissibleHint, type HintPreferences } from "./DismissibleHint";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
+const rateFields = { windowMinutes: "spawn.rateWindowMinutes", maxSpawns: "spawn.rateMaxSpawns" } as const;
 const limitKeys = {
   claude: "generatedMembers.limitClaude", opencode: "generatedMembers.limitOpencode",
   pi: "generatedMembers.limitPi", codex: "generatedMembers.limitCodex", agy: "generatedMembers.limitAgy",
   unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
-export function SpawnControls({ preferences, saved, hasMembers, roles, colors }: {
-  preferences: HintPreferences; saved?: SpawnPolicy; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
+export function SpawnControls({ preferences, saved, rateStatus, hasMembers, roles, colors }: {
+  preferences: HintPreferences; saved?: SpawnPolicy; rateStatus?: SpawnRateStatus; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
 }) {
   const { t } = useTranslation(messages);
   const { workspaceId } = preferences;
@@ -34,6 +35,12 @@ export function SpawnControls({ preferences, saved, hasMembers, roles, colors }:
   const [draft, setDraft] = useState<SpawnPolicy | null>(null);
   const [confirmingProvider, setConfirmingProvider] = useState<SpawnPolicy["allowedProviders"][number]>();
   const current = draft ?? policy;
+  const rate = current.rate;
+  const rateValid = !rate || SpawnRateSchema.safeParse(rate).success;
+  const enableRate = (enabled: boolean) => {
+    const { rate: previous, ...withoutRate } = current;
+    setDraft(enabled ? { ...withoutRate, rate: previous ?? policy.rate ?? { windowMinutes: 60, maxSpawns: 6 } } : withoutRate);
+  };
   const spawningRoles = rolesWithSpawnGrant(roles);
   const roleHint = spawningRoles.length
     ? t("guidance.spawnRoles", { roles: spawningRoles.map(role => `${role.name} (${role.id})`).join(", ") })
@@ -70,6 +77,21 @@ export function SpawnControls({ preferences, saved, hasMembers, roles, colors }:
           if (/^\d{0,6}$/.test(text)) setDraft({ ...current, [key]: Number(text) });
         }} style={{ color: colors.foreground, borderColor: colors.border, borderWidth: 1, borderRadius: 6, padding: 8 }} />
     </View>)}
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <Switch accessibilityLabel={t("spawn.rateEnabled")} disabled={busy} value={!!rate} onValueChange={enableRate} />
+      <Text style={{ color: colors.foreground }}>{t("spawn.rateEnabled")}</Text>
+    </View>
+    {rate && <View style={{ gap: 6 }}>
+      {(["windowMinutes", "maxSpawns"] as const).map(key => <View key={key} style={{ gap: 4 }}>
+        <Text style={{ color: colors.foreground }}>{t(rateFields[key])}</Text>
+        <TextInput accessibilityLabel={t(rateFields[key])} keyboardType="number-pad" editable={!busy}
+          value={String(rate[key])} onChangeText={text => {
+            if (/^\d{0,4}$/.test(text)) setDraft({ ...current, rate: { ...rate, [key]: Number(text) } });
+          }} style={{ color: colors.foreground, borderColor: colors.border, borderWidth: 1, borderRadius: 6, padding: 8 }} />
+      </View>)}
+      {!rateValid && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{t("spawn.rateInvalid")}</Text>}
+      {rateStatus && <Text style={{ color: colors.foregroundMuted }}>{t("spawn.rateUsage", rateStatus)}</Text>}
+    </View>}
     <Text style={{ color: colors.foreground }}>{t("spawn.providers")}</Text>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
       {SpawnProviderSchema.options.map(provider => {
@@ -93,7 +115,7 @@ export function SpawnControls({ preferences, saved, hasMembers, roles, colors }:
       </View>
     </View>}
     <View style={{ flexDirection: "row", gap: 8 }}>
-      <TeamAction colors={colors} label={t("spawn.save")} icon="Check" disabled={busy || !draft || !!confirmingProvider} onPress={() => save.mutate()} />
+      <TeamAction colors={colors} label={t("spawn.save")} icon="Check" disabled={busy || !draft || !rateValid || !!confirmingProvider} onPress={() => save.mutate()} />
       <TeamAction colors={colors} label={t("spawn.stopAll")} icon="Square" danger disabled={busy || (!hasMembers && !policy.autoApprove)} onPress={() => stopAll.mutate()} />
     </View>
     {!!stopAll.data?.failed.length && <Text style={{ color: colors.statusDanger }}>{t("spawn.stopFailed", { members: stopAll.data.failed.join(", ") })}</Text>}

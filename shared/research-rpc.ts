@@ -1,6 +1,6 @@
 import { MemberMigrationRequestSchema, MigrationConfirmSchema, MigrationPreviewSchema, MigrationResultSchema, MigrationTargetSchema } from "./member-migration";
 import { ConcurrencyPolicySchema, ConcurrencyStatusSchema } from "./concurrency-policy";
-import { SpawnPolicySchema } from "./spawn-policy";
+import { SpawnPolicySchema, SpawnRateStatusSchema } from "./spawn-policy";
 import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
@@ -108,6 +108,7 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
   generatedMembers: z.array(MemberSchema).optional(),
   concurrencyStatus: ConcurrencyStatusSchema.optional(),
+  spawnRateStatus: SpawnRateStatusSchema.optional(),
   dismissedHints: DismissedHintsSchema.optional(),
   teamIdEditable: z.boolean().optional(),
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),

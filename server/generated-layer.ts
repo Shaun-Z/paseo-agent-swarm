@@ -4,6 +4,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 import { MemberSelectionSchema } from "../shared/member-proposal-v2";
 import { MEMBER_LABEL, TEAM_LABEL, canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type ResearchTeam } from "../shared/research-team";
+import type { SpawnPolicy, SpawnRateStatus } from "../shared/spawn-policy";
 import { utf8Bytes } from "../shared/swarm-proposal";
 import { SpawnParentSchema } from "../shared/swarm-spawn";
 import { teamStateDirectory } from "../shared/team-storage";
@@ -63,6 +64,7 @@ const IntentSchema = z.object({
   projectId: z.string(), teamId: ResearchIdSchema, workspaceId: z.string(), policyRevision: z.literal(GENERATED_POLICY),
   orchestratorMemberId: ResearchIdSchema,
   parent: SpawnParentSchema.optional(),
+  automaticSpawn: z.literal(true).optional(),
   spawnRequestHash: z.hash("sha256").optional(),
   supersededSpawnProposals: z.record(z.uuid(), z.hash("sha256")).optional(),
   roleOwners: z.record(ResearchIdSchema, z.string().regex(/^[0-9a-f-]{36}\.[1-9]\d*$/)).optional(),
@@ -164,6 +166,7 @@ export async function generatedEntries(store: HostStore) {
       throw new Error("A generated member approval does not match its host record.");
     }
     const key = generatedKey(intent);
+    // Teardown retires the Swarm's receipts, so they no longer contribute to its spawn rate.
     if (await readJson(store.home, `${store.dir}/${key}.retired.json`, ApprovalSchema)) continue;
     const approved = await readJson(store.home, `${store.dir}/${key}.approved.json`, ApprovalSchema);
     const failed = files.includes(`${key}.failed.json`);
@@ -243,7 +246,7 @@ export async function retireGeneratedApprovals(root: string, projectId: string, 
   for (const entry of await generatedEntries(store)) await finishGeneratedApproval(store, entry.key, "retired");
 }
 
-export async function activeGenerated(root: string, projectId: string, team: ResearchTeam, workspaceId: string) {
+export async function generatedApprovalState(root: string, projectId: string, team: ResearchTeam, workspaceId: string) {
   const store = await hostStore(root, projectId, team.id);
   const mirror = await mirrorDirectory(root, team.id);
   for (const name of await filesIn(root, mirror)) {
@@ -251,8 +254,9 @@ export async function activeGenerated(root: string, projectId: string, team: Res
       throw new Error("The generated manifest has no matching host approval.");
     }
   }
-  if (!store) return [];
-  const entries = (await generatedEntries(store)).filter(entry => entry.status === "approved" && entry.intent.workspaceId === workspaceId);
+  if (!store) return { active: [], history: [] };
+  const history = await generatedEntries(store);
+  const entries = history.filter(entry => entry.status === "approved" && entry.intent.workspaceId === workspaceId);
   for (const { key, intent } of entries) {
     if (!mirrorMatches(await projectImportText(root, `${mirror}/${intentName(key)}`), intent)) {
       throw new Error("The generated manifest differs from the host approval.");
@@ -276,7 +280,24 @@ export async function activeGenerated(root: string, projectId: string, team: Res
       (entry.promotions ??= []).push(item);
     }
   }
-  return entries;
+  return { active: entries, history };
+}
+
+export async function activeGenerated(root: string, projectId: string, team: ResearchTeam, workspaceId: string) {
+  return (await generatedApprovalState(root, projectId, team, workspaceId)).active;
+}
+
+export function spawnRateStatus(rate: SpawnPolicy["rate"], history: readonly Entry[], now: number): SpawnRateStatus | undefined {
+  if (!rate) return;
+  const windowMs = rate.windowMinutes * 60_000;
+  const approvals = history.flatMap(({ status, intent }) => {
+    if (status !== "approved" || !intent.automaticSpawn) return [];
+    const approvedAt = Date.parse(intent.approvedAt);
+    return approvedAt > now - windowMs ? [approvedAt] : [];
+  }).sort((a, b) => a - b);
+  const used = approvals.length;
+  const opening = rate.maxSpawns > 0 && used >= rate.maxSpawns ? approvals[used - rate.maxSpawns] : undefined;
+  return { ...rate, used, nextAvailableAt: opening === undefined ? null : new Date(opening + windowMs).toISOString() };
 }
 
 /** Only reserved Pi and Codex creates can attach dormant tools before the approval commits. */

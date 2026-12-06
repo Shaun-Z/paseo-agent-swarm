@@ -58,6 +58,8 @@ The team panel offers contextual hints for requesting an Orchestrator proposal, 
 
 The Team feed records each new session when a spawned member is restored or re-spawned.
 
+In **General**, turn on **Limit automatic spawns** to save a per-Swarm rolling limit in `spawnPolicy.rate`. Set `windowMinutes` (1–1,440) and `maxSpawns` (0–1,000). Requests over the limit go to **Proposals**, and the tool reports when another rate slot opens. A maximum of zero sends every new spawn request to review. Manual approvals and restores are outside the rate count.
+
 Provider-native subagents, such as Claude's Agent tool, stay inside one member's session and are not Swarm members.
 
 ## Team configuration and activity
@@ -217,6 +219,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 ## Limitations
 
 - Hint dismissals are specific to the team on the current host. The spawn-role hint reappears when the set of Roles with `swarm.spawn` changes. The automatic approval warning stays visible while no Role has that grant.
+- The spawn-rate usage display uses the saved window. Editing the draft does not change the window the server enforces until Save.
 
 - Paseo's daemon-wide `daemon.appendSystemPrompt` applies to every agent, including Swarm members. The plugin cannot suppress it. Put instructions shared by one Swarm in `commonPromptFiles` in the team definition. Reserve `daemon.appendSystemPrompt` for instructions intended for every agent on the daemon.
 - In General, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue. Deferred messages expire after 30 minutes by default, and resume on the next team activity or panel refresh after a plugin reload. Native sends, human turns and provider subagents bypass the cap.
