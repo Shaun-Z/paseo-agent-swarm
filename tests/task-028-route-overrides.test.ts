@@ -457,7 +457,8 @@ describe("TASK-028 4. Docs, UI route-override/confidence rendering, and 4-langua
 
     for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
       expect(resource.modelGuide.routeOverrides.trim().length, locale).toBeGreaterThan(0);
-      expect(resource.modelGuide.maxOutput, locale).toContain("{{count}}");
+      expect(resource.modelGuide.maxOutput_one, locale).toContain("{{count}}");
+      expect(resource.modelGuide.maxOutput_other, locale).toContain("{{count}}");
       expect(Object.keys(resource.modelGuide).sort(), locale).toEqual(Object.keys(en.modelGuide).sort());
     }
   });

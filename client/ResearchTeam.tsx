@@ -13,6 +13,7 @@ import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { z } from "zod";
 import { researchApplyRpc, researchGeneratedRemoveRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { buildMemberVisuals } from "../shared/member-identity";
+import { memberStatusLabel, memberStatusTone } from "../shared/member-status";
 import { canonical, launchFromProfile, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
@@ -158,14 +159,15 @@ export function ResearchGraph({
   });
   const leadState = memberStates.get(lead.id);
   const working = data.members.filter(member => member.status === "running" || member.status === "initializing").length;
-  const attention = data.members.filter(member => member.status === "attention" || member.status === "error" || member.error).length;
+  const attention = data.members.filter(member => {
+    const tone = memberStatusTone(member.status);
+    return member.error || tone === "statusWarning" || tone === "statusDanger";
+  }).length;
   const pending = data.members.filter(member => member.pending).length;
   const wide = contentWidth >= 1040;
-  const statusKeys = { missing: "research.status.missing", initializing: "research.status.initializing", idle: "research.status.idle", running: "research.status.running", closed: "research.status.closed", error: "research.status.error", attention: "research.status.attention" } as const;
   const selectedMember = team.members.find(member => member.id === selected);
   const selectedState = selectedMember && memberStates.get(selectedMember.id);
   const selectedStatus = selectedState?.error ? "error" : selectedState?.status ?? "missing";
-  const selectedStatusKey = statusKeys[selectedStatus as keyof typeof statusKeys] ?? statusKeys.error;
   const selectedSettings = selectedState?.sessionSettings;
   const selectedAgent = selectedState?.agentId;
   const selectedRequest = selectedAgent ? requests.get(selectedAgent) : undefined;
@@ -243,12 +245,14 @@ export function ResearchGraph({
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <MemberAvatar visual={visuals.get(selectedMember.id, memberName(selectedMember.id))} size={26} />
         <Text style={{ color: c.foreground, fontWeight: "700" }}>{memberName(selectedMember.id)}</Text>
-        <Text style={{ color: selectedStatus === "error" ? c.statusDanger : selectedStatus === "attention" ? c.statusWarning : c.foregroundMuted, fontSize: 12 }}>{t(selectedStatusKey)}</Text>
+        <Text style={{ color: c[memberStatusTone(selectedStatus) ?? "foregroundMuted"], fontSize: 12 }}>{t(memberStatusLabel(selectedStatus))}</Text>
       </View>
       <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {selectedMember.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === selectedMember.roleId)?.name ?? selectedMember.roleId}
-        {" · "}{selectedSettings?.provider ?? selectedMember.launchSnapshot.provider}{" / "}{selectedSettings?.model ?? selectedMember.launchSnapshot.model}
       </Text>
+      {selectedSettings
+        ? <SettingsLine settings={selectedSettings} launchSnapshot={selectedMember.launchSnapshot} colors={c} />
+        : <SettingsLine settings={selectedMember.launchSnapshot} saved colors={c} />}
       {selectedParent && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {t("research.constellation.spawnedBy", { parent: memberName(selectedParent) })}
       </Text>}
@@ -497,6 +501,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {!draft.members.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Users" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyMembers")}</Text></View>}
     {draft.members.map(member => {
       const mv = draftVisuals.get(member.id, member.name ?? member.id);
+      const savedLaunch = data.team?.members.find(saved => saved.id === member.id)?.launchSnapshot;
       const autoVisual = buildMemberVisuals({
         members: draft.members.map(entry => {
           if (entry.rowKey !== member.rowKey) return entry;
@@ -545,8 +550,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.profiles.some(profile => profile.id === member.profileBinding && canonical(launchFromProfile(profile)) !== canonical(member.launchSnapshot)) && <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.launch.customized")}</Text>}
       <MemberLaunchEditor key={member.rowKey} value={member.launchSnapshot} cwd={data.project.root} colors={c} onChange={launchSnapshot => changeDraft(current => updateEditorMember(current, member.rowKey, { launchSnapshot }))} />
       <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.launch.sessionHint")}</Text>
-      {data.team?.members.filter(saved => saved.id === member.id).map(saved => <SettingsLine key={saved.id} settings={saved.launchSnapshot} saved colors={c} />)}
-      <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} colors={c} />
+      {savedLaunch && <SettingsLine settings={savedLaunch} saved colors={c} />}
+      <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} launchSnapshot={savedLaunch} colors={c} />
       {(() => { const state = data.members.find(m => m.id === member.id); return <>
         {state?.pending && <Text style={{ color: c.statusWarning, fontSize: 11 }}>{t("research.ui.pending")}</Text>}
         {state?.error && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{state.error}</Text>}
@@ -590,7 +595,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.generatedMembers.map(member => <View key={member.id} style={{ gap: 6 }}>
         <Text style={{ color: c.foreground }}>{member.name ?? member.id} · {member.roleId}</Text>
         <SettingsLine settings={member.launchSnapshot} saved colors={c} />
-        <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} colors={c} />
+        <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} launchSnapshot={member.launchSnapshot} colors={c} />
         {removeId === member.id ? <>
           <Text style={{ color: c.statusWarning }}>{t("generatedMembers.confirmRemoval", { member: member.name ?? member.id })}</Text>
           {button(t("generatedMembers.remove"), () => remove.mutate(member.id), remove.isPending, "Trash2", false, false, true)}

@@ -12,6 +12,7 @@ import {
 } from "../shared/constellation";
 import { withAlpha } from "../shared/color";
 import type { MemberVisual } from "../shared/member-identity";
+import { memberStatusTone } from "../shared/member-status";
 import { subagentKey } from "../shared/subagents";
 import type { OverviewSubagentGroup } from "./useOverviewSubagents";
 import type { overviewWindow } from "../shared/team-overview";
@@ -456,7 +457,9 @@ export function MemberConstellation({
           const agents = nativeSubagents.get(node.id);
           const opacity = highlighted && !highlighted.has(node.id) ? 0.24 : 1;
           const running = node.status === "running";
-          const ring = node.status === "error" ? colors.statusDanger : node.status === "attention" ? colors.statusWarning
+          const unread = node.status === "unread";
+          const ringTone = memberStatusTone(node.status);
+          const ring = unread ? colors.accent : ringTone ? colors[ringTone]
             : running || node.status === "initializing" || selected === node.id ? colors.accent : colors.border;
           return <View key={node.id} ref={position.target.bind} collapsable={false}
             style={{ position: "absolute", left: 0, top: 0, width: 1, height: 1, overflow: "visible" }}>
@@ -468,7 +471,7 @@ export function MemberConstellation({
               style={{ position: "absolute", left: -r, top: -r, width: r * 2, height: r * 2, borderRadius: r,
                 backgroundColor: satellite ? withAlpha(node.visual.avatarBg, 0.57) : colors.surface0,
                 alignItems: "center", justifyContent: "center", opacity,
-                borderWidth: running ? 0 : selected === node.id ? 3 : satellite ? 1 : 2, borderColor: ring }}>
+                borderWidth: running ? 0 : unread ? 1 : selected === node.id ? 3 : satellite ? 1 : 2, borderColor: ring }}>
               {running && <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0,
                 borderWidth: selected === node.id ? 3 : 2, borderColor: ring, borderRadius: r, opacity: pulse }} />}
               {!satellite && <NodeAvatar visual={node.visual} size={r * 2 - 8} showOrchestratorRing={false} />}

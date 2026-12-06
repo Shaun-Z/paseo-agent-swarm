@@ -9,19 +9,10 @@ import { useEffect, useMemo } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { withAlpha } from "../shared/color";
 import { buildMemberVisuals } from "../shared/member-identity";
+import { memberStatusLabel, memberStatusTone } from "../shared/member-status";
 import { messages } from "./i18n";
 import { MemberAvatar, useProviderIcons } from "./MemberAvatar";
 import { useResearch } from "./ResearchTeam";
-
-const STATUS_KEYS = {
-  missing: "research.status.missing",
-  initializing: "research.status.initializing",
-  idle: "research.status.idle",
-  running: "research.status.running",
-  closed: "research.status.closed",
-  error: "research.status.error",
-  attention: "research.status.attention",
-} as const;
 
 type ResearchData = ReturnType<typeof useResearch>["data"];
 
@@ -235,7 +226,7 @@ export function TeamHeaderPopover({
             const roleLabel = member.id === team.orchestratorMemberId
               ? t("orchestrator")
               : (roleNames.get(member.roleId) ?? member.roleId);
-            const statusKey = STATUS_KEYS[(state?.status ?? "missing") as keyof typeof STATUS_KEYS] ?? STATUS_KEYS.error;
+            const status = state?.error ? "error" : state?.status ?? "missing";
             const canFocus = Boolean(state?.agentId);
 
             return (
@@ -283,7 +274,7 @@ export function TeamHeaderPopover({
                     ) : null}
                   </View>
                   <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11 }}>
-                    {roleLabel} · {t(statusKey)}
+                    {roleLabel} · <Text style={{ color: c[memberStatusTone(status) ?? "foregroundMuted"] }}>{t(memberStatusLabel(status))}</Text>
                   </Text>
                 </View>
                 {canFocus ? (

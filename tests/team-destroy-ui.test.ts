@@ -25,8 +25,17 @@ describe("#4 destroy UI text exists in all four languages", () => {
   it.each(Object.keys(resources) as (keyof typeof resources)[])("defines every rendered destroy key in %s", language => {
     for (const key of destroyKeys()) {
       const value = lookup(resources[language], key);
-      expect(typeof value, `${language}:${key}`).toBe("string");
-      expect(String(value).trim()).not.toBe("");
+      if (value !== undefined) {
+        expect(typeof value, `${language}:${key}`).toBe("string");
+        expect(String(value).trim()).not.toBe("");
+        continue;
+      }
+      for (const suffix of ["_one", "_other"] as const) {
+        const plural = lookup(resources[language], `${key}${suffix}`);
+        expect(typeof plural, `${language}:${key}${suffix}`).toBe("string");
+        expect(String(plural).trim()).not.toBe("");
+        expect(String(plural), `${language}:${key}${suffix}`).toContain("{{count}}");
+      }
     }
   });
 });
