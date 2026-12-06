@@ -1,7 +1,7 @@
 {
   "name": "paseo-agent-swarm",
   "private": true,
-  "version": "0.5.9",
+  "version": "0.5.10",
   "description": "Project-scoped agent teams with reusable member sessions and profile-based research collaboration.",
   "files": [
     "paseo-plugin.json",
