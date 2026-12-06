@@ -205,7 +205,7 @@ describe("TASK-056 archived transcript failures", () => {
     const h = host({ "agent-tester-live": "ok" }, calls);
     mockPaseo.mockReturnValue(h.paseo);
     renderGraph(state({ live: [{ id: "tester", agentId: "agent-tester-live" }] }));
-    await screen.findByText("No recorded member messages in the current sessions.");
+    await screen.findByText("No recorded member messages.");
 
     const handler = h.subscriptions.get("agent-tester-live")!;
     act(() => handler({ agentId: "agent-other", event: { type: "error", error: "wrong-agent error" } }));

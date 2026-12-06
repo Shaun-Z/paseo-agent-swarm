@@ -297,19 +297,26 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-/** Builds a unified Discord/Slack-style team chat feed from structured ledger + raw Timeline pages. */
-export function buildTeamFeed(input: {
+type TeamMessageSources = {
   pages: readonly HistoryPage[];
   structured?: readonly StructuredFeedMessage[];
   events?: readonly FeedMessage[];
   identities: ReadonlyMap<string, string>;
   orchestratorMemberId: string;
-  options?: TeamFeedOptions;
-}): TeamFeedResult {
+};
+
+export interface MergedTeamMessages {
+  orderedMessages: readonly FeedMessage[];
+  threadTitles: ReadonlyMap<string, string>;
+}
+
+export function buildTeamFeed(input: TeamMessageSources & { options?: TeamFeedOptions }): TeamFeedResult {
+  return buildTeamFeedView(mergeTeamMessages(input), input.orchestratorMemberId, input.options);
+}
+
+/** Merges the structured ledger and native Timeline pages before applying view filters. */
+export function mergeTeamMessages(input: TeamMessageSources): MergedTeamMessages {
   const { pages, structured = [], identities, orchestratorMemberId } = input;
-  const showOrchestratorReplies = input.options?.showOrchestratorReplies ?? true;
-  const showAllReplies = input.options?.showAllReplies ?? false;
-  const showEvents = input.options?.showEvents ?? false;
 
   const inboundMap = new Map<string, InternalInbound>();
   const outboundCalls = new Map<string, OutboundCall>();
@@ -465,15 +472,21 @@ export function buildTeamFeed(input: {
   const inboundList = [...inboundMap.values()];
   const matchedInboundIds = new Set<string>();
   const fusedRecords: InternalInbound[] = [];
-  const messageRows = inboundList.filter(row => row.kind === "message");
+  const messagesByPair = new Map<string, InternalInbound[]>();
+  for (const row of inboundList) {
+    if (row.kind !== "message") continue;
+    const key = JSON.stringify([row.from, row.to]);
+    const rows = messagesByPair.get(key) ?? [];
+    rows.push(row);
+    messagesByPair.set(key, rows);
+  }
   const structuredSeqs = new Set<number>();
 
   for (const record of structured) {
     if (structuredSeqs.has(record.seq)) continue;
     structuredSeqs.add(record.seq);
-    const match = messageRows.find(row => {
+    const match = messagesByPair.get(JSON.stringify([record.fromMemberId, record.toMemberId]))?.find(row => {
       if (matchedInboundIds.has(row.id)) return false;
-      if (row.from !== record.fromMemberId || row.to !== record.toMemberId) return false;
       if (row.rawMessageId === record.deliveryId || row.callId === record.deliveryId) return true;
       if (row.seqNumber !== undefined && row.seqNumber === record.seq) return true;
       const delta = forwardTimeDelta(record.timestamp, row.timestamp);
@@ -553,7 +566,7 @@ export function buildTeamFeed(input: {
     };
   });
 
-  messages.push(...(input.events ?? []));
+  for (const event of input.events ?? []) messages.push({ ...event });
   const byId = new Map(messages.map(msg => [msg.id, msg]));
   const bySeq = new Map<number, FeedMessage>();
   const threadTitles = new Map<string, string>();
@@ -640,8 +653,20 @@ export function buildTeamFeed(input: {
     }
   }
 
-  // Causal topological sort.
-  const allSorted = causalSort(messages);
+  return { orderedMessages: causalSort(messages), threadTitles };
+}
+
+export function buildTeamFeedView(
+  { orderedMessages, threadTitles }: MergedTeamMessages,
+  orchestratorMemberId: string,
+  options?: TeamFeedOptions,
+): TeamFeedResult {
+  const showOrchestratorReplies = options?.showOrchestratorReplies ?? true;
+  const showAllReplies = options?.showAllReplies ?? false;
+  const showEvents = options?.showEvents ?? false;
+  // Inferred threads annotate the view's messages. The shared merge stays independent of visibility.
+  const allSorted = orderedMessages.map(msg => ({ ...msg }));
+  const byId = new Map(allSorted.map(msg => [msg.id, msg]));
 
   // Filter visibility according to panel toggles.
   const isVisible = (msg: FeedMessage) => {

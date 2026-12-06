@@ -8,17 +8,17 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTabState, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { z } from "zod";
 import { researchApplyRpc, researchGeneratedRemoveRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { buildMemberVisuals } from "../shared/member-identity";
-import { canonical, launchFromProfile, messageEdges, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { canonical, launchFromProfile, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
-import { teamHistory } from "../shared/team-history";
+import { OverviewRangeSchema, overviewWindow, summarizeOverview, type OverviewRange } from "../shared/team-overview";
 import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
-import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel } from "./TeamFeedPanel";
+import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel, useTeamFeedMessages } from "./TeamFeedPanel";
 import { teamHistorySources, useTeamHistory } from "./useTeamHistory";
 import { TeamHistoryStatus } from "./TeamHistoryStatus";
 import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
@@ -89,25 +89,54 @@ export function ResearchGraph({
   const c = theme.colors;
   const [tabState, setTabState] = useTabState(panelTab, DashboardTabStateSchema, DEFAULT_DASHBOARD_TAB_STATE);
   const tab = tabState.section;
-  const setTab = (section: "overview" | "feed") => setTabState({ ...tabState, section });
   const [contentWidth, setContentWidth] = useState(0);
   const [graphViewportWidth, setGraphViewportWidth] = useState(0);
-  const [edgeFilter, setEdgeFilter] = useState<{ from: string; to: string } | null>(null);
-  const activeIds = new Set(data.members.flatMap(member => member.agentId ? [member.agentId] : []));
-  const history = useTeamHistory(teamHistorySources(data.identities, data.members));
+  const [edgeFilter, setEdgeFilter] = useState<{ from: string; to: string; timeRange: OverviewRange } | null>(null);
+  const setTab = (section: "overview" | "feed") => {
+    if (section === "feed") setEdgeFilter(null);
+    setTabState({ ...tabState, section });
+  };
+  const historySources = useMemo(() => teamHistorySources(data.identities, data.members), [data.identities, data.members]);
+  const history = useTeamHistory(historySources);
+  const source = useTeamFeedMessages(workspaceId, data.team, historySources, history.pages);
   const providerIcons = useProviderIcons();
-  const pages = history.pages.filter(page => activeIds.has(page.recipient));
-  if (!data.team) return null;
-  const team = { ...data.team, members: [...data.team.members, ...data.generatedMembers ?? []] };
-  const events = teamHistory(history.pages, new Map(Object.entries(data.identities)));
-  const edges = messageEdges(pages, new Map(Object.entries(data.identities)));
+  const team = useMemo(() => data.team && ({
+    ...data.team,
+    members: [...data.team.members, ...(data.generatedMembers ?? [])],
+  }), [data.team, data.generatedMembers]);
+  const range = tabState.timeRange;
+  // Refresh the rolling window with the existing ledger poll, even when its messages are unchanged.
+  const now = useMemo(() => Date.now(), [range, source.merged, source.updatedAt]);
+  const window = useMemo(() => overviewWindow(range, now), [range, now]);
+  const edgeRange = edgeFilter?.timeRange ?? "all";
+  const edgeWindow = useMemo(() => overviewWindow(edgeRange, now), [edgeRange, now]);
+  const { edges, recent, hasOlderMessages } = useMemo(
+    () => summarizeOverview(source.merged?.orderedMessages ?? [], window),
+    [source.merged, window],
+  );
+  const graph = useMemo(() => team
+    ? memberCommunicationGraph(team.members.map(member => member.id), team.orchestratorMemberId, edges)
+    : null, [team, edges]);
+  const requests = useMemo(() => {
+    const activeIds = new Set(data.members.flatMap(member => member.agentId ? [member.agentId] : []));
+    return new Map(history.pages.filter(page => activeIds.has(page.recipient)).map(page => {
+      const entries = page.entries as { item?: { type?: string; text?: string; agentMessage?: { event?: string; text?: string } } }[];
+      const latest = [...entries].reverse().find(entry => entry.item?.type === "user_message" || entry.item?.agentMessage?.event === "message");
+      return [page.recipient, latest?.item?.text ?? latest?.item?.agentMessage?.text ?? ""];
+    }));
+  }, [history.pages, data.members]);
+  if (!team || !graph) return null;
+  const setRange = (timeRange: OverviewRange) => setTabState({ ...tabState, timeRange });
+  const rangeLabel = (value: OverviewRange) => t(`research.messageRange.${value}`);
+  const messagesLoading = history.loading || source.loading;
   const selectedEdge = (from: string, to: string) => !edgeFilter || (edgeFilter.from === from && edgeFilter.to === to);
   const focused = edgeFilter !== null;
   const selectEdge = (from: string, to: string) => {
-    setEdgeFilter({ from, to });
+    setEdgeFilter({ from, to, timeRange: range });
     setTabState({ ...tabState, section: "feed", mode: "all" });
   };
-  const memberName = (id: string) => team.members.find(member => member.id === id)?.name ?? id;
+  const memberName = (id: string, fallback?: string) => team.members.find(member => member.id === id)?.name
+    ?? fallback ?? (id.startsWith("$agent:") ? t("research.history.externalAgent") : id);
   const lead = team.members.find(member => member.id === team.orchestratorMemberId)!;
   const visuals = buildMemberVisuals({
     members: team.members.map(member => ({
@@ -118,19 +147,12 @@ export function ResearchGraph({
     colors: c,
     providerIcons,
   });
-  const graph = memberCommunicationGraph(team.members.map(member => member.id), lead.id, edges);
   const fittedGraph = fitMemberGraph(graph, graphViewportWidth);
   const leadState = data.members.find(member => member.id === lead.id);
   const working = data.members.filter(member => member.status === "running" || member.status === "initializing").length;
   const attention = data.members.filter(member => member.status === "attention" || member.status === "error" || member.error).length;
   const pending = data.members.filter(member => member.pending).length;
-  const recent = events.filter(event => event.kind === "message").slice(-5).reverse();
   const wide = contentWidth >= 1040;
-  const requests = new Map(pages.map(page => {
-    const entries = page.entries as { item?: { type?: string; text?: string; agentMessage?: { event?: string; text?: string } } }[];
-    const latest = [...entries].reverse().find(entry => entry.item?.type === "user_message" || entry.item?.agentMessage?.event === "message");
-    return [page.recipient, latest?.item?.text ?? latest?.item?.agentMessage?.text ?? ""];
-  }));
   const statusKeys = { missing: "research.status.missing", initializing: "research.status.initializing", idle: "research.status.idle", running: "research.status.running", closed: "research.status.closed", error: "research.status.error", attention: "research.status.attention" } as const;
   const node = (member: ResearchTeam["members"][number]) => {
     const state = data.members.find(entry => entry.id === member.id);
@@ -154,13 +176,6 @@ export function ResearchGraph({
       {state?.settingsChanged && <Text numberOfLines={1} style={{ color: c.statusWarning, fontSize: 10 }}>{t("research.ui.settingsChanged")}</Text>}
       {state?.pending ? <Text numberOfLines={1} style={{ color: c.accent, fontSize: 11 }}>{t("research.ui.pending")}</Text> : state?.error ? <Text numberOfLines={state.settingsChanged ? 1 : 2} style={{ color: c.statusDanger, fontSize: 11 }}>{state.error}</Text> : !state?.settingsChanged && state?.agentId && requests.get(state.agentId) ? <Text numberOfLines={2} style={{ color: c.foregroundMuted, fontSize: 11 }}>{requests.get(state.agentId)}</Text> : null}
     </Pressable>;
-  };
-  const feedState = {
-    mode: tabState.mode,
-    density: tabState.density,
-    showOrchestratorReplies: tabState.showOrchestratorReplies,
-    showAllReplies: tabState.showAllReplies,
-    showEvents: tabState.showEvents,
   };
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
     <View style={{ paddingHorizontal: 14, paddingTop: 9, gap: 4, borderBottomWidth: 1, borderColor: c.border }}>
@@ -196,16 +211,30 @@ export function ResearchGraph({
           navigation={navigation}
           data={data}
           history={history}
-          feedState={feedState}
+          team={team}
+          source={source}
+          edgeWindow={edgeWindow}
+          feedState={tabState}
           onFeedStateChange={next => setTabState({ ...tabState, ...next })}
           directionFilter={edgeFilter}
           onClearDirectionFilter={() => setEdgeFilter(null)}
+          onClearEdgeRange={() => setEdgeFilter(filter => filter && ({ ...filter, timeRange: "all" }))}
           openConfiguration={openConfiguration}
         />
       </View>
     ) : (
     <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
+    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12, marginRight: 3 }}>{t("research.messageRange.label")}</Text>
+      {OverviewRangeSchema.options.map(value => (
+        <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: value === range }}
+          onPress={() => setRange(value)}
+          style={{ paddingHorizontal: 10, paddingVertical: 5, borderWidth: 1, borderRadius: 6, borderColor: value === range ? c.accent : c.border }}>
+          <Text style={{ color: value === range ? c.accent : c.foregroundMuted, fontSize: 12 }}>{rangeLabel(value)}</Text>
+        </Pressable>
+      ))}
+    </View>
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
     <View style={{ flex: wide ? 1 : undefined, width: wide ? undefined : "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", gap: 8 }}>
     <Text style={{ color: c.foreground, fontWeight: "600", fontSize: 14 }}>{t("research.graph")}</Text>
@@ -223,29 +252,35 @@ export function ResearchGraph({
     <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.graphHint")}</Text>
     </View>
     <View style={{ width: wide ? 340 : "100%", flexShrink: 0, borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 12, gap: 10, backgroundColor: c.surface1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><Text style={{ color: c.foreground, fontWeight: "600", flex: 1 }}>{t("research.ui.recent")}</Text><Pressable accessibilityRole="button" onPress={() => { setEdgeFilter(null); setTab("feed"); }}><Text style={{ color: c.accent, fontSize: 12 }}>{t("research.ui.viewHistory")}</Text></Pressable></View>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><Text style={{ color: c.foreground, fontWeight: "600", flex: 1 }}>{t("research.ui.recent")}</Text><Pressable accessibilityRole="button" onPress={() => setTab("feed")}><Text style={{ color: c.accent, fontSize: 12 }}>{t("research.ui.viewHistory")}</Text></Pressable></View>
       {recent.map(event => {
-        const fromVisual = visuals.get(event.from, memberName(event.from));
-        const toVisual = visuals.get(event.to!, memberName(event.to!));
-        return <Pressable key={event.id} accessibilityRole="button" onPress={() => selectEdge(event.from, event.to!)} style={{ paddingVertical: 8, gap: 5, borderBottomWidth: 1, borderColor: c.border }}>
+        const from = memberName(event.from, event.fromName);
+        const to = memberName(event.to);
+        const fromVisual = visuals.get(event.from, from);
+        const toVisual = visuals.get(event.to, to);
+        return <Pressable key={event.id} accessibilityRole="button" onPress={() => selectEdge(event.from, event.to)} style={{ paddingVertical: 8, gap: 5, borderBottomWidth: 1, borderColor: c.border }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
             <MemberAvatar visual={fromVisual} size={22} />
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
               {fromVisual.isOrchestrator && <Icon name="Crown" size={10} color={fromVisual.nameColor} />}
-              <Text numberOfLines={1} style={{ color: fromVisual.nameColor, fontSize: 12, fontWeight: "700", flexShrink: 1 }}>{memberName(event.from)}</Text>
+              <Text numberOfLines={1} style={{ color: fromVisual.nameColor, fontSize: 12, fontWeight: "700", flexShrink: 1 }}>{from}</Text>
               <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>→</Text>
               <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: toVisual.avatarBg }} />
-              <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>{memberName(event.to!)}</Text>
+              <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>{to}</Text>
             </View>
-            <Text style={{ color: c.foregroundMuted, fontSize: 10 }}>{event.timestamp === null ? "" : new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 10 }}>{event.timestamp === null ? "" : new Date(event.timestamp).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</Text>
           </View>
-          <Text numberOfLines={2} style={{ color: c.foreground, fontSize: 12 }}>{event.text}</Text>
+          <Text numberOfLines={2} style={{ color: c.foreground, fontSize: 12 }}>{event.summary}</Text>
         </Pressable>;
       })}
-      {!recent.length && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.noMessages")}</Text>}
+      {!messagesLoading && !recent.length && (hasOlderMessages
+        ? <Pressable accessibilityRole="button" onPress={() => setRange("all")} style={{ alignSelf: "flex-start", paddingVertical: 4 }}>
+          <Text style={{ color: c.accent, fontSize: 12 }}>{t("research.messageRange.empty", { range: rangeLabel(range) })}</Text>
+        </Pressable>
+        : <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.noMessages")}</Text>)}
     </View>
     </View>
-    {history.loading && <Text style={{ color: c.foregroundMuted }}>{t("research.history.loading")}</Text>}
+    {messagesLoading && <Text style={{ color: c.foregroundMuted }}>{t("research.history.loading")}</Text>}
     <TeamHistoryStatus history={history} data={data} colors={c} />
     </ScrollView>
     )}

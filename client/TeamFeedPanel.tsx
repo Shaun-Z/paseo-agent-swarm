@@ -10,12 +10,13 @@ import { withAlpha } from "../shared/color";
 import { groupFeedRows, STICKY_AVATAR_BOTTOM_INSET } from "../shared/feed-layout";
 import { buildMemberVisuals } from "../shared/member-identity";
 import { researchFeedRpc, type researchReadRpc } from "../shared/research-rpc";
-import { buildTeamFeed, type FeedMessage, type FeedThread } from "../shared/team-feed";
+import { buildTeamFeedView, mergeTeamMessages, type FeedMessage, type FeedThread } from "../shared/team-feed";
+import { inOverviewWindow, isDirectedMessage, OverviewRangeSchema, type OverviewRange, type overviewWindow } from "../shared/team-overview";
 import { USER_PARTICIPANT } from "../shared/team-history";
 import { FeedMessageRow, formatShortTime } from "./FeedMessageRow";
 import { messages } from "./i18n";
 import { StickyAvatarRail, useProviderIcons } from "./MemberAvatar";
-import type { useTeamHistory } from "./useTeamHistory";
+import type { TeamHistorySource, useTeamHistory } from "./useTeamHistory";
 import { TeamHistoryStatus } from "./TeamHistoryStatus";
 import { bindFeedJump, feedArrivalId, matchesFeedJump, observeFeedArrivals, type FeedArrivals, type FeedJump, type FeedLayoutGeneration } from "./team-feed-state";
 
@@ -25,6 +26,7 @@ export const FeedTabStateSchema = z.object({
   showOrchestratorReplies: z.boolean().catch(true),
   showAllReplies: z.boolean().catch(false),
   showEvents: z.boolean().catch(false),
+  timeRange: OverviewRangeSchema.default("24h").catch("24h"),
 });
 
 export type FeedTabState = z.infer<typeof FeedTabStateSchema>;
@@ -35,7 +37,62 @@ export const DEFAULT_FEED_STATE: FeedTabState = {
   showOrchestratorReplies: true,
   showAllReplies: false,
   showEvents: false,
+  timeRange: "24h",
 };
+
+type FeedTeam = NonNullable<RpcOutput<typeof researchReadRpc>["team"]>;
+
+export function useTeamFeedMessages(
+  workspaceId: string,
+  team: FeedTeam | null,
+  historySources: readonly TeamHistorySource[],
+  pages: ReturnType<typeof useTeamHistory>["pages"],
+) {
+  const { t } = useTranslation(messages);
+  const paseo = usePaseo();
+  const readFeed = useRpc(researchFeedRpc);
+  const teamId = team?.id;
+  const orchestratorMemberId = team?.orchestratorMemberId;
+
+  const ledger = useQuery({
+    queryKey: ["research-feed", workspaceId],
+    queryFn: () => readFeed({ workspaceId }),
+    enabled: !!teamId,
+    refetchInterval: 5000,
+  });
+
+  useEffect(() => {
+    if (!teamId) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const off = paseo.agents.subscribe(() => {
+      if (!timer) timer = setTimeout(() => { timer = undefined; void ledger.refetch(); }, 900);
+    });
+    return () => { off(); if (timer) clearTimeout(timer); };
+  }, [paseo, teamId, workspaceId, ledger.refetch]);
+
+  const ledgerData = ledger.data?.teamId === teamId ? ledger.data : undefined;
+  const identities = useMemo(() => new Map(historySources.map(({ agentId, memberId }) => [agentId, memberId])), [historySources]);
+  const merged = useMemo(() => {
+    if (!orchestratorMemberId) return null;
+    return mergeTeamMessages({
+      pages,
+      structured: ledgerData?.messages ?? [],
+      events: ledgerData?.events?.map(event => {
+        const summary = t(event.kind === "generated-member-terminated" ? "spawn.terminated"
+          : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
+        return {
+          id: event.eventId, kind: "event", from: event.byMemberId ?? USER_PARTICIPANT,
+          agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,
+          summary, body: summary, truncated: false, tags: [], fileCount: 0, structured: true,
+        };
+      }),
+      identities,
+      orchestratorMemberId,
+    });
+  }, [orchestratorMemberId, pages, ledgerData?.messages, ledgerData?.events, identities, t]);
+
+  return { merged, loading: ledger.isLoading, updatedAt: Math.max(ledger.dataUpdatedAt, ledger.errorUpdatedAt) };
+}
 
 function dayKeyOf(timestamp: number | null): string {
   if (timestamp === null) return "";
@@ -50,49 +107,37 @@ export function TeamFeedPanel({
   navigation,
   data,
   history,
+  team,
+  source,
+  edgeWindow,
   feedState,
   onFeedStateChange,
   directionFilter,
   onClearDirectionFilter,
+  onClearEdgeRange,
   openConfiguration,
 }: Pick<PluginWorkspacePanelProps, "workspaceId" | "theme" | "layout" | "navigation"> & {
   data: RpcOutput<typeof researchReadRpc>;
   history: ReturnType<typeof useTeamHistory>;
+  team: FeedTeam;
+  source: ReturnType<typeof useTeamFeedMessages>;
+  edgeWindow: ReturnType<typeof overviewWindow>;
   feedState: FeedTabState;
   onFeedStateChange: (next: FeedTabState) => void;
-  directionFilter?: { from: string; to: string } | null;
+  directionFilter?: { from: string; to: string; timeRange: OverviewRange } | null;
   onClearDirectionFilter?: () => void;
+  onClearEdgeRange: () => void;
   openConfiguration?(): void;
 }) {
   const { t } = useTranslation(messages);
   const c = theme.colors;
-  const paseo = usePaseo();
-  const readFeed = useRpc(researchFeedRpc);
   const tabState = feedState;
   const setTabState = onFeedStateChange;
-
-  const team = data.team;
 
   const activeIds = useMemo(
     () => new Set(data.members.flatMap(member => (member.agentId ? [member.agentId] : []))),
     [data.members],
   );
-
-  const ledger = useQuery({
-    queryKey: ["research-feed", workspaceId],
-    queryFn: () => readFeed({ workspaceId }),
-    enabled: !!team,
-    refetchInterval: 5000,
-  });
-
-  useEffect(() => {
-    if (!team) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const off = paseo.agents.subscribe(() => {
-      if (!timer) timer = setTimeout(() => { timer = undefined; void ledger.refetch(); }, 900);
-    });
-    return () => { off(); if (timer) clearTimeout(timer); };
-  }, [paseo, team?.id, workspaceId]);
 
   const [panelWidth, setPanelWidth] = useState(0);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -126,30 +171,14 @@ export function TeamFeedPanel({
   const viewportHeightRef = useRef(0);
   const contentHeightRef = useRef(0);
 
-  const identities = useMemo(() => new Map(Object.entries(data?.identities ?? {})), [data?.identities]);
   const feed = useMemo(() => {
-    if (!team) return null;
-    return buildTeamFeed({
-      pages: history.pages,
-      structured: ledger.data?.messages ?? [],
-      events: ledger.data?.events?.map(event => {
-        const summary = t(event.kind === "generated-member-terminated" ? "spawn.terminated"
-          : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
-        return {
-          id: event.eventId, kind: "event", from: event.byMemberId ?? USER_PARTICIPANT,
-          agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,
-          summary, body: summary, truncated: false, tags: [], fileCount: 0, structured: true,
-        };
-      }),
-      identities,
-      orchestratorMemberId: team.orchestratorMemberId,
-      options: {
-        showOrchestratorReplies: tabState.showOrchestratorReplies,
-        showAllReplies: tabState.showAllReplies,
-        showEvents: tabState.showEvents,
-      },
+    if (!team || !source.merged) return null;
+    return buildTeamFeedView(source.merged, team.orchestratorMemberId, {
+      showOrchestratorReplies: tabState.showOrchestratorReplies,
+      showAllReplies: tabState.showAllReplies,
+      showEvents: tabState.showEvents,
     });
-  }, [team, history.pages, ledger.data?.messages, ledger.data?.events, identities, t, tabState.showOrchestratorReplies, tabState.showAllReplies, tabState.showEvents]);
+  }, [source.merged, team?.orchestratorMemberId, tabState.showOrchestratorReplies, tabState.showAllReplies, tabState.showEvents]);
 
   const memberNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -192,7 +221,12 @@ export function TeamFeedPanel({
 
   const normalizedQuery = search.trim().toLowerCase();
   const matchesFilter = (msg: FeedMessage) => {
-    if (directionFilter && (msg.from !== directionFilter.from || msg.to !== directionFilter.to)) return false;
+    if (directionFilter && (
+      !isDirectedMessage(msg)
+      || msg.from !== directionFilter.from
+      || msg.to !== directionFilter.to
+      || !inOverviewWindow(msg.timestamp, edgeWindow)
+    )) return false;
     if (memberFilter && msg.from !== memberFilter && msg.to !== memberFilter && msg.memberId !== memberFilter) return false;
     if (!normalizedQuery) return true;
     return [msg.shortId ?? "", msg.summary, msg.body, nameOf(msg.from), msg.to ? nameOf(msg.to) : "", msg.threadId ?? ""]
@@ -207,7 +241,7 @@ export function TeamFeedPanel({
       ? feed.mainItems
       : feed.allItems.map(message => ({ message, threadAnchor: undefined }));
     return base.filter(entry => matchesFilter(entry.message));
-  }, [feed, tabState.mode, directionFilter, memberFilter, normalizedQuery]);
+  }, [feed, tabState.mode, directionFilter, edgeWindow, memberFilter, normalizedQuery]);
 
   const visibleItems = useMemo(() => {
     if (rawItems.length <= visibleCount) return rawItems;
@@ -219,6 +253,7 @@ export function TeamFeedPanel({
   const viewKeyFor = (mode: FeedTabState["mode"], thread: string | null) => JSON.stringify([
     feedScope, mode, thread, panelWidth >= 840, tabState.density, tabState.showOrchestratorReplies,
     tabState.showAllReplies, tabState.showEvents, normalizedQuery, memberFilter, directionFilter?.from, directionFilter?.to,
+    directionFilter?.timeRange,
   ]);
   const viewKey = viewKeyFor(tabState.mode, activeThreadId);
   const generation = useMemo<FeedLayoutGeneration>(() => ({ key: viewKey }), [viewKey]);
@@ -284,7 +319,7 @@ export function TeamFeedPanel({
   const jumpToMessage = (targetId: string) => {
     if (!feed) return;
     const targetMsg = feed.byId.get(targetId);
-    if (!targetMsg) return;
+    if (!targetMsg || (directionFilter && !matchesFilter(targetMsg))) return;
     if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
     pendingJumpRef.current = null;
     const queueJump = (thread: boolean, destination = viewKey) => {
@@ -512,7 +547,7 @@ export function TeamFeedPanel({
 
           {!groups.length ? (
             <Text style={{ color: c.foregroundMuted, fontSize: 12, textAlign: "center", paddingVertical: 24 }}>
-              {t((history.loading || ledger.isLoading) && !feed.allItems.length ? "research.history.loading" : "research.feed.feedEmpty")}
+              {t((history.loading || source.loading) && !feed.allItems.length ? "research.history.loading" : "research.feed.feedEmpty")}
             </Text>
           ) : null}
 
@@ -546,6 +581,7 @@ export function TeamFeedPanel({
                         message={entry.message}
                         threadAnchor={entry.threadAnchor}
                         byId={feed.byId}
+                        canCite={directionFilter ? matchesFilter : undefined}
                         nameOf={nameOf}
                         visualOf={id => visuals.get(id, nameOf(id))}
                         activeIds={activeIds}
@@ -586,6 +622,7 @@ export function TeamFeedPanel({
                       message={entry.message}
                       threadAnchor={entry.threadAnchor}
                       byId={feed.byId}
+                      canCite={directionFilter ? matchesFilter : undefined}
                       nameOf={nameOf}
                       visualOf={id => visuals.get(id, nameOf(id))}
                       activeIds={activeIds}
@@ -670,6 +707,7 @@ export function TeamFeedPanel({
                           message={entry.message}
                           threadAnchor={entry.threadAnchor}
                           byId={feed.byId}
+                          canCite={directionFilter ? matchesFilter : undefined}
                           nameOf={nameOf}
                           visualOf={id => visuals.get(id, nameOf(id))}
                           activeIds={activeIds}
@@ -731,7 +769,7 @@ export function TeamFeedPanel({
   const renderThreadView = (thread: FeedThread) => {
     const threadMessages = thread.messageIds
       .map(id => feed.byId.get(id))
-      .filter((m): m is FeedMessage => Boolean(m))
+      .filter((m): m is FeedMessage => !!m && (!directionFilter || matchesFilter(m)))
       .map(message => ({ message }));
     return (
       <View style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: c.surface0 }}>
@@ -771,6 +809,10 @@ export function TeamFeedPanel({
   const renderThreadsIndex = () => {
     const filteredThreads = feed.threads.filter(thread => {
       if (memberFilter && !thread.participants.includes(memberFilter)) return false;
+      if (directionFilter && !thread.messageIds.some(id => {
+        const message = feed.byId.get(id);
+        return message && matchesFilter(message);
+      })) return false;
       if (!normalizedQuery) return true;
       return thread.title.toLowerCase().includes(normalizedQuery)
         || thread.id.toLowerCase().includes(normalizedQuery)
@@ -784,7 +826,7 @@ export function TeamFeedPanel({
       <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 10, gap: 8 }}>
         {!filteredThreads.length ? (
           <Text style={{ color: c.foregroundMuted, fontSize: 12, textAlign: "center", paddingVertical: 24 }}>
-            {t((history.loading || ledger.isLoading) && !feed.allItems.length ? "research.history.loading" : "research.feed.threadEmpty")}
+            {t((history.loading || source.loading) && !feed.allItems.length ? "research.history.loading" : "research.feed.threadEmpty")}
           </Text>
         ) : null}
         {[...filteredThreads].reverse().map(thread => (
@@ -831,10 +873,11 @@ export function TeamFeedPanel({
     );
   };
 
-  const chip = (label: string, selected: boolean, onPress: () => void, key = label) => (
+  const chip = (label: string, selected: boolean, onPress: () => void, key = label, accessibilityLabel?: string) => (
     <Pressable
       key={key}
       accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ selected }}
       onPress={onPress}
       style={{
@@ -862,7 +905,7 @@ export function TeamFeedPanel({
           ? t("research.feed.modeChannel")
           : mode === "threads"
             ? `${t("research.feed.modeThreads")} (${feed.threads.length})`
-            : `${t("research.feed.modeAll")} (${feed.allItems.length})`;
+            : `${t("research.feed.modeAll")} (${directionFilter ? feed.allItems.filter(matchesFilter).length : feed.allItems.length})`;
         return (
           <Pressable
             key={mode}
@@ -924,6 +967,13 @@ export function TeamFeedPanel({
           </Pressable>
         );
       })() : null}
+      {directionFilter && edgeWindow && chip(
+        `${t(`research.messageRange.${directionFilter.timeRange}`)} ×`,
+        true,
+        onClearEdgeRange,
+        "edge-range",
+        t("research.messageRange.clear", { range: t(`research.messageRange.${directionFilter.timeRange}`) }),
+      )}
       {orderedMembers.map(member => {
         const mv = visuals.get(member.id, member.name ?? member.id);
         const active = memberFilter === member.id && !directionFilter;

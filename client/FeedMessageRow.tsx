@@ -31,6 +31,7 @@ export function FeedMessageRow({
   message,
   threadAnchor,
   byId,
+  canCite,
   nameOf,
   visualOf,
   activeIds,
@@ -53,6 +54,7 @@ export function FeedMessageRow({
   message: FeedMessage;
   threadAnchor?: FeedThread;
   byId: ReadonlyMap<string, FeedMessage>;
+  canCite?: (message: FeedMessage) => boolean;
   nameOf: (id: string) => string;
   visualOf: (id: string) => MemberVisual;
   activeIds: ReadonlySet<string>;
@@ -85,6 +87,7 @@ export function FeedMessageRow({
   const recipientVisual = message.to ? visualOf(message.to) : null;
   const citeTarget = message.replyToId ? byId.get(message.replyToId) : undefined;
   const citeVisual = citeTarget ? visualOf(citeTarget.from) : null;
+  const showCitation = message.replyToId && (!citeTarget || !canCite || canCite(citeTarget));
   const recipientLabel = message.to
     ? (message.to === USER_PARTICIPANT ? t("research.feed.replyToUser") : `@${nameOf(message.to)}`)
     : null;
@@ -127,7 +130,7 @@ export function FeedMessageRow({
     }
   };
 
-  const citeBox = message.replyToId ? (
+  const citeBox = showCitation ? (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={t("research.feed.citeTooltip", { sender: citeTarget ? nameOf(citeTarget.from) : "?" })}
@@ -339,7 +342,7 @@ export function FeedMessageRow({
             ) : null}
           </View>
 
-          {!expanded && message.replyToId ? (
+          {!expanded && showCitation ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("research.feed.citeTooltip", { sender: citeTarget ? nameOf(citeTarget.from) : "?" })}

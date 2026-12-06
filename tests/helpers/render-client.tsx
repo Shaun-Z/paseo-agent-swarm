@@ -37,7 +37,18 @@ vi.mock("@getpaseo/plugin/client", async () => {
     useTranslation: () => ({ t: translate }),
     useRpc: ({ name }: { name: string }) => (input: unknown) => mocks.rpc(name, input),
     usePaseo: mocks.paseo,
-    useTabState: (_tab: unknown, _schema: unknown, initial: unknown) => useState(initial),
+    useTabState: (
+      tab: { state?: unknown; setState?: (next: unknown) => void } | undefined,
+      schema: { safeParse(value: unknown): { success: boolean; data?: unknown } } | undefined,
+      initial: unknown,
+    ) => {
+      const [local, setLocal] = useState(initial);
+      if (tab && typeof tab === "object" && "setState" in tab && typeof tab.setState === "function") {
+        const parsed = schema?.safeParse?.(tab.state);
+        return [parsed?.success ? parsed.data : initial, tab.setState];
+      }
+      return [local, setLocal];
+    },
   };
 });
 
