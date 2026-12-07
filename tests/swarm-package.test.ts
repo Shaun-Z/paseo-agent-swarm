@@ -104,7 +104,7 @@ describe("TASK-013 1. Swarm package discovery and uniqueness", () => {
     await put(f.root, ".agents/swarms/flat.yaml", serializeTeamConfig("flat.yaml", { ...teamFixture(), id: "sharedpkg", workspace: "wks-b" }));
 
     const idClash = await projectTeams({ id: "prj_1", name: "Demo", root: f.root });
-    expect(idClash.errors.some(error => error.includes(".agents/swarms/pkg-a/swarm.yaml") && error.includes(".agents/swarms/flat.yaml") && /duplicate team ID/i.test(error))).toBe(true);
+    expect(idClash.errors.some(error => error.includes(".agents/swarms/pkg-a/swarm.yaml") && error.includes(".agents/swarms/flat.yaml") && /duplicate swarm ID/i.test(error))).toBe(true);
 
     await put(f.root, ".agents/swarms/flat.yaml", serializeTeamConfig("flat.yaml", { ...teamFixture(), id: "other-id", workspace: "WKS-A" }));
     const wksClash = await projectTeams({ id: "prj_1", name: "Demo", root: f.root });

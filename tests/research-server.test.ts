@@ -486,20 +486,20 @@ describe("research sessions", () => {
     expect(await readFile(oldFile, "utf8")).toBe(original);
     expect(f.archive).not.toHaveBeenCalled();
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).team?.members).toHaveLength(3);
-    await expect(deleteTeam({ projectId: "prj", file: ".agents/teams/research.json" }, f.ctx)).rejects.toThrow("not a team file");
-    await expect(restoreTeam({ projectId: "prj", file: ".agents/teams/research.json" }, f.ctx)).rejects.toThrow("not a team file");
+    await expect(deleteTeam({ projectId: "prj", file: ".agents/teams/research.json" }, f.ctx)).rejects.toThrow("not a swarm file");
+    await expect(restoreTeam({ projectId: "prj", file: ".agents/teams/research.json" }, f.ctx)).rejects.toThrow("not a swarm file");
   });
   it("refuses duplicate definitions instead of silently choosing a team", async () => {
     const f = await fixture(), team = teamFixture();
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     await writeFile(join(f.root, ".agents/swarms/duplicate.json"), JSON.stringify({ ...team, id: "different" }));
-    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).errors.join(" ")).toContain("multiple teams");
-    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("multiple teams");
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).errors.join(" ")).toContain("multiple swarms");
+    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("multiple swarms");
     await rm(join(f.root, ".agents/swarms/duplicate.json"));
     await mkdir(join(f.root, ".agents/teams"), { recursive: true });
     await writeFile(join(f.root, ".agents/teams/duplicate.json"), JSON.stringify({ ...team, id: "different" }));
-    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).errors.join(" ")).toContain("multiple teams");
-    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("multiple teams");
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).errors.join(" ")).toContain("multiple swarms");
+    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("multiple swarms");
   });
   it("adds a new role without resetting existing members and archives removed members", async () => {
     const f = await fixture(), team = teamFixture();

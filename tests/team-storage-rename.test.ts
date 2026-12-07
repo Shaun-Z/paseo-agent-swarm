@@ -120,7 +120,7 @@ describe("#2 renaming an imported definition that was never applied", () => {
 
     expect(rejection).toBeInstanceOf(Error);
     // Rejected as an applied team, not as an unrelated Workspace conflict.
-    expect(rejection?.message).not.toMatch(/belongs to another team/i);
+    expect(rejection?.message).not.toMatch(/belongs to another swarm/i);
     expect(rejection?.message).toMatch(/applied|in use|active|runtime|session|rename/i);
     expect(await fileText(f)).toBe(before);
     expect(existsSync(join(f.root, own(NEXT, "prompts/common.md")))).toBe(false);
@@ -137,7 +137,7 @@ describe("#2 renaming an imported definition that was never applied", () => {
     const rejection = await apply(f, renamedTeam()).then(() => null, (error: Error) => error);
 
     expect(rejection).toBeInstanceOf(Error);
-    expect(rejection?.message).not.toMatch(/belongs to another team/i);
+    expect(rejection?.message).not.toMatch(/belongs to another swarm/i);
     expect(rejection?.message).toMatch(/applied|in use|active|runtime|session|rename/i);
     expect(await fileText(f)).toBe(before);
     expect(existsSync(join(f.root, own(NEXT, "prompts/common.md")))).toBe(false);
@@ -155,7 +155,7 @@ describe("#2 renaming an imported definition that was never applied", () => {
     const rejection = await apply(f, renamedTeam()).then(() => null, (error: Error) => error);
 
     expect(rejection).toBeInstanceOf(Error);
-    expect(rejection?.message).not.toMatch(/belongs to another team/i);
+    expect(rejection?.message).not.toMatch(/belongs to another swarm/i);
     expect(rejection?.message).toMatch(/rename|cannot|applied|session|runtime/i);
     expect(await fileText(f)).toBe(before);
     expect(existsSync(join(f.root, own(NEXT, "prompts/common.md")))).toBe(false);
@@ -210,7 +210,7 @@ describe("#2 renaming an imported definition that was never applied", () => {
     const rejection = await apply(f, unrewritten).then(() => null, (error: Error) => error);
 
     expect(rejection).toBeInstanceOf(Error);
-    expect(rejection?.message).toMatch(/another team's storage/i);
+    expect(rejection?.message).toMatch(/another swarm's storage/i);
     expect(await fileText(f)).toBe(before);
     expect(existsSync(join(f.root, own(NEXT, "prompts/common.md")))).toBe(false);
     expect(f.creates).toEqual([]);

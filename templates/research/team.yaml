@@ -1,4 +1,4 @@
-# Optional example, not a default team. Copy to .agents/swarm.yaml in your Project.
+# Optional example, not a default swarm. Copy to .agents/swarm.yaml in your Project.
 # Fill launchSnapshot manually or from an optional Paseo Profile.
 version: 2
 id: research-team

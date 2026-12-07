@@ -69,7 +69,7 @@ export function createSwarmProposeMembersTool(params: OrchestratorToolScope) {
           return { text: `Proposal ${id} saved for review.`, structuredContent: { proposalId: id } };
         });
       } catch {
-        return { isError: true, text: "Could not validate or store the proposal. Check that the host catalog and team storage are available." };
+        return { isError: true, text: "Could not validate or store the proposal. Check that the host catalog and swarm storage are available." };
       }
     },
   });

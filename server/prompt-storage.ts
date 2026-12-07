@@ -9,13 +9,13 @@ export const TEAM_STORE_IGNORE = `${TEAM_STORAGE_ROOT}/.gitignore`;
 
 /** A self-ignored rule inside the store avoids changing the Project's root .gitignore. */
 export async function promptIgnoreWrite(root: string) {
-  return storeIgnoreWrite(root, PROMPT_STORE_IGNORE, "Local Paseo team prompts");
+  return storeIgnoreWrite(root, PROMPT_STORE_IGNORE, "Local Paseo swarm prompts");
 }
 export async function recordIgnoreWrite(root: string) {
-  return storeIgnoreWrite(root, RECORD_STORE_IGNORE, "Local Paseo team records");
+  return storeIgnoreWrite(root, RECORD_STORE_IGNORE, "Local Paseo swarm records");
 }
 export async function teamIgnoreWrite(root: string, store: TeamStorageRoot = TEAM_STORAGE_ROOT) {
-  return storeIgnoreWrite(root, `${store}/.gitignore`, "Local Paseo team state and prompts");
+  return storeIgnoreWrite(root, `${store}/.gitignore`, "Local Paseo swarm state and prompts");
 }
 async function storeIgnoreWrite(root: string, file: string, description: string) {
   const existing = await projectImportText(root, file) ?? "";

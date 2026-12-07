@@ -1343,7 +1343,7 @@ export function useDashboardData(showClosed: boolean) {
 
 export type DashboardData = ReturnType<typeof useDashboardData>;
 
-/** The density toggle shared by the workspace panel and the Agent teams screen. */
+/** The density toggle shared by the workspace panel and the Agent swarms screen. */
 export function DensityToggle({ colors, state, setState }: { colors: Colors; state: DashboardState; setState: (next: DashboardState) => void }) {
   const { t } = useTranslation(messages);
   return (
@@ -1395,7 +1395,7 @@ export function DensityToggle({ colors, state, setState }: { colors: Colors; sta
   );
 }
 
-/** The Show closed switch with Hide closed / Restore hidden, shared by the workspace panel and the Agent teams screen. */
+/** The Show closed switch with Hide closed / Restore hidden, shared by the workspace panel and the Agent swarms screen. */
 export function ClosedControls({ colors, state, setState, closedIds, pad }: { colors: Colors; state: DashboardState; setState: (next: DashboardState) => void; closedIds: string[]; pad: number }) {
   const { t } = useTranslation(messages);
   return (

@@ -80,27 +80,27 @@ export async function gitBlob(snapshot: GitSnapshot, path: string): Promise<stri
 }
 export async function extractGitTeam(snapshot: GitSnapshot, configFile: string) {
   if (swarmPackageDirectory(configFile)) throw new Error("Git import is not supported for Swarm packages.");
-  if (!isTeamConfigFile(configFile)) throw new Error("Select a JSON or YAML team definition in the repository");
+  if (!isTeamConfigFile(configFile)) throw new Error("Select a JSON or YAML swarm definition in the repository");
   const source = await gitBlob(snapshot, configFile);
   const team = ResearchTeamSchema.parse(parseTeamConfig(configFile, source));
   const paths = [...new Set([...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].map(promptImportPath))];
   if (paths.some(path => path === PROJECT_STATE_TEMPLATE || /(^|\/)PROJECT_STATE\.md$/i.test(path))) throw new Error("Project state is a persistent record, not a system prompt file");
   if (new Set(paths.map(path => storedPromptPath(team.id, path).normalize("NFC").toLowerCase())).size !== paths.length) throw new Error("Prompt storage destinations collide");
   if (new Set(paths.map(path => path.normalize("NFC").toLowerCase())).size !== paths.length) throw new Error("Prompt paths collide on case-insensitive filesystems");
-  if (paths.length > 100) throw new Error("A repository team may reference at most 100 prompt files");
+  if (paths.length > 100) throw new Error("A repository swarm may reference at most 100 prompt files");
   const prompts = new Map<string, string>(), records = new Map<string, string>();
   let bytes = Buffer.byteLength(source);
   for (const path of paths) {
     const text = await gitBlob(snapshot, path);
     bytes += Buffer.byteLength(text);
-    if (bytes > 4 * 1024 * 1024) throw new Error("Team definition and prompts exceed 4 MiB");
+    if (bytes > 4 * 1024 * 1024) throw new Error("Swarm definition and prompts exceed 4 MiB");
     prompts.set(path, text);
   }
   const recordPaths = snapshot.files.has(PROJECT_STATE_TEMPLATE) ? [PROJECT_STATE_TEMPLATE] : [];
   for (const path of recordPaths) {
     const text = await gitBlob(snapshot, path);
     bytes += Buffer.byteLength(text);
-    if (bytes > 4 * 1024 * 1024) throw new Error("Team definition, prompts and shared records exceed 4 MiB");
+    if (bytes > 4 * 1024 * 1024) throw new Error("Swarm definition, prompts and shared records exceed 4 MiB");
     records.set(path, text);
   }
   return { source, team, prompts, records };

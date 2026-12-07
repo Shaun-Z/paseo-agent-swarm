@@ -10,7 +10,7 @@ export const PROJECT_STATE_NAME = "PROJECT_STATE.md";
 export const FEED_FILE_NAME = "feed.jsonl";
 
 export function teamStateDirectory(teamId: string, root: TeamStorageRoot = TEAM_STORAGE_ROOT) {
-  if (!TEAM_ID_PATTERN.test(teamId)) throw new Error("Invalid Team ID for local storage");
+  if (!TEAM_ID_PATTERN.test(teamId)) throw new Error("Invalid Swarm ID for local storage");
   return `${root}/${teamId}`;
 }
 export const teamPromptsDirectory = (teamId: string, root?: TeamStorageRoot) => `${teamStateDirectory(teamId, root)}/prompts`;

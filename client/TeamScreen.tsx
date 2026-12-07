@@ -30,7 +30,7 @@ export function TeamSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
   return <SidebarRow icon="Users" label={t("commandTitle")} active={currentScreen?.screenId === SCREEN_ID} onPress={() => openScreen({ screenId: SCREEN_ID })} />;
 }
 
-/** Browse every project's agent teams, open an existing team's panel, or create a new team. */
+/** Browse every project's agent swarms, open an existing swarm's panel, or create a new swarm. */
 export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginScreenProps & { openTeamPanel?: (workspaceId: string) => void }) {
   const s = useMemo(() => styles(theme.colors, layout.compact), [theme, layout.compact]);
   const { t } = useTranslation(messages);

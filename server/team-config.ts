@@ -6,7 +6,7 @@ const isJson = (file: string) => /\.json$/i.test(file);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 function requireFiniteNumber(_key: string, value: unknown): unknown {
-  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Team configuration numbers must be finite");
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Swarm configuration numbers must be finite");
   return value;
 }
 

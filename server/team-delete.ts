@@ -45,15 +45,15 @@ async function ownedEntry(root: string, file: string) {
 
 async function deletionPlan(project: Project, file: string, paseo: Api) {
   const root = await realpath(project.root);
-  if (!isManagedDefinition(file)) throw new Error(`${file} is not a team file of ${project.name}.`);
+  if (!isManagedDefinition(file)) throw new Error(`${file} is not a swarm file of ${project.name}.`);
   const definition = await ownedEntry(root, file);
-  if (!definition) throw new Error(`${file} is not a team file of ${project.name}.`);
-  if (!definition.isFile()) throw new Error(`Team definition is not a regular Project file: ${file}`);
+  if (!definition) throw new Error(`${file} is not a swarm file of ${project.name}.`);
+  if (!definition.isFile()) throw new Error(`Swarm definition is not a regular Project file: ${file}`);
   const listing = await projectTeams({ ...project, root });
   const errors = teamFileErrors(listing, file);
   if (errors.length) throw new Error(errors.join("\n"));
   const own = listing.teams.find(entry => entry.file === file);
-  if (!own) throw new Error(`${file} is not a team file of ${project.name}.`);
+  if (!own) throw new Error(`${file} is not a swarm file of ${project.name}.`);
 
   const { team } = own;
   const runtimes = RUNTIME_ROOTS.map(store => runtimeFile(team.id, store));
@@ -75,7 +75,7 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
     configPaths.push(path);
     if (entry.isFile()) {
       const runtime = await readResearchRuntimeFile(root, path).catch(error => {
-        console.warn(`Could not read the member directory for team ${team.id}: ${String(error)}`);
+        console.warn(`Could not read the member directory for swarm ${team.id}: ${String(error)}`);
         return null;
       });
       if (runtime) runtimeWorkspaceIds.push(runtime.workspaceId);
@@ -88,7 +88,7 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
       configPaths.push(storage);
       continue;
     }
-    if (!entry.isDirectory()) throw new Error(`Team storage is not a directory: ${storage}`);
+    if (!entry.isDirectory()) throw new Error(`Swarm storage is not a directory: ${storage}`);
     storagePaths.push(storage);
     recursivePaths.add(storage);
     const entries = await readdir(join(root, storage));

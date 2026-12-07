@@ -29,11 +29,11 @@ import { serializeTeamConfig } from "./team-config";
 type Api = PluginHandlerContext["paseo"];
 
 const ToolInputSchema = z.object({
-  toMemberId: z.string().trim().min(1).describe("Target teammate member ID (not agentId or roleId)."),
+  toMemberId: z.string().trim().min(1).describe("Recipient member ID (not agentId or roleId)."),
   threadId: z.string().trim().regex(THREAD_ID_PATTERN, "Use a short alphanumeric/hyphen/underscore thread slug.").describe("Short thread slug; reuse the incoming thread ID when replying, or pick a short kebab-case slug for a new topic."),
   threadTitle: z.string().trim().min(1).max(80).optional().describe("Optional short human-readable title when starting a new thread."),
   replyTo: z.string().trim().regex(/^#[1-9]\d*$/, "Use #N format such as #3.").optional().describe("Optional #N message ID this message replies to or cites."),
-  summary: z.string().trim().min(1).max(160).describe("Required concise 1-sentence summary shown in the team chat feed."),
+  summary: z.string().trim().min(1).max(160).describe("Required concise 1-sentence summary shown in the swarm chat feed."),
   body: z.string().trim().min(1).max(65_536).describe("Full message content delivered to the recipient."),
   tag: FeedTagSchema.optional().describe("Optional semantic tag: task, question, update, report, blocker, or decision."),
 });
@@ -132,12 +132,12 @@ export function teamMessengerPrompt(team: ResearchTeam, memberId: string, allowN
     .map(member => `${member.id} (${member.roleId})`)
     .join(", ");
   return [
-    "## Structured team messaging",
-    `Prefer the \`team_send_message\` tool when contacting teammates${teammates ? ` (${teammates})` : ""}.`,
+    "## Structured swarm messaging",
+    `Prefer the \`team_send_message\` tool when contacting other swarm members${teammates ? ` (${teammates})` : ""}.`,
     "Include `toMemberId`, `threadId` (reuse the incoming `[#N | thread: <slug>]` when replying, or pick a short kebab-case slug for a new topic), `replyTo` (`#N` when citing an earlier message), a concise 1-sentence `summary`, and `body`.",
     allowNativeFallback
       ? "Fall back to `send_agent_prompt` with `notifyOnFinish: false` only if `team_send_message` is unavailable in your harness."
-      : "Use only `team_send_message` for team communication within your saved grants. Respect a denial and ask the user if you need a different recipient.",
+      : "Use only `team_send_message` for swarm communication within your saved grants. Respect a denial and ask the user if you need a different recipient.",
   ].join("\n");
 }
 
@@ -210,8 +210,8 @@ async function checkSender(params: Omit<QueueScope, "root"> & Pick<MessengerScop
 export function createTeamSendMessageTool(params: MessengerScope) {
   return defineAgentTool({
     name: TEAM_SEND_MESSAGE_TOOL,
-    title: "Send structured team message",
-    description: "Send a tracked team message with a threadId and summary. Accepted means Paseo queued the message for the recipient, who may still be mid-turn. Queued means the message is waiting for a Swarm provider slot.",
+    title: "Send structured swarm message",
+    description: "Send a tracked swarm message with a threadId and summary. Accepted means Paseo queued the message for the recipient, who may still be mid-turn. Queued means the message is waiting for a Swarm provider slot.",
     input: ToolInputSchema,
     async execute(input, context) {
       let root: string;
@@ -221,10 +221,10 @@ export function createTeamSendMessageTool(params: MessengerScope) {
       const prepare = (outboxLocked: boolean) => exclusive(`${root}:${params.teamId}:feed`, async () => {
         const { own, errors } = resolveProjectTeam(await projectTeams({ id: params.projectId, name: params.projectName, root }), params.teamId, params.teamFile);
         if (errors.length) {
-          return { isError: true, text: `Team configuration has errors: ${errors.join("; ")}` };
+          return { isError: true, text: `Swarm configuration has errors: ${errors.join("; ")}` };
         }
         if (!own) {
-          return { isError: true, text: `Team ${params.teamId} is no longer configured in this Project.` };
+          return { isError: true, text: `Swarm ${params.teamId} is no longer configured in this Project.` };
         }
         let generated: ReturnType<typeof effectiveGenerated>;
         try {
@@ -238,10 +238,10 @@ export function createTeamSendMessageTool(params: MessengerScope) {
 
         const validRecipients = team.members.filter(member => member.id !== params.senderMemberId).map(member => member.id);
         if (input.toMemberId === params.senderMemberId) {
-          return { isError: true, text: `Cannot send a team message to yourself (${params.senderMemberId}). Valid teammates: ${validRecipients.join(", ") || "none"}.` };
+          return { isError: true, text: `Cannot send a swarm message to yourself (${params.senderMemberId}). Valid recipients: ${validRecipients.join(", ") || "none"}.` };
         }
         if (!validRecipients.includes(input.toMemberId)) {
-          return { isError: true, text: `Unknown teammate "${input.toMemberId}". Valid teammates: ${validRecipients.join(", ") || "none"}.` };
+          return { isError: true, text: `Unknown swarm member "${input.toMemberId}". Valid recipients: ${validRecipients.join(", ") || "none"}.` };
         }
 
         const scope = { ...params, root };
@@ -252,7 +252,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           ledger = await readLedger(root, rel);
 
         }
-        catch (error) { return { isError: true, text: `Could not read the team feed. The message was not delivered. ${String(error)}` }; }
+        catch (error) { return { isError: true, text: `Could not read the swarm feed. The message was not delivered. ${String(error)}` }; }
         const existing = ledger.messages;
         let replyToSeq: number | undefined;
         if (input.replyTo) {
@@ -260,7 +260,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           const status = ledger.statuses.get(parsedSeq);
           if (status === undefined || status === "failed" || status === "expired") {
             const recent = existing.slice(-5).map(entry => `#${entry.seq}${entry.threadId ? ` (${entry.threadId})` : ""}`).join(", ");
-            const reason = status === "failed" ? `Referenced message ${input.replyTo} failed to deliver.` : `Referenced message ${input.replyTo} does not exist in this team feed.`;
+            const reason = status === "failed" ? `Referenced message ${input.replyTo} failed to deliver.` : `Referenced message ${input.replyTo} does not exist in this swarm feed.`;
             return {
               isError: true,
               text: `${reason}${recent ? ` Recent IDs: ${recent}.` : " No delivered messages are available to list."}`,
@@ -273,10 +273,10 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const targets = entries.map(entry => entry.agent)
           .filter(agent => agent.labels[MEMBER_LABEL] === input.toMemberId && isSwarmSession(scope, generated, agent));
         if (targets.length === 0) {
-          return { isError: true, text: `Teammate "${input.toMemberId}" has no active session. Ask the user to Apply or reset that member.` };
+          return { isError: true, text: `Swarm member "${input.toMemberId}" has no active session. Ask the user to Apply or reset that member.` };
         }
         if (targets.length > 1) {
-          return { isError: true, text: `Teammate "${input.toMemberId}" has multiple active sessions; resolve them before messaging.` };
+          return { isError: true, text: `Swarm member "${input.toMemberId}" has multiple active sessions; resolve them before messaging.` };
         }
         const targetAgent = targets[0]!;
 
@@ -284,7 +284,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const capped = hooksAvailable && Object.hasOwn(own.team.concurrency?.perProvider ?? {}, provider);
         if (capped && !outboxLocked) return acquireOutboxLock;
         const seq = ledger.maxSeq + 1;
-        if (!Number.isSafeInteger(seq)) return { isError: true, text: "The team feed has run out of message numbers. The message was not delivered." };
+        if (!Number.isSafeInteger(seq)) return { isError: true, text: "The swarm feed has run out of message numbers. The message was not delivered." };
         const recipientBusy = targetAgent.status === "running";
         const acceptedText = `Paseo accepted #${seq} for ${input.toMemberId} in thread "${input.threadId}".`;
         const busyHint = recipientBusy ? "\nThe recipient is mid-turn; it will see this when its current turn ends." : "";
@@ -344,7 +344,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           await projectFileInfo(root, rel);
           await append({ ...record, status: "pending" }, ledger.needsNewline);
         } catch (error) {
-          return { isError: true, text: `Could not write to the team feed. The message was not delivered. ${String(error)}` };
+          return { isError: true, text: `Could not write to the swarm feed. The message was not delivered. ${String(error)}` };
         }
 
         try {
@@ -356,14 +356,14 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         } catch (error) {
           const detail = String(error);
           try { await append({ seq, deliveryId, status: "failed", error: detail }); }
-          catch (ledgerError) { console.warn(`Could not record failure for team ${params.teamId} message #${seq}: ${String(ledgerError)}`); }
+          catch (ledgerError) { console.warn(`Could not record failure for swarm ${params.teamId} message #${seq}: ${String(ledgerError)}`); }
           return { isError: true, text: `Message #${seq} was not delivered. ${detail}` };
         }
         let warning = "";
         try { await append({ seq, deliveryId, status: "delivered" }); }
         catch (error) {
-          warning = " The team feed could not record the confirmation.";
-          console.warn(`Could not confirm delivery for team ${params.teamId} message #${seq}: ${String(error)}`);
+          warning = " The swarm feed could not record the confirmation.";
+          console.warn(`Could not confirm delivery for swarm ${params.teamId} message #${seq}: ${String(error)}`);
         }
 
         const notice = await takeExpiryNotices(root, rel, params.senderAgentId, undefined, ledger).catch(() => "");

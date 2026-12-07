@@ -119,7 +119,7 @@ describe("TASK-052 domain-neutral plugin prompt text", () => {
     const result = await teamSessionEnvironment({ request: f.request }, f.context);
     const appended = result?.appendSystemPrompt?.join("\n\n") ?? "";
     expect(appended).toContain("Earlier plugin contribution");
-    expect(appended).toContain("## Structured team messaging");
+    expect(appended).toContain("## Structured swarm messaging");
     expect(appended).toContain("swarm_propose_model_guide");
     expect(appended).toContain("swarm_spawn_member");
     assertNeutral("session-open appendSystemPrompt", appended);
@@ -134,7 +134,7 @@ describe("TASK-052 domain-neutral plugin prompt text", () => {
     expect(f.creates).toHaveLength(2);
     for (const create of f.creates) {
       const prompt = String(create.config.systemPrompt);
-      expect(prompt).toContain("## Paseo team coordination");
+      expect(prompt).toContain("## Paseo swarm coordination");
       assertNeutral(`compiled systemPrompt for ${create.labels[MEMBER_LABEL]}`, prompt);
     }
   });
@@ -147,8 +147,8 @@ describe("TASK-052 prompt preservation contract", () => {
     const appended = result?.appendSystemPrompt ?? [];
     expect(appended.slice(0, 2)).toEqual(["Earlier plugin contribution", "Second earlier contribution"]);
     const rest = appended.join("\n\n");
-    expect(rest.indexOf("## Structured team messaging")).toBeGreaterThan(-1);
-    expect(rest.indexOf("swarm_propose_model_guide")).toBeGreaterThan(rest.indexOf("## Structured team messaging"));
+    expect(rest.indexOf("## Structured swarm messaging")).toBeGreaterThan(-1);
+    expect(rest.indexOf("swarm_propose_model_guide")).toBeGreaterThan(rest.indexOf("## Structured swarm messaging"));
     expect(rest.indexOf("swarm_spawn_member")).toBeGreaterThan(rest.indexOf("swarm_propose_model_guide"));
   });
 
@@ -159,7 +159,7 @@ describe("TASK-052 prompt preservation contract", () => {
     expect(appended[0]).toBe("Earlier plugin contribution");
     const joined = appended.join("\n\n");
     expect(joined).toContain(swarmProposalPrompt);
-    expect(joined.indexOf("## Structured team messaging")).toBeLessThan(joined.indexOf(swarmProposalPrompt));
+    expect(joined.indexOf("## Structured swarm messaging")).toBeLessThan(joined.indexOf(swarmProposalPrompt));
     // The standalone guide and spawn lines belong to non-Orchestrator members with grants.
     expect(joined).not.toContain("Use swarm_propose_model_guide to propose sourced Project model guide additions");
     expect(joined).not.toContain("swarm_spawn_member");
@@ -227,7 +227,7 @@ describe("TASK-052 fingerprint change and pending reset", () => {
     expect(file).toBeTruthy();
     const all = await compiled(f.root, team, file!);
     expect(all.get("lead")!.systemPrompt).toContain("guide the work");
-    expect(all.get("builder")!.systemPrompt).toContain("team state files");
+    expect(all.get("builder")!.systemPrompt).toContain("swarm state files");
     const compiledPrompt = all.get("builder")!;
     expect(byMember(f, "builder").labels[CONFIG_LABEL]).toBe(compiledPrompt.fingerprint);
 
@@ -255,7 +255,7 @@ describe("TASK-052 documentation", () => {
       // Human decision (#698), final wording accepted by Anchor #712.
       const entry = limitations.split(/\r?\n/).find(line => line.includes("daemon.appendSystemPrompt"));
       expect(entry, `${file} Limitations must have a daemon.appendSystemPrompt bullet`).toBeTruthy();
-      expect(entry).toContain("Put instructions shared by one Swarm in `commonPromptFiles` in the team definition.");
+      expect(entry).toContain("Put instructions shared by one Swarm in `commonPromptFiles` in the swarm definition.");
       expect(entry).toContain("Reserve `daemon.appendSystemPrompt` for instructions intended for every agent on the daemon.");
     });
   }

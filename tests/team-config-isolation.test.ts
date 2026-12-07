@@ -76,7 +76,7 @@ describe("#1 an unrelated broken team file does not affect a healthy team", () =
     expect(result?.env).toMatchObject({ PATH: "/existing/path", USER_MARKER: "unchanged", [TEAM_STATE_ENV]: join(f.root, TEAM_STORAGE_ROOT, team.id), [TEAM_PROMPTS_ENV]: join(f.root, teamPromptsDirectory(team.id)) });
     expect(result?.env?.[TEAM_STATE_ENV]).not.toBe("stale-location");
     expect(result?.tools?.map(tool => tool.name)).toContain("team_send_message");
-    expect(result?.appendSystemPrompt?.join("\n")).toContain("Structured team messaging");
+    expect(result?.appendSystemPrompt?.join("\n")).toContain("Structured swarm messaging");
     expect(existsSync(join(f.root, teamProjectState(team.id)))).toBe(true);
     expect(await readFile(join(f.root, BROKEN), "utf8")).toBe("id: [\n");
   });
@@ -151,8 +151,8 @@ describe("#1 duplicate coverage involving the target team still blocks", () => {
 
     await expect(teamSessionEnvironment({ request: openRequest(f, team) }, f.ctx)).resolves.toBeUndefined();
     expect((await messenger(f, team).execute(message, toolContext(f))).isError).toBe(true);
-    await expect(deleteTeam({ projectId: "prj_1", file: HEALTHY }, f.ctx)).rejects.toThrow(/duplicate team ID/i);
-    await expect(restoreTeam({ projectId: "prj_1", file: HEALTHY }, f.ctx)).rejects.toThrow(/duplicate team ID/i);
+    await expect(deleteTeam({ projectId: "prj_1", file: HEALTHY }, f.ctx)).rejects.toThrow(/duplicate swarm ID/i);
+    await expect(restoreTeam({ projectId: "prj_1", file: HEALTHY }, f.ctx)).rejects.toThrow(/duplicate swarm ID/i);
     expect((await reconnectTeam({ projectId: "prj_1", file: HEALTHY, workspaceId: "wks" }, f.ctx)).ok).toBe(false);
     expect(existsSync(join(f.root, HEALTHY))).toBe(true);
   });

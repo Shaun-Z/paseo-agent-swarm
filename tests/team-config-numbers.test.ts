@@ -13,11 +13,11 @@ describe("#5 non-finite numbers are rejected in JSON and YAML alike", () => {
     ["-1e400", "negative overflow"],
     ["1e999", "larger overflow"],
   ])("rejects JSON %s (%s)", scale => {
-    expect(() => parseTeamConfig("team.json", json(scale))).toThrow("Team configuration numbers must be finite");
+    expect(() => parseTeamConfig("team.json", json(scale))).toThrow("Swarm configuration numbers must be finite");
   });
 
   it.each(["1e400", "-1e400", ".inf", "-.inf", ".nan"])("rejects the same values in YAML: %s", value => {
-    expect(() => parseTeamConfig("team.yaml", `launchSnapshot:\n  featureValues:\n    scale: ${value}\n`)).toThrow("Team configuration numbers must be finite");
+    expect(() => parseTeamConfig("team.yaml", `launchSnapshot:\n  featureValues:\n    scale: ${value}\n`)).toThrow("Swarm configuration numbers must be finite");
   });
 
   it("keeps finite JSON numbers, including zero, negatives and the largest finite double", () => {
@@ -29,6 +29,6 @@ describe("#5 non-finite numbers are rejected in JSON and YAML alike", () => {
 
   it("rejects a non-finite number nested in a role, not only beside a member", () => {
     const source = JSON.stringify({ version: 2, id: "research", workspace: "research", roles: [], members: [] }).replace('"roles":[]', '"roles":[{"id":"anchor","name":"Anchor","promptFiles":[],"weight":1e400}]');
-    expect(() => parseTeamConfig("team.json", source)).toThrow("Team configuration numbers must be finite");
+    expect(() => parseTeamConfig("team.json", source)).toThrow("Swarm configuration numbers must be finite");
   });
 });

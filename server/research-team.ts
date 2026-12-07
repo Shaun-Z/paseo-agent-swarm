@@ -193,7 +193,7 @@ export async function dismissResearchHint(input: RpcInput<typeof researchDismiss
   return withProjectWriteLock(project.root, async () => {
     const { own, listing } = await researchContext({ workspaceId }, paseo, project);
     if (!own || own.team.id !== teamId || teamFileErrors(listing, own.file).length) {
-      throw new Error("The Workspace no longer has the requested team.");
+      throw new Error("The Workspace no longer has the requested swarm.");
     }
     const dismissal: StoredHintDismissal = hintId === "spawn-roles" ? { hintId, roleIds: roleIds! } : hintId;
     const dismissed = await readHintDismissals(project.root, teamId);
@@ -236,7 +236,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     catch (error) { errors.push(`Could not read hint preferences: ${String(error)}`); }
     const entries = await allAgents(paseo);
     try { teamIdEditable = !await hasAppliedTeam(project, team.id, workspaces, entries); }
-    catch (error) { errors.push(`Could not verify whether the team has been applied: ${String(error)}`); }
+    catch (error) { errors.push(`Could not verify whether the swarm has been applied: ${String(error)}`); }
     let effective = team;
     let generated: ReturnType<typeof effectiveGenerated> | undefined;
     try {
@@ -293,19 +293,19 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
 /** Apply using a context read under the caller's Project write lock. */
 export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
   const { resetId, storageOriginId, approval } = options;
-  if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Team workspace must match the current workspace");
+  if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Swarm workspace must match the current workspace");
   const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
   const inPackage = !!(sameWorkspace && swarmPackageDirectory(sameWorkspace.file));
   team = (inPackage ? PackageResearchTeamSchema : ResearchTeamSchema).parse(team);
-  if (listing.teams.some(entry => entry.team.workspace.toLowerCase() !== team.workspace.toLowerCase() && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
+  if (listing.teams.some(entry => entry.team.workspace.toLowerCase() !== team.workspace.toLowerCase() && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Swarm ID ${team.id} already belongs to another Workspace`);
   const errors = sameWorkspace ? teamFileErrors(listing, sameWorkspace.file) : listing.errors;
   if (errors.length) throw new Error(errors.join("\n"));
   let originId = sameWorkspace ? undefined : storageOriginId;
   let entries: Awaited<ReturnType<typeof allAgents>> | undefined;
   if (sameWorkspace && sameWorkspace.team.id !== team.id) {
-    if (sameWorkspace.team.id.toLowerCase() === team.id.toLowerCase()) throw new Error(`Team ID ${team.id} differs only by case from the saved ID ${sameWorkspace.team.id}. Use the saved spelling.`);
+    if (sameWorkspace.team.id.toLowerCase() === team.id.toLowerCase()) throw new Error(`Swarm ID ${team.id} differs only by case from the saved ID ${sameWorkspace.team.id}. Use the saved spelling.`);
     entries = await allAgents(paseo);
-    if (await hasAppliedTeam(project, sameWorkspace.team.id, workspaces, entries)) throw new Error(`Cannot rename Team ID ${sameWorkspace.team.id} after the team has been applied.`);
+    if (await hasAppliedTeam(project, sameWorkspace.team.id, workspaces, entries)) throw new Error(`Cannot rename Swarm ID ${sameWorkspace.team.id} after the swarm has been applied.`);
     originId = sameWorkspace.team.id;
   }
   const root = await realpath(project.root);
@@ -370,7 +370,7 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   }
   // Project-root prompt paths are unambiguous only in this shared checkout.
   const workspacePath = leadWorkspace.workspaceDirectory;
-  if (workspacePath && await realpath(workspacePath) !== root) throw new Error("Research teams require a workspace in the Project checkout");
+  if (workspacePath && await realpath(workspacePath) !== root) throw new Error("Research swarms require a workspace in the Project checkout");
   const workspaceId = leadWorkspace.id;
   // Validate every member before archiving. On failure, leave the definition and runtime binding intact.
   for (const agentId of staleSessions) {
@@ -508,7 +508,7 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
     const schema = directory ? PackageResearchTeamSchema : ResearchTeamSchema;
     const incoming = schema.parse(value);
     const team = schema.parse({ ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) });
-    if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Team ID ${team.id} already belongs to another Workspace`);
+    if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Swarm ID ${team.id} already belongs to another Workspace`);
     const file = own?.file ?? teamFileFor(team, listing.teams, listing.names);
     if (directory) {
       const paths = [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...team.recordFiles ?? []];
@@ -526,7 +526,7 @@ export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<
   return withProjectWriteLock(project.root, async () => {
     const { listing, own } = await researchContext({ workspaceId }, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
-    if (!own) throw new Error("Save the Workspace team configuration before exporting");
+    if (!own) throw new Error("Save the Workspace swarm configuration before exporting");
     if (swarmPackageDirectory(own.file)) throw new Error("Export is not supported for Swarm packages. Copy the package directory manually.");
     const file = transferPath(project.root, path);
     const parent = await resolveExportParent(dirname(file));
@@ -534,7 +534,7 @@ export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<
     if (locations.some(location => {
       const rel = location.replace(/\\/g, "/").toLowerCase();
       return isManagedDefinition(rel) || RUNTIME_ROOTS.some(root => rel.startsWith(`${root}/`));
-    })) throw new Error("Choose an export destination outside this Project's active team configuration and runtime locations");
+    })) throw new Error("Choose an export destination outside this Project's active swarm configuration and runtime locations");
     const source = await readFile(join(project.root, own.file), "utf8");
     const team = ResearchTeamSchema.parse(parseTeamConfig(own.file, source));
     const sameFormat = /\.json$/i.test(file) === /\.json$/i.test(own.file);
@@ -548,9 +548,9 @@ export async function resetResearchMember({ workspaceId, memberId }: RpcInput<ty
   return withProjectWriteLock(project.root, async () => {
     const context = await researchContext({ workspaceId }, paseo, project);
     const { own } = context;
-    if (!own) throw new Error("Unknown team member");
+    if (!own) throw new Error("Unknown swarm member");
     const generated = await activeGenerated(await realpath(project.root), project.id, own.team, workspaceId);
-    if (!effectiveGenerated(own.team, generated).team.members.some(member => member.id === memberId)) throw new Error("Unknown team member");
+    if (!effectiveGenerated(own.team, generated).team.members.some(member => member.id === memberId)) throw new Error("Unknown swarm member");
     await applyResearchUnlocked(context, own.team, {}, paseo, { resetId: memberId });
     const directory = await readResearchRuntime(project.root, own.team.id);
     return { agentId: directory!.members.find(member => member.id === memberId)!.agentId };

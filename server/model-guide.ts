@@ -210,7 +210,7 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
           return { text: `Proposal ${id} saved for review.`, structuredContent: { proposalId: id } };
         });
       } catch {
-        return { isError: true, text: "Could not store the model guide proposal. Check models.yaml and the team proposal directory." };
+        return { isError: true, text: "Could not store the model guide proposal. Check models.yaml and the swarm proposal directory." };
       }
     },
   });

@@ -459,7 +459,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     // Direct switch to Team feed without clicking a pair/node does not inherit Overview's 24h range
     renderClient(<StatefulGraph data={makeState()} />);
     await screen.findByText("In-range one");
-    fireEvent.click(screen.getByRole("button", { name: "Team feed" }));
+    fireEvent.click(screen.getByRole("button", { name: "Swarm feed" }));
     expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
     expect(screen.getByText("Old three")).toBeDefined();
     expect(screen.getByText("Other pair msg")).toBeDefined();
@@ -480,7 +480,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     expect(rpc.getFeedCalls()).toBe(1);
 
     // Switching Overview -> Feed -> Overview reuses the same ledger query without extra fetches
-    fireEvent.click(screen.getByRole("button", { name: "Team feed" }));
+    fireEvent.click(screen.getByRole("button", { name: "Swarm feed" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });

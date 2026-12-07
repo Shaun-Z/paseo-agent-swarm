@@ -57,7 +57,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     if (await realpath(request.cwd) !== root || await realpath(workspace.workspaceDirectory) !== root) return;
     const { own, errors } = resolveProjectTeam(await projectTeams(project), teamId);
     if (errors.length) throw new Error(errors.join("\n"));
-    if (!own) throw new Error("The team or member is no longer configured.");
+    if (!own) throw new Error("The swarm or member is no longer configured.");
     const { file } = own;
     const entries = await activeGenerated(root, project.id, own.team, request.workspaceId);
     const key = labels?.[GENERATED_LABEL];
@@ -71,9 +71,9 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const providerProfile = approved?.member ?? promoted?.member;
     if (labels?.[GENERATED_LABEL] && !promoted && (!approved || approved.sessions.get(request.agentId) !== memberId)) return;
     if (!team.members.some(member => member.id === memberId) || (!promoted && labels?.[GENERATED_LABEL] !== approved?.key)) {
-      throw new Error("The team or member is no longer configured.");
+      throw new Error("The swarm or member is no longer configured.");
     }
-    if (workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The team definition does not match the Workspace title.");
+    if (workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The swarm definition does not match the Workspace title.");
     // Apply can open a session while holding the Project write lock, so this hook must stay outside it.
     const env: Record<string, string> = { ...await ensureTeamStorage(project.root, team.id), ...providerProfile?.env };
     const tool = createTeamSendMessageTool({
@@ -132,6 +132,6 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     };
   } catch (error) {
     if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");
-    console.warn(`Could not initialize team tools for agent ${request.agentId}: ${String(error)}`);
+    console.warn(`Could not initialize swarm tools for agent ${request.agentId}: ${String(error)}`);
   }
 }

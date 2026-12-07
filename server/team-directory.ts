@@ -75,9 +75,9 @@ export async function projectTeams(project: Project): Promise<TeamListing> {
   const ids = new Map<string, string>(), owners = new Map<string, string>();
   for (const { file, team } of teams) {
     const idOwner = ids.get(key(team.id)), workspaceOwner = owners.get(key(team.workspace));
-    if (idOwner) issues.push({ files: [idOwner, file], message: `${idOwner} and ${file}: duplicate team ID ${team.id}` });
+    if (idOwner) issues.push({ files: [idOwner, file], message: `${idOwner} and ${file}: duplicate swarm ID ${team.id}` });
     else ids.set(key(team.id), file);
-    if (workspaceOwner) issues.push({ files: [workspaceOwner, file], message: `${workspaceOwner} and ${file}: multiple teams use workspace ${team.workspace}` });
+    if (workspaceOwner) issues.push({ files: [workspaceOwner, file], message: `${workspaceOwner} and ${file}: multiple swarms use workspace ${team.workspace}` });
     else owners.set(key(team.workspace), file);
   }
   return { teams, names, issues, errors: issues.map(issue => issue.message) };
@@ -127,7 +127,7 @@ export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<t
     const errors = teamFileErrors(listing, file);
     if (errors.length) return { ok: false, errors };
     const own = listing.teams.find(entry => entry.file === file);
-    if (!own) throw new Error(`${file} is not a team file of ${project.name}.`);
+    if (!own) throw new Error(`${file} is not a swarm file of ${project.name}.`);
     const workspace = (await workspaces(paseo)).find(entry => entry.id === workspaceId && entry.projectId === projectId && !entry.archivingAt);
     if (!workspace) return { ok: false, errors: [`Workspace ${workspaceId} was not found in ${project.name}.`] };
     const root = await realpath(project.root);
@@ -135,7 +135,7 @@ export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<t
       if (path && await realpath(path).catch(() => null) !== root) return { ok: false, errors: [`Workspace ${workspaceId} must use the Project checkout.`] };
     }
     const title = workspaceLabel(workspace);
-    if (listing.teams.some(entry => entry.file !== file && key(entry.team.workspace) === key(title))) return { ok: false, errors: [`Workspace "${title}" belongs to another team.`] };
+    if (listing.teams.some(entry => entry.file !== file && key(entry.team.workspace) === key(title))) return { ok: false, errors: [`Workspace "${title}" belongs to another swarm.`] };
     const source = await readFile(join(project.root, file), "utf8");
     await atomic(join(project.root, file), serializeTeamConfig(file, { ...own.team, workspace: title }, source));
     return { ok: true, files: [file] };
@@ -148,7 +148,7 @@ export async function restoreTeam({ projectId, file }: RpcInput<typeof teamResto
     const errors = teamFileErrors(context.listing, file);
     if (errors.length) throw new Error(errors.join("\n"));
     const own = context.listing.teams.find(entry => entry.file === file);
-    if (!own) throw new Error(`${file} is not a team file of ${project.name}.`);
+    if (!own) throw new Error(`${file} is not a swarm file of ${project.name}.`);
     return applyResearchUnlocked(context, own.team, {}, ctx.paseo);
   });
 }

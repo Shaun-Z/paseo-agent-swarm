@@ -92,7 +92,7 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
         recordFiles: recordFiles.length ? recordFiles : undefined,
         commonPromptFiles: remote.commonPromptFiles.map(destination), roles: remote.roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(destination) })) };
       const prompts = new Map([...sourcePrompts].map(([path, text]) => [destination(path), text]));
-      if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === incoming.id.toLowerCase())) throw new Error(`Team ID ${incoming.id} already belongs to another Workspace`);
+      if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === incoming.id.toLowerCase())) throw new Error(`Swarm ID ${incoming.id} already belongs to another Workspace`);
       const before = own?.team ?? null, file = own?.file ?? teamFileFor(incoming, listing.teams, listing.names);
       const fileSource = await projectImportText(source.root, file);
       const changes = gitTeamChanges(before, incoming), baseline = new Map<string, string | null>();
@@ -156,9 +156,9 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     const { listing, workspace, workspaces } = await researchContext(input, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const own = listing.teams.find(entry => entry.file === plan.file);
-    if (canonical(own?.team ?? null) !== canonical(plan.before) || await projectImportText(source.root, plan.file) !== plan.fileSource || workspace && workspaceLabel(workspace) !== plan.incoming.workspace) throw new Error("The local team changed after comparison. Compare again before importing.");
-    if (listing.teams.some(entry => entry.file !== plan.file && (entry.team.id.toLowerCase() === plan.incoming.id.toLowerCase() || entry.team.workspace.toLowerCase() === plan.incoming.workspace.toLowerCase()))) throw new Error("Another team now uses this Team ID or Workspace. Compare again.");
-    if (await resolveTeamStorageRoot(source.root, plan.incoming.id) !== plan.store) throw new Error("Team storage changed after comparison. Compare again before importing.");
+    if (canonical(own?.team ?? null) !== canonical(plan.before) || await projectImportText(source.root, plan.file) !== plan.fileSource || workspace && workspaceLabel(workspace) !== plan.incoming.workspace) throw new Error("The local swarm changed after comparison. Compare again before importing.");
+    if (listing.teams.some(entry => entry.file !== plan.file && (entry.team.id.toLowerCase() === plan.incoming.id.toLowerCase() || entry.team.workspace.toLowerCase() === plan.incoming.workspace.toLowerCase()))) throw new Error("Another swarm now uses this Swarm ID or Workspace. Compare again.");
+    if (await resolveTeamStorageRoot(source.root, plan.incoming.id) !== plan.store) throw new Error("Swarm storage changed after comparison. Compare again before importing.");
     for (const [path, before] of plan.baseline) if (!plan.records.has(path) && await projectImportText(source.root, path) !== before) throw new Error(`Local file changed after comparison: ${path}. Compare again.`);
     if (input.selected.some(id => !plan.changes.some(change => change.id === id))) throw new Error("Unknown Git change selection");
     const team = mergeGitTeam(plan.before, plan.incoming, plan.changes, input.selected);

@@ -303,7 +303,7 @@ describe("TASK-056 archived transcript failures", () => {
     mockPaseo.mockReturnValue(h.paseo);
     renderGraph(state({ archived: ["agent-tester-old"], live: [{ id: "tester", agentId: "agent-tester-live" }] }));
     await unavailable(1);
-    fireEvent.click(screen.getByText("Team feed"));
+    fireEvent.click(screen.getByText("Swarm feed"));
 
     expect(await screen.findByText(content => content.includes("History unavailable for 1 archived session") && content.includes("Tester"))).toBeDefined();
     expect(await screen.findByText(/^Tester: Error: network down$/)).toBeDefined();

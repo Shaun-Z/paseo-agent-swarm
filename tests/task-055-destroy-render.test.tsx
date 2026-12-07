@@ -56,7 +56,7 @@ function rpcFixture() {
 }
 
 async function openDelete() {
-  await screen.findByText("Open team");
+  await screen.findByText("Open swarm");
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
   await screen.findByText("Member sessions to archive (3)");
 }
@@ -91,7 +91,7 @@ describe("TASK-055 Destroy confirmation toggle rendering", () => {
     await openDelete();
     fireEvent.click(screen.getByLabelText("Keep development records"));
     fireEvent.click(screen.getByLabelText("Also archive Workspace"));
-    fireEvent.click(screen.getByRole("button", { name: "Delete team" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete swarm" }));
 
     await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("team.delete", {
       projectId: "prj_1", file, keepRecords: false, archiveWorkspace: true,

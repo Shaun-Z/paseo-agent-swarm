@@ -48,7 +48,7 @@ export function mergeGitTeam(before: ResearchTeam | null, incoming: ResearchTeam
     }
     const value: unknown = change.after === null ? undefined : JSON.parse(change.after);
     if (change.kind === "team") {
-      if (!["goal", "commonPromptFiles", "recordFiles", "orchestratorMemberId"].includes(change.key)) throw new Error("Unknown team field");
+      if (!["goal", "commonPromptFiles", "recordFiles", "orchestratorMemberId"].includes(change.key)) throw new Error("Unknown swarm field");
       Object.assign(result, { [change.key]: value });
       continue;
     }

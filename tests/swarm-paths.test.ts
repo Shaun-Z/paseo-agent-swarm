@@ -219,7 +219,7 @@ describe("TASK-010 1. Definitions: swarm creation, dual discovery, legacy preser
     await put(f.root, `${SWARMS_DIR}/b.yaml`, serializeTeamConfig("b.yaml", { ...teamFixture(), id: "sharedid", workspace: "wks-b" }));
 
     const idClash = await projectTeams({ id: "prj_1", name: "Demo", root: f.root });
-    expect(idClash.errors.some(error => error.includes(`${TEAMS_DIR}/a.yaml`) && error.includes(`${SWARMS_DIR}/b.yaml`) && /duplicate team ID/i.test(error))).toBe(true);
+    expect(idClash.errors.some(error => error.includes(`${TEAMS_DIR}/a.yaml`) && error.includes(`${SWARMS_DIR}/b.yaml`) && /duplicate swarm ID/i.test(error))).toBe(true);
 
     await put(f.root, `${SWARMS_DIR}/b.yaml`, serializeTeamConfig("b.yaml", { ...teamFixture(), id: "other-id", workspace: "WKS-A" }));
     const workspaceClash = await projectTeams({ id: "prj_1", name: "Demo", root: f.root });
@@ -235,7 +235,7 @@ describe("TASK-010 1. Definitions: swarm creation, dual discovery, legacy preser
     f.addWorkspace({ id: "wks_a", projectId: "prj_1", title: "wks-a" });
     const reconnect = await reconnectTeam({ projectId: "prj_1", file: `${SWARMS_DIR}/b.yaml`, workspaceId: "wks_a" }, f.ctx);
     expect(reconnect.ok).toBe(false);
-    if (!reconnect.ok) expect(reconnect.errors[0]).toMatch(/belongs to another team/i);
+    if (!reconnect.ok) expect(reconnect.errors[0]).toMatch(/belongs to another swarm/i);
   });
 
   it("protects both swarm and legacy active config/runtime paths on Export", async () => {
@@ -562,7 +562,7 @@ describe("TASK-010 4. Guards and features across both roots", () => {
         commonPromptFiles: [`${root}/incoming-team/prompts/common.md`],
       };
       await put(f.root, "incoming.yaml", serializeTeamConfig("incoming.yaml", incoming));
-      await expect(loadResearch({ workspaceId: "wks", path: "incoming.yaml" }, f.ctx)).rejects.toThrow(/another team's storage/i);
+      await expect(loadResearch({ workspaceId: "wks", path: "incoming.yaml" }, f.ctx)).rejects.toThrow(/another swarm's storage/i);
       expect(await readFile(join(f.root, savedFile), "utf8")).toBe(initialDef);
       expect(await readFile(join(f.root, `${SWARM_RUNTIME}/saved-team.json`), "utf8")).toBe(initialRt);
     }
