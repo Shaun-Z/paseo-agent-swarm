@@ -1,3 +1,4 @@
+import { useCreateDraftList } from "./CreateDraftBadge";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
@@ -35,6 +36,8 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
   const s = useMemo(() => styles(theme.colors, layout.compact), [theme, layout.compact]);
   const { t } = useTranslation(messages);
   const projects = useProjectTeams();
+  const drafts = useCreateDraftList();
+  const [resumeWorkspaceId, setResumeWorkspaceId] = useState<string | null>(null);
   const [listWidth, setListWidth] = useState(0);
   const columns = layout.compact || listWidth < 720 ? 1 : listWidth < 1120 ? 2 : 3;
   const toast = useToast();
@@ -132,17 +135,17 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
   });
   const reconnectBusy = reconnected.isPending || restored.isPending;
 
-  if (projectId) {
+  if (projectId || resumeWorkspaceId) {
     return (
       <View style={s.screen}>
         <View style={[s.row, { padding: layout.compact ? 12 : 20, paddingBottom: 0 }]}>
-          <Button s={s} secondary label={t("screen.back")} onPress={() => setProjectId(null)} />
+          <Button s={s} secondary label={t("screen.back")} onPress={() => { setProjectId(null); setResumeWorkspaceId(null); }} />
         </View>
         <TeamEditor
           theme={theme}
           layout={layout}
           navigation={navigation}
-          target={{ projectId }}
+          target={resumeWorkspaceId ? { workspaceId: resumeWorkspaceId } : { projectId: projectId! }}
           onApplied={openApplied}
         />
       </View>
@@ -182,7 +185,9 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
     return (
       <View key={project.id} style={[s.card, { minWidth: 0, padding: 0, gap: 0, overflow: "hidden" }]}>
         {projectTitleBar(project, newTeamLink(project.id))}
+        {project.bindingWarnings?.map(path => <Text key={path} style={{ color: theme.colors.statusWarning, paddingHorizontal: 12, paddingTop: 10 }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
         {project.errors.map((error) => <Text key={error} style={[s.danger, { paddingHorizontal: 12, paddingTop: 10 }]}>{error}</Text>)}
+        {project.titleConflicts?.map((pair, index) => <Text key={index} style={{ color: theme.colors.statusWarning, paddingHorizontal: 12, paddingTop: 10 }}>{t("research.workspaceTitleConflict", pair)}</Text>)}
         {project.teams.map((team, index) => (
           <View key={team.file} style={{ minWidth: 0, paddingHorizontal: 12, paddingVertical: 10, gap: 6, borderTopWidth: index > 0 ? 1 : 0, borderTopColor: theme.colors.border }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -344,6 +349,25 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
         </>
       ) : null}
       {tab === "teams" ? <>
+      {drafts.isError && <Text style={s.danger}>{t("createDraft.listError")}</Text>}
+      {drafts.data?.warnings?.map(warning => <View key={`${warning.projectId}:${warning.path}`} style={{ gap: 4 }}>
+        <Text style={{ color: theme.colors.statusWarning }}>{t("createDraft.recordWarning")}</Text>
+        <Text selectable style={s.muted}>{projects.data?.find(project => project.id === warning.projectId)?.name ?? warning.projectId} · {warning.path}</Text>
+        <Text style={s.muted}>{warning.message}</Text>
+      </View>)}
+      {!!drafts.data?.drafts?.length && <View style={s.card}>
+        <Text style={[s.text, { fontWeight: "600" }]}>{t("createDraft.title")}</Text>
+        {drafts.data.drafts.map(draft => <View key={JSON.stringify(draft.target)} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <View style={{ flex: 1, gap: 4 }}><Text style={s.text}>{draft.projectName} · {draft.workspace}</Text><Text style={s.muted}>{draft.teamId}</Text></View>
+          <Button s={s} label={t("createDraft.resume")} onPress={() => {
+            if ("workspaceId" in draft.target) {
+              navigation?.openWorkspace({ workspaceId: draft.target.workspaceId });
+              if (openTeamPanel) openTeamPanel(draft.target.workspaceId); else setResumeWorkspaceId(draft.target.workspaceId);
+            } else setProjectId(draft.target.projectId);
+          }} />
+        </View>)}
+      </View>}
+
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }} onLayout={(event) => {
         const width = Math.round(event.nativeEvent.layout.width);
         setListWidth((current) => current === width ? current : width);

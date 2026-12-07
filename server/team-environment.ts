@@ -1,3 +1,4 @@
+import { DRAFTER_LABEL } from "../shared/swarm-draft";
 import { createSpawnMemberTool, createTerminateMemberTool } from "./swarm-spawn";
 import { allowsSwarmTool, canProposeModelGuide, canReadModelGuide, memberRole } from "../shared/swarm-grants";
 import { generatedCodexPaseoTools, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL } from "../shared/swarm-spawn";
@@ -8,14 +9,15 @@ import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { PROJECT_STATE_TEMPLATE, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, teamProjectState, teamPromptsDirectory, teamStateDirectory, type TeamStorageRoot } from "../shared/team-storage";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamIgnoreWrite } from "./prompt-storage";
-import { projectOf, projectTeams, resolveProjectTeam } from "./team-directory";
+import { projectOf, projectTeams, teamFileErrors } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
 import { workspaceLabel } from "../shared/apply-plan";
+import { resolveTeamWorkspaces } from "./team-workspaces";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { codexLaunchWrap, codexSandbox } from "./codex-startup";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexStartupFile, generatedStore, pendingGeneratedOpen, promotedSession } from "./generated-layer";
 
-import { createSwarmProposeMembersTool, SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
+import { SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
 
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
@@ -40,13 +42,14 @@ export async function ensureTeamStorage(projectRoot: string, teamId: string) {
 
 /** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */
 export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext) {
-  if (request.purpose !== "interactive" || !request.workspaceId) return;
+  if (request.labels?.[DRAFTER_LABEL] || request.purpose !== "interactive" || !request.workspaceId) return;
   let generatedCodex = false;
   try {
     const agent = (await paseo.agents.ref(request.agentId).refresh())?.agent;
     if (agent && (agent.archivedAt || agent.workspaceId !== request.workspaceId)) return;
     // Paseo opens newly created agents before registration and passes their create labels here.
     const labels = agent?.labels ?? (request.reason === "create" ? request.labels : undefined);
+    if (labels?.[DRAFTER_LABEL]) return;
     const teamId = labels?.[TEAM_LABEL], memberId = labels?.[MEMBER_LABEL];
     if (!teamId || !memberId) return;
     generatedCodex = request.provider === "codex" && Boolean(labels?.[GENERATED_LABEL]);
@@ -55,9 +58,19 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     if (!workspace || workspace.archivingAt || workspace.projectId !== project.id) return;
     const root = await realpath(project.root);
     if (await realpath(request.cwd) !== root || await realpath(workspace.workspaceDirectory) !== root) return;
-    const { own, errors } = resolveProjectTeam(await projectTeams(project), teamId);
+    const listing = await projectTeams(project);
+    const configured = listing.teams.find(entry => entry.team.id === teamId);
+    const relevantTitles = new Set([workspaceLabel(workspace), configured?.team.workspace].filter((title): title is string => !!title).map(title => title.trim().toLowerCase()));
+    // Session open is a hot path: only look up foreign bindings that could claim this title.
+    const resolution = await resolveTeamWorkspaces(project, listing, [workspace], async (id, entry) => {
+      if (!relevantTitles.has(entry.team.workspace.trim().toLowerCase())) return undefined;
+      const candidate = await paseo.workspaces.ref(id).refresh();
+      return candidate?.id === id ? candidate : undefined;
+    });
+    const own = resolution.byWorkspaceId.get(request.workspaceId);
+    const errors = own ? teamFileErrors(resolution.listing, own.file) : resolution.listing.errors;
     if (errors.length) throw new Error(errors.join("\n"));
-    if (!own) throw new Error("The swarm or member is no longer configured.");
+    if (!own || own.team.id !== teamId) throw new Error("The swarm or member is no longer configured for this Workspace.");
     const { file } = own;
     const entries = await activeGenerated(root, project.id, own.team, request.workspaceId);
     const key = labels?.[GENERATED_LABEL];
@@ -73,7 +86,6 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     if (!team.members.some(member => member.id === memberId) || (!promoted && labels?.[GENERATED_LABEL] !== approved?.key)) {
       throw new Error("The swarm or member is no longer configured.");
     }
-    if (workspaceLabel(workspace).trim().toLowerCase() !== team.workspace.trim().toLowerCase()) throw new Error("The swarm definition does not match the Workspace title.");
     // Apply can open a session while holding the Project write lock, so this hook must stay outside it.
     const env: Record<string, string> = { ...await ensureTeamStorage(project.root, team.id), ...providerProfile?.env };
     const tool = createTeamSendMessageTool({
@@ -94,7 +106,6 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       projectRoot: project.root, workspaceId: request.workspaceId, teamId: team.id,
       senderMemberId: memberId, senderAgentId: request.agentId, paseo,
     };
-    const orchestratorTools = isOrchestrator ? [createSwarmProposeMembersTool(scope)] : [];
     const role = memberRole(team, memberId);
     const mayProposeGuide = canProposeModelGuide(role, isOrchestrator);
     const guideTools = [
@@ -125,9 +136,9 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       ...request,
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
-      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...orchestratorTools, ...guideTools, ...lifecycleTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []), ...(isOrchestrator ? [swarmProposalPrompt] : []),
-        ...(mayProposeGuide && !isOrchestrator ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
+      tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...guideTools, ...lifecycleTools],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
+        ...(mayProposeGuide ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
         ...(maySpawn ? ["To add a Swarm member, call swarm_spawn_member. Use swarm_terminate_member to stop a generated descendant. Native Agent and Task run in the provider’s own subagent system. For a member the Swarm can message or terminate, call swarm_spawn_member directly."] : [])],
     };
   } catch (error) {

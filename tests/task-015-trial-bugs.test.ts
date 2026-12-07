@@ -3,11 +3,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
-import { createSwarmProposeMembersTool, readSwarmProposals } from "../server/swarm-proposals";
+import { createSpawnMemberTool } from "../server/swarm-spawn";
+import { readSwarmProposals } from "../server/swarm-proposals";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
+import { launchIssues } from "../shared/launch-validation";
 import { providerCatalogEntries } from "../shared/provider-catalog";
-import { validateMemberProposalV2 } from "../shared/member-proposal-v2";
 import { MEMBER_LABEL, TEAM_LABEL, validateResearch } from "../shared/research-team";
 import codexTrial from "./fixtures/codex-trial-catalog.json";
 import { teamFixture } from "./fixtures/research";
@@ -93,7 +94,7 @@ async function setupFirstOpenHarness() {
 }
 
 describe("TASK-015 F4: first-create and reset tool injection", () => {
-  it("injects team_send_message (and swarm_propose_members only for the Orchestrator) on first Apply open before agent registration", async () => {
+  it("injects team_send_message and model-guide tools (without swarm_propose_members) on first Apply open before agent registration", async () => {
     const { ctx, openEvents } = await setupFirstOpenHarness();
     const team = teamFixture();
 
@@ -107,9 +108,11 @@ describe("TASK-015 F4: first-create and reset tool injection", () => {
     const coderB = openEvents.find(event => event.memberId === "coder-b")?.result;
 
     expect(lead?.tools.map(tool => tool.name)).toContain("team_send_message");
-    expect(lead?.tools.map(tool => tool.name)).toContain("swarm_propose_members");
+    expect(lead?.tools.map(tool => tool.name)).toContain("swarm_model_guide");
+    expect(lead?.tools.map(tool => tool.name)).toContain("swarm_propose_model_guide");
+    expect(lead?.tools.map(tool => tool.name)).not.toContain("swarm_propose_members");
     expect(lead?.appendSystemPrompt?.join("\n")).toContain("team_send_message");
-    expect(lead?.appendSystemPrompt?.join("\n")).toContain("swarm_propose_members");
+    expect(lead?.appendSystemPrompt?.join("\n")).not.toContain("swarm_propose_members");
     expect(lead?.env.PASEO_TEAM_STATE_DIR).toBeDefined();
     expect(lead?.env.PASEO_TEAM_PROMPTS_DIR).toBeDefined();
 
@@ -142,8 +145,9 @@ describe("TASK-015 F4: first-create and reset tool injection", () => {
     expect(openEvents).toHaveLength(1);
     expect(openEvents[0]?.sawAgentInRefresh).toBe(false);
     expect(openEvents[0]?.result?.tools.map(tool => tool.name)).toEqual(
-      expect.arrayContaining(["team_send_message", "swarm_propose_members"]),
+      expect.arrayContaining(["team_send_message", "swarm_model_guide", "swarm_propose_model_guide"]),
     );
+    expect(openEvents[0]?.result?.tools.map(tool => tool.name)).not.toContain("swarm_propose_members");
   });
 
   it("injects nothing for foreign, unlabelled, unknown-member, non-interactive, other-Workspace, or archived sessions", async () => {
@@ -214,40 +218,11 @@ function codexTeam() {
   return team;
 }
 
-function codexProposal(overrides: Record<string, unknown> = {}) {
+function codexSpawnInput(launchOverrides: Record<string, unknown> = {}) {
   return {
-    title: "Add Codex specialist",
-    rationale: "Need Codex session with real host catalog entry.",
-    references: [{ title: "Spec", url: "https://example.com/spec", note: "Baseline" }],
-    recommendedCompositionId: "economy",
-    roles: [{ id: "qa", name: "QA", promptBody: "Verify edge cases.", grants: [{ capability: "files.read" }] }],
-    compositions: [
-      {
-        id: "economy",
-        label: "Economy",
-        tier: "economy",
-        rationale: "Low thinking.",
-        members: [{
-          id: "codex-qa",
-          roleId: "qa",
-          knowledgeRefs: ["codex/gpt-6.2-sol"],
-          launchSnapshot: { provider: "codex", model: "gpt-6.2-sol", modeId: "auto", thinkingOptionId: "low" },
-        }],
-      },
-      {
-        id: "balanced",
-        label: "Balanced",
-        tier: "balanced",
-        rationale: "Medium thinking.",
-        members: [{
-          id: "codex-qa",
-          roleId: "qa",
-          knowledgeRefs: ["codex/gpt-6.2-sol"],
-          launchSnapshot: { provider: "codex", model: "gpt-6.2-sol", modeId: "auto", thinkingOptionId: "medium" },
-        }],
-      },
-    ],
-    ...overrides,
+    memberId: "codex-qa",
+    role: { id: "qa", name: "QA", promptBody: "Verify edge cases.", grants: [{ capability: "files.read" as const }] },
+    launchSnapshot: { provider: "codex", model: "gpt-6.2-sol", modeId: "auto", thinkingOptionId: "low", ...launchOverrides },
   };
 }
 
@@ -282,9 +257,10 @@ async function setupCatalogHarness(options: {
 
 async function seedAppliedTeamWithTool(ctx: Awaited<ReturnType<typeof setupCatalogHarness>>["ctx"], f: Awaited<ReturnType<typeof setupCatalogHarness>>["f"]) {
   const readyTeam = teamFixture();
+  readyTeam.roles[0] = { ...readyTeam.roles[0]!, grants: [{ capability: "swarm.spawn" }, { capability: "files.read" }] };
   await applyResearch({ workspaceId: "wks", team: readyTeam, bindings: {} }, f.ctx);
   const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead")!;
-  const tool = createSwarmProposeMembersTool({
+  const tool = createSpawnMemberTool({
     projectRoot: f.root,
     workspaceId: "wks",
     teamId: readyTeam.id,
@@ -322,35 +298,24 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     expect(waitForReadyMock).toHaveBeenCalledTimes(1);
   });
 
-  it("waits for cold-checkout loading Codex on swarm_propose_members and readSwarmProposals", async () => {
+  it("waits for cold-checkout loading Codex on swarm_spawn_member and readSwarmProposals", async () => {
     const { f, ctx, snapshotMock, waitForReadyMock } = await setupCatalogHarness({
       snapshot: async () => codexTrial.checkoutLoading,
       waitForReady: async () => codexTrial.checkoutReady,
     });
     const { tool, toolCtx } = await seedAppliedTeamWithTool(ctx, f);
 
-    const submit = await tool.execute(codexProposal(), toolCtx);
+    const submit = await tool.execute(codexSpawnInput(), toolCtx);
     expect(submit.isError).toBeUndefined();
-    expect((submit.structuredContent as { proposalId?: string })?.proposalId).toEqual(expect.any(String));
+    const proposalId = (submit.structuredContent as { proposalId?: string })?.proposalId;
+    expect(proposalId).toEqual(expect.any(String));
     expect(waitForReadyMock).toHaveBeenCalledTimes(1);
     expect(waitForReadyMock).toHaveBeenCalledWith({ cwd: f.root, timeoutMs: 5000 });
 
     snapshotMock.mockClear();
     waitForReadyMock.mockClear();
     const list = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    expect(list.proposals).toHaveLength(1);
-    expect(list.proposals[0]?.status).toBe("valid");
-    expect(list.proposals[0]?.issues).toEqual([]);
-    expect(waitForReadyMock).toHaveBeenCalledTimes(1);
-
-    snapshotMock.mockResolvedValueOnce({
-      entries: [{ provider: "codex", enabled: true, status: "error", error: "Not authenticated; secret-raw-msg" }],
-    });
-    const staleList = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    expect(staleList.proposals[0]?.status).toBe("stale");
-    const staleMessages = staleList.proposals[0]?.issues.map(issue => issue.message).join("\n") ?? "";
-    expect(staleMessages).toMatch(/not authenticated/i);
-    expect(staleMessages).not.toContain("secret-raw-msg");
+    expect(list.proposals.map(p => p.id)).toEqual([proposalId]);
   });
 
   it("triggers waitForReady only when a requested enabled provider is loading", async () => {
@@ -359,33 +324,15 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
         entries: [
           { provider: "test", enabled: true, status: "ready", models: [{ id: "m", label: "M" }], modes: [{ id: "plan" }, { id: "ask" }] },
           { provider: "other", enabled: true, status: "ready", models: [{ id: "m", label: "M" }] },
+          { provider: "claude", enabled: true, status: "ready", models: [{ id: "m", label: "M" }], modes: [{ id: "default" }, { id: "plan" }] },
           { provider: "slow-unrequested", enabled: true, status: "loading" },
           { provider: "disabled-loading", enabled: false, status: "loading" },
         ],
       }),
     });
     const { tool, toolCtx } = await seedAppliedTeamWithTool(ctx, f);
-
-    await expect(applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, ctx)).resolves.toMatchObject({ workspaceId: "wks" });
     const submit = await tool.execute(
-      codexProposal({
-        compositions: [
-          {
-            id: "economy",
-            label: "Economy",
-            tier: "economy",
-            rationale: "Plan mode.",
-            members: [{ id: "test-qa", roleId: "qa", knowledgeRefs: ["test/m"], launchSnapshot: { provider: "test", model: "m", modeId: "plan" } }],
-          },
-          {
-            id: "balanced",
-            label: "Balanced",
-            tier: "balanced",
-            rationale: "Ask mode.",
-            members: [{ id: "test-qa", roleId: "qa", knowledgeRefs: ["test/m"], launchSnapshot: { provider: "test", model: "m", modeId: "ask" } }],
-          },
-        ],
-      }),
+      codexSpawnInput({ provider: "claude", model: "m", modeId: "default", thinkingOptionId: undefined }),
       toolCtx,
     );
     expect(submit.isError).toBeUndefined();
@@ -406,7 +353,7 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     const { tool, toolCtx } = await seedAppliedTeamWithTool(ctx, f);
     snapshotMock.mockClear();
     waitForReadyMock.mockClear();
-    const submit = await tool.execute(codexProposal(), toolCtx);
+    const submit = await tool.execute(codexSpawnInput(), toolCtx);
     expect(submit.isError).toBeUndefined();
     expect(waitForReadyMock).toHaveBeenCalledTimes(1);
     expect(snapshotMock).toHaveBeenCalledTimes(2);
@@ -424,16 +371,15 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     expect(snapshotMock).toHaveBeenCalledTimes(4);
 
     const { tool, toolCtx } = await seedAppliedTeamWithTool(ctx, f);
-    const submit = await tool.execute(codexProposal(), toolCtx);
+    const submit = await tool.execute(codexSpawnInput(), toolCtx);
     expect(submit.isError).toBe(true);
     expect(submit.text).toMatch(/still loading/i);
     expect(submit.text).not.toMatch(/disabled|authenticated|unavailable/i);
   });
 
-  it("distinguishes unknown, disabled, loading, not-authenticated, probe error, and unavailable in both Apply and proposal validation (expanded and compact)", async () => {
+  it("distinguishes unknown, disabled, loading, not-authenticated, probe error, and unavailable in both Apply and launch validation (expanded and compact)", async () => {
     const team = codexTeam();
-    const baseTeam = teamFixture();
-    const proposal = codexProposal();
+    const spawn = codexSpawnInput();
 
     const cases: Array<{
       name: string;
@@ -504,14 +450,14 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
       expect(directApply.join("\n"), scenario.name).not.toMatch(scenario.forbidden);
 
       const { tool, toolCtx } = await seedAppliedTeamWithTool(ctx, f);
-      const submit = await tool.execute(proposal, toolCtx);
+      const submit = await tool.execute(spawn, toolCtx);
       expect(submit.isError, scenario.name).toBe(true);
       expect(submit.text, scenario.name).toMatch(scenario.expected);
       expect(submit.text, scenario.name).not.toMatch(scenario.forbidden);
 
-      const validated = validateMemberProposalV2(proposal, baseTeam, scenario.snapshot as never);
-      expect(validated.proposal, scenario.name).toBeUndefined();
-      const validatedText = validated.issues.map(issue => issue.message).join("\n");
+      const issues = launchIssues(spawn.launchSnapshot, scenario.snapshot as never, "launchSnapshot", true);
+      expect(issues.length, scenario.name).toBeGreaterThan(0);
+      const validatedText = issues.map(issue => issue.message).join("\n");
       expect(validatedText, scenario.name).toMatch(scenario.expected);
       expect(validatedText, scenario.name).not.toMatch(scenario.forbidden);
     }

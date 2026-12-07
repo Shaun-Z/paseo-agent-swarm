@@ -8,7 +8,7 @@ import { buildTeamDeleteScope, workspaceSkipReason } from "../shared/team-delete
 import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
 import { allPages } from "./pagination";
 import { readResearchRuntimeFile, withProjectWriteLock } from "./research-team";
-import { projectOf, projectTeams, teamFileErrors, type Project } from "./team-directory";
+import { projectOf, projectTeamWorkspaces, teamFileErrors, type Project } from "./team-directory";
 import { retireGeneratedApprovals } from "./generated-layer";
 
 type Target = RpcInput<typeof teamDeletePreviewRpc>;
@@ -49,7 +49,8 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
   const definition = await ownedEntry(root, file);
   if (!definition) throw new Error(`${file} is not a swarm file of ${project.name}.`);
   if (!definition.isFile()) throw new Error(`Swarm definition is not a regular Project file: ${file}`);
-  const listing = await projectTeams({ ...project, root });
+  const resolution = await projectTeamWorkspaces({ ...project, root }, paseo);
+  const { listing } = resolution;
   const errors = teamFileErrors(listing, file);
   if (errors.length) throw new Error(errors.join("\n"));
   const own = listing.teams.find(entry => entry.file === file);
@@ -101,7 +102,8 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
   configPaths.push(file);
   const scope = buildTeamDeleteScope(project.id, team, workspaces, agents.map(entry => entry.agent), runtimeWorkspaceIds);
   const byId = new Map(workspaces.map(workspace => [workspace.id, workspace]));
-  const candidates = await Promise.all(scope.workspaces.map(async candidate => {
+  const matchedWorkspace = resolution.byTeamFile.get(file);
+  const candidates = await Promise.all(scope.workspaces.filter(candidate => !candidate.available || candidate.id === matchedWorkspace?.id).map(async candidate => {
     const workspace = byId.get(candidate.id);
     if (!candidate.available || !workspace) return candidate;
     const reason = await workspaceCheckoutSkip(root, workspace);

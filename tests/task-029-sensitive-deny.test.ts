@@ -5,10 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { claudeLimits, GENERATED_LABEL, generatedHash } from "../server/generated-layer";
-import { approveMemberProposal } from "../server/member-approvals";
-import { selectMemberProposal } from "../server/member-selections";
 import { applyResearch } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
+import { approveSpawnProposal, createSpawnMemberTool } from "../server/swarm-spawn";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
@@ -196,6 +195,14 @@ describe("TASK-029 3. End-to-end approval, preflight, and rollback preserve sens
     ].join("\n"));
 
     const team = teamFixture();
+    team.roles[0] = {
+      ...team.roles[0]!,
+      grants: [
+        { capability: "swarm.spawn" },
+        { capability: "files.read", scope: ["src/**"] },
+        { capability: "shell" },
+      ],
+    };
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     const lead = f.agents.find(a => a.labels[MEMBER_LABEL] === "lead")!;
     const leadSession = await teamSessionEnvironment({
@@ -206,36 +213,22 @@ describe("TASK-029 3. End-to-end approval, preflight, and rollback preserve sens
       },
     }, f.ctx as never);
 
-    const proposeTool = leadSession!.tools.find(t => t.name === "swarm_propose_members")!;
-    const submitted = await proposeTool.execute({
-      title: "Sensitive deny verification",
-      rationale: "Read-only reviewer plus shell runner.",
-      recommendedCompositionId: "eco",
-      roles: [{ id: "reader", name: "Reader", promptBody: "Read safely.", grants: [{ capability: "files.read", scope: ["src/**"] }] }],
-      compositions: [
-        {
-          id: "eco",
-          label: "Economy",
-          tier: "economy",
-          rationale: "Single Claude reader.",
-          members: [{ id: "rev-1", roleId: "reader", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" } }],
-        },
-        {
-          id: "alt",
-          label: "Balanced",
-          tier: "balanced",
-          rationale: "Alternative choice.",
-          members: [{ id: "rev-1", roleId: "reader", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" } }],
-        },
-      ],
+    const spawnTool = createSpawnMemberTool({
+      projectRoot: f.root, workspaceId: "wks", teamId: team.id,
+      senderMemberId: "lead", senderAgentId: lead.id, paseo: f.ctx.paseo,
+    });
+    const submitted = await spawnTool.execute({
+      memberId: "rev-1",
+      role: { id: "reader", name: "Reader", promptBody: "Read safely.", grants: [{ capability: "files.read", scope: ["src/**"] }] },
+      launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" },
     }, { agent: { id: lead.id, workspaceId: "wks" } } as never);
     expect(submitted.isError).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-
-    const sel = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "eco", overrides: {} }, f.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, f.ctx)).proposals.find(p => p.id === proposalId);
-    const selectionHash = view?.kind === "members" && view.schemaVersion === 2 ? view.selectionHash! : "";
-    expect(selectionHash).toHaveLength(64);
+    const { proposalId } = submitted.structuredContent as { proposalId: string };
+    const listed = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
+    const spawnView = listed.proposals.find(p => p.id === proposalId);
+    expect(spawnView?.kind).toBe("spawn");
+    const proposalHash = spawnView && spawnView.kind === "spawn" ? spawnView.proposalHash : "";
+    expect(proposalHash).toHaveLength(64);
 
     let failPreflight = true;
     const baseAgentRef = f.ctx.paseo.agents.ref;
@@ -260,17 +253,17 @@ describe("TASK-029 3. End-to-end approval, preflight, and rollback preserve sens
       },
     } as typeof f.ctx;
 
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, sequence: sel.sequence, selectionHash,
+    await expect(approveSpawnProposal({
+      workspaceId: "wks", proposalId, proposalHash,
     }, wrappedCtx)).rejects.toThrow(/Generated member rev-1: Claude exited with code 1\./);
     expect(f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
 
     failPreflight = false;
     f.creates.length = 0;
-    const approved = await approveMemberProposal({
-      workspaceId: "wks", proposalId, sequence: sel.sequence, selectionHash,
+    const approved = await approveSpawnProposal({
+      workspaceId: "wks", proposalId, proposalHash,
     }, wrappedCtx);
-    expect(approved).toEqual({ status: "approved", memberIds: ["rev-1"] });
+    expect(approved).toEqual({ status: "spawned", memberId: "rev-1", agentId: expect.any(String) });
     expect(f.creates).toHaveLength(1);
     const createdDeny = ((f.creates[0]?.config.options as { settings?: { permissions?: { deny?: string[] } } } | undefined)?.settings?.permissions?.deny) ?? [];
     for (const pattern of SENSITIVE_PATTERNS) {

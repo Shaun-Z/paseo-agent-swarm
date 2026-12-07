@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -10,13 +11,15 @@ import {
   GENERATED_LABEL,
   generatedEntries,
   generatedHash,
+  generatedPromptFile,
   generatedStore,
+  type GeneratedIntent,
 } from "../server/generated-layer";
+import { applyGeneratedIntent, generatedMemberProfile, requireAcknowledgements } from "../server/generated-members";
 import { codexLimits, generatedHarnessVersion } from "../server/generated-providers";
-import { approveMemberProposal } from "../server/member-approvals";
-import { selectMemberProposal } from "../server/member-selections";
-import { applyResearch } from "../server/research-team";
-import { readSwarmProposals } from "../server/swarm-proposals";
+import { applyResearch, researchContext, withProjectWriteLock } from "../server/research-team";
+import { generatedLimit } from "../shared/generated-profiles";
+import { MemberSelectionSchema } from "../shared/generated-receipt";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
@@ -219,28 +222,71 @@ async function setupHarness(opts: {
   const team = teamFixture();
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, ctx);
   const lead = f.agents.find(a => a.labels[MEMBER_LABEL] === "lead")!;
-  const session = await teamSessionEnvironment({
-    request: {
-      agentId: lead.id, workspaceId: "wks", cwd: f.root, provider: "test", purpose: "interactive",
-      reason: "resume", title: "lead", background: false,
-      labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: "lead" }, metadata: {}, tools: [], mcpServers: {}, env: {},
-    },
-  }, ctx as never);
-  const proposeTool = session!.tools.find(t => t.name === "swarm_propose_members")!;
 
-  async function selectWith(proposalId: string, compositionId: string, overrides: Record<string, unknown> = {}) {
-    const sel = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId, overrides: overrides as never }, ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, ctx)).proposals.find(p => p.id === proposalId);
-    const selectionHash = view?.kind === "members" && view.schemaVersion === 2 ? view.selectionHash! : "";
-    return { sequence: sel.sequence, selectionHash, view };
+  type RoleDef = { id: string; name: string; promptBody: string; grants: Array<{ capability: "files.read" | "files.write" | "web.search" | "team.message"; scope?: string[] }> };
+  type MemberDef = { id: string; roleId: string; launchSnapshot: { provider: string; model: string; modeId?: string } };
+  async function applySpec(
+    roles: RoleDef[],
+    members: MemberDef[],
+    compositionId: string,
+    acks: { acknowledgements?: Record<string, boolean>; piAcknowledgements?: Record<string, boolean> } = {},
+  ) {
+    const proposalId = randomUUID();
+    const sequence = 1;
+    const selection = MemberSelectionSchema.parse({
+      proposalId,
+      sequence,
+      compositionId,
+      overrides: {},
+      createdAt: new Date().toISOString(),
+    });
+    await withProjectWriteLock(f.root, async () => {
+      const store = (await generatedStore(f.root, f.projects[0]!.id, team.id, true))!;
+      const versions = new Map<string, Promise<string>>();
+      const profiles = await Promise.all(members.map(member => {
+        const grants = roles.find(r => r.id === member.roleId)!.grants;
+        return generatedMemberProfile(ctx.paseo, { id: member.id, name: member.id, roleId: member.roleId }, member.launchSnapshot, grants, versions);
+      }));
+      requireAcknowledgements(
+        profiles.map(m => ({ id: m.id, provider: m.launchSnapshot.provider })),
+        (acks.acknowledgements ?? {}) as Record<string, true>,
+        (acks.piAcknowledgements ?? {}) as Record<string, true>,
+      );
+      const key = `${proposalId}.${sequence}`;
+      const prompts = new Map(roles.map(role => [role.id, role.promptBody]));
+      const intent: GeneratedIntent = {
+        policyRevision: 1,
+        projectId: f.projects[0]!.id,
+        workspaceId: "wks",
+        teamId: team.id,
+        orchestratorMemberId: team.orchestratorMemberId,
+        proposalId,
+        tier: "economy",
+        approvedAt: new Date().toISOString(),
+        selectionHash: generatedHash(selection),
+        selection,
+        roles: roles.map(role => ({
+          id: role.id,
+          name: role.name,
+          promptFiles: [generatedPromptFile(store, role.id, key)],
+          promptHash: generatedHash(role.promptBody),
+          grants: role.grants,
+        })),
+        members: profiles,
+      };
+      const context = await researchContext({ workspaceId: "wks" }, ctx.paseo);
+      const history = await generatedEntries(store);
+      return applyGeneratedIntent(context, ctx.paseo, store, intent, prompts, history);
+    });
+    return { proposalId, sequence };
   }
 
   return {
-    f, paseoHome, team, lead, ctx, proposeTool, reloadCalls, commandCalls, onReservedCreate,
+    f, paseoHome, team, lead, ctx, reloadCalls, commandCalls, onReservedCreate,
     setRuntimeInfo(fn: typeof runtimeInfoByMember) { runtimeInfoByMember = fn; },
     setCreateError(fn: typeof createError) { createError = fn; },
     setCommandBehavior(fn: typeof commandBehavior) { commandBehavior = fn; },
-    selectWith,
+    applySpec,
   };
 }
 
@@ -264,42 +310,14 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     expect(() => codexLimits([{ capability: "web.fetch", scope: ["docs.anthropic.com"] }])).toThrow(/host-scoped web\.fetch/i);
   });
 
-  async function proposeCodexPair(h: Awaited<ReturnType<typeof setupHarness>>) {
-    const sub = await h.proposeTool.execute({
-      title: "Codex sandbox pair",
-      rationale: "Read-only and writer Codex members.",
-      recommendedCompositionId: "codex-eco",
-      recommendationRationale: "Specifically testing sandboxed Codex launch limits.",
-      roles: [
-        { id: "reader", name: "Reader", promptBody: "Read.", grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }] },
-        { id: "writer", name: "Writer", promptBody: "Write.", grants: [{ capability: "files.write", scope: ["src/**"] }, { capability: "web.search" }] },
-      ],
-      compositions: [
-        {
-          id: "codex-eco",
-          label: "Codex Sandbox",
-          tier: "economy",
-          rationale: "Two sandboxed Codex members.",
-          members: [
-            { id: "cx-r", roleId: "reader", knowledgeRefs: ["codex/gpt-codex"], launchSnapshot: { provider: "codex", model: "gpt-codex" } },
-            { id: "cx-w", roleId: "writer", knowledgeRefs: ["codex/gpt-codex"], launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } },
-          ],
-        },
-        {
-          id: "claude-alt",
-          label: "Claude Alt",
-          tier: "balanced",
-          rationale: "Claude comparison.",
-          members: [
-            { id: "cx-r", roleId: "reader", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet" } },
-            { id: "cx-w", roleId: "writer", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet" } },
-          ],
-        },
-      ],
-    }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-    expect(sub.isError, sub.text).toBeUndefined();
-    return (sub.structuredContent as { proposalId: string }).proposalId;
-  }
+  const codexRoles = [
+    { id: "reader", name: "Reader", promptBody: "Read.", grants: [{ capability: "files.read" as const, scope: ["src/**"] }, { capability: "team.message" as const, scope: ["lead"] }] },
+    { id: "writer", name: "Writer", promptBody: "Write.", grants: [{ capability: "files.write" as const, scope: ["src/**"] }, { capability: "web.search" as const }] },
+  ];
+  const codexMembers = (modeOverride?: string) => [
+    { id: "cx-r", roleId: "reader", launchSnapshot: { provider: "codex", model: "gpt-codex", ...(modeOverride ? { modeId: modeOverride } : {}) } },
+    { id: "cx-w", roleId: "writer", launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } },
+  ];
 
   function attachCodexStartupProbe(h: Awaited<ReturnType<typeof setupHarness>>, mode: "missing" | "mismatch" | "valid") {
     let cxPreCommitSession: Awaited<ReturnType<typeof teamSessionEnvironment>> | undefined;
@@ -334,24 +352,21 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
 
   it("refuses missing, partial, or Pi acknowledgements before writes, rejects invalid Codex mode and CLI < 0.173.0", async () => {
     const h = await setupHarness();
-    const proposalId = await proposeCodexPair(h);
-    const sel = await h.selectWith(proposalId, "codex-eco");
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
 
     // Missing or partial Codex acknowledgements fail BEFORE writes; piAcknowledgements cannot acknowledge Codex.
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...sel }, h.ctx))
+    await expect(h.applySpec(codexRoles, codexMembers(), "codex-eco"))
       .rejects.toThrow(/Acknowledge the Codex sandbox limits for member cx-r/i);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...sel, acknowledgements: { "cx-r": true } }, h.ctx))
+    await expect(h.applySpec(codexRoles, codexMembers(), "codex-eco", { acknowledgements: { "cx-r": true } }))
       .rejects.toThrow(/Acknowledge the Codex sandbox limits for member cx-w/i);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "cx-r": true } }, h.ctx))
+    await expect(h.applySpec(codexRoles, codexMembers(), "codex-eco", { piAcknowledgements: { "cx-r": true } }))
       .rejects.toThrow(/Pi acknowledgements must refer to Pi members/i);
     expect(await readdir(hostRoot).catch(() => [])).toEqual([]);
 
     // Non-"auto" mode and Codex < 0.173.0 refused.
-    const badMode = await h.selectWith(proposalId, "codex-eco", { "cx-r": { modeId: "auto-review" } });
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...badMode, acknowledgements: { "cx-r": true, "cx-w": true },
-    }, h.ctx)).rejects.toThrow(/Codex members cannot use the selected mode/i);
+    await expect(h.applySpec(codexRoles, codexMembers("auto-review"), "codex-eco", {
+      acknowledgements: { "cx-r": true, "cx-w": true },
+    })).rejects.toThrow(/Codex members cannot use the selected mode/i);
     await expect(generatedHarnessVersion({
       ...h.ctx.paseo, providers: { ...h.ctx.paseo.providers, diagnostic: async () => ({ diagnostic: "  Version: codex-cli 0.172.9\n" }) },
     } as never, "codex")).rejects.toThrow(/Codex 0\.x installation \(0\.173\.0 or later\)/i);
@@ -359,12 +374,10 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
 
   it("refuses missing runtimeInfo.provider and rolls back generated Codex members even when commands() passes", async () => {
     const h = await setupHarness();
-    const proposalId = await proposeCodexPair(h);
-    const validSel = await h.selectWith(proposalId, "codex-eco");
     h.setRuntimeInfo(() => undefined);
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
-    }, h.ctx)).rejects.toThrow(/Generated member cx-r: Codex did not initialize\./);
+    await expect(h.applySpec(codexRoles, codexMembers(), "codex-eco", {
+      acknowledgements: { "cx-r": true, "cx-w": true },
+    })).rejects.toThrow(/Generated member cx-r: Codex did not initialize\./);
     expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
   });
 
@@ -372,29 +385,24 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     "rolls back generated Codex members on %s wrap observation file while gating dormant pre-commit messenger",
     async mode => {
       const h = await setupHarness();
-      const proposalId = await proposeCodexPair(h);
-      const validSel = await h.selectWith(proposalId, "codex-eco");
       attachCodexStartupProbe(h, mode);
-      await expect(approveMemberProposal({
-        workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
-      }, h.ctx)).rejects.toThrow(/Generated member cx-r: Codex sandbox policy could not be verified\./);
+      await expect(h.applySpec(codexRoles, codexMembers(), "codex-eco", {
+        acknowledgements: { "cx-r": true, "cx-w": true },
+      })).rejects.toThrow(/Generated member cx-r: Codex sandbox policy could not be verified\./);
       expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
     },
   );
 
   it("approves valid Codex composition, skips reload, activates dormant create-open messenger, and blocks tampered receipts", async () => {
     const h = await setupHarness();
-    const proposalId = await proposeCodexPair(h);
-    const validSel = await h.selectWith(proposalId, "codex-eco");
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
     const getPreCommitSession = attachCodexStartupProbe(h, "valid");
 
     h.commandCalls.length = 0;
     h.reloadCalls.length = 0;
-    const approved = await approveMemberProposal({
-      workspaceId: "wks", proposalId, ...validSel, acknowledgements: { "cx-r": true, "cx-w": true },
-    }, h.ctx);
-    expect(approved).toEqual({ status: "approved", memberIds: ["cx-r", "cx-w"] });
+    const { proposalId, sequence } = await h.applySpec(codexRoles, codexMembers(), "codex-eco", {
+      acknowledgements: { "cx-r": true, "cx-w": true },
+    });
     // Codex runs pre-commit commands() once each and skips zero-message reload()!
     expect(h.commandCalls.map(c => c.memberId)).toEqual(["cx-r", "cx-w"]);
     expect(h.reloadCalls).toEqual([]);
@@ -419,7 +427,7 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
     expect(cxReader?.options).toMatchObject({ sandbox_mode: "read-only", web_search: "disabled", approval_policy: "never", features: { multi_agent_v2: false } });
     expect(cxWriter?.options).toMatchObject({ sandbox_mode: "workspace-write", web_search: "live", approval_policy: "never", features: { multi_agent_v2: false } });
 
-    const key = `${proposalId}.${validSel.sequence}`;
+    const key = `${proposalId}.${sequence}`;
     const approvedReceipt = JSON.parse(await readFile(join(hostRoot, `${key}.approved.json`), "utf8")) as { codexStartup?: unknown };
     expect(approvedReceipt.codexStartup).toEqual({
       "cx-r": { sandbox: "readOnly", networkAccess: false, approvalPolicy: "never", paseoTools: ["team_send_message"] },
@@ -500,73 +508,39 @@ describe("TASK-032 1. Codex sandboxed-acknowledged options, refusal on scoped fe
 });
 
 describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, reload attachment, and regression", () => {
-  async function proposeAgyAndAllProviders(h: Awaited<ReturnType<typeof setupHarness>>) {
-    const sub = await h.proposeTool.execute({
-      title: "Mixed agy + regressions",
-      rationale: "Verify antigravity and antigravity-cli plus Claude/OpenCode/Pi alongside Codex.",
-      recommendedCompositionId: "agy-pair",
-      roles: [
-        { id: "worker", name: "Worker", promptBody: "Work.", grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }] },
-      ],
-      compositions: [
-        {
-          id: "agy-pair",
-          label: "agy Pair",
-          tier: "economy",
-          rationale: "Both agy provider IDs.",
-          members: [
-            { id: "ag-1", roleId: "worker", knowledgeRefs: ["antigravity/agy-model"], launchSnapshot: { provider: "antigravity", model: "agy-model" } },
-            { id: "ag-2", roleId: "worker", knowledgeRefs: ["antigravity-cli/agy-cli-model"], launchSnapshot: { provider: "antigravity-cli", model: "agy-cli-model" } },
-          ],
-        },
-        {
-          id: "all-providers",
-          label: "All Supported Providers",
-          tier: "balanced",
-          rationale: "Verify existing Claude, OpenCode, Pi + new Codex & agy together.",
-          members: [
-            { id: "m-claude", roleId: "worker", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet" } },
-            { id: "m-oc", roleId: "worker", knowledgeRefs: ["opencode/deepseek-free"], launchSnapshot: { provider: "opencode", model: "deepseek-free" } },
-            { id: "m-pi", roleId: "worker", knowledgeRefs: ["pi/deepseek-flash"], launchSnapshot: { provider: "pi", model: "deepseek-flash" } },
-            { id: "m-codex", roleId: "worker", knowledgeRefs: ["codex/gpt-codex"], launchSnapshot: { provider: "codex", model: "gpt-codex" } },
-            { id: "m-agy", roleId: "worker", knowledgeRefs: ["antigravity-cli/agy-cli-model"], launchSnapshot: { provider: "antigravity-cli", model: "agy-cli-model" } },
-          ],
-        },
-      ],
-    }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-    expect(sub.isError, sub.text).toBeUndefined();
-    return (sub.structuredContent as { proposalId: string }).proposalId;
-  }
+  const agyRoles = [
+    { id: "worker", name: "Worker", promptBody: "Work.", grants: [{ capability: "files.read" as const, scope: ["src/**"] }, { capability: "team.message" as const, scope: ["lead"] }] },
+  ];
+  const agyMembers = (modeOverride?: string) => [
+    { id: "ag-1", roleId: "worker", launchSnapshot: { provider: "antigravity", model: "agy-model", ...(modeOverride ? { modeId: modeOverride } : {}) } },
+    { id: "ag-2", roleId: "worker", launchSnapshot: { provider: "antigravity-cli", model: "agy-cli-model" } },
+  ];
+  const allProviderMembers = [
+    { id: "m-claude", roleId: "worker", launchSnapshot: { provider: "claude", model: "sonnet" } },
+    { id: "m-oc", roleId: "worker", launchSnapshot: { provider: "opencode", model: "deepseek-free" } },
+    { id: "m-pi", roleId: "worker", launchSnapshot: { provider: "pi", model: "deepseek-flash" } },
+    { id: "m-codex", roleId: "worker", launchSnapshot: { provider: "codex", model: "gpt-codex" } },
+    { id: "m-agy", roleId: "worker", launchSnapshot: { provider: "antigravity-cli", model: "agy-cli-model" } },
+  ];
 
   it("reports multi-provider limits, requires per-member agy acknowledgement before writes, and rejects non-default modes and agy < 1.5.1", async () => {
     const h = await setupHarness();
-    const proposalId = await proposeAgyAndAllProviders(h);
 
-    // Check proposal memberLimits shows agy for both antigravity and antigravity-cli, plus codex/claude/opencode/pi.
-    const selView = await h.selectWith(proposalId, "agy-pair");
-    expect(selView.view?.kind === "members" && selView.view.schemaVersion === 2 ? selView.view.memberLimits : undefined).toEqual([
-      { compositionId: "agy-pair", memberId: "ag-1", limit: "agy" },
-      { compositionId: "agy-pair", memberId: "ag-2", limit: "agy" },
-      { compositionId: "all-providers", memberId: "m-claude", limit: "claude" },
-      { compositionId: "all-providers", memberId: "m-oc", limit: "opencode" },
-      { compositionId: "all-providers", memberId: "m-pi", limit: "pi" },
-      { compositionId: "all-providers", memberId: "m-codex", limit: "codex" },
-      { compositionId: "all-providers", memberId: "m-agy", limit: "agy" },
-    ]);
+    expect(["antigravity", "antigravity-cli", "claude", "opencode", "pi", "codex"].map(p => generatedLimit(p)))
+      .toEqual(["agy", "agy", "claude", "opencode", "pi", "codex"]);
 
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...selView }, h.ctx))
+    await expect(h.applySpec(agyRoles, agyMembers(), "agy-pair"))
       .rejects.toThrow(/Acknowledge unrestricted agy access for member ag-1/i);
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...selView, piAcknowledgements: { "ag-1": true, "ag-2": true },
-    }, h.ctx)).rejects.toThrow(/Pi acknowledgements must refer to Pi members/i);
+    await expect(h.applySpec(agyRoles, agyMembers(), "agy-pair", {
+      piAcknowledgements: { "ag-1": true, "ag-2": true },
+    })).rejects.toThrow(/Pi acknowledgements must refer to Pi members/i);
     expect(await readdir(hostRoot).catch(() => [])).toEqual([]);
 
     // Non-default agy mode & agy < 1.5.1 refused.
-    const badAgyMode = await h.selectWith(proposalId, "agy-pair", { "ag-1": { modeId: "plan" } });
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...badAgyMode, acknowledgements: { "ag-1": true, "ag-2": true },
-    }, h.ctx)).rejects.toThrow(/agy members cannot use the selected mode/i);
+    await expect(h.applySpec(agyRoles, agyMembers("plan"), "agy-pair", {
+      acknowledgements: { "ag-1": true, "ag-2": true },
+    })).rejects.toThrow(/agy members cannot use the selected mode/i);
     await expect(generatedHarnessVersion({
       ...h.ctx.paseo, providers: { ...h.ctx.paseo.providers, diagnostic: async () => ({ diagnostic: "  Version: agy 1.5.0\n" }) },
     } as never, "antigravity-cli")).rejects.toThrow(/Antigravity 1\.x installation \(1\.5\.1 or later\)/i);
@@ -574,18 +548,15 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
 
   it("fails idle check and rolls back generated agy members when ACP sessionId is missing", async () => {
     const h = await setupHarness();
-    const proposalId = await proposeAgyAndAllProviders(h);
-    const validAgySel = await h.selectWith(proposalId, "agy-pair");
     h.setRuntimeInfo(() => ({}));
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...validAgySel, acknowledgements: { "ag-1": true, "ag-2": true },
-    }, h.ctx)).rejects.toThrow(/Generated member ag-1: agy did not initialize\./);
+    await expect(h.applySpec(agyRoles, agyMembers(), "agy-pair", {
+      acknowledgements: { "ag-1": true, "ag-2": true },
+    })).rejects.toThrow(/Generated member ag-1: agy did not initialize\./);
     expect(h.f.agents.filter(a => Boolean(a.labels[GENERATED_LABEL])).every(a => Boolean(a.archivedAt))).toBe(true);
   });
 
   it("approves 5-provider composition, verifies reload/command/tool mix, and blocks unacknowledged tampered receipts", async () => {
     const h = await setupHarness();
-    const proposalId = await proposeAgyAndAllProviders(h);
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
 
     // Approve full 5-provider composition ("all-providers") verifying per-provider preflight/reload/tool-attachment mix!
@@ -602,13 +573,11 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
       }
     });
 
-    const allSel = await h.selectWith(proposalId, "all-providers");
     h.commandCalls.length = 0;
     h.reloadCalls.length = 0;
-    const allRes = await approveMemberProposal({
-      workspaceId: "wks", proposalId, ...allSel, acknowledgements: { "m-pi": true, "m-codex": true, "m-agy": true },
-    }, h.ctx);
-    expect(allRes).toEqual({ status: "approved", memberIds: ["m-claude", "m-oc", "m-pi", "m-codex", "m-agy"] });
+    const { proposalId, sequence } = await h.applySpec(agyRoles, allProviderMembers, "all-providers", {
+      acknowledgements: { "m-pi": true, "m-codex": true, "m-agy": true },
+    });
 
     // Pre-commit create hook: Pi & Codex got dormant session; Claude/OpenCode/agy got undefined and reopen via reload!
     expect(createdPreSessions.get("m-pi")).toBeDefined();
@@ -631,7 +600,7 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
     expect(agyMember?.options).toEqual({});
 
     // Structural Phase-2 guard: removing acknowledged: true from agy receipt fails validation closed.
-    const key = `${proposalId}.${allSel.sequence}`;
+    const key = `${proposalId}.${sequence}`;
     const receiptPath = join(hostRoot, `${key}.json`);
     const rawIntent = JSON.parse(await readFile(receiptPath, "utf8")) as { members: Array<Record<string, unknown>> };
     const tampered = {
@@ -645,7 +614,7 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
 
 describe("TASK-032 3 & 4. UI limit badges, docs, and 4-locale parity for Codex and agy", () => {
   it("renders limitCodex/limitAgy and acknowledgement checkboxes in UI, updates docs, and keeps all 4 locales complete", () => {
-    const view = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
+    const view = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
     expect(view).toContain("limitCodex");
     expect(view).toContain("limitAgy");
     expect(view).toContain("requiresGeneratedAcknowledgement");

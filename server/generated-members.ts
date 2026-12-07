@@ -1,25 +1,16 @@
 import { generatedCodexPaseoTools } from "../shared/swarm-spawn";
-import { readdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
-import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { researchMemberApprovalRpc } from "../shared/research-rpc";
 import { codexSandbox, type CodexStartup } from "./codex-startup";
 import { requiresGeneratedAcknowledgement } from "../shared/generated-profiles";
-import { withinSwarmGrant } from "../shared/member-proposal-v2";
-import { missingGrantInstructions } from "../shared/swarm-grants";
 import { canonical, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
-import { activeGenerated, claudeLimits, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
-  generatedEntries, generatedHash, readGeneratedCodexStartup, generatedKey, generatedPromptFile, generatedStore, reservedGeneratedSessions,
-  writeGeneratedIntent, writeGeneratedMirror, type GeneratedIntent, type GeneratedMember } from "./generated-layer";
-import { latestMemberSelection, readMemberProposal, validateSelectionLaunches } from "./member-selections";
+import { claudeLimits, finishGeneratedApproval, GENERATED_LABEL, generatedEntries, generatedHash, readGeneratedCodexStartup,
+  generatedKey, generatedStore, reservedGeneratedSessions, writeGeneratedIntent, writeGeneratedMirror,
+  type GeneratedIntent, type GeneratedMember } from "./generated-layer";
 import { allPages } from "./pagination";
 import { projectImportText, writeProjectFile } from "./project-files";
-import { applyResearchUnlocked, readResearchRuntimeFile, researchContext, withProjectWriteLock } from "./research-team";
+import { applyResearchUnlocked, readResearchRuntimeFile, type researchContext } from "./research-team";
 import { ApplySessionConflictError, codexLimits, isAgy, generatedHarnessName, generatedHarnessVersion, generatedMode, GeneratedStartupError, openCodeLimits } from "./generated-providers";
 import { existingRuntimeFile } from "./swarm-paths";
-import { proposalDirectory } from "./swarm-proposal-store";
-import { projectOf, teamFileErrors } from "./team-directory";
 
 type Api = PluginHandlerContext["paseo"];
 const currentAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({
@@ -73,11 +64,11 @@ export async function pruneGeneratedRuntime(root: string, intent: GeneratedInten
 export function requireAcknowledgements(members: readonly { id: string; provider: string }[],
   acknowledgements: Record<string, true>, piAcknowledgements: Record<string, true>) {
   if (Object.keys(piAcknowledgements).some(id => !members.some(member => member.id === id && member.provider === "pi"))) {
-    throw new Error("Pi acknowledgements must refer to Pi members in the latest selection.");
+    throw new Error("Pi acknowledgements must refer to Pi members in the current request.");
   }
   const required = members.filter(member => requiresGeneratedAcknowledgement(member.provider));
   if (Object.keys(acknowledgements).some(id => !required.some(member => member.id === id))) {
-    throw new Error("Acknowledgements must refer to members that require them in the latest selection.");
+    throw new Error("Acknowledgements must refer to members that require them in the current request.");
   }
   for (const { id, provider } of required) {
     if (acknowledgements[id] === true || (provider === "pi" && piAcknowledgements[id] === true)) continue;
@@ -107,72 +98,6 @@ async function startIdle(paseo: Api, agentId: string, member: GeneratedMember) {
     if (error instanceof GeneratedStartupError) throw error;
     throw new GeneratedStartupError(member.id, harness, error);
   }
-}
-
-export async function approveMemberProposal(
-  { workspaceId, proposalId, sequence, selectionHash, acknowledgements = {}, piAcknowledgements = {} }: RpcInput<typeof researchMemberApprovalRpc>,
-  { paseo }: PluginHandlerContext,
-): Promise<RpcOutput<typeof researchMemberApprovalRpc>> {
-  const project = await projectOf(paseo, { workspaceId });
-  const root = await realpath(project.root);
-  return withProjectWriteLock(root, async () => {
-    const context = await researchContext({ workspaceId }, paseo, { ...project, root });
-    const { own, listing, workspace } = context;
-    if (!own || teamFileErrors(listing, own.file).length || !workspace) throw new Error("The Workspace has no valid Swarm definition.");
-    if (await realpath(workspace.workspaceDirectory).catch(() => null) !== root) throw new Error("Generate members only in the Project checkout.");
-    const store = await generatedStore(root, project.id, own.team.id, true);
-    const history = (await generatedEntries(store)).filter(entry => entry.intent.proposalId === proposalId);
-    const prior = history.find(entry => entry.intent.selection.sequence === sequence);
-    const previousApproval = history.find(entry => entry.status === "approved");
-    if (previousApproval && (previousApproval !== prior || prior.intent.workspaceId !== workspaceId || prior.intent.selectionHash !== selectionHash)) {
-      throw new Error("This proposal was already approved for another selection or Workspace.");
-    }
-
-    const directory = await proposalDirectory(root, own.team.id);
-    const selection = await latestMemberSelection(root, directory, proposalId, await readdir(join(root, directory), { withFileTypes: true }), true);
-    if (!selection || selection.sequence !== sequence || generatedHash(selection) !== selectionHash) {
-      throw new Error("The latest selection changed. Review and approve it again.");
-    }
-    const active = await activeGenerated(root, project.id, own.team, workspaceId);
-    if (previousApproval) {
-      requireAcknowledgements(previousApproval.intent.members.map(member => ({ id: member.id, provider: member.launchSnapshot.provider })), acknowledgements, piAcknowledgements);
-      await writeGeneratedMirror(root, store, previousApproval.intent, "approved", previousApproval.removed);
-      const inactive = active.find(entry => entry.key === previousApproval.key)?.removed ?? previousApproval.removed;
-      return { status: "approved", memberIds: previousApproval.intent.members.filter(member => !inactive.includes(member.id)).map(member => member.id) };
-    }
-    const { team, roleOwners } = effectiveGenerated(own.team, active);
-    const record = await readMemberProposal(root, directory, proposalId);
-    if (selection.proposalHash !== generatedHash(record.proposal)) throw new Error("The proposal changed or the saved selection predates approval support. Save the selection again.");
-    const { choice, launches, roles: editedRoles, estimates, parentGrants, parentRoleId, modelGuideHash } = await validateSelectionLaunches(root, paseo, team, record, selection.compositionId, selection.overrides, selection.edits);
-    if (selection.modelGuideHash !== modelGuideHash) throw new Error("The model guide changed after the selection was saved. Review and save the selection again.");
-    if (!selection.edits && canonical(estimates) !== canonical(record.estimates)) throw new Error("The model guide estimates changed. Ask the Orchestrator to re-propose.");
-    const proposed = new Map(editedRoles.map(role => [role.id, role]));
-    const roles: GeneratedIntent["roles"] = editedRoles.map(role => ({
-      id: role.id, name: role.name, grants: role.grants,
-      promptFiles: prior?.intent.roles.find(previous => previous.id === role.id)?.promptFiles ??
-        [generatedPromptFile(store, role.id, `${proposalId}.${sequence}`)],
-      promptHash: generatedHash(role.promptBody),
-    }));
-    requireAcknowledgements(launches.map(({ member, settings }) => ({ id: member.id, provider: settings.provider })), acknowledgements, piAcknowledgements);
-
-    const versions = new Map<string, Promise<string>>();
-    const members = await Promise.all(launches.map(({ member, settings }) => {
-      const grants = proposed.get(member.roleId)?.grants ?? team.roles.find(role => role.id === member.roleId)?.grants ?? [];
-      const missing = missingGrantInstructions(grants, parentRoleId, grant => withinSwarmGrant(grant, parentGrants));
-      if (missing.length) throw new Error(`A selected Role exceeds the current Orchestrator Swarm grants. ${missing.join(" ")}`);
-      return generatedMemberProfile(paseo, member, settings, grants, versions,
-        !!prior && !prior.intent.members.find(entry => entry.id === member.id)?.profile);
-    }));
-    const intent: GeneratedIntent = {
-      projectId: project.id, workspaceId, teamId: own.team.id, policyRevision: GENERATED_POLICY, proposalId, selection, selectionHash,
-      approvedAt: prior?.intent.approvedAt ?? new Date().toISOString(), tier: choice.tier, roles, members,
-      ...(!prior || prior.intent.roleOwners ? { roleOwners: Object.fromEntries(
-        [...roleOwners].filter(([id]) => members.some(member => member.roleId === id)),
-      ) } : {}),
-      orchestratorMemberId: record.fromMemberId,
-    };
-    return applyGeneratedIntent(context, paseo, store, intent, new Map([...proposed].map(([id, role]) => [id, role.promptBody])), history);
-  });
 }
 
 export async function generatedMemberProfile(paseo: Api, member: Pick<GeneratedMember, "id" | "name" | "roleId">,
@@ -214,7 +139,7 @@ export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof re
   const key = generatedKey(intent);
   const restoring = prior?.status === "approved";
   if (restoring && prior.removed.length) throw new Error("The generated member is no longer active.");
-  if (prior && canonical(prior.intent) !== canonical(intent)) throw new Error("Approval inputs changed. Ask the Orchestrator to re-propose.");
+  if (prior && canonical(prior.intent) !== canonical(intent)) throw new Error("Approval inputs changed. Review a new spawn request.");
 
   // If a process stopped mid-apply, clear only its own sessions before another attempt.
   for (const entry of history.filter(entry => entry.status !== "approved" && entry.intent.workspaceId === workspaceId)) {
@@ -298,4 +223,3 @@ export async function applyGeneratedIntent(context: Awaited<ReturnType<typeof re
   return { status: "approved" as const, memberIds, ...(reopenFailed.length ? { reopenFailed } : {}) };
 }
 
-export { removeGeneratedMember } from "./swarm-spawn";

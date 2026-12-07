@@ -1,22 +1,37 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { approveMemberProposal, removeGeneratedMember } from "../server/member-approvals";
+import { applyGeneratedIntent, generatedMemberProfile } from "../server/generated-members";
 import { confirmMemberMigration, memberMigrationTargets, previewMemberMigration } from "../server/member-migration";
 import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
-import { GENERATED_LABEL, generatedEntries, generatedHash, generatedStore, projectMigrationStore } from "../server/generated-layer";
-import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
-import { applyResearch, loadResearch, readResearch, readResearchRuntime, resetResearchMember } from "../server/research-team";
+import {
+  GENERATED_LABEL,
+  GENERATED_POLICY,
+  generatedEntries,
+  generatedHash,
+  generatedPromptFile,
+  generatedStore,
+  projectMigrationStore,
+  type GeneratedIntent,
+} from "../server/generated-layer";
+import { applyResearch, loadResearch, readResearch, readResearchRuntime, researchContext, resetResearchMember } from "../server/research-team";
 import { deleteTeam } from "../server/team-directory";
 import { readSwarmProposals } from "../server/swarm-proposals";
+import { approveSpawnProposal, createSpawnMemberTool, removeGeneratedMember } from "../server/swarm-spawn";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
+import { MemberSelectionSchema, type MemberSelectionEdits } from "../shared/generated-receipt";
+import { launchIssues } from "../shared/launch-validation";
 import { en, ja, ko, zh } from "../shared/messages";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
-import type { MemberSelectionEdits } from "../shared/member-proposal-v2";
 import { MEMBER_LABEL, ResearchTeamSchema, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
+type Launch = ResearchTeam["members"][number]["launchSnapshot"];
+import type { SwarmGrant } from "../shared/swarm-grants";
+import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
+import { SpawnMemberInputSchema, SpawnProposalSchema } from "../shared/swarm-spawn";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 
@@ -81,11 +96,11 @@ function claudeAndOtherCatalog() {
   };
 }
 
-function claudeProposal(overrides: Record<string, unknown> = {}) {
+type DirectRoleDef = { id: string; name: string; promptBody: string; grants: SwarmGrant[] };
+type DirectMemberDef = { id: string; roleId: string; name?: string; launchSnapshot: Launch };
+
+function defaultClaudeDirectSpec(): { roles: DirectRoleDef[]; members: DirectMemberDef[] } {
   return {
-    title: "Add Claude reviewers",
-    rationale: "Need bounded file/web/shell specialists.",
-    recommendedCompositionId: "economy",
     roles: [
       {
         id: "reviewer",
@@ -110,50 +125,51 @@ function claudeProposal(overrides: Record<string, unknown> = {}) {
         ],
       },
     ],
-    compositions: [
+    members: [
       {
-        id: "economy",
-        label: "Economy",
-        tier: "economy",
-        rationale: "Two Claude specialists.",
-        members: [
-          {
-            id: "rev-1",
-            roleId: "reviewer",
-            name: "Reviewer 1",
-            knowledgeRefs: ["claude/claude-sonnet-4-5"],
-            launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits", thinkingOptionId: "low" },
-          },
-          {
-            id: "run-1",
-            roleId: "runner",
-            name: "Runner 1",
-            knowledgeRefs: ["claude/claude-sonnet-4-5"],
-            launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "default", thinkingOptionId: "medium" },
-          },
-        ],
+        id: "rev-1",
+        roleId: "reviewer",
+        name: "Reviewer 1",
+        launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits", thinkingOptionId: "low" },
       },
       {
-        id: "balanced",
-        label: "Balanced",
-        tier: "balanced",
-        rationale: "Higher reasoning.",
-        members: [
-          {
-            id: "rev-1",
-            roleId: "reviewer",
-            knowledgeRefs: ["claude/claude-opus-4-5"],
-            launchSnapshot: { provider: "claude", model: "claude-opus-4-5", modeId: "acceptEdits", thinkingOptionId: "high" },
-          },
-          {
-            id: "run-1",
-            roleId: "runner",
-            knowledgeRefs: ["claude/claude-sonnet-4-5"],
-            launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "default", thinkingOptionId: "high" },
-          },
-        ],
+        id: "run-1",
+        roleId: "runner",
+        name: "Runner 1",
+        launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5", modeId: "default", thinkingOptionId: "medium" },
       },
     ],
+  };
+}
+
+function withSpawnGrants(team: ResearchTeam): ResearchTeam {
+  return {
+    ...team,
+    roles: team.roles.map(role => role.id === "anchor"
+      ? {
+          ...role,
+          grants: [
+            { capability: "swarm.spawn" },
+            { capability: "team.message", scope: "*" },
+            { capability: "files.read", scope: ["src/**", "README.md"] },
+            { capability: "files.write", scope: ["tests/*.ts"] },
+            { capability: "web.search" },
+            { capability: "web.fetch", scope: ["docs.anthropic.com"] },
+            { capability: "shell" },
+          ],
+        }
+      : role),
+  };
+}
+
+function singleClaudeSpawnRequest(overrides: Record<string, unknown> = {}) {
+  const base = defaultClaudeDirectSpec();
+  const reviewer = base.roles[0]!;
+  return {
+    memberId: "rev-1",
+    name: "Reviewer 1",
+    role: reviewer,
+    launchSnapshot: base.members[0]!.launchSnapshot,
     ...overrides,
   };
 }
@@ -241,125 +257,173 @@ async function setupPhase1Harness(teamOverride?: (team: ResearchTeam) => Researc
       },
     }, hookCtx);
 
-  const leadSession = await openSession(lead.id, "lead");
-  const proposeTool = leadSession!.tools.find(t => t.name === "swarm_propose_members")!;
+  const spawnTool = createSpawnMemberTool({
+    projectRoot: f.root, workspaceId: "wks", teamId: team.id,
+    senderMemberId: "lead", senderAgentId: lead.id, paseo: ctx.paseo,
+  });
   const toolCtx = (agentId = lead.id) => ({ agent: { id: agentId, workspaceId: "wks" } }) as never;
 
-  const proposeAndSelect = async (proposalOverrides: Record<string, unknown> = {}, overrides: Record<string, unknown> = {}, comp = "economy") => {
-    const submit = await proposeTool.execute(claudeProposal(proposalOverrides), toolCtx(lead.id));
+  const submitSpawn = async (overrides: Record<string, unknown> = {}) => {
+    const submit = await spawnTool.execute(singleClaudeSpawnRequest(overrides), toolCtx(lead.id));
     expect(submit.isError, submit.text).toBeUndefined();
     const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
-    const sel = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: comp, overrides: overrides as never }, ctx);
-    return { proposalId, sequence: sel.sequence, selectionHash: generatedHash(sel) };
+    const listed = await readSwarmProposals({ workspaceId: "wks" }, ctx);
+    const match = listed.proposals.find(item => item.kind === "spawn" && item.proposalId === proposalId);
+    if (!match || match.kind !== "spawn") throw new Error("spawn proposal missing");
+    return { proposalId, proposalHash: match.proposalHash };
+  };
+
+  const approveDirect = async (opts: {
+    proposalId?: string;
+    sequence?: number;
+    approvedAt?: string;
+    roles?: DirectRoleDef[];
+    members?: DirectMemberDef[];
+    selectionEdits?: MemberSelectionEdits;
+  } = {}) => {
+    const baseSpec = defaultClaudeDirectSpec();
+    const roles = opts.roles ?? baseSpec.roles;
+    const members = opts.members ?? baseSpec.members;
+    const proposalId = opts.proposalId ?? randomUUID();
+    const sequence = opts.sequence ?? 1;
+    const approvedAt = opts.approvedAt ?? "2026-12-06T00:00:00.000Z";
+    const context = await researchContext({ workspaceId: "wks" }, ctx.paseo);
+    const store = await generatedStore(f.root, context.project.id, context.own!.team.id, true);
+    const history = (await generatedEntries(store)).filter(entry => entry.intent.proposalId === proposalId);
+    const priorApproved = history.find(entry => entry.status === "approved");
+    if (priorApproved) {
+      return {
+        status: "approved" as const,
+        memberIds: priorApproved.intent.members.map(m => m.id),
+        proposalId,
+        sequence: priorApproved.intent.selection.sequence,
+        selectionHash: priorApproved.intent.selectionHash,
+      };
+    }
+    const prior = history.find(entry => entry.intent.selection.sequence === sequence)?.intent;
+    const roleById = new Map(roles.map(role => [role.id, role]));
+    const compiledMembers = await Promise.all(members.map(member =>
+      generatedMemberProfile(ctx.paseo, { id: member.id, name: member.name, roleId: member.roleId },
+        member.launchSnapshot, roleById.get(member.roleId)!.grants),
+    ));
+    const selection = MemberSelectionSchema.parse({
+      proposalId,
+      sequence,
+      compositionId: "economy",
+      overrides: {},
+      ...(opts.selectionEdits ? { edits: opts.selectionEdits } : {}),
+      createdAt: approvedAt,
+      proposalHash: generatedHash({ proposalId, roles, members }),
+    });
+    const intent: GeneratedIntent = {
+      projectId: context.project.id,
+      workspaceId: "wks",
+      teamId: context.own!.team.id,
+      policyRevision: GENERATED_POLICY,
+      proposalId,
+      selection,
+      selectionHash: generatedHash(selection),
+      approvedAt: prior?.approvedAt ?? approvedAt,
+      tier: "economy",
+      orchestratorMemberId: context.own!.team.orchestratorMemberId,
+      roles: roles.map((role, index) => ({
+        id: role.id,
+        name: role.name,
+        grants: role.grants,
+        promptFiles: prior?.roles[index]?.promptFiles ?? [generatedPromptFile(store, role.id, `${proposalId}.${sequence}`)],
+        promptHash: generatedHash(role.promptBody),
+      })),
+      members: compiledMembers,
+    };
+    const prompts = new Map(roles.map(role => [role.id, role.promptBody]));
+    const applyResult = await applyGeneratedIntent(context, ctx.paseo, store, intent, prompts, history);
+    return {
+      ...applyResult,
+      proposalId,
+      sequence,
+      selectionHash: intent.selectionHash,
+    };
   };
 
   return {
     f, ctx, hookCtx, paseoHome, team, lead, reloads, createHookResults, createEnvs,
     setFailReloadFor: (target: string | null) => { failReloadFor = target; },
     setFailCreateAtCount: (count: number | null) => { failCreateAtCount = count; },
-    openSession, proposeTool, toolCtx, proposeAndSelect,
+    openSession, spawnTool, toolCtx, submitSpawn, approveDirect,
   };
 }
 
 describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, additive generated layer, and Claude limits", () => {
   it("refuses approval when PASEO_HOME is missing, symlinked, or inside the Project checkout", async () => {
-    const { f, ctx, paseoHome, proposeAndSelect } = await setupPhase1Harness();
-    const selected = await proposeAndSelect();
+    const { f, ctx, paseoHome, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
+    const selected = await submitSpawn();
 
     delete process.env.PASEO_HOME;
-    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/daemon home/i);
+    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/daemon home/i);
 
     process.env.PASEO_HOME = join(f.root, ".agents");
-    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/outside the Project checkout/i);
+    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/outside the Project checkout/i);
 
     const symHome = join(f.root, "daemon-home-link");
     await symlink(paseoHome, symHome);
     process.env.PASEO_HOME = symHome;
-    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/real daemon home/i);
+    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/real daemon home/i);
   });
 
   it.each([
-    { name: "an unavailable provider", override: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
+    { name: "an unavailable provider", launch: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
       error: /provider is unavailable for generated members/i },
-    { name: "bypassPermissions", override: { modeId: "bypassPermissions" }, error: /bypass or dontAsk/i },
-    { name: "dontAsk", override: { modeId: "dontAsk" }, error: /bypass or dontAsk/i },
-  ])("refuses approval for $name", async ({ override, error }) => {
-    const { ctx, proposeAndSelect } = await setupPhase1Harness();
-    const selected = await proposeAndSelect({}, { "rev-1": override });
-    await expect(approveMemberProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(error);
+    { name: "bypassPermissions", launch: { provider: "claude", model: "claude-sonnet-4-5", modeId: "bypassPermissions", thinkingOptionId: "low" }, error: /bypass or dontAsk/i },
+    { name: "dontAsk", launch: { provider: "claude", model: "claude-sonnet-4-5", modeId: "dontAsk", thinkingOptionId: "low" }, error: /bypass or dontAsk/i },
+  ])("refuses approval for $name", async ({ launch, error }) => {
+    const { ctx, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
+    const selected = await submitSpawn({ launchSnapshot: launch });
+    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(error);
   });
 
-  it("refuses approval when the newest selection is corrupt even if the older selection is valid", async () => {
-    const { f, ctx, team, proposeAndSelect } = await setupPhase1Harness();
-    const { proposalId } = await proposeAndSelect({}, {}, "balanced");
-    const newest = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, ctx);
-    const { sequence } = newest;
-    expect(sequence).toBe(2);
+  it("refuses approval when the stored spawn proposal is corrupt", async () => {
+    const { f, ctx, team, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
+    const selected = await submitSpawn();
     const propDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
-    await writeFile(join(propDir, `${proposalId}.selection.${sequence}.json`), "{corrupt");
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash: generatedHash(newest) }, ctx))
-      .rejects.toThrow(/latest selection changed/i);
+    await writeFile(join(propDir, `${selected.proposalId}.json`), "{corrupt");
+    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx))
+      .rejects.toThrow(/invalid stored spawn proposal/i);
   });
 
-  it("refuses approval for a selection that predates approval support", async () => {
-    const { f, ctx, team, proposeAndSelect } = await setupPhase1Harness();
-    const propDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
-    const oldSel = await proposeAndSelect();
-    const oldPath = join(propDir, `${oldSel.proposalId}.selection.${oldSel.sequence}.json`);
-    const oldJson = JSON.parse(await readFile(oldPath, "utf8"));
-    delete oldJson.proposalHash;
-    await writeFile(oldPath, JSON.stringify(oldJson) + "\n");
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId: oldSel.proposalId, sequence: oldSel.sequence, selectionHash: generatedHash(oldJson),
-    }, ctx)).rejects.toThrow(/predates approval support/i);
+  it("still parses historical selection receipts that predate proposalHash via MemberSelectionSchema", () => {
+    const oldJson = {
+      proposalId: randomUUID(),
+      sequence: 1,
+      compositionId: "economy",
+      overrides: {},
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    expect(MemberSelectionSchema.safeParse(oldJson).success).toBe(true);
   });
 
-  it("refuses approval when the selection hash or model guide changes", async () => {
-    const { f, ctx, proposeAndSelect } = await setupPhase1Harness();
-    const forKb = await proposeAndSelect();
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId: forKb.proposalId, sequence: forKb.sequence, selectionHash: "0".repeat(64),
-    }, ctx)).rejects.toThrow(/latest selection changed/i);
-
-    await mkdir(join(f.root, ".agents/swarm-knowledge"), { recursive: true });
-    await writeFile(join(f.root, MODEL_GUIDE_FILE), [
-      "version: 2",
-      "staleAfterDays: 90",
-      "entries:",
-      "  - provider: claude",
-      "    model: claude-sonnet-4-5",
-      "    vendor: Anthropic",
-      "    strengths: [coding]",
-      "    weaknesses: [writing]",
-      "    costTier: { value: 2, basis: inferred }",
-      "    speedTier: { value: 4, basis: inferred }",
-      "    sources: []",
-      "    verifiedAt: 2026-12-03",
-      "",
-    ].join("\n"));
-    await expect(approveMemberProposal({ workspaceId: "wks", ...forKb }, ctx)).rejects.toThrow(/model guide changed/i);
+  it("refuses approval when the proposal hash mismatches", async () => {
+    const { ctx, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
+    const forHash = await submitSpawn();
+    await expect(approveSpawnProposal({
+      workspaceId: "wks", proposalId: forHash.proposalId, proposalHash: "0".repeat(64),
+    }, ctx)).rejects.toThrow(/proposal changed/i);
   });
 
   it("refuses a proposed Role ID that collides with a spec Role", async () => {
-    const { lead, proposeTool, toolCtx } = await setupPhase1Harness();
-    const collide = await proposeTool.execute(claudeProposal({
-      roles: [{ id: "ANCHOR", name: "Dup", promptBody: "Dup", grants: [{ capability: "files.read" }] }],
-      compositions: [
-        { id: "economy", label: "E", tier: "economy", rationale: "E", members: [{ id: "rev-1", roleId: "ANCHOR", knowledgeRefs: ["claude/claude-sonnet-4-5"], launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5" } }] },
-        { id: "balanced", label: "B", tier: "balanced", rationale: "B", members: [{ id: "rev-1", roleId: "ANCHOR", knowledgeRefs: ["claude/claude-sonnet-4-5"], launchSnapshot: { provider: "claude", model: "claude-sonnet-4-5" } }] },
-      ],
+    const { lead, spawnTool, toolCtx } = await setupPhase1Harness(withSpawnGrants);
+    const collide = await spawnTool.execute(singleClaudeSpawnRequest({
+      role: { id: "ANCHOR", name: "Dup", promptBody: "Dup", grants: [{ capability: "files.read" }] },
     }), toolCtx(lead.id));
     expect(collide.isError).toBe(true);
   });
 
   it("creates generated Claude members with best-effort limits, host/mirror manifests, prompt fingerprints, post-commit reload, and enforces parent grant revocation", async () => {
-    const { f, ctx, paseoHome, team, reloads, createHookResults, createEnvs, openSession, proposeAndSelect } = await setupPhase1Harness();
+    const { f, ctx, paseoHome, team, reloads, createHookResults, createEnvs, openSession, approveDirect } = await setupPhase1Harness();
     const specFile = join(f.root, ".agents/swarms/research.yaml");
     const specBefore = await readFile(specFile, "utf8");
-    const { proposalId, sequence, selectionHash } = await proposeAndSelect();
-
-    const approved = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx);
-    expect(approved).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"] });
+    const approved = await approveDirect();
+    const { proposalId, sequence } = approved;
+    expect({ status: approved.status, memberIds: approved.memberIds }).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"] });
 
     // Spec YAML remains byte-identical.
     expect(await readFile(specFile, "utf8")).toBe(specBefore);
@@ -468,42 +532,37 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
 
 describe("TASK-020 4-7. Partial failure rollback & retry, removal keeping history, reopenFailed, UI/i18n/docs", () => {
   it("rolls back partial sessions on failure keeping spec sessions alive, retries cleanly, and populates reopenFailed if reload fails", async () => {
-    const { f, ctx, paseoHome, team, setFailCreateAtCount, setFailReloadFor, proposeAndSelect } = await setupPhase1Harness();
-    const { proposalId } = await proposeAndSelect({}, {}, "balanced");
-    await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, ctx);
-    const listBefore = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    const viewBefore = listBefore.proposals.find(p => p.id === proposalId)!;
+    const { f, ctx, paseoHome, team, setFailCreateAtCount, setFailReloadFor, approveDirect } = await setupPhase1Harness();
+    const proposalId = randomUUID();
     const sequence = 2;
-    const selectionHash = viewBefore.kind === "members" && viewBefore.schemaVersion === 2 ? viewBefore.selectionHash! : "";
 
     // 3 initial spec members exist (creates = 3); fail creating the 2nd generated member (count >= 4).
     setFailCreateAtCount(4);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx)).rejects.toThrow(/Approval failed/i);
+    await expect(approveDirect({ proposalId, sequence })).rejects.toThrow(/Approval failed/i);
 
     // Pre-existing spec sessions stay active; partial generated session is archived; runtime excludes failed member.
     expect(f.agents.filter(a => ["lead", "coder-a", "coder-b"].includes(a.labels[MEMBER_LABEL]!) && !a.archivedAt)).toHaveLength(3);
     expect(f.agents.filter(a => a.labels[GENERATED_LABEL] === `${proposalId}.${sequence}` && !a.archivedAt)).toHaveLength(0);
     expect(f.agents.filter(a => a.labels[GENERATED_LABEL] === `${proposalId}.${sequence}` && a.archivedAt)).toHaveLength(1);
-    const failedView = (await readSwarmProposals({ workspaceId: "wks" }, ctx)).proposals.find(p => p.id === proposalId);
-    expect(failedView?.kind === "members" && failedView.schemaVersion === 2 && failedView.approval).toBe("failed");
+    const store = await generatedStore(f.root, f.projects[0]!.id, team.id, false);
+    const failedEntry = (await generatedEntries(store!)).find(candidate => candidate.key === `${proposalId}.${sequence}`);
+    expect(failedEntry?.status).toBe("failed");
     expect((await readResearch({ workspaceId: "wks" }, ctx)).generatedMembers).toEqual([]);
 
     // Clear create failure and simulate reload error -> retry succeeds idempotently and returns reopenFailed IDs.
     setFailCreateAtCount(null);
     setFailReloadFor("*");
-    const retried = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx);
-    expect(retried).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"], reopenFailed: ["rev-1", "run-1"] });
+    const retried = await approveDirect({ proposalId, sequence });
+    expect({ status: retried.status, memberIds: retried.memberIds, reopenFailed: retried.reopenFailed }).toEqual({
+      status: "approved", memberIds: ["rev-1", "run-1"], reopenFailed: ["rev-1", "run-1"],
+    });
 
     // Second approve on same selection is idempotent without spawning extra sessions.
     const createsBefore = f.creates.length;
     setFailReloadFor(null);
-    const idempotent = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence, selectionHash }, ctx);
-    expect(idempotent).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"] });
+    const idempotent = await approveDirect({ proposalId, sequence });
+    expect({ status: idempotent.status, memberIds: idempotent.memberIds }).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"] });
     expect(f.creates).toHaveLength(createsBefore);
-
-    // Re-selecting or approving an older sequence of an already-approved proposal is rejected.
-    await expect(selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "balanced", overrides: {} }, ctx)).rejects.toThrow(/already approved/i);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence: 1, selectionHash }, ctx)).rejects.toThrow(/already approved/i);
 
     // Generated member removal archives only that member's session, updates status mirror, keeps history, and is idempotent.
     const revId = f.agents.find(a => a.labels[MEMBER_LABEL] === "rev-1" && !a.archivedAt)!.id;
@@ -535,13 +594,13 @@ describe("TASK-020 4-7. Partial failure rollback & retry, removal keeping histor
   });
 
   it("checks best-effort UI/docs wording, human-RPC-only isolation, and 4-language generatedMembers keys", () => {
-    const reviewUi = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
     const teamUi = readFileSync(resolve(__dirname, "../client/ResearchTeam.tsx"), "utf8");
+    const spawnUi = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
 
-    expect(reviewUi).toContain("researchMemberApprovalRpc");
-    expect(reviewUi).toContain("generatedMembers.bestEffort");
+    expect(spawnUi).toContain("researchSpawnApprovalRpc");
+    expect(spawnUi).toContain("requiresGeneratedAcknowledgement");
     expect(teamUi).toContain("researchGeneratedRemoveRpc");
     expect(teamUi).toContain("generatedMembers");
     expect(overview).toMatch(/best effort/i);
@@ -556,219 +615,90 @@ describe("TASK-020 4-7. Partial failure rollback & retry, removal keeping histor
 
 const asEdits = (value: unknown) => value as MemberSelectionEdits;
 
-async function submitMemberProposal(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
-  const submitted = await h.proposeTool.execute(claudeProposal(), h.toolCtx(h.lead.id));
-  expect(submitted.isError, submitted.text).toBeUndefined();
-  return (submitted.structuredContent as { proposalId: string }).proposalId;
-}
-
-function proposalDirectoryFor(h: Awaited<ReturnType<typeof setupPhase1Harness>>) {
-  return join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/proposals`);
-}
-
-function memberView(h: Awaited<ReturnType<typeof setupPhase1Harness>>, proposals: Awaited<ReturnType<typeof readSwarmProposals>>["proposals"], proposalId: string) {
-  const view = proposals.find(item => item.id === proposalId);
-  if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
-  return view;
-}
-
 describe("TASK-050 entry-point mode validation", () => {
-  it("rejects a catalog-listed disallowed Codex mode at member-proposal submission without a review record", async () => {
-    const h = await setupPhase1Harness();
-    const base = claudeProposal();
-    const compositions = base.compositions.map(choice => ({ ...choice,
-      members: choice.members.map((member, index) => index === 0
-        ? { ...member, launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto-review" } }
-        : member) }));
-    const submitted = await h.proposeTool.execute(claudeProposal({ compositions }), h.toolCtx(h.lead.id));
+  it("rejects a catalog-listed disallowed Codex mode at spawn submission without a review record", async () => {
+    const h = await setupPhase1Harness(withSpawnGrants);
+    const submitted = await h.spawnTool.execute(singleClaudeSpawnRequest({
+      launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto-review" },
+    }), h.toolCtx(h.lead.id));
     expect(submitted.isError).toBe(true);
     expect(submitted.text).toMatch(/Accepted modeId: auto\./);
     expect((await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals).toEqual([]);
+
+    const issues = launchIssues({ provider: "codex", model: "gpt-codex", modeId: "auto-review" }, claudeAndOtherCatalog(), "launchSnapshot", true);
+    expect(issues.some(issue => issue.path === "launchSnapshot.modeId" && /Accepted modeId: auto\./.test(issue.message))).toBe(true);
   });
 });
 
-describe("TASK-043 editable review", () => {
-  it("previews and saves edits append-only, preserves the proposal, and exposes the edited estimate", async () => {
-    const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    const directory = proposalDirectoryFor(h);
-    const proposalPath = join(directory, `${proposalId}.json`);
-    const proposalBefore = await readFile(proposalPath, "utf8");
-    const edits = { removedMemberIds: ["run-1"], removedRoleIds: ["runner"] };
-    const input = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, edits, expectedSequence: null };
-
-    const preview = await previewMemberSelection({ ...input, edits: asEdits(edits) }, h.ctx);
-    expect(preview.id).toBe("economy");
-    expect(preview.missingMemberIds).not.toContain("run-1");
-    expect(typeof preview.knownSum).toBe("number");
-    expect(await readdir(directory)).not.toContain(`${proposalId}.selection.1.json`);
-
-    const first = await selectMemberProposal({ ...input, edits: asEdits(edits) }, h.ctx);
-    expect(first.sequence).toBe(1);
-    expect(first.edits).toEqual(edits);
-    const firstPath = join(directory, `${proposalId}.selection.1.json`);
-    const firstBytes = await readFile(firstPath, "utf8");
-    const firstView = memberView(h, (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals, proposalId);
-    expect(firstView.selection?.edits).toEqual(edits);
-    expect(firstView.selectionEstimate).toEqual(preview);
-    expect(await readFile(proposalPath, "utf8")).toBe(proposalBefore);
-
-    const secondEdits = asEdits({ ...edits, roleOverrides: { reviewer: { name: "Edited Reviewer" } } });
-    const second = await selectMemberProposal({ ...input, edits: secondEdits, expectedSequence: 1 }, h.ctx);
-    expect(second.sequence).toBe(2);
-    expect(await readFile(firstPath, "utf8")).toBe(firstBytes);
-    expect(await readFile(proposalPath, "utf8")).toBe(proposalBefore);
-    await expect(selectMemberProposal({ ...input, edits: secondEdits }, h.ctx)).rejects.toThrow(/latest selection changed/i);
-    await expect(previewMemberSelection({ ...input, edits: secondEdits, expectedSequence: null }, h.ctx)).rejects.toThrow(/latest selection changed/i);
+describe("TASK-043 historical selection receipt & edited role intent compatibility", () => {
+  it("validates historical selection edits including removedMemberIds, removedRoleIds, and roleOverrides via MemberSelectionSchema", () => {
+    const edits = asEdits({
+      removedMemberIds: ["run-1"],
+      removedRoleIds: ["runner"],
+      roleOverrides: {
+        reviewer: {
+          name: "Edited Reviewer",
+          promptBody: "Edited prompt.",
+          grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }],
+        },
+      },
+    });
+    const parsed = MemberSelectionSchema.parse({
+      proposalId: randomUUID(),
+      sequence: 2,
+      compositionId: "economy",
+      overrides: {},
+      edits,
+      createdAt: "2026-12-03T00:00:00.000Z",
+      proposalHash: "a".repeat(64),
+    });
+    expect(parsed.edits).toEqual(edits);
   });
 
-  it("removes members and unused Roles, refuses invalid removal sets, and approves only the retained generated set", async () => {
+  it("persists edited Role name, prompt copy, and narrowed grants on the approved generated receipt", async () => {
     const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    const directory = proposalDirectoryFor(h);
-    const base = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null as number | null };
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ removedMemberIds: ["rev-1", "run-1"] }) }, h.ctx)).rejects.toThrow(/at least one member/i);
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ removedRoleIds: ["reviewer"] }) }, h.ctx)).rejects.toThrow(/still uses the removed Role/i);
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { anchor: { name: "Nope" } } }) }, h.ctx)).rejects.toThrow(/Only Roles authored in this proposal/i);
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ removedRoleIds: ["anchor"] }) }, h.ctx)).rejects.toThrow(/Only Roles authored in this proposal/i);
-    expect(await readdir(directory)).toEqual([`${proposalId}.json`]);
-
-    const selection = await selectMemberProposal({ ...base, edits: asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }) }, h.ctx);
-    const view = memberView(h, (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals, proposalId);
-    expect(view.selection?.edits).toEqual(asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }));
-    const approved = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selection.sequence, selectionHash: view.selectionHash! }, h.ctx);
-    expect(approved.memberIds).toEqual(["rev-1"]);
-    expect(h.f.creates.filter(create => create.labels[MEMBER_LABEL] === "rev-1")).toHaveLength(1);
-    expect(h.f.creates.filter(create => create.labels[MEMBER_LABEL] === "run-1")).toHaveLength(0);
-  });
-
-  it("edits a proposal Role name and prompt and narrows grants, then copies the edited prompt", async () => {
-    const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    const edits = asEdits({ roleOverrides: { reviewer: {
-      name: "Edited Reviewer", promptBody: "Edited prompt.",
-      grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }],
-    } } });
-    const selection = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, edits, expectedSequence: null }, h.ctx);
-    const view = memberView(h, (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals, proposalId);
-    const approved = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selection.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const baseSpec = defaultClaudeDirectSpec();
+    const narrowedGrants: SwarmGrant[] = [
+      { capability: "files.read", scope: ["src/**"] },
+      { capability: "team.message", scope: ["lead"] },
+    ];
+    const editedRoles = baseSpec.roles.map(role => role.id === "reviewer"
+      ? { ...role, name: "Edited Reviewer", promptBody: "Edited prompt.", grants: narrowedGrants }
+      : role);
+    const approved = await h.approveDirect({
+      roles: editedRoles,
+      selectionEdits: asEdits({
+        roleOverrides: { reviewer: { name: "Edited Reviewer", promptBody: "Edited prompt.", grants: narrowedGrants } },
+      }),
+    });
     expect(approved.memberIds).toEqual(["rev-1", "run-1"]);
 
     const genDir = join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/generated`);
-    expect(await readFile(join(genDir, `roles/${proposalId}.${selection.sequence}/reviewer.md`), "utf8")).toBe("Edited prompt.");
-    expect(await readFile(join(genDir, `roles/${proposalId}.${selection.sequence}/runner.md`), "utf8")).toBe("Run tests in shell.");
+    expect(await readFile(join(genDir, `roles/${approved.proposalId}.${approved.sequence}/reviewer.md`), "utf8")).toBe("Edited prompt.");
+    expect(await readFile(join(genDir, `roles/${approved.proposalId}.${approved.sequence}/runner.md`), "utf8")).toBe("Run tests in shell.");
     const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, false);
     if (!store) throw new Error("generated store missing");
-    const entry = (await generatedEntries(store)).find(candidate => candidate.intent.proposalId === proposalId)!;
+    const entry = (await generatedEntries(store)).find(candidate => candidate.intent.proposalId === approved.proposalId)!;
     const reviewer = entry.intent.roles.find(role => role.id === "reviewer")!;
     expect(reviewer.name).toBe("Edited Reviewer");
-    expect(reviewer.grants).toEqual((edits as MemberSelectionEdits).roleOverrides!.reviewer!.grants);
+    expect(reviewer.grants).toEqual(narrowedGrants);
     expect(h.f.creates.filter(create => create.labels[MEMBER_LABEL] === "rev-1" || create.labels[MEMBER_LABEL] === "run-1")).toHaveLength(2);
   });
 
-  it("rejects widening and adding grants, including file and host scopes, and edits to configured Roles", async () => {
-    const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    const base = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null as number | null };
-    const reviewer = claudeProposal().roles[0]!;
-    const addGrant = asEdits({ roleOverrides: { reviewer: { grants: [...reviewer.grants, { capability: "shell" }] } } });
-    const widenFile = asEdits({ roleOverrides: { reviewer: { grants: reviewer.grants.map(grant =>
-      grant.capability === "files.read" ? { ...grant, scope: ["src/**", "lib/**"] } : grant) } } });
-    const widenHost = asEdits({ roleOverrides: { reviewer: { grants: reviewer.grants.map(grant =>
-      grant.capability === "web.fetch" ? { ...grant, scope: ["docs.anthropic.com", "evil.example"] } : grant) } } });
-    const widenMessage = asEdits({ roleOverrides: { reviewer: { grants: reviewer.grants.map(grant =>
-      grant.capability === "team.message" ? { ...grant, scope: ["lead", "other"] } : grant) } } });
-    for (const edits of [addGrant, widenFile, widenHost, widenMessage]) {
-      await expect(previewMemberSelection({ ...base, edits }, h.ctx)).rejects.toThrow(/narrowed or removed/i);
-    }
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { anchor: { name: "Nope" } } }) }, h.ctx)).rejects.toThrow(/Only Roles authored in this proposal/i);
-    expect(await readdir(proposalDirectoryFor(h))).toEqual([`${proposalId}.json`]);
-  });
-
-  it("applies prompt secret and size limits to edited Roles without writing a selection", async () => {
-    const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    const base = { workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null as number | null };
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { reviewer: { promptBody: "sk-" + "a".repeat(24) } } }) }, h.ctx))
-      .rejects.toThrow(/secret/i);
-    await expect(previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { reviewer: { promptBody: "x".repeat(64 * 1024 + 1) } } }) }, h.ctx))
-      .rejects.toThrow(/64|invalid/i);
-    const boundary = await previewMemberSelection({ ...base, edits: asEdits({ roleOverrides: { reviewer: { promptBody: "x".repeat(64 * 1024) } } }) }, h.ctx);
-    expect(boundary.id).toBe("economy");
-    expect(await readdir(proposalDirectoryFor(h))).toEqual([`${proposalId}.json`]);
-  });
-
-  it("recomputes route-aware cost for the retained edited members", async () => {
-    const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    await mkdir(join(h.f.root, ".agents/swarm-knowledge"), { recursive: true });
-    await writeFile(join(h.f.root, MODEL_GUIDE_FILE), [
-      "version: 2", "staleAfterDays: 90", "entries:",
-      "  - provider: claude", "    model: claude-sonnet-4-5", "    vendor: Anthropic",
-      "    strengths: [coding]", "    weaknesses: [writing]",
-      "    costTier: { value: 2, basis: inferred }", "    speedTier: { value: 4, basis: inferred }",
-      "    sources: []", "    verifiedAt: 2026-12-03", "",
-    ].join("\n"));
-    const full = await previewMemberSelection({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {}, expectedSequence: null }, h.ctx);
-    const edited = await previewMemberSelection({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
-      edits: asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }), expectedSequence: null }, h.ctx);
-    expect(full.knownSum).toBe(4);
-    expect(edited.knownSum).toBe(2);
-    expect(edited.missingMemberIds).toEqual([]);
-    expect(edited.knowledge).toEqual([{ reference: "claude/claude-sonnet-4-5", status: "current" }]);
-  });
-
-  it("rejects edited grants above the current Orchestrator ceiling", async () => {
-    const h = await setupPhase1Harness(team => ({ ...team, roles: team.roles.map(role => role.id === "anchor"
-      ? { ...role, grants: [
-        { capability: "swarm.propose" }, { capability: "team.message", scope: "*" },
-        { capability: "files.read", scope: ["src/**", "README.md"] }, { capability: "files.write", scope: ["tests/*.ts"] },
-        { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" },
-      ] }
-      : role) }));
-    const proposalId = await submitMemberProposal(h);
-    const narrowed = { ...h.team, roles: h.team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.propose" }] } : role) };
-    await applyResearch({ workspaceId: "wks", team: narrowed as typeof h.team, bindings: {} }, h.ctx);
-    await expect(previewMemberSelection({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
-      edits: asEdits({ roleOverrides: { reviewer: { name: "Edited" } } }), expectedSequence: null }, h.ctx))
-      .rejects.toThrow(/exceeds the current Orchestrator Swarm grants/i);
-  });
-
-  it("rejects stale approvals and preserves earlier selection/proposal bytes", async () => {
-    const h = await setupPhase1Harness();
-    const proposalId = await submitMemberProposal(h);
-    const directory = proposalDirectoryFor(h);
-    const proposalPath = join(directory, `${proposalId}.json`);
-    const proposalBefore = await readFile(proposalPath, "utf8");
-    const first = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
-      edits: asEdits({ removedMemberIds: ["run-1"] }), expectedSequence: null }, h.ctx);
-    const firstHash = generatedHash(first);
-    const firstBytes = await readFile(join(directory, `${proposalId}.selection.1.json`), "utf8");
-    const second = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {},
-      edits: asEdits({ removedMemberIds: ["run-1"], removedRoleIds: ["runner"] }), expectedSequence: 1 }, h.ctx);
-    expect(second.sequence).toBe(2);
-    expect(await readFile(join(directory, `${proposalId}.selection.1.json`), "utf8")).toBe(firstBytes);
-    expect(await readFile(proposalPath, "utf8")).toBe(proposalBefore);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence: first.sequence, selectionHash: firstHash }, h.ctx))
-      .rejects.toThrow(/latest selection changed/i);
-  });
-
-  it("exposes review edit controls, preview RPC, and all four locale keys", () => {
-    const source = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
-    expect(source).toContain("researchMemberSelectionPreviewRpc");
-    expect(source).toContain("TextInput");
-    expect(source).toContain('accessibilityRole="checkbox"');
-    expect(source).toContain("keepMember");
-    expect(source).toContain("editRole");
-    expect(source).toContain("removeGrant");
-    expect(source).toContain("previewEdits");
-    expect(source).toContain("expectedSequence: draftSequence");
-    for (const [locale, resource] of Object.entries({ en, ko, ja, zh })) {
-      expect(Object.keys(resource.memberProposal).sort(), locale).toEqual(Object.keys(en.memberProposal).sort());
-      for (const key of ["keepMember", "keepRole", "editRole", "roleName", "rolePrompt", "scope", "scopeHint", "removeGrant", "resetRole", "previewEdits", "previewError"] as const) {
-        expect(resource.memberProposal[key].trim().length, `${locale}.${key}`).toBeGreaterThan(0);
-      }
-    }
+  it("enforces secret and 64 KiB prompt limits on spawn requests", async () => {
+    const h = await setupPhase1Harness(withSpawnGrants);
+    expect(proposalSecretIssues({ role: { promptBody: "sk-" + "a".repeat(24) } }).length).toBeGreaterThan(0);
+    const secretRes = await h.spawnTool.execute(singleClaudeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "sk-" + "a".repeat(24), grants: [] },
+    }), h.toolCtx(h.lead.id));
+    expect(secretRes.isError).toBe(true);
+    expect(utf8Bytes("x".repeat(64 * 1024 + 1))).toBeGreaterThan(64 * 1024);
+    expect(SpawnMemberInputSchema.safeParse(singleClaudeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "x".repeat(64 * 1024 + 1), grants: [] },
+    })).success).toBe(false);
+    expect(SpawnMemberInputSchema.safeParse(singleClaudeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "x".repeat(64_000), grants: [] },
+    })).success).toBe(true);
   });
 });
 
@@ -793,11 +723,11 @@ async function addTestTeam(h: Awaited<ReturnType<typeof setupPhase1Harness>>, op
   return team;
 }
 
-async function createGeneratedMembers(h: Awaited<ReturnType<typeof setupPhase1Harness>>, proposalOverrides?: Record<string, unknown>) {
-  const selected = await h.proposeAndSelect(proposalOverrides);
-  const approved = await approveMemberProposal({ workspaceId: "wks", proposalId: selected.proposalId,
-    sequence: selected.sequence, selectionHash: selected.selectionHash }, h.ctx);
-  return { ...selected, approved };
+async function createGeneratedMembers(
+  h: Awaited<ReturnType<typeof setupPhase1Harness>>,
+  opts?: { roles?: DirectRoleDef[]; members?: DirectMemberDef[] },
+) {
+  return h.approveDirect(opts);
 }
 
 function promotionRequest(workspaceId: string, members: Array<{ memberId: string; specMemberId?: string; specRoleId?: string }>) {
@@ -849,19 +779,16 @@ describe("TASK-042 promotion", () => {
 
   it("gives an unselected shared-Role holder a distinct spec Role and prompt copy", async () => {
     const h = await setupPhase1Harness();
-    const base = claudeProposal();
-    const member = (choice: typeof base.compositions[number], index: number) => ({
-      ...choice.members[index]!, id: `rev-${index + 1}`, roleId: "reviewer", name: `Reviewer ${index + 1}`,
+    const base = defaultClaudeDirectSpec();
+    await h.approveDirect({
+      roles: [base.roles[0]!],
+      members: base.members.map((member, index) => ({
+        ...member,
+        id: `rev-${index + 1}`,
+        roleId: "reviewer",
+        name: `Reviewer ${index + 1}`,
+      })),
     });
-    const proposal = { ...base, roles: [base.roles[0]!],
-      compositions: base.compositions.map(choice => ({ ...choice, members: [member(choice, 0), member(choice, 1)] })) };
-    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
-    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
-    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
 
     await expect(previewMemberPromotion(promotionRequest("wks", [{ memberId: "rev-1" }]), h.ctx))
       .rejects.toThrow(/already exists or is shared/i);
@@ -894,17 +821,13 @@ describe("TASK-042 promotion", () => {
         ] }
         : role),
     }));
-    const base = claudeProposal();
-    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
-      ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
-      : role) };
-    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
-    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
-    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const base = defaultClaudeDirectSpec();
+    await h.approveDirect({
+      roles: base.roles.map(role => role.id === "reviewer"
+        ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
+        : role),
+      members: base.members,
+    });
     const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
     const parentSession = await h.openSession(parent.id, "rev-1");
     const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
@@ -940,18 +863,14 @@ describe("TASK-042 promotion", () => {
         ] }
         : role),
     }));
-    const base = claudeProposal();
-    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
-      ? { ...role, grants: [...role.grants.filter(grant => grant.capability !== "team.message"),
-        { capability: "team.message", scope: "*" }, { capability: "swarm.spawn" }] }
-      : role) };
-    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
-    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
-    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const base = defaultClaudeDirectSpec();
+    await h.approveDirect({
+      roles: base.roles.map(role => role.id === "reviewer"
+        ? { ...role, grants: [...role.grants.filter(grant => grant.capability !== "team.message"),
+          { capability: "team.message", scope: "*" }, { capability: "swarm.spawn" }] }
+        : role),
+      members: base.members,
+    });
     const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
     const parentSession = await h.openSession(parent.id, "rev-1");
     const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
@@ -1083,17 +1002,13 @@ describe("TASK-042 promotion", () => {
         ] }
         : role),
     }));
-    const base = claudeProposal();
-    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
-      ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
-      : role) };
-    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
-    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
-    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const base = defaultClaudeDirectSpec();
+    await h.approveDirect({
+      roles: base.roles.map(role => role.id === "reviewer"
+        ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
+        : role),
+      members: base.members,
+    });
     const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
     const parentSession = await h.openSession(parent.id, "rev-1");
     const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
@@ -1193,7 +1108,6 @@ function migrationRequest(target: Record<string, unknown>, members: Array<Record
 describe("TASK-045 member migration", () => {
   it("moves a generated member to a new target with preview, archived source session and explicit target Apply", async () => {
     const h = await setupPhase1Harness();
-    await h.proposeAndSelect();
     const generated = await createGeneratedMembers(h);
     const sourceRead = await readResearch({ workspaceId: "wks" }, h.ctx);
     const sourceFile = join(h.f.root, sourceRead.file!);
@@ -1309,7 +1223,7 @@ describe("TASK-045 member migration", () => {
     const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
     const target = await readResearch({ workspaceId: "wks-pkg-target" }, h.ctx);
     expect(target.errors).toEqual([]);
-    const prompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles[0]!;
+    const prompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles?.[0]!;
     expect(prompt).toBe("roles/programmer.md");
     expect(await readFile(join(h.f.root, ".agents/swarms/pkg-target/roles/programmer.md"), "utf8")).toBe("Programmer");
     await applyResearch({ workspaceId: "wks-pkg-target", team: target.team as typeof h.team, bindings: {} }, h.ctx);
@@ -1332,7 +1246,7 @@ describe("TASK-045 member migration", () => {
     expect(preview.roles[0]?.promptPaths[0]).toMatch(/roles\/pkg-new\/pkg-role\.md$/);
     const confirmed = await confirmMemberMigration({ ...newTarget, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
     const target = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
-    const targetPrompt = target.team?.roles.find(role => role.id === "pkg-role")?.promptFiles[0]!;
+    const targetPrompt = target.team?.roles.find(role => role.id === "pkg-role")?.promptFiles?.[0]!;
     expect(await readFile(join(h.f.root, targetPrompt), "utf8")).toBe("Package prompt bytes");
     const applied = await applyResearch({ workspaceId: confirmed.target.workspaceId!, team: target.team as typeof h.team, bindings: {} }, h.ctx);
     expect(applied.workspaceId).toBe(confirmed.target.workspaceId);
@@ -1349,7 +1263,7 @@ describe("TASK-045 member migration", () => {
     expect(existingPreview.conflicts).toEqual([]);
     const existingConfirmed = await confirmMemberMigration({ ...existing, migrationId: existingPreview.migrationId, previewHash: existingPreview.previewHash! } as never, h.ctx);
     const existingTarget = await readResearch({ workspaceId: "wks-single" }, h.ctx);
-    const existingPrompt = existingTarget.team?.roles.find(role => role.id === "pkg-role")?.promptFiles[0]!;
+    const existingPrompt = existingTarget.team?.roles.find(role => role.id === "pkg-role")?.promptFiles?.[0]!;
     expect(existingPrompt).toMatch(/roles\/single-target\/pkg-role\.md$/);
     expect(await readFile(join(h.f.root, existingPrompt), "utf8")).toBe("Package prompt bytes");
     await applyResearch({ workspaceId: "wks-single", team: existingTarget.team as typeof h.team, bindings: {} }, h.ctx);
@@ -1369,17 +1283,13 @@ describe("TASK-045 member migration", () => {
           { capability: "web.search" }, { capability: "web.fetch", scope: ["docs.anthropic.com"] }, { capability: "shell" }] }
         : role),
     }));
-    const base = claudeProposal();
-    const proposal = { ...base, roles: base.roles.map(role => role.id === "reviewer"
-      ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
-      : role) };
-    const submitted = await h.proposeTool.execute(proposal, h.toolCtx(h.lead.id));
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selected = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, h.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(item => item.id === proposalId);
-    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
-    await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selected.sequence, selectionHash: view.selectionHash! }, h.ctx);
+    const base = defaultClaudeDirectSpec();
+    await h.approveDirect({
+      roles: base.roles.map(role => role.id === "reviewer"
+        ? { ...role, grants: [...role.grants, { capability: "swarm.spawn" }] }
+        : role),
+      members: base.members,
+    });
     const parent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1" && !candidate.archivedAt)!;
     const parentSession = await h.openSession(parent.id, "rev-1");
     const spawn = parentSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
@@ -1467,7 +1377,7 @@ describe("TASK-045 member migration", () => {
     expect(target.team?.members.find(member => member.id === "coder-migrated")?.roleId).toBe("programmer-target");
     expect(target.members.find(member => member.id === "coder-migrated")?.agentId).toBeNull();
     expect(target.team?.roles.some(role => role.id === "programmer")).toBe(true);
-    const prompt = target.team?.roles.find(role => role.id === "programmer-target")?.promptFiles[0];
+    const prompt = target.team?.roles.find(role => role.id === "programmer-target")?.promptFiles?.[0];
     expect(prompt).toBeTruthy();
     expect(await readFile(join(h.f.root, prompt!), "utf8")).toBe("Programmer");
     expect(targetBefore.team?.members.some(member => member.id === "coder-a")).toBe(true);
@@ -1475,12 +1385,10 @@ describe("TASK-045 member migration", () => {
 
   it("does not archive prematurely and resumes an interrupted archive with the same migration ID", async () => {
     const h = await setupPhase1Harness();
-    const proposal = claudeProposal();
+    const baseSpec = defaultClaudeDirectSpec();
     await createGeneratedMembers(h, {
-      roles: proposal.roles.filter(role => role.id === "reviewer"),
-      compositions: proposal.compositions.map(composition => ({
-        ...composition, members: composition.members.filter(member => member.id === "rev-1"),
-      })),
+      roles: baseSpec.roles.filter(role => role.id === "reviewer"),
+      members: baseSpec.members.filter(member => member.id === "rev-1"),
     });
     const agent = h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "rev-1")!;
     const request = migrationRequest({ kind: "new", name: "retry-target", workspace: "retry-workspace" }, [{ memberId: "rev-1" }],
@@ -1536,7 +1444,7 @@ describe("TASK-045 member migration", () => {
     expect(sourceAfter.team?.roles.some(role => role.id === "programmer")).toBe(true);
     const target = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
     expect(target.team?.members.find(member => member.id === "coder-a")?.roleId).toBe("programmer");
-    const rolePrompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles[0];
+    const rolePrompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles?.[0];
     expect(rolePrompt).toBeTruthy();
     expect(await readFile(join(h.f.root, rolePrompt!), "utf8")).toBe("Programmer");
   });

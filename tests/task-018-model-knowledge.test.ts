@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -449,12 +449,13 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
     }
   });
 
-  it("upgrades legacy member proposal records lacking kind on read alongside model-guide proposals", async () => {
+  it("keeps legacy member proposal records on disk untouched while reading model-guide proposals", async () => {
     const { f, team, lead, proposeGuideTool, toolCtx } = await setupTeam();
     const legacyId = "11111111-1111-4111-8111-111111111111";
     const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, `${legacyId}.json`), JSON.stringify({
+    const legacyFile = join(dir, `${legacyId}.json`);
+    const legacyBody = JSON.stringify({
       id: legacyId,
       createdAt: "2026-12-03T01:00:00.000Z",
       fromMemberId: "lead",
@@ -466,20 +467,18 @@ describe("TASK-018 3. swarm_propose_model_guide and legacy proposal compatibilit
         members: [{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } }],
       },
       validation: { checkedAt: "2026-12-03T01:00:00.000Z", issues: [], canSpawnRoleIds: [] },
-    }) + "\n");
+    }) + "\n";
+    await writeFile(legacyFile, legacyBody);
 
     const guideSubmit = await proposeGuideTool.execute({ upserts: [sampleEntry()] }, toolCtx(lead.id));
     expect(guideSubmit.isError).toBeUndefined();
 
     const list = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(list.proposals).toHaveLength(2);
-    const legacy = list.proposals.find(p => p.id === legacyId)!;
+    expect(list.proposals).toHaveLength(1);
     const guide = list.proposals.find(p => p.kind === "model-guide")!;
-    expect(legacy.kind).toBe("members");
-    if (legacy.kind === "members") expect(legacy.schemaVersion).toBe(1);
-    expect(legacy.status).toBe("needs-resubmission");
     expect(guide.kind).toBe("model-guide");
     expect(guide.status).toBe("pending");
+    expect(await readFile(legacyFile, "utf8")).toBe(legacyBody);
   });
 
   it("supports removals-only proposals, refuses no-op removals, and avoids echoing malformed input via parseAsync", async () => {
@@ -664,8 +663,16 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
 
   it("refuses reviewModelGuideProposal for a member proposal ID and rejects symlinked knowledge storage", async () => {
     const { f, team, lead, leadSession } = await setupTeam();
-    const memberTool = leadSession!.tools.find(t => t.name === "swarm_propose_members")!;
-    const submitted = await memberTool.execute({
+    const memberProposalId = randomUUID();
+    const proposalsDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
+    await mkdir(proposalsDir, { recursive: true });
+    await writeFile(join(proposalsDir, `${memberProposalId}.json`), JSON.stringify({
+      kind: "members",
+      schemaVersion: 2,
+      id: memberProposalId,
+      createdAt: new Date().toISOString(),
+      fromMemberId: "lead",
+      fromAgentId: lead.id,
       title: "Member proposal",
       rationale: "Add QA.",
       recommendedCompositionId: "economy",
@@ -686,9 +693,8 @@ describe("TASK-018 4. Approve and reject safety, comment preservation, baseline 
           members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["test/alternative"], launchSnapshot: { provider: "test", model: "alternative" } }],
         },
       ],
-    }, { agent: { id: lead.id, workspaceId: "wks" } } as never);
-    expect(submitted.isError).toBeUndefined();
-    const memberProposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
+      estimates: [],
+    }));
 
     await expect(reviewModelGuideProposal({ workspaceId: "wks", proposalId: memberProposalId, decision: "approve" }, f.ctx)).rejects.toThrow(/not found/i);
 

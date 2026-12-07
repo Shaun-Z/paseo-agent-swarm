@@ -4,11 +4,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyResearch, readResearch } from "../server/research-team";
 import { activeGenerated, effectiveGenerated } from "../server/generated-layer";
-import { approveMemberProposal } from "../server/member-approvals";
-import { selectMemberProposal } from "../server/member-selections";
 import { reviewModelGuideProposal } from "../server/model-guide";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
-import { setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
+import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { SpawnPolicySchema } from "../shared/spawn-policy";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { readSwarmProposals } from "../server/swarm-proposals";
@@ -327,25 +325,19 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
     console.log(JSON.stringify({ metric: "faults", operations: ["apply", "promote", "migrate"], codes: ["EACCES", "ENOSPC", "EEXIST"] }));
   }, 120_000);
 
-  it("runs reduced full-mix interleavings including promote, migrate, member approval and guide review", async () => {
-    const proposeMembers = async (h: Awaited<ReturnType<typeof fixture>>) => {
-      const tool = h.session!.tools.find(candidate => candidate.name === "swarm_propose_members")!;
-      const result = await tool.execute({ title: "Mix member", rationale: "mix", recommendedCompositionId: "one",
-        roles: [{ id: "mix-role", name: "Mix Role", promptBody: "Mix prompt.", grants: [] }],
-        compositions: [
-          { id: "one", label: "One", tier: "economy", rationale: "one", members: [{ id: "mix-a", roleId: "mix-role", knowledgeRefs: [], launchSnapshot: { provider: "claude", model: "k", modeId: "default" } }] },
-          { id: "two", label: "Two", tier: "balanced", rationale: "two", members: [{ id: "mix-b", roleId: "mix-role", knowledgeRefs: [], launchSnapshot: { provider: "claude", model: "k", modeId: "default" } }] },
-        ] }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+  it("runs reduced full-mix interleavings including promote, migrate, spawn approval and guide review", async () => {
+    const submitManualSpawn = async (h: Awaited<ReturnType<typeof fixture>>, memberId: string) => {
+      await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: false, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] }) }, h.f.ctx);
+      const result = await h.tool.execute(args(memberId), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
       expect(result.isError, result.text).toBeUndefined();
-      return (result.structuredContent as { proposalId: string }).proposalId;
+      const proposalId = (result.structuredContent as { proposalId: string }).proposalId;
+      const view = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(p => p.id === proposalId);
+      await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] }) }, h.f.ctx);
+      return { proposalId, proposalHash: view && view.kind === "spawn" ? view.proposalHash : "" };
     };
     for (const seed of [46006, 46007]) {
       const h = await fixture({ autoApprove: true, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] });
-      const memberProposal = await proposeMembers(h);
-      const memberSelection = await selectMemberProposal({ workspaceId: "wks", proposalId: memberProposal, compositionId: "one", overrides: {},
-        edits: { roleOverrides: { "mix-role": { name: "Edited Mix" } } }, expectedSequence: null } as never, h.f.ctx);
-      const memberView = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(item => item.id === memberProposal);
-      if (memberView?.kind !== "members" || memberView.schemaVersion !== 2) throw new Error("mix member proposal missing");
+      const spawnPending = await submitManualSpawn(h, "mix-a");
       const guideTool = h.session!.tools.find(candidate => candidate.name === "swarm_propose_model_guide")!;
       const guideSubmit = await guideTool.execute({ upserts: [{ modelId: "mix-guide-model", vendor: "Mix", displayName: "Mix Model",
         routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: ["low-latency"],
@@ -356,15 +348,15 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
       const guideId = (guideSubmit.structuredContent as { proposalId: string }).proposalId;
       const generated = await h.tool.execute(args("mix-generated"), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
       expect(generated.isError, generated.text).toBeUndefined();
-      let memberDone = false, guideDone = false, promoted = false, migrated = false;
+      let spawnDone = false, guideDone = false, promoted = false, migrated = false;
       let migrationId: string | undefined, targetWorkspace: string | undefined;
       let state = seed;
       const random = () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 2 ** 32; };
       for (let operation = 0; operation < 100; operation++) {
         const choice = random();
-        if (choice < 0.2 && !memberDone) {
-          await approveMemberProposal({ workspaceId: "wks", proposalId: memberProposal, sequence: memberSelection.sequence, selectionHash: memberView.selectionHash! }, h.f.ctx);
-          memberDone = true;
+        if (choice < 0.2 && !spawnDone) {
+          await approveSpawnProposal({ workspaceId: "wks", ...spawnPending }, h.f.ctx);
+          spawnDone = true;
         } else if (choice < 0.35 && !guideDone) {
           await reviewModelGuideProposal({ workspaceId: "wks", proposalId: guideId, decision: "approve" }, h.f.ctx);
           guideDone = true;
@@ -390,9 +382,9 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
         expect(read.errors).toEqual([]);
         if (migrationId) expect((await memberMigrationTargets({ workspaceId: "wks" }, h.f.ctx)).pending).toEqual([]);
       }
-      expect(memberDone || guideDone || promoted || migrated).toBe(true);
+      expect(spawnDone || guideDone || promoted || migrated).toBe(true);
       if (targetWorkspace) expect((await readResearch({ workspaceId: targetWorkspace }, h.f.ctx)).errors).toEqual([]);
-      console.log(JSON.stringify({ metric: "full-mix", seed, memberDone, guideDone, promoted, migrated }));
+      console.log(JSON.stringify({ metric: "full-mix", seed, spawnDone, guideDone, promoted, migrated }));
     }
   }, 300_000);
 
@@ -418,46 +410,30 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
     }
   }, 180_000);
 
-  it("faults member approval create/commit and guide approval YAML, then retries", async () => {
-    const h = await fixture();
-    const propose = h.session!.tools.find(candidate => candidate.name === "swarm_propose_members")!;
-    const submitted = await propose.execute({
-      title: "Fault member", rationale: "fault test", recommendedCompositionId: "one",
-      roles: [{ id: "fault-role", name: "Fault Role", promptBody: "Fault prompt.", grants: [] }],
-      compositions: [
-        { id: "one", label: "One", tier: "economy", rationale: "one", members: [{ id: "fault-a", roleId: "fault-role", knowledgeRefs: [], launchSnapshot: { provider: "claude", model: "k", modeId: "default" } }] },
-        { id: "two", label: "Two", tier: "balanced", rationale: "two", members: [{ id: "fault-b", roleId: "fault-role", knowledgeRefs: [], launchSnapshot: { provider: "claude", model: "k", modeId: "default" } }] },
-      ],
-    }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selection = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "one", overrides: {},
-      edits: { roleOverrides: { "fault-role": { name: "Edited" } } }, expectedSequence: null }, h.f.ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(item => item.id === proposalId);
-    if (view?.kind !== "members" || view.schemaVersion !== 2) throw new Error("member proposal missing");
+  it("faults spawn approval create/commit and guide approval YAML, then retries", async () => {
+    const h = await fixture({ autoApprove: false, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] });
+    const first = await h.tool.execute(args("fault-a"), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+    expect(first.isError, first.text).toBeUndefined();
+    const proposalId = (first.structuredContent as { proposalId: string }).proposalId;
+    const view1 = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(p => p.id === proposalId);
+    const proposalHash = view1 && view1.kind === "spawn" ? view1.proposalHash : "";
     fault.code = "EACCES";
     fault.match = "generated";
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selection.sequence, selectionHash: view.selectionHash! }, h.f.ctx))
+    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId, proposalHash }, h.f.ctx))
       .rejects.toThrow(/Approval failed|injected EACCES|EACCES|guide|write|failed/i);
     fault.code = null; fault.match = null;
-    const approved = await approveMemberProposal({ workspaceId: "wks", proposalId, sequence: selection.sequence, selectionHash: view.selectionHash! }, h.f.ctx);
-    expect(approved.memberIds).toEqual(["fault-a"]);
+    const approved = await approveSpawnProposal({ workspaceId: "wks", proposalId, proposalHash }, h.f.ctx);
+    expect(approved).toMatchObject({ status: "spawned", memberId: "fault-a" });
 
-    const second = await propose.execute({ title: "Fault commit", rationale: "commit", recommendedCompositionId: "one",
-      roles: [{ id: "commit-role", name: "Commit Role", promptBody: "Commit.", grants: [] }],
-      compositions: [
-        { id: "one", label: "One", tier: "economy", rationale: "one", members: [{ id: "commit-a", roleId: "commit-role", knowledgeRefs: [], launchSnapshot: { provider: "claude", model: "k", modeId: "default" } }] },
-        { id: "two", label: "Two", tier: "balanced", rationale: "two", members: [{ id: "commit-b", roleId: "commit-role", knowledgeRefs: [], launchSnapshot: { provider: "claude", model: "k", modeId: "default" } }] },
-      ] }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+    const second = await h.tool.execute(args("commit-a"), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
     expect(second.isError, second.text).toBeUndefined();
     const secondId = (second.structuredContent as { proposalId: string }).proposalId;
-    const secondSelection = await selectMemberProposal({ workspaceId: "wks", proposalId: secondId, compositionId: "one", overrides: {}, expectedSequence: null }, h.f.ctx);
-    const secondView = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(item => item.id === secondId);
-    if (secondView?.kind !== "members" || secondView.schemaVersion !== 2) throw new Error("commit proposal missing");
+    const view2 = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(p => p.id === secondId);
+    const secondHash = view2 && view2.kind === "spawn" ? view2.proposalHash : "";
     fault.code = "EACCES"; fault.match = ".approved";
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId: secondId, sequence: secondSelection.sequence, selectionHash: secondView.selectionHash! }, h.f.ctx)).rejects.toThrow();
+    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: secondId, proposalHash: secondHash }, h.f.ctx)).rejects.toThrow();
     fault.code = null; fault.match = null;
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId: secondId, sequence: secondSelection.sequence, selectionHash: secondView.selectionHash! }, h.f.ctx)).resolves.toMatchObject({ status: "approved" });
+    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: secondId, proposalHash: secondHash }, h.f.ctx)).resolves.toMatchObject({ status: "spawned", memberId: "commit-a" });
 
     const guide = h.session!.tools.find(candidate => candidate.name === "swarm_propose_model_guide");
     expect(guide).toBeDefined();

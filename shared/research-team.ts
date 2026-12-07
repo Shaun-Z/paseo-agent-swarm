@@ -41,7 +41,7 @@ export const AgentProfileSchema = z.object({
   featureValues: z.record(z.string(), z.unknown()).optional(), notes: z.string().optional(),
 });
 export type AgentProfile = z.infer<typeof AgentProfileSchema>;
-export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(ProjectPathSchema).min(1), grants: SwarmGrantsSchema.optional() });
+export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(ProjectPathSchema).default([]), grants: SwarmGrantsSchema.optional() });
 export const MemberColorSchema = z.enum(MEMBER_HUE_NAMES);
 export const MemberSchema = z.object({ id, roleId: id, name: text.optional(), color: MemberColorSchema.optional(), launchSnapshot: LaunchSchema });
 const PackagePathSchema = z.string().superRefine((path, ctx) => {
@@ -50,44 +50,59 @@ const PackagePathSchema = z.string().superRefine((path, ctx) => {
   }
 });
 
+type ResearchTeamRelations = {
+  id: string; commonPromptFiles: string[]; recordFiles?: string[]; orchestratorMemberId: string;
+  roles: { id: string; promptFiles: string[] }[]; members: { id: string; roleId: string }[];
+};
+type ResearchTeamRelationIssue = {
+  code: "custom"; path: (string | number)[]; message: string; params?: Record<string, unknown>;
+};
+
+/** Cross-field checks also run on incomplete editor drafts, independently of base schema errors. */
+export function researchTeamRelationIssues(team: ResearchTeamRelations, inPackage = false): ResearchTeamRelationIssue[] {
+  const issues: ResearchTeamRelationIssue[] = [];
+  const normalized = (file: string) => ProjectPathSchema.safeParse(file).data ?? file;
+  const records = new Set(team.recordFiles?.map(normalized));
+  const checkStorage = (file: string, path: (string | number)[]) => {
+    if (inPackage) return;
+    const owner = teamStoragePathParts(file)?.teamId;
+    if (!owner || owner.toLowerCase() === team.id.trim().toLowerCase()) return;
+    const directory = `${TEAM_STORAGE_ROOT}/${team.id}/`;
+    issues.push({ code: "custom", path, params: { kind: "foreignTeamStorage", owner, directory, file }, message: `Path points into another swarm's storage (${owner}). Use ${directory}…` });
+  };
+  const checkPrompt = (file: string, path: (string | number)[]) => {
+    file = normalized(file);
+    checkStorage(file, path);
+    if (records.has(file) || (!inPackage && file.startsWith(".agents/records/")) || /(^|\/)PROJECT_STATE\.md$/i.test(file)) issues.push({ code: "custom", path, message: "Shared records cannot be system prompt files" });
+  };
+  team.commonPromptFiles.forEach((file, index) => checkPrompt(file, ["commonPromptFiles", index]));
+  team.roles.forEach((role, index) => role.promptFiles.forEach((file, prompt) => checkPrompt(file, ["roles", index, "promptFiles", prompt])));
+  team.recordFiles?.forEach((file, index) => checkStorage(normalized(file), ["recordFiles", index]));
+  for (const field of ["roles", "members"] as const) {
+    const seen = new Set<string>();
+    team[field].forEach((entry, index) => {
+      const key = entry.id.trim().toLowerCase();
+      if (seen.has(key)) issues.push({ code: "custom", path: [field, index, "id"], message: "duplicate id" });
+      seen.add(key);
+    });
+  }
+  const roles = new Set(team.roles.map(role => role.id.trim()));
+  team.members.forEach((member, index) => {
+    if (!roles.has(member.roleId.trim())) issues.push({ code: "custom", path: ["members", index, "roleId"], message: "unknown role" });
+  });
+  if (!team.members.some(member => member.id.trim() === team.orchestratorMemberId.trim())) issues.push({ code: "custom", path: ["orchestratorMemberId"], message: "unknown member" });
+  return issues;
+}
+
 function teamSchema(inPackage: boolean) {
   const filePath = inPackage ? PackagePathSchema : ProjectPathSchema;
   return z.object({
     version: z.literal(2), id, goal: z.string().default(""), workspace: text, spawnPolicy: SpawnPolicySchema.optional(),
     concurrency: ConcurrencyPolicySchema.optional(),
     commonPromptFiles: z.array(filePath).default([]), recordFiles: z.array(filePath).optional(), orchestratorMemberId: id,
-    roles: z.array(ResearchRoleSchema.extend({ promptFiles: z.array(filePath).min(1) })).min(1), members: z.array(MemberSchema).min(1),
+    roles: z.array(ResearchRoleSchema.extend({ promptFiles: z.array(filePath).default([]) })).min(1), members: z.array(MemberSchema).min(1),
   }).superRefine((team, ctx) => {
-    const normalized = (file: string) => inPackage ? ProjectPathSchema.safeParse(file).data ?? file : file;
-    const records = new Set(team.recordFiles?.map(normalized));
-    const checkStorage = (file: string, path: (string | number)[]) => {
-      if (inPackage) return;
-      const owner = teamStoragePathParts(file)?.teamId;
-      if (!owner || owner.toLowerCase() === team.id.toLowerCase()) return;
-      const directory = `${TEAM_STORAGE_ROOT}/${team.id}/`;
-      ctx.addIssue({ code: "custom", path, params: { kind: "foreignTeamStorage", owner, directory, file }, message: `Path points into another swarm's storage (${owner}). Use ${directory}…` });
-    };
-    const checkPrompt = (file: string, path: (string | number)[]) => {
-      file = normalized(file);
-      checkStorage(file, path);
-      if (records.has(file) || (!inPackage && file.startsWith(".agents/records/")) || /(^|\/)PROJECT_STATE\.md$/i.test(file)) ctx.addIssue({ code: "custom", path, message: "Shared records cannot be system prompt files" });
-    };
-    team.commonPromptFiles.forEach((file, index) => checkPrompt(file, ["commonPromptFiles", index]));
-    team.roles.forEach((role, index) => role.promptFiles.forEach((file, prompt) => checkPrompt(file, ["roles", index, "promptFiles", prompt])));
-    team.recordFiles?.forEach((file, index) => checkStorage(file, ["recordFiles", index]));
-    for (const field of ["roles", "members"] as const) {
-      const seen = new Set<string>();
-      team[field].forEach((entry, index) => {
-        const key = entry.id.toLowerCase();
-        if (seen.has(key)) ctx.addIssue({ code: "custom", path: [field, index, "id"], message: "duplicate id" });
-        seen.add(key);
-      });
-    }
-    const roles = new Set(team.roles.map(role => role.id));
-    team.members.forEach((member, index) => {
-      if (!roles.has(member.roleId)) ctx.addIssue({ code: "custom", path: ["members", index, "roleId"], message: "unknown role" });
-    });
-    if (!team.members.some(member => member.id === team.orchestratorMemberId)) ctx.addIssue({ code: "custom", path: ["orchestratorMemberId"], message: "unknown member" });
+    for (const issue of researchTeamRelationIssues(team, inPackage)) ctx.addIssue(issue);
   });
 }
 export const ResearchTeamSchema = teamSchema(false);

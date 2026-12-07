@@ -15,8 +15,8 @@ import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED
 import { recordGeneratedEvent, recordSpawnPlacement } from "./generated-events";
 import { assertNoPendingMigration } from "./migration-guard";
 import { launchCatalog } from "./launch-catalog";
-import { applyGeneratedIntent, generatedAgents, generatedAgentsByReceipt, generatedMemberProfile, pruneGeneratedRuntime, requireAcknowledgements } from "./member-approvals";
-import { validateSelectedLaunch } from "./member-selections";
+import { applyGeneratedIntent, generatedAgents, generatedAgentsByReceipt, generatedMemberProfile, pruneGeneratedRuntime, requireAcknowledgements } from "./generated-members";
+import { validateSelectedLaunch } from "./launch-validation";
 import { allPages } from "./pagination";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";

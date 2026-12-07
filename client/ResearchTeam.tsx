@@ -1,3 +1,6 @@
+import { useCreateDraft } from "./useCreateDraft";
+import { SwarmDrafter } from "./SwarmDrafter";
+import { researchDraftCancelRpc, researchDraftStatusRpc } from "../shared/swarm-draft";
 import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
 import { ConcurrencyControls } from "./ConcurrencyControls";
@@ -28,15 +31,15 @@ import { useOverviewSubagents } from "./useOverviewSubagents";
 import { subagentKey } from "../shared/subagents";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
-import { ProposalNextStep } from "./ProposalNextStep";
 import { DismissibleHint } from "./DismissibleHint";
-import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { SwarmProposals } from "./SwarmProposals";
 import { TeamAction } from "./TeamControls";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { GitTeamImport } from "./GitTeamImport";
 import { invalidateTeamQueries } from "./team-cache";
-import { addEditorMember, addEditorRole, createTeamEditorDraft, removeEditorMember, removeEditorRole, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorMember, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
+import { addEditorMember, addEditorRole, createEditorRoleForMember, fillTeamEditorDraft, updateEditorRolePrompt, updateEditorCommonPrompt, createTeamEditorDraft, removeEditorMember, removeEditorRole, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorMember, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
+
+import { CREATE_STEPS, createFlowIssues, type CreateStep } from "./team-create-flow";
 
 type Target = { workspaceId: string } | { projectId: string };
 type Surface = Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation">;
@@ -288,6 +291,7 @@ export function ResearchGraph({
       </View>
     ) : (
     <ScrollView testID="constellation-overview-scroll" scrollEnabled={!expanded && !scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
+    {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
     {!expanded && rangeControls}
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
@@ -336,10 +340,15 @@ export function ResearchGraph({
 export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, ...surface }: Surface & { target: Target; onBack?(): void; onApplied?(result: Applied): void; openDashboard?(): void }) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+  const paseo = usePaseo();
   const c = surface.theme.colors;
   const query = useResearch(target);
   const providerIcons = useProviderIcons();
   const apply = useRpc(researchApplyRpc);
+  const cancelDrafter = useRpc(researchDraftCancelRpc);
+  const draftStatus = useRpc(researchDraftStatusRpc);
+  const [drafterBusy, setDrafterBusy] = useState(false);
+  const [pendingDrafter, setPendingDrafter] = useState<string | null>(null);
   const reset = useRpc(researchResetRpc);
   const removeGenerated = useRpc(researchGeneratedRemoveRpc);
   const cache = useQueryClient();
@@ -347,12 +356,46 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const [profilePicker, setProfilePicker] = useState<number | null>(null);
   const [resetRow, setResetRow] = useState<number | null>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [savedFingerprint, setSavedFingerprint] = useState<string | null>(null);
+  const draftFingerprint = useMemo(() => {
+    if (!draft) return null;
+    const { team, bindings } = serializeTeamEditorDraft(draft);
+    return canonical({ team, bindings });
+  }, [draft]);
+  const saved = savedFingerprint !== null && savedFingerprint === draftFingerprint;
+  const setSaved = (value: boolean) => setSavedFingerprint(value ? draftFingerprint : null);
   const [section, setSection] = useState<"team" | "roles" | "members" | "proposals">("team");
   const [openRole, setOpenRole] = useState<number | null>(null);
   const [openMember, setOpenMember] = useState<number | null>(null);
+  const [createFlow, setCreateFlow] = useState(false);
+  const [createStep, setCreateStep] = useState<CreateStep>("team");
+  const [newRoleFor, setNewRoleFor] = useState<number | null>(null);
+  const [newRoleName, setNewRoleName] = useState("");
   const [transferring, setTransferring] = useState(false);
   const data = query.data;
+  const persisted = useCreateDraft(target, !!data, createFlow && draft && !draft.hasSavedDefinition ? { draft, step: createStep, pendingDrafter } : null);
+  const restoredCreate = useRef(false);
+  useEffect(() => {
+    if (restoredCreate.current || persisted.query.isFetching || persisted.query.status !== "success") return;
+    restoredCreate.current = true;
+    const state = persisted.query.data?.state;
+    if (!data?.team && state) {
+      setDraft(state.draft); setCreateFlow(true); setCreateStep(state.step); setPendingDrafter(state.pendingDrafter);
+    }
+  }, [persisted.query.status, persisted.query.isFetching, persisted.query.data, data?.team]);
+  const catalog = useQuery({ queryKey: ["research-launch-providers", data?.project.root], queryFn: () => paseo.providers.snapshot({ cwd: data!.project.root }), enabled: createFlow && !draft?.hasSavedDefinition && !!data?.project.root, retry: false });
+  useEffect(() => {
+    if (!createFlow || !data?.project.root) return;
+    return paseo.providers.subscribe(() => { void cache.invalidateQueries({ queryKey: ["research-launch-providers", data.project.root] }); });
+  }, [createFlow, data?.project.root, paseo, cache]);
+  const restoreDraft = useQuery({ queryKey: ["research", "draft", target, undefined], queryFn: () => draftStatus(target), enabled: !!data && !data.team && !draft && persisted.query.status === "success" && !persisted.query.data?.state, retry: false });
+  useEffect(() => {
+    const restored = restoreDraft.data;
+    if (draft || !data || data.team || !restored?.agentId) return;
+    const empty = createTeamEditorDraft({ version: 2, id: "research-team", workspace: data.workspace ?? "research", goal: restored.goal ?? "", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" }, {}, false);
+    setCreateFlow(true); setDraft(restored.draft ? fillTeamEditorDraft(empty, restored.draft) : empty);
+    setPendingDrafter(restored.pending ? restored.agentId : null);
+  }, [restoreDraft.data, draft, data]);
   const remove = useMutation({
     mutationFn: (memberId: string) => {
       if (!("workspaceId" in target)) throw new Error("A Workspace is required.");
@@ -360,21 +403,36 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     },
     onSuccess: async () => { setRemoveId(null); await invalidateTeamQueries(cache); },
   });
-  useEffect(() => setSaved(false), [draft]);
   useEffect(() => {
-    if (!data?.team || draft) return;
+    if (!data?.team || draft?.hasSavedDefinition) return;
+    setCreateFlow(false); setPendingDrafter(null);
     setDraft(createTeamEditorDraft(data.team, data.bindings, true, data.teamIdEditable === true));
   }, [data, draft]);
   const changeDraft = (edit: (current: TeamEditorDraft) => TeamEditorDraft) => setDraft(current => current && edit(current));
-  const save = useMutation({ mutationFn: (submitted: TeamEditorDraft) => apply({
-    ...target, ...serializeTeamEditorDraft(submitted),
-    ...(!submitted.hasSavedDefinition ? { storageOriginId: submitted.storageOriginId } : {}),
-  }), onSuccess: async (result, submitted) => {
+  const save = useMutation({ mutationFn: async (submitted: TeamEditorDraft) => {
+    if (pendingDrafter) {
+      await cache.cancelQueries({ queryKey: ["research", "draft", target] });
+      const result = await cancelDrafter({ ...target, agentId: pendingDrafter });
+      for (const warning of result.warnings) toast.show(warning);
+      setPendingDrafter(null);
+    }
+    const serialized = serializeTeamEditorDraft(submitted);
+    if ("workspaceId" in target && data?.team && data.workspace && submitted.workspace === data.team.workspace) {
+      serialized.team = { ...serialized.team, workspace: data.workspace };
+    }
+    return apply({ ...target, ...serialized,
+      ...(!submitted.hasSavedDefinition ? { storageOriginId: submitted.storageOriginId } : {}),
+    });
+  }, onSuccess: async (result, submitted) => {
+    persisted.applied();
+    const appliedWorkspace = result.workspace ?? data?.workspace ?? submitted.workspace;
     const savedIds = new Map(submitted.members.map(member => [member.rowKey, member.id]));
-    changeDraft(current => ({ ...current, hasSavedDefinition: true, teamIdEditable: false, members: current.members.map(member => savedIds.get(member.rowKey) === member.id ? { ...member, saved: true } : member) }));
-    await invalidateTeamQueries(cache);
-    setSaved(true);
+    changeDraft(current => ({ ...current, workspace: current.workspace === submitted.workspace ? appliedWorkspace : current.workspace, hasSavedDefinition: true, teamIdEditable: false, members: current.members.map(member => savedIds.get(member.rowKey) === member.id ? { ...member, saved: true } : member) }));
+    void invalidateTeamQueries(cache);
+    const { team: savedTeam, bindings: savedBindings } = serializeTeamEditorDraft(submitted);
+    setSavedFingerprint(canonical({ team: { ...savedTeam, workspace: appliedWorkspace }, bindings: savedBindings }));
     if (onApplied) {
+      for (const role of result.emptyPromptRoles ?? []) toast.show(t("research.emptyRolePrompts", { role }));
       for (const warning of result.warnings ?? []) toast.show(t(`applyWarnings.${warning}`));
       onApplied(result);
     }
@@ -382,18 +440,29 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const restart = useMutation({ mutationFn: (memberId: string) => reset({ workspaceId: "workspaceId" in target ? target.workspaceId : save.data!.workspaceId, memberId }), onSuccess: () => { setResetRow(null); void invalidateTeamQueries(cache); } });
   const discard = () => {
     setDraft(null); setOpenRole(null); setOpenMember(null); setProfilePicker(null); setResetRow(null);
-    setSection("team");
+    cache.setQueryData(["research", "draft", target, undefined], { status: "idle" });
+    setSection("team"); setCreateFlow(false); setCreateStep("team"); setNewRoleFor(null); setNewRoleName("");
     save.reset(); restart.reset();
   };
+  const cancelCreation = useMutation({ mutationFn: async () => {
+    if (pendingDrafter || persisted.query.isError) {
+      await cache.cancelQueries({ queryKey: ["research", "draft", target] });
+      const result = await cancelDrafter({ ...target, ...(pendingDrafter ? { agentId: pendingDrafter } : {}) });
+      for (const warning of result.warnings) toast.show(warning);
+      setPendingDrafter(null);
+    }
+    await persisted.clear();
+    discard();
+  } });
   const reload = useMutation({ mutationFn: async () => {
     const result = await query.refetch();
     if (result.error) throw result.error;
     if (result.data?.errors.length && !result.data.team) throw new Error(result.data.errors.join("\n"));
     return result.data;
-  }, onSuccess: fresh => { discard(); setDraft(fresh?.team ? createTeamEditorDraft(fresh.team, fresh.bindings, true, fresh.teamIdEditable === true) : null); } });
+  }, onSuccess: async fresh => { await persisted.clear(); discard(); setDraft(fresh?.team ? createTeamEditorDraft(fresh.team, fresh.bindings, true, fresh.teamIdEditable === true) : null); } });
   const loadDraft = async (result: { team: unknown }) => {
     if ("workspaceId" in target) await reload.mutateAsync();
-    else { discard(); reload.reset(); setDraft(createTeamEditorDraft(ResearchTeamSchema.parse(result.team), {}, false)); }
+    else { await persisted.clear(); discard(); reload.reset(); setDraft(createTeamEditorDraft(ResearchTeamSchema.parse(result.team), {}, false)); }
   };
   const importDraft = async (result: { team: unknown }) => {
     await reload.mutateAsync();
@@ -405,22 +474,24 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const field = (label: string, value: string, change: (value: string) => void, editable = true) => <View style={{ gap: 6 }}><Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text><TextInput accessibilityLabel={label} editable={editable} value={value} onChangeText={change} style={input} /></View>;
   if (!data) return <Text style={{ color: query.error ? c.statusDanger : c.foregroundMuted }}>{query.error ? String(query.error) : t("loading")}</Text>;
   if (!draft) {
-    if (data.team) return <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text>;
+    if (data.team || persisted.query.isPending || persisted.query.isFetching) return <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text>;
     return <ScrollView style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: surface.layout.compact ? 16 : 28, gap: 20 }}>
       <View style={{ width: "100%", maxWidth: 620, alignSelf: "center", gap: 18, paddingTop: 30 }}>
         <View style={{ width: 48, height: 48, borderRadius: 14, backgroundColor: c.surface2, alignItems: "center", justifyContent: "center" }}><Icon name="Users" size={24} color={c.accent} /></View>
         <View style={{ gap: 6 }}><Text style={{ color: c.foreground, fontSize: 24, fontWeight: "600" }}>{t("research.create")}</Text><Text selectable numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{data.project.root}</Text></View>
-        {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
+        {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
+    {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
         <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{t("research.setup.createHint")}</Text>
+        {persisted.query.isError && <View style={{ gap: 8 }}><Text style={{ color: c.statusWarning }}>{t("createDraft.restoreError")}</Text><Text selectable style={{ color: c.foregroundMuted }}>{String(persisted.query.error)}</Text>{button(t("createDraft.cancelSaved"), () => cancelCreation.mutate(), cancelCreation.isPending, "X")}{button(t("createDraft.retry"), () => { void persisted.query.refetch(); }, false, "RotateCw")}</View>}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           {button(t("research.setup.createConfiguration"), () => {
-            discard(); reload.reset();
+            discard(); persisted.activate(); reload.reset(); setCreateFlow(true);
             setDraft(createTeamEditorDraft({ version: 2, id: "research-team", workspace: data.workspace ?? "research", goal: "", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" }, {}, false));
-          }, reload.isPending || transferring, "Plus", false, true)}
-          <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={reload.isPending || transferring} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
-        <GitTeamImport target={target} theme={surface.theme} disabled={reload.isPending || transferring} onBusyChange={setTransferring} onImported={importDraft} />
+          }, reload.isPending || transferring || persisted.query.isError, "Plus", false, true)}
+          <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={reload.isPending || transferring || persisted.query.isError} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
+        <GitTeamImport target={target} theme={surface.theme} disabled={reload.isPending || transferring || persisted.query.isError} onBusyChange={setTransferring} onImported={importDraft} />
         </View>
-        {reload.error && <Text style={{ color: c.statusDanger }}>{String(reload.error)}</Text>}
+        {(reload.error || cancelCreation.error) && <Text style={{ color: c.statusDanger }}>{String(reload.error ?? cancelCreation.error)}</Text>}
         {onBack && button(t("review.cancel"), onBack, false, "ArrowLeft", true)}
       </View>
     </ScrollView>;
@@ -443,10 +514,10 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     workspaceId: proposalWorkspace, teamId: data.team.id, dismissedHints: data.dismissedHints,
   } : undefined;
   const tabs = proposalWorkspace ? (["team", "roles", "members", "proposals"] as const) : (["team", "roles", "members"] as const);
-  const visibleSection = section === "proposals" && !proposalWorkspace ? "team" : section;
-  const orchestrator = data.team?.orchestratorMemberId;
-  const canRequestProposals = !!data.team && data.members.some(member => member.id === orchestrator && !!member.agentId) &&
-    allowsSwarmTool(memberRole(data.team, data.team.orchestratorMemberId), "swarm.propose");
+  const guided = createFlow && !draft.hasSavedDefinition;
+  const visibleSection = guided ? createStep : section === "proposals" && !proposalWorkspace ? "team" : section;
+  const stepIssues = guided ? createFlowIssues(draft, !!packageDirectory, catalog.status === "success" ? catalog.data : undefined) : [];
+  const busy = save.isPending || restart.isPending || reload.isPending || transferring || cancelCreation.isPending || drafterBusy;
   const activeGeneratedMembers = data.generatedMembers?.filter(member =>
     data.members.some(state => state.id === member.id && state.agentId !== null)) ?? [];
   const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
@@ -456,28 +527,44 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <Text style={{ color: c.foreground, fontSize: 20, fontWeight: "600", flex: 1, minWidth: 140 }}>{t(data.team ? "research.ui.configuration" : "research.create")}</Text>
         {openDashboard && data.team && button(t("research.ui.openDashboard"), openDashboard, false, "Network", true)}
         {visibleSection !== "proposals" && <>
-        <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={save.isPending || restart.isPending || reload.isPending || transferring} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
-        <GitTeamImport target={target} workspaceName={draft.workspace} theme={surface.theme} disabled={save.isPending || restart.isPending || reload.isPending || transferring} onBusyChange={setTransferring} onImported={importDraft} />
-        {button(t("research.ui.reloadFile"), () => reload.mutate(), save.isPending || restart.isPending || reload.isPending || transferring, "RotateCw", true)}
-        {button(t("review.cancel"), discard, save.isPending || restart.isPending || reload.isPending || transferring, "X", true)}
-        {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || save.isPending || restart.isPending || reload.isPending || transferring, "Check", false, true)}
+        <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={save.isPending || restart.isPending || reload.isPending || transferring || drafterBusy || !!pendingDrafter} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
+        <GitTeamImport target={target} workspaceName={draft.workspace} theme={surface.theme} disabled={save.isPending || restart.isPending || reload.isPending || transferring || drafterBusy || !!pendingDrafter} onBusyChange={setTransferring} onImported={importDraft} />
+        {button(t("research.ui.reloadFile"), () => reload.mutate(), save.isPending || restart.isPending || reload.isPending || transferring || drafterBusy || !!pendingDrafter, "RotateCw", true)}
+        {button(t("review.cancel"), () => cancelCreation.mutate(), save.isPending || restart.isPending || reload.isPending || transferring || cancelCreation.isPending || drafterBusy, "X", true)}
+        {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || busy || (guided && (createStep !== "review" || stepIssues.length > 0)), "Check", false, true)}
+        {save.error && <Text selectable style={{ color: c.statusDanger, flexBasis: "100%" }}>{String(save.error)}</Text>}
         </>}
       </View>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignSelf: "flex-start", padding: 3, gap: 3, borderRadius: 10, backgroundColor: c.surface1 }}>{tabs.map(id => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: visibleSection === id }} onPress={() => setSection(id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 7, backgroundColor: visibleSection === id ? c.surface2 : "transparent" }}><Text style={{ color: visibleSection === id ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : id === "members" ? "research.members" : "proposals.title")}</Text>{(id === "roles" || id === "members") && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{id === "roles" ? draft.roles.length : draft.members.length}</Text>}</Pressable>)}</View>
+      {data.team && data.workspace && data.team.workspace !== data.workspace && !(save.isSuccess && draft.workspace === data.workspace) && <Text style={{ color: c.statusWarning }}>{t("research.workspaceRenamed", { old: data.team.workspace, new: data.workspace })}</Text>}
+      {data.titleConflicts?.map((pair, index) => <Text key={index} style={{ color: c.statusWarning }}>{t("research.workspaceTitleConflict", pair)}</Text>)}
+      {guided ? <View style={{ gap: 6 }}>
+        <Text style={{ color: c.foregroundMuted }}>{t("createFlow.progress", { step: CREATE_STEPS.indexOf(createStep) + 1, total: CREATE_STEPS.length })}</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>{CREATE_STEPS.map(step => <Text key={step} accessibilityState={{ selected: createStep === step }} style={{ color: createStep === step ? c.foreground : c.foregroundMuted, fontWeight: createStep === step ? "700" : "400" }}>{t(`createFlow.steps.${step}`)}</Text>)}</View>
+      </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", alignSelf: "flex-start", padding: 3, gap: 3, borderRadius: 10, backgroundColor: c.surface1 }}>{tabs.map(id => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: visibleSection === id }} onPress={() => setSection(id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 7, backgroundColor: visibleSection === id ? c.surface2 : "transparent" }}><Text style={{ color: visibleSection === id ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : id === "members" ? "research.members" : "proposals.title")}</Text>{(id === "roles" || id === "members") && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{id === "roles" ? draft.roles.length : draft.members.length}</Text>}</Pressable>)}</View>}
     </View>
     <ScrollView contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
     {(visibleSection === "team" || visibleSection === "roles") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")}</Text>}
+    {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
-    {canRequestProposals && hintPreferences && visibleSection !== "proposals" &&
-      <ProposalNextStep preferences={hintPreferences} colors={c} />}
-    {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} cwd={data.project.root} colors={c} />}
+    {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} colors={c} />}
     {visibleSection === "team" && <View style={card}>
       {field(t("research.teamId"), draft.id, id => changeDraft(current => packageDirectory
         ? renameEditorTeam({ ...current, teamIdEditable }, id, true)
         : renameEditorTeam({ ...current, teamIdEditable }, id)), teamIdEditable)}
       {field(t("role.workspace"), draft.workspace, workspace => setDraft({ ...draft, workspace }), !data.workspace && !data.team)}
-      {field(t("research.goal"), draft.goal, goal => setDraft({ ...draft, goal }))}
-      <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />
+      <View style={{ gap: 6 }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{t("research.goal")}</Text>
+        <TextInput accessibilityLabel={t("research.goal")} value={draft.goal} onChangeText={goal => setDraft({ ...draft, goal })} multiline style={[input, { minHeight: 80, textAlignVertical: "top" }]} />
+        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.goalHint")}</Text>
+      </View>
+      {guided && <SwarmDrafter initialAgentId={pendingDrafter ?? undefined} target={target} goal={draft.goal} cwd={data.project.root} colors={c} onPending={setPendingDrafter} onBusyChange={setDrafterBusy}
+        onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
+        onResult={(proposed, goal) => changeDraft(current => fillTeamEditorDraft({ ...current, goal: current.goal || goal }, proposed))} />}
+      {guided && draft.commonPromptText !== undefined ? <>
+        {field(t("drafter.commonPath"), draft.commonPromptPath ?? "", path => changeDraft(current => updateEditorCommonPrompt(current, { path })))}
+        <Text style={{ color: c.foregroundMuted }}>{t("drafter.commonText")}</Text>
+        <TextInput accessibilityLabel={t("drafter.commonText")} multiline value={draft.commonPromptText} onChangeText={text => changeDraft(current => updateEditorCommonPrompt(current, { text }))} style={input} />
+      </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />}
       {storageErrors("commonPromptFiles")}
       {!!draft.recordFiles?.length && <View style={{ gap: 6 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.git.record")}</Text><Text selectable style={{ color: c.foreground, fontSize: 12 }}>{draft.recordFiles.join("\n")}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.git.recordsHint")}</Text></View>}
       {storageErrors("recordFiles")}
@@ -498,7 +585,11 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {openRole === role.rowKey && <View style={{ gap: 10, paddingTop: 6 }}>
       {field(t("research.roleId"), role.id, id => changeDraft(current => updateEditorRole(current, role.rowKey, { id })))}
       {field(t("role.name"), role.name, name => changeDraft(current => updateEditorRole(current, role.rowKey, { name })))}
-      <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />
+      {guided && role.promptText !== undefined ? <>
+        {field(t("drafter.rolePath"), role.promptPath ?? "", path => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { path })))}
+        <Text style={{ color: c.foregroundMuted }}>{t("drafter.roleText")}</Text>
+        <TextInput accessibilityLabel={t("drafter.roleText")} multiline value={role.promptText} onChangeText={text => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { text }))} style={input} />
+      </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />}
       {button(t("role.remove"), () => { setOpenRole(null); changeDraft(current => removeEditorRole(current, role.rowKey)); }, false, "Trash2", true, false, true)}
       </View>}
       {storageErrors("roles", index)}
@@ -542,6 +633,15 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {field(t("research.memberId"), member.id, id => changeDraft(current => updateEditorMember(current, member.rowKey, { id })), !member.saved)}
       {field(t("research.memberName"), member.name ?? member.id, name => changeDraft(current => updateEditorMember(current, member.rowKey, { name })))}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{draft.roles.map(role => <Pressable key={role.rowKey} accessibilityRole="button" accessibilityState={{ selected: member.roleRowKey === role.rowKey }} onPress={() => changeDraft(current => updateEditorMember(current, member.rowKey, { roleId: role.id, roleRowKey: role.rowKey }))} style={{ paddingHorizontal: 11, paddingVertical: 7, borderRadius: 16, backgroundColor: member.roleRowKey === role.rowKey ? c.surface2 : c.surface0, borderWidth: 1, borderColor: member.roleRowKey === role.rowKey ? c.accent : c.border }}><Text style={{ color: member.roleRowKey === role.rowKey ? c.accent : c.foregroundMuted, fontSize: 12 }}>{role.name || role.id}</Text></Pressable>)}</View>
+      {guided && button(t("createFlow.newRole"), () => { setNewRoleFor(member.rowKey); setNewRoleName(""); }, busy, "Plus")}
+      {guided && newRoleFor === member.rowKey && <View style={{ gap: 6 }}>
+        {field(t("createFlow.roleName"), newRoleName, setNewRoleName)}
+        {button(t("createFlow.assignRole"), () => {
+          changeDraft(current => createEditorRoleForMember(current, member.rowKey, newRoleName));
+          setNewRoleFor(null); setNewRoleName("");
+        }, busy || !newRoleName.trim(), "Check")}
+        {button(t("review.cancel"), () => setNewRoleFor(null), busy, "X")}
+      </View>}
       <View style={{ gap: 6 }}>
         <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{t("research.memberColor")}</Text>
         <MemberColorPicker
@@ -585,7 +685,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         await reload.mutateAsync();
         setSection("members");
       }} />}
-    {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(addEditorMember); })}
+    {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(current => addEditorMember(current, guided)); })}
     {!!data.generatedMembers?.length && <View style={card}>
       <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
       {hintPreferences && activeGeneratedMembers.length > 0 &&
@@ -613,15 +713,37 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {remove.error && <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>{t("generatedMembers.removeError")} {String(remove.error)}</Text>}
     </View>}
     </>}
+    {(!guided || createStep === "review") && draft.roles.filter(role => !role.promptFiles.length).map(role => <Text key={role.rowKey} style={{ color: c.statusWarning }}>{t("research.emptyRolePrompts", { role: role.name || role.id })}</Text>)}
+    {guided && createStep === "review" && <View style={card}>
+      <Text style={{ color: c.foreground }}>{t("createFlow.reviewHint")}</Text>
+      <Text selectable style={{ color: c.foreground }}>{draft.workspace} · {draft.id}</Text>
+      {!!draft.goal && <Text selectable style={{ color: c.foreground }}>{draft.goal}</Text>}
+      {!!draft.draftRationale && <View style={{ gap: 4 }}><Text style={{ color: c.foregroundMuted }}>{t("drafter.rationale")}</Text><Text selectable style={{ color: c.foreground }}>{draft.draftRationale}</Text></View>}
+      {draft.roles.map(role => <Text key={role.rowKey} style={{ color: c.foregroundMuted }}>{role.name || role.id} · {role.id}{role.promptFiles.length ? ` · ${role.promptFiles.join(", ")}` : ""}</Text>)}
+      {!!draft.commonPromptFiles.length && <Text style={{ color: c.foregroundMuted }}>{t("research.commonPrompts")} · {draft.commonPromptFiles.join(", ")}</Text>}
+      {draft.members.map(member => <View key={member.rowKey} style={{ gap: 4 }}>
+        <Text style={{ color: c.foreground }}>{member.name || member.id} · {member.roleId}{member.id === draft.orchestratorMemberId ? ` · ${t("orchestrator")}` : ""}</Text>
+        <SettingsLine settings={member.launchSnapshot} saved colors={c} />
+      </View>)}
+      {!draft.commonPromptFiles.length && <Text style={{ color: c.statusWarning }}>{t("createFlow.noCommonPrompts")}</Text>}
+    </View>}
+    {!!data.team && persisted.query.isError && <View style={{ gap: 4 }}><Text style={{ color: c.statusWarning }}>{t("createDraft.restoreError")}</Text><Text selectable style={{ color: c.foregroundMuted }}>{String(persisted.query.error)}</Text></View>}
+    {guided && persisted.error && <Text style={{ color: c.statusWarning }}>{t("createDraft.saveError")}</Text>}
+    {guided && (createStep === "members" || createStep === "review") && catalog.status === "error" && <Text style={{ color: c.statusWarning }}>{t("drafter.catalogWarning")}</Text>}
+    {guided && stepIssues.filter(issue => createStep === "review" || issue.step === createStep).map((issue, index) => <Text key={`${issue.kind}:${index}`} style={{ color: c.statusDanger }}>{t(`createFlow.issues.${issue.kind}`, { name: issue.name })}</Text>)}
+    {guided && <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+      {createStep !== "team" && button(t("createFlow.back"), () => setCreateStep(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) - 1]!), busy, "ArrowLeft")}
+      {createStep !== "review" && button(t("createFlow.next"), () => setCreateStep(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) + 1]!), busy || !!pendingDrafter, "ArrowRight")}
+    </View>}
     {duplicateRoleId && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{t("research.ui.duplicateRoleId")}</Text>}
-    {!parsed.success && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(needsLaunchSettings ? "research.ui.chooseProfiles" : "research.ui.requiredSettings")}</Text>}
+    {!guided && !parsed.success && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(needsLaunchSettings ? "research.ui.chooseProfiles" : "research.ui.requiredSettings")}</Text>}
     {save.isPending && <Text style={{ color: c.foregroundMuted }}>{t("research.applying")}</Text>}
     {saved && <Text style={{ color: c.statusSuccess }}>{t("research.saved")}</Text>}
     {save.isSuccess && save.data.warnings?.map(warning => <Text accessibilityRole="alert" key={warning} style={{ color: c.statusWarning }}>{t(`applyWarnings.${warning}`)}</Text>)}
     {save.isSuccess && !!save.data.staleSessionsArchived?.length && <Text accessibilityRole="alert" style={{ color: c.foregroundMuted }}>
       {t("research.ui.staleSessionsArchived", { ids: save.data.staleSessionsArchived.join(", ") })}
     </Text>}
-    {(save.error || restart.error || reload.error) && <Text style={{ color: c.statusDanger }}>{String(save.error ?? restart.error ?? reload.error)}</Text>}
+    {(restart.error || reload.error || cancelCreation.error) && <Text style={{ color: c.statusDanger }}>{String(restart.error ?? reload.error ?? cancelCreation.error)}</Text>}
     </ScrollView>
   </View>;
 }

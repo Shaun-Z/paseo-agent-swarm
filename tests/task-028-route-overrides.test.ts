@@ -73,7 +73,6 @@ async function setupTeam() {
     lead,
     guideTool: session!.tools.find(t => t.name === "swarm_model_guide")!,
     proposeGuideTool: session!.tools.find(t => t.name === "swarm_propose_model_guide")!,
-    proposeMembersTool: session!.tools.find(t => t.name === "swarm_propose_members")!,
     toolCtx: (agentId = lead.id, workspaceId = "wks") => ({ agent: { id: agentId, workspaceId } }) as never,
   };
 }
@@ -145,8 +144,8 @@ describe("TASK-028 1. Guide v3 route-level cost/context/output overrides & regre
 });
 
 describe("TASK-028 2. Route-aware cost estimates and fallback to canonical entry values", () => {
-  it("computes distinct relative costs for identical compositions choosing free, base (fallback), and ultraspeed routes", async () => {
-    const { f, proposeGuideTool, proposeMembersTool, guideTool, toolCtx } = await setupTeam();
+  it("computes distinct relative costs for free, base (fallback), and ultraspeed routes", async () => {
+    const { f, proposeGuideTool, guideTool, toolCtx } = await setupTeam();
     f.setProvidersSnapshot({
       entries: [
         { provider: "base-prov", enabled: true, status: "ready", models: [{ id: "deep-model", label: "Base Deep" }] },
@@ -247,51 +246,19 @@ describe("TASK-028 2. Route-aware cost estimates and fallback to canonical entry
       }),
     ]);
 
-    // Compare 3 identical compositions differing only by route: free (cost 1) < base fallback (cost 3) < ultraspeed (cost 5).
-    const memberSub = await proposeMembersTool.execute({
-      title: "Route override cost comparison",
-      rationale: "Identical roles except selected provider route.",
-      recommendedCompositionId: "free-route",
-      roles: [{ id: "worker", name: "Worker", promptBody: "Work.", grants: [{ capability: "files.read" }] }],
-      compositions: [
-        {
-          id: "free-route",
-          label: "Free route",
-          tier: "economy",
-          rationale: "Free tier override cost 1.",
-          members: [{ id: "w-1", roleId: "worker", knowledgeRefs: ["free-prov/deep-model:free"], launchSnapshot: { provider: "free-prov", model: "deep-model:free" } }],
-        },
-        {
-          id: "base-route",
-          label: "Base route",
-          tier: "balanced",
-          rationale: "No override falls back to entry cost 3.",
-          members: [{ id: "w-1", roleId: "worker", knowledgeRefs: ["base-prov/deep-model"], launchSnapshot: { provider: "base-prov", model: "deep-model" } }],
-        },
-        {
-          id: "ultra-route",
-          label: "Ultraspeed route",
-          tier: "premium",
-          rationale: "Higher ultraspeed route cost 5.",
-          members: [{ id: "w-1", roleId: "worker", knowledgeRefs: ["fast-prov/deep-model-turbo"], launchSnapshot: { provider: "fast-prov", model: "deep-model-turbo" } }],
-        },
+    // Confirm saved models.yaml computes distinct relative route costs directly: free (1) < base fallback (3) < ultraspeed (5).
+    const savedGuide = ModelGuideSchema.parse(parse(await readFile(join(f.root, MODEL_GUIDE_FILE), "utf8")));
+    const catalogView = modelGuideForCatalog(savedGuide, {
+      entries: [
+        { provider: "base-prov", enabled: true, status: "ready", models: [{ id: "deep-model", label: "Base Deep" }] },
+        { provider: "free-prov", enabled: true, status: "ready", models: [{ id: "deep-model:free", label: "Free Deep" }] },
+        { provider: "fast-prov", enabled: true, status: "ready", models: [{ id: "deep-model-turbo", label: "Turbo Deep" }] },
       ],
-    }, toolCtx());
-    expect(memberSub.isError).toBeUndefined();
-
-    const memberView = (await readSwarmProposals({ workspaceId: "wks" }, f.ctx)).proposals.find(p => p.kind === "members");
-    expect(memberView?.kind).toBe("members");
-    if (memberView?.kind === "members" && memberView.schemaVersion === 2) {
-      expect(memberView.estimates.find(e => e.id === "free-route")).toEqual({
-        id: "free-route", knownSum: 1, missingMemberIds: [], knowledge: [{ reference: "free-prov/deep-model:free", status: "current" }],
-      });
-      expect(memberView.estimates.find(e => e.id === "base-route")).toEqual({
-        id: "base-route", knownSum: 3, missingMemberIds: [], knowledge: [{ reference: "base-prov/deep-model", status: "current" }],
-      });
-      expect(memberView.estimates.find(e => e.id === "ultra-route")).toEqual({
-        id: "ultra-route", knownSum: 5, missingMemberIds: [], knowledge: [{ reference: "fast-prov/deep-model-turbo", status: "current" }],
-      });
-    }
+    }, [], new Date("2026-12-03T12:00:00Z"));
+    const catalogRoutes = catalogView.available[0]!.catalogRoutes;
+    expect(catalogRoutes.find(r => r.provider === "free-prov" && r.model === "deep-model:free")?.costTier.value).toBe(1);
+    expect(catalogRoutes.find(r => r.provider === "base-prov" && r.model === "deep-model")?.costTier.value).toBe(3);
+    expect(catalogRoutes.find(r => r.provider === "fast-prov" && r.model === "deep-model-turbo")?.costTier.value).toBe(5);
   });
 });
 
@@ -446,9 +413,9 @@ describe("TASK-028 4. Docs, UI route-override/confidence rendering, and 4-langua
   it("documents route-level overrides and route-aware estimates, renders per-route confidence, and keeps 4 locales complete", () => {
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    expect(readme).toMatch(/selected provider\/model routes/i);
+    expect(readme).toMatch(/route can override cost tier, speed tier, context window and maximum output/i);
     expect(overview).toMatch(/cost tier, speed tier, context window and maximum output/i);
-    expect(overview).toMatch(/selected provider\/model route/i);
+    expect(overview).toMatch(/explicit provider\/model routes/i);
 
     const view = readFileSync(resolve(__dirname, "../client/ModelGuideProposal.tsx"), "utf8");
     expect(view).toContain("modelGuideRouteMetrics");

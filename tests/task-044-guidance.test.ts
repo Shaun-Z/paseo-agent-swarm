@@ -6,28 +6,13 @@ import { en, ja, ko, zh } from "../shared/messages";
 const source = (path: string) => readFileSync(resolve(__dirname, `../client/${path}`), "utf8");
 
 describe("TASK-044 contextual guidance", () => {
-  it("gates the post-Apply proposal hint on a live proposing Orchestrator and member-proposal emptiness", () => {
+  it("removes the post-Apply ProposalNextStep hint from ResearchTeam while preserving remaining hint preferences", () => {
     const team = source("ResearchTeam.tsx");
-    const next = source("ProposalNextStep.tsx");
-    expect(team).toContain("allowsSwarmTool(memberRole(data.team, data.team.orchestratorMemberId), \"swarm.propose\")");
-    expect(team).toContain("data.members.some(member => member.id === orchestrator && !!member.agentId)");
-    expect(team).toContain('visibleSection !== "proposals"');
+    expect(team).not.toContain("ProposalNextStep");
+    expect(team).not.toContain("canRequestProposals");
     expect(team).toContain("dismissedHints: data.dismissedHints");
     expect(team).toContain("teamId: data.team.id");
     expect(team).toContain("preferences={hintPreferences}");
-
-    // TASK-054: the dismiss control is persistent, host-local, and per Team ID.
-    expect(next).toContain('const hintId = "proposal-next-step"');
-    expect(next).toContain("preferences.dismissedHints?.includes(hintId)");
-    expect(next).toContain("enabled: !dismissed");
-    expect(next).toContain('proposal.kind === "members"');
-    expect(next).toContain("dismissed || !proposals.isSuccess");
-    expect(next).toContain("copyText(examplePrompt)");
-    expect(next).toContain("selectable");
-    expect(next).toContain("<DismissibleHint");
-    expect(next).not.toContain("localStorage");
-    expect(next).not.toContain("AsyncStorage");
-    expect(next).not.toContain("researchApplyRpc");
   });
 
   it("explains an empty Proposals list only when neither proposals nor migration conflicts exist", () => {

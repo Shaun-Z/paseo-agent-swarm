@@ -12,5 +12,5 @@ export function TeamPanel({ workspaceId, ...props }: PluginWorkspacePanelProps &
   return <TeamEditor {...props} target={{ workspaceId }} />;
 }
 export function TeamEditor(props: EditorProps) {
-  return <ResearchTeamEditor {...props} />;
+  return <ResearchTeamEditor key={JSON.stringify(props.target)} {...props} />;
 }

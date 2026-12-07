@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,14 +6,15 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { CodexObservationSchema, CodexStartupSchema, codexLaunchWrap } from "../server/codex-startup";
-import { GENERATED_LABEL, generatedHash, generatedStore, generatedEntries } from "../server/generated-layer";
+import { GENERATED_LABEL, generatedHash, generatedPromptFile, generatedStore, generatedEntries, type GeneratedIntent } from "../server/generated-layer";
+import { applyGeneratedIntent, generatedMemberProfile } from "../server/generated-members";
 import { GeneratedStartupError, codexLimits } from "../server/generated-providers";
-import { approveMemberProposal } from "../server/member-approvals";
-import { selectMemberProposal } from "../server/member-selections";
-import { applyResearch } from "../server/research-team";
+import { applyResearch, researchContext, withProjectWriteLock } from "../server/research-team";
+import { approveSpawnProposal, createSpawnMemberTool } from "../server/swarm-spawn";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
+import { MemberSelectionSchema } from "../shared/generated-receipt";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
@@ -588,57 +590,53 @@ async function setupGeneratedHarness() {
   } as unknown as typeof f.ctx;
 
   const team = teamFixture();
+  team.roles[0] = {
+    ...team.roles[0]!,
+    grants: [
+      { capability: "swarm.spawn" },
+      { capability: "paseo.read", scope: ["list_providers"] },
+      { capability: "files.read", scope: ["src/**"] },
+    ],
+  };
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, ctx);
   const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead")!;
-  const session = await teamSessionEnvironment({
-    request: {
-      agentId: lead.id, workspaceId: "wks", cwd: f.root, provider: "test", purpose: "interactive",
-      reason: "resume", title: "lead", background: false,
-      labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: "lead" }, metadata: {}, tools: [], mcpServers: {}, env: {},
-    },
-  }, ctx as never);
-  const proposeTool = session!.tools.find(tool => tool.name === "swarm_propose_members")!;
+  const spawnTool = createSpawnMemberTool({
+    projectRoot: f.root, workspaceId: "wks", teamId: team.id,
+    senderMemberId: "lead", senderAgentId: lead.id, paseo: ctx.paseo,
+  });
 
-  async function selectWith(proposalId: string, compositionId: string) {
-    const selection = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId, overrides: {} }, ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, ctx)).proposals.find(proposal => proposal.id === proposalId);
-    const selectionHash = view?.kind === "members" && view.schemaVersion === 2 ? view.selectionHash! : "";
-    return { sequence: selection.sequence, selectionHash };
-  }
-
-  return { f, paseoHome, team, lead, ctx, proposeTool, onReservedCreate, selectWith };
+  return { f, paseoHome, team, lead, ctx, spawnTool, onReservedCreate };
 }
 
 const MIXED_ROLES = [
-  { id: "cx-grant", name: "Codex Messenger", promptBody: "Message.", grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }] },
-  { id: "cx-plain", name: "Codex Worker", promptBody: "Work.", grants: [{ capability: "files.read", scope: ["src/**"] }] },
-  { id: "oc-grant", name: "OpenCode Messenger", promptBody: "Message.", grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: ["lead"] }] },
+  { id: "cx-grant", name: "Codex Messenger", promptBody: "Message.", grants: [{ capability: "files.read" as const, scope: ["src/**"] }, { capability: "team.message" as const, scope: ["lead"] }] },
+  { id: "cx-plain", name: "Codex Worker", promptBody: "Work.", grants: [{ capability: "files.read" as const, scope: ["src/**"] }] },
+  { id: "oc-grant", name: "OpenCode Messenger", promptBody: "Message.", grants: [{ capability: "files.read" as const, scope: ["src/**"] }, { capability: "team.message" as const, scope: ["lead"] }] },
 ];
 const MIXED_MEMBERS = [
-  { id: "cx-r", roleId: "cx-grant", knowledgeRefs: ["codex/gpt-codex"], launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } },
-  { id: "cx-n", roleId: "cx-plain", knowledgeRefs: ["codex/gpt-codex"], launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } },
-  { id: "oc-1", roleId: "oc-grant", knowledgeRefs: ["opencode/deepseek-free"], launchSnapshot: { provider: "opencode", model: "deepseek-free", modeId: "build" } },
+  { id: "cx-r", roleId: "cx-grant", launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } },
+  { id: "cx-n", roleId: "cx-plain", launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } },
+  { id: "oc-1", roleId: "oc-grant", launchSnapshot: { provider: "opencode", model: "deepseek-free", modeId: "build" } },
 ];
 
 async function submitMixedProposal(h: Awaited<ReturnType<typeof setupGeneratedHarness>>) {
-  const submitted = await h.proposeTool.execute({
-    title: "Codex MCP narrowing",
-    rationale: "One Codex member with messaging, one without, and one OpenCode control.",
-    recommendedCompositionId: "mixed",
-    recommendationRationale: "Pin the Codex-only messaging gate.",
-    roles: MIXED_ROLES,
-    compositions: [
-      { id: "mixed", label: "Mixed", tier: "economy", rationale: "Codex grant, Codex no-grant, OpenCode control.", members: MIXED_MEMBERS },
-      { id: "mixed-alt", label: "Mixed Alt", tier: "balanced", rationale: "Same control composition with a different tier label.", members: MIXED_MEMBERS },
-    ],
-  }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-  expect(submitted.isError, submitted.text).toBeUndefined();
-  const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-  const selection = await h.selectWith(proposalId, "mixed");
-  return { proposalId, selection };
+  const proposalId = randomUUID();
+  const sequence = 1;
+  const selection = MemberSelectionSchema.parse({
+    proposalId,
+    sequence,
+    compositionId: "mixed",
+    overrides: {},
+    createdAt: new Date().toISOString(),
+  });
+  return { proposalId, selection: { sequence, selectionHash: generatedHash(selection), rawSelection: selection } };
 }
 
-async function approveMixed(h: Awaited<ReturnType<typeof setupGeneratedHarness>>, proposalId: string, selection: { sequence: number; selectionHash: string }) {
+async function approveMixed(
+  h: Awaited<ReturnType<typeof setupGeneratedHarness>>,
+  proposalId: string,
+  selection: { sequence: number; selectionHash: string; rawSelection: ReturnType<typeof MemberSelectionSchema.parse> },
+) {
   const created = new Map<string, { session: Awaited<ReturnType<typeof teamSessionEnvironment>>; agentId: string }>();
   h.onReservedCreate.push(async (memberId, provider, session, agentId) => {
     if (provider !== "codex" || !session?.wrap) return;
@@ -648,10 +646,38 @@ async function approveMixed(h: Awaited<ReturnType<typeof setupGeneratedHarness>>
     const paseoTools = memberId === "cx-r" ? [MESSAGE_TOOL] : [];
     await writeFile(observation!, JSON.stringify({ sandbox: "readOnly", networkAccess: false, approvalPolicy: "never", paseoTools }) + "\n");
   });
-  const approved = await approveMemberProposal({
-    workspaceId: "wks", proposalId, ...selection,
-    acknowledgements: { "cx-r": true, "cx-n": true },
-  }, h.ctx);
+  const versions = new Map<string, Promise<string>>();
+  const store = (await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, true))!;
+  const key = `${proposalId}.${selection.sequence}`;
+  const prompts = new Map(MIXED_ROLES.map(role => [role.id, role.promptBody]));
+  const intent: GeneratedIntent = {
+    policyRevision: 1,
+    projectId: h.f.projects[0]!.id,
+    workspaceId: "wks",
+    teamId: h.team.id,
+    orchestratorMemberId: h.team.orchestratorMemberId,
+    proposalId,
+    tier: "economy",
+    approvedAt: new Date().toISOString(),
+    selectionHash: selection.selectionHash,
+    selection: selection.rawSelection,
+    roles: MIXED_ROLES.map(role => ({
+      id: role.id,
+      name: role.name,
+      promptFiles: [generatedPromptFile(store, role.id, key)],
+      promptHash: generatedHash(role.promptBody),
+      grants: role.grants,
+    })),
+    members: await Promise.all(MIXED_MEMBERS.map(member => {
+      const grants = MIXED_ROLES.find(role => role.id === member.roleId)!.grants;
+      return generatedMemberProfile(h.ctx.paseo, { id: member.id, name: member.id, roleId: member.roleId }, member.launchSnapshot, grants, versions);
+    })),
+  };
+  const approved = await withProjectWriteLock(h.f.root, async () => {
+    const context = await researchContext({ workspaceId: "wks" }, h.ctx.paseo);
+    const history = await generatedEntries(store);
+    return applyGeneratedIntent(context, h.ctx.paseo, store, intent, prompts, history);
+  });
   return { approved, created };
 }
 
@@ -755,24 +781,19 @@ describe("TASK-034 2. Generated Codex open-hook attachment, receipts, and non-Co
       .toThrow(/cannot use a paseo\.read grant/i);
 
     const h = await setupGeneratedHarness();
-    const role = { id: "reader", name: "Reader", promptBody: "Read Paseo.", grants: [{ capability: "paseo.read", scope: ["list_providers"] }] };
-    const member = { id: "cx-read", roleId: "reader", knowledgeRefs: ["codex/gpt-codex"], launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" } };
-    const submitted = await h.proposeTool.execute({
-      title: "paseo.read refusal",
-      rationale: "Generated Codex cannot re-read Swarm grants on native Paseo endpoints.",
-      recommendedCompositionId: "read",
-      recommendationRationale: "Refusal is the decision being pinned.",
-      roles: [role],
-      compositions: [
-        { id: "read", label: "Read", tier: "economy", rationale: "paseo.read member.", members: [member] },
-        { id: "read-alt", label: "Read Alt", tier: "balanced", rationale: "Same member, different tier.", members: [member] },
-      ],
+    const role = { id: "reader", name: "Reader", promptBody: "Read Paseo.", grants: [{ capability: "paseo.read" as const, scope: ["list_providers"] }] };
+    const submitted = await h.spawnTool.execute({
+      memberId: "cx-read",
+      role,
+      launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" },
     }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
     expect(submitted.isError, submitted.text).toBeUndefined();
     const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const selection = await h.selectWith(proposalId, "read");
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...selection,
+    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(p => p.id === proposalId);
+    expect(view?.kind).toBe("spawn");
+    const proposalHash = view && view.kind === "spawn" ? view.proposalHash : "";
+    await expect(approveSpawnProposal({
+      workspaceId: "wks", proposalId, proposalHash,
       acknowledgements: { "cx-read": true },
     }, h.ctx)).rejects.toThrow(/cannot use a paseo\.read grant/i);
     // Refusal happens before any generated session is created.

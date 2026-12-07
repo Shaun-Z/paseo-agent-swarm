@@ -75,7 +75,6 @@ async function setupTeam() {
     lead,
     guideTool: session!.tools.find(t => t.name === "swarm_model_guide")!,
     proposeGuideTool: session!.tools.find(t => t.name === "swarm_propose_model_guide")!,
-    proposeMembersTool: session!.tools.find(t => t.name === "swarm_propose_members")!,
     toolCtx: (agentId = lead.id, workspaceId = "wks") => ({ agent: { id: agentId, workspaceId } }) as never,
   };
 }
@@ -647,9 +646,9 @@ describe("TASK-025 3. Entry-level baselines, global whole-file checks, route con
   });
 });
 
-describe("TASK-025 4. Member proposal route round-trip (#169), researcher template, UI, and 4-language parity", () => {
-  it("routes swarm_propose_members cost estimates and knowledgeRefs via approved multi-route v3 guide without silent hint mapping", async () => {
-    const { f, proposeGuideTool, proposeMembersTool, toolCtx } = await setupTeam();
+describe("TASK-025 4. Multi-route v3 guide lookup (#169), researcher template, UI, and 4-language parity", () => {
+  it("routes v3 guide cost lookup and catalog coverage via declared multi-route without silent hint mapping", async () => {
+    const { f, proposeGuideTool, guideTool, toolCtx } = await setupTeam();
     f.setProvidersSnapshot({
       entries: [
         { provider: "test", enabled: true, status: "ready", models: [{ id: "m", label: "M" }, { id: "hint-only", label: "Hint Only" }] },
@@ -684,48 +683,28 @@ describe("TASK-025 4. Member proposal route round-trip (#169), researcher templa
       decision: "approve",
     }, f.ctx)).resolves.toEqual({ status: "approved" });
 
-    // Composition 1 uses declared alias route other/alias-m (knownSum=2, knowledge current);
-    // Composition 2 uses unmapped test/hint-only whose ID matches off-host entry -> MUST NOT silently map (missing cost & knowledge)!
-    const memberSub = await proposeMembersTool.execute({
-      title: "Canonical route estimate check",
-      rationale: "Compare declared multi-route vs unmapped hint route.",
-      recommendedCompositionId: "mapped",
-      roles: [{ id: "qa", name: "QA", promptBody: "Check.", grants: [{ capability: "files.read" }] }],
-      compositions: [
-        {
-          id: "mapped",
-          label: "Mapped alias",
-          tier: "economy",
-          rationale: "Uses declared alias route.",
-          members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["other/alias-m"], launchSnapshot: { provider: "other", model: "alias-m" } }],
-        },
-        {
-          id: "unmapped",
-          label: "Unmapped hint route",
-          tier: "balanced",
-          rationale: "Hint-only ID without declared route has unknown cost.",
-          members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["test/hint-only"], launchSnapshot: { provider: "test", model: "hint-only" } }],
-        },
-      ],
-    }, toolCtx());
-    expect(memberSub.isError).toBeUndefined();
-    const list = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    const memberView = list.proposals.find(p => p.kind === "members" && p.schemaVersion === 2);
-    expect(memberView?.kind).toBe("members");
-    if (memberView?.kind === "members" && memberView.schemaVersion === 2) {
-      expect(memberView.estimates.find(e => e.id === "mapped")).toEqual({
-        id: "mapped",
-        knownSum: 2,
-        missingMemberIds: [],
-        knowledge: [{ reference: "other/alias-m", status: "current" }],
-      });
-      expect(memberView.estimates.find(e => e.id === "unmapped")).toEqual({
-        id: "unmapped",
-        knownSum: 0,
-        missingMemberIds: ["qa-1"],
-        knowledge: [{ reference: "test/hint-only", status: "missing" }],
-      });
-    }
+    // Approved multi-route resolves other/alias-m with costTier 2, while test/hint-only stays unmapped
+    // rather than silently mapping to the off-host "hint-only" entry.
+    const viewed = await guideTool.execute({ providers: ["test", "other"], detail: true }, toolCtx());
+    expect(viewed.isError).toBeUndefined();
+    const structured = viewed.structuredContent as {
+      available: Array<{
+        modelId: string;
+        costTier: { value: number };
+        catalogRoutes: Array<{ provider: string; model: string }>;
+      }>;
+      unmappedRoutes: Array<{ provider: string; model: string }>;
+    };
+    expect(structured.available.some(entry => entry.modelId === "hint-only")).toBe(false);
+    expect(structured.unmappedRoutes).toContainEqual(expect.objectContaining({
+      provider: "test",
+      model: "hint-only",
+      candidateModelIds: ["hint-only"],
+    }));
+    const canonicalEntry = structured.available.find(entry => entry.modelId === "canonical-m");
+    expect(canonicalEntry?.costTier.value).toBe(2);
+    expect(canonicalEntry?.catalogRoutes).toContainEqual(expect.objectContaining({ provider: "other", model: "alias-m" }));
+    expect(canonicalEntry?.catalogRoutes).toContainEqual(expect.objectContaining({ provider: "test", model: "m" }));
   });
 
   it("verifies researcher template v3 instructions, UI conflict/settings rendering, and 4-language v3 messages", () => {

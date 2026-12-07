@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { generatedRequestMode } from "../shared/generated-profiles";
 import { canReadModelGuide, missingGrantInstruction } from "../shared/swarm-grants";
-import { proposalLaunchIssues } from "../shared/member-proposal-v2";
+import { launchIssues } from "../shared/launch-validation";
 import { ModelGuideSchema } from "../shared/model-guide";
 import { modelGuideToolView } from "../server/model-guide-view";
 import { ApplySessionConflictError, GeneratedStartupError } from "../server/generated-providers";
@@ -44,7 +44,7 @@ describe("TASK-050 friction bundle", () => {
       modes: [{ id: "auto" }, { id: "auto-review" }],
       models: [{ id: "gpt-6.2-sol", label: "Sol", isSelectable: true, thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }],
     }] } as never;
-    const issues = proposalLaunchIssues({ provider: "codex", model: "gpt-6.2-sol", modeId: "auto-review", thinkingOptionId: "ultra" },
+    const issues = launchIssues({ provider: "codex", model: "gpt-6.2-sol", modeId: "auto-review", thinkingOptionId: "ultra" },
       snapshot, "launch", true);
     expect(issues.some(issue => issue.path.endsWith("modeId") && /Accepted modeId: auto\./.test(issue.message))).toBe(true);
     expect(issues.some(issue => issue.path.endsWith("thinkingOptionId") && /Accepted thinkingOptionId: high, low\./.test(issue.message))).toBe(true);
@@ -65,7 +65,7 @@ describe("TASK-050 friction bundle", () => {
     expect(new GeneratedStartupError("pi-1", "Pi", new Error("initialization timed out")).message).toBe("Generated member pi-1: Pi initialization timed out.");
     expect(new GeneratedStartupError("pi-1", "Pi", new Error("exited with code 7")).message).toBe("Generated member pi-1: Pi exited with code 7.");
     expect(new ApplySessionConflictError("Multiple", "member-1").message).toBe("Multiple sessions for member member-1");
-    const approvals = readFileSync(join(__dirname, "../server/member-approvals.ts"), "utf8");
+    const approvals = readFileSync(join(__dirname, "../server/generated-members.ts"), "utf8");
     expect(approvals).toContain("Apply preflight:");
     expect(approvals).toContain('error.harness === "Pi"');
   });

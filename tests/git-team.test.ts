@@ -269,6 +269,36 @@ describe("selective Git team import", () => {
     await expect(importResearchGit({ ...target, planId: plan.planId, selected: ["invented"] }, f.ctx)).rejects.toThrow("Unknown Git change");
     expect(await readdir(f.root)).toEqual([]);
   });
+
+  it("compares and imports for a bound Workspace during a half-applied title swap without colliding on the shared YAML workspace name", async () => {
+    const remote = { ...teamFixture(), id: "team-a", goal: "Updated goal" };
+    const f = await fixture(remote);
+    const localA = { ...teamFixture(), id: "team-a", workspace: "TitleB" };
+    const localB = { ...teamFixture(), id: "team-b", workspace: "TitleB" };
+    await put(f.root, ".agents/swarms/a.yaml", serializeTeamConfig("a.yaml", localA));
+    await put(f.root, ".agents/swarms/b.yaml", serializeTeamConfig("b.yaml", localB));
+    for (const path of new Set([...localA.commonPromptFiles, ...localA.roles.flatMap(r => r.promptFiles)])) {
+      await put(f.root, path, `Local: ${path}\n`);
+    }
+    await mkdir(join(f.root, ".agents/.runtime/paseo-agent-swarm"), { recursive: true });
+    await writeFile(join(f.root, runtimeFile("team-a")), JSON.stringify({ workspaceId: "w", bindings: {}, members: [] }));
+    await writeFile(join(f.root, runtimeFile("team-b")), JSON.stringify({ workspaceId: "w2", bindings: {}, members: [] }));
+    const wsA = { id: "w", name: "TitleB", title: "TitleB", projectId: "p", projectRootPath: f.root, projectDisplayName: "P", workspaceDirectory: f.root };
+    const wsB = { id: "w2", name: "TitleA", title: "TitleA", projectId: "p", projectRootPath: f.root, projectDisplayName: "P", workspaceDirectory: f.root };
+    const swapCtx = { paseo: {
+      projects: { list: async () => ({ projects: [{ projectId: "p", projectRootPath: f.root, projectDisplayName: "P" }] }) },
+      workspaces: { ref: (id: string) => ({ refresh: async () => (id === "w2" ? wsB : wsA), agents: { create: f.create } }), list: async () => ({ entries: [wsA, wsB] }) },
+      agents: { ref: () => ({ archive: f.archive }), list: async () => ({ entries: [] }) },
+    } } as unknown as PluginHandlerContext;
+
+    const fetched = await fetchResearchGit({ workspaceId: "w", repository: url, ref: "HEAD" }, swapCtx);
+    const plan = await compareResearchGit({ workspaceId: "w", sourceId: fetched.sourceId, configFile: "team.yaml" }, swapCtx);
+    const goalChange = plan.changes.find(c => c.kind === "team" && c.key === "goal")!;
+    const imported = await importResearchGit({ workspaceId: "w", planId: plan.planId, selected: [goalChange.id] }, swapCtx);
+    expect(imported.file).toBe(join(f.root, ".agents/swarms/a.yaml"));
+    expect(imported.team.goal).toBe("Updated goal");
+    expect((parse(await readFile(join(f.root, ".agents/swarms/b.yaml"), "utf8")) as { id: string }).id).toBe("team-b");
+  });
 });
 
 describe("Git field selection preview", () => {

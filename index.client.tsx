@@ -1,3 +1,4 @@
+import { CreateDraftBadge } from "./client/CreateDraftBadge";
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 import { DeliveryTimeline, DeliveryTimelineSchema } from "./client/ConcurrencyControls";
 import { AgentDashboard } from "./client/AgentDashboard";
@@ -9,6 +10,7 @@ import { SCREEN_ID, TeamScreen, TeamSidebarItem } from "./client/TeamScreen";
 import { teamProjectsRpc } from "./shared/research-rpc";
 
 export default function contribute(client: PluginClientContext) {
+  client.addWorkspaceRowBadgeItem?.({ id: "swarm-create-draft", title: messages.message("createDraft.badge"), icon: "Pencil", Component: CreateDraftBadge });
   client.addTimelineRenderer({ kind: "swarm-message-delivery", version: 1, schema: DeliveryTimelineSchema, Component: DeliveryTimeline });
   client.addWorkspacePanel({
     id: "agent-dashboard",

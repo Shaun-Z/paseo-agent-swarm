@@ -77,3 +77,19 @@ export function deniedCapabilityIssue(value: unknown) {
   if (typeof value !== "object" || value === null || !("capability" in value)) return;
   if (value.capability === "paseo.manage" || value.capability === "connectors.cloud") return "This capability is denied";
 }
+
+export function withinSwarmGrant(child: SwarmGrant, parent: readonly SwarmGrant[] | undefined) {
+  if (child.capability === "swarm.spawn") return parent?.some(grant => grant.capability === "swarm.spawn") ?? false;
+  if (!parent || !["team.message", "swarm.propose", "paseo.read"].includes(child.capability)) return true;
+  if (child.capability === "team.message") {
+    const grants = parent.filter(entry => entry.capability === "team.message");
+    if (grants.some(grant => grant.scope === undefined || grant.scope === "*")) return true;
+    return Array.isArray(child.scope) && child.scope.every(recipient => grants.some(grant => Array.isArray(grant.scope) && grant.scope.includes(recipient)));
+  }
+  if (child.capability === "paseo.read") {
+    const grants = parent.filter(entry => entry.capability === "paseo.read");
+    if (grants.some(grant => grant.scope === undefined)) return true;
+    return child.scope?.every(tool => grants.some(grant => grant.scope?.includes(tool))) ?? false;
+  }
+  return parent.some(grant => grant.capability === child.capability);
+}

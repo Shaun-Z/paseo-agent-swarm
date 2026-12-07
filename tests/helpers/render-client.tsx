@@ -10,8 +10,9 @@ const mocks = vi.hoisted(() => ({
   rpc: vi.fn<(name: string, input: unknown) => Promise<unknown>>(),
   paseo: vi.fn<() => unknown>(),
   copyText: vi.fn<(text: string) => Promise<void>>(),
+  settings: vi.fn<() => unknown>(),
 }));
-export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText } = mocks;
+export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText, settings: mockSettings } = mocks;
 
 function lookup(key: string): unknown {
   let value: unknown = en;
@@ -33,10 +34,20 @@ export function translate(key: string, values: Record<string, unknown> = {}) {
 vi.mock("@getpaseo/plugin/client", async () => {
   const { useState } = await import("react");
   return {
-    defineTranslations: (value: unknown) => value,
+    defineTranslations: (value: Record<string, unknown>) => ({ ...value, message: translate }),
     useTranslation: () => ({ t: translate }),
     useRpc: ({ name }: { name: string }) => (input: unknown) => mocks.rpc(name, input),
     usePaseo: mocks.paseo,
+    useSettings: () => mocks.settings() ?? {
+      status: "ready",
+      values: {},
+      revision: "1",
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    },
     useTabState: (
       tab: { state?: unknown; setState?: (next: unknown) => void } | undefined,
       schema: { safeParse(value: unknown): { success: boolean; data?: unknown } } | undefined,
@@ -59,6 +70,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     Loading: () => null,
     Markdown: ({ children }: { children: ReactNode }) => <Text>{children}</Text>,
     SidebarRow: () => null,
+    WorkspaceRowBadge: ({ label, accessibilityLabel }: { label?: string; accessibilityLabel?: string }) => (
+      <View accessibilityLabel={accessibilityLabel}>{label ? <Text>{label}</Text> : null}</View>
+    ),
     ScrollView,
     TextInput,
     Modal: Object.assign(

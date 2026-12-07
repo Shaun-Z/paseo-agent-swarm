@@ -8,9 +8,8 @@ import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchId
 import { SessionSettingsSchema } from "./member-settings";
 import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
-import { SwarmProposalViewSchema } from "./swarm-proposal";
+import { utf8Bytes } from "./swarm-proposal";
 import { ModelGuideMigrationConflictsSchema, ModelGuideViewSchema } from "./model-guide";
-import { CompositionEstimateSchema, MemberProposalV2ViewSchema, MemberSelectionEditsSchema, MemberSelectionSchema, SelectionOverrideSchema } from "./member-proposal-v2";
 const target = z.union([z.object({ workspaceId: z.string() }), z.object({ projectId: z.string() })]);
 export const researchGitFetchRpc = defineRpc({ name: "research.git.fetch", input: target.and(z.object({ repository: z.string().trim().min(1), ref: z.string().trim().default("HEAD") })), output: z.object({
   sourceId: z.string(), commit: z.string(), configFiles: z.array(z.string()),
@@ -34,25 +33,9 @@ export const MemberStateSchema = z.object({
   spawnParentMemberId: ResearchIdSchema.optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
-  proposals: z.array(z.union([SwarmProposalViewSchema, MemberProposalV2ViewSchema, ModelGuideViewSchema, SpawnProposalViewSchema])),
+  proposals: z.array(z.union([ModelGuideViewSchema, SpawnProposalViewSchema])),
   migrationConflicts: ModelGuideMigrationConflictsSchema.optional(),
 }) });
-const memberSelectionInput = z.object({
-  workspaceId: z.string(), proposalId: z.uuid(), compositionId: ResearchIdSchema, overrides: z.record(ResearchIdSchema, SelectionOverrideSchema).default({}),
-  edits: MemberSelectionEditsSchema.optional(),
-  expectedSequence: z.number().int().positive().nullable().optional(),
-});
-export const researchMemberSelectionRpc = defineRpc({
-  name: "research.member-proposal.select", input: memberSelectionInput, output: MemberSelectionSchema,
-});
-export const researchMemberSelectionPreviewRpc = defineRpc({
-  name: "research.member-proposal.preview", input: memberSelectionInput, output: CompositionEstimateSchema,
-});
-export const researchMemberApprovalRpc = defineRpc({ name: "research.member-proposal.approve", input: z.object({
-  workspaceId: z.string(), proposalId: z.uuid(), sequence: z.number().int().positive(), selectionHash: z.hash("sha256"),
-  acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
-  piAcknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
-}), output: z.object({ status: z.literal("approved"), memberIds: z.array(ResearchIdSchema), reopenFailed: z.array(ResearchIdSchema).optional() }) });
 export const researchSpawnPolicyRpc = defineRpc({ name: "research.spawn-policy.set", input: z.object({
   workspaceId: z.string(), policy: SpawnPolicySchema,
 }), output: SpawnPolicySchema });
@@ -90,7 +73,7 @@ export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-
 export const researchModelGuideReviewRpc = defineRpc({ name: "research.model-guide.review", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), decision: z.enum(["approve", "reject"]),
 }), output: z.object({ status: z.enum(["approved", "rejected"]) }) });
-export const HINT_IDS = ["proposal-next-step", "proposals-empty", "promote", "spawn-grant", "spawn-roles", "manual-spawn"] as const;
+export const HINT_IDS = ["proposals-empty", "promote", "spawn-grant", "spawn-roles", "manual-spawn"] as const;
 export const HintIdSchema = z.enum(HINT_IDS, { error: "Unknown hint ID." });
 export type HintId = z.infer<typeof HintIdSchema>;
 export const HintRoleIdsSchema = z.array(ResearchIdSchema).max(64).transform(ids => [...new Set(ids)].sort());
@@ -107,6 +90,8 @@ export const researchDismissHintRpc = defineRpc({
 export const researchReadRpc = defineRpc({ name: "research.read", input: target, output: z.object({
   project: z.object({ id: z.string(), name: z.string(), root: z.string() }), workspace: z.string().nullable(),
   file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
+  titleConflicts: z.array(z.object({ first: z.string(), second: z.string() })).optional(),
+  bindingWarnings: z.array(z.string()).optional(),
   generatedMembers: z.array(MemberSchema).optional(),
   concurrencyStatus: ConcurrencyStatusSchema.optional(),
   spawnRateStatus: SpawnRateStatusSchema.optional(),
@@ -115,12 +100,13 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),
 }) });
-export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed"]);
+export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed"]);
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
   team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
+  promptWrites: z.array(z.object({ path: z.string().min(1), text: z.string().refine(text => utf8Bytes(text) <= 512 * 1024, "Prompt text exceeds 512 KiB; shorten it before Apply") })).optional(),
 })), output: z.object({
-  workspaceId: z.string(), orchestratorAgentId: z.string(), file: z.string(),
-  warnings: z.array(ApplyWarningSchema).optional(), staleSessionsArchived: z.array(z.string()).optional(),
+  workspaceId: z.string(), workspace: z.string().optional(), orchestratorAgentId: z.string(), file: z.string(),
+  warnings: z.array(ApplyWarningSchema).optional(), emptyPromptRoles: z.array(z.string()).optional(), staleSessionsArchived: z.array(z.string()).optional(),
 }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });
 export const researchLoadRpc = defineRpc({ name: "research.load", input: target.and(z.object({ path: z.string().trim().min(1) })), output: z.object({ file: z.string(), team: PackageResearchTeamSchema }) });
@@ -133,6 +119,8 @@ export const researchFeedRpc = defineRpc({
 
 export const teamProjectsRpc = defineRpc({ name: "team.projects", input: z.object({}), output: z.array(z.object({
   id: z.string(), name: z.string(), root: z.string(),
+  titleConflicts: z.array(z.object({ first: z.string(), second: z.string() })).optional(),
+  bindingWarnings: z.array(z.string()).optional(),
   workspaces: z.array(z.object({ id: z.string(), title: z.string() })),
   teams: z.array(z.object({ file: z.string(), goal: z.string(), orchestratorWorkspace: z.string(), workspaceId: z.string().nullable(), roles: z.number(), members: z.number() })),
   errors: z.array(z.string()),

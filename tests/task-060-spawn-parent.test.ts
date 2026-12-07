@@ -15,8 +15,9 @@ import {
   writeGeneratedIntent,
   writeGeneratedMirror,
 } from "../server/generated-layer";
-import { generatedMemberProfile, removeGeneratedMember } from "../server/member-approvals";
+import { generatedMemberProfile } from "../server/generated-members";
 import { applyResearch, readResearch } from "../server/research-team";
+import { removeGeneratedMember } from "../server/swarm-spawn";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";

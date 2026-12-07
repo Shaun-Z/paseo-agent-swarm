@@ -154,16 +154,36 @@ describe("#3 Profile bindings follow member rows", () => {
     expect(serialized(removed).team.members.map(member => member.id)).toEqual(["coder-a", "coder-b"]);
   });
 
-  it("adds members with fresh ids linked to the first Role row", () => {
-    const draft = addEditorMember(createTeamEditorDraft(teamWith()));
-    const added = draft.members.at(-1)!;
-    expect(added.id).toBe("member-1");
-    expect(added.roleId).toBe("anchor");
-    expect(added.saved).toBe(false);
-    expect(bindingsOf(draft)["member-1"]).toBe("");
+  it("adds members with fresh ids, auto-assigns only a sole Role in guided mode, and defaults only the first guided member as Orchestrator", () => {
+    // Non-guided (tabbed) editor keeps linking to the first Role row.
+    const multiRoleDraft = addEditorMember(createTeamEditorDraft(teamWith()));
+    const addedMulti = multiRoleDraft.members.at(-1)!;
+    expect(addedMulti.id).toBe("member-1");
+    expect(addedMulti.roleId).toBe("anchor");
+    expect(addedMulti.saved).toBe(false);
+    expect(bindingsOf(multiRoleDraft)["member-1"]).toBe("");
     // A fresh row starts with an empty launch snapshot, which validation reports until it is configured.
-    expect(ResearchTeamSchema.safeParse(serialized(draft).team).success).toBe(false);
-    const configured = updateEditorMember(draft, added.rowKey, { launchSnapshot: { provider: "test", model: "m" } });
+    expect(ResearchTeamSchema.safeParse(serialized(multiRoleDraft).team).success).toBe(false);
+    const configured = updateEditorMember(multiRoleDraft, addedMulti.rowKey, { launchSnapshot: { provider: "test", model: "m" } });
     expect(ResearchTeamSchema.safeParse(serialized(configured).team).success).toBe(true);
+
+    // Guided mode: 0 or 2+ Roles -> unassigned; sole Role -> auto-assigned; first member -> Orchestrator.
+    const emptyDraft = createTeamEditorDraft({
+      version: 2, id: "blank", workspace: "research", goal: "",
+      commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "",
+    }, {}, false);
+    const firstNoRole = addEditorMember(emptyDraft, true);
+    expect(firstNoRole.members[0]?.roleId).toBe("");
+    expect(firstNoRole.orchestratorMemberId).toBe("member-1");
+
+    const twoRoles = addEditorRole(addEditorRole(emptyDraft));
+    expect(addEditorMember(twoRoles, true).members[0]?.roleId).toBe("");
+
+    const soleRoleDraft = addEditorRole(emptyDraft);
+    const soleRole = soleRoleDraft.roles[0]!;
+    const firstWithSole = addEditorMember(soleRoleDraft, true);
+    expect(firstWithSole.members[0]?.roleId).toBe(soleRole.id);
+    expect(firstWithSole.members[0]?.roleRowKey).toBe(soleRole.rowKey);
+    expect(firstWithSole.orchestratorMemberId).toBe("member-1");
   });
 });

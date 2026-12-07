@@ -7,12 +7,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { GENERATED_LABEL, GENERATED_POLICY, effectiveGenerated, generatedEntries, generatedHash, generatedKey, generatedPromptFile, generatedStore, finishGeneratedApproval, reserveGeneratedSession, writeGeneratedIntent, writeGeneratedMirror } from "../server/generated-layer";
-import { generatedMemberProfile, removeGeneratedMember } from "../server/member-approvals";
+import { generatedMemberProfile } from "../server/generated-members";
 import { readGeneratedEvents } from "../server/generated-events";
-import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
+import { reviewModelGuideProposal } from "../server/model-guide";
+import { approveSpawnProposal, removeGeneratedMember, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
-import { previewMemberSelection, selectMemberProposal } from "../server/member-selections";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { allowsSwarmTool } from "../shared/swarm-grants";
 import { SpawnMemberInputSchema, generatedCodexPaseoTools } from "../shared/swarm-spawn";
@@ -1246,15 +1246,12 @@ describe("TASK-041 E. cross-receipt Role ownership", () => {
   });
 });
 describe("TASK-043 spawn proposal isolation", () => {
-  it("rejects member-edit preview/save against a spawn proposal and leaves it unchanged", async () => {
+  it("rejects unrelated proposal review against a spawn proposal and leaves it unchanged", async () => {
     const h = await setupTeam();
     const spawn = await pending(h);
     const path = join(proposalsDir(h), `${spawn.proposalId}.json`);
     const before = await readFile(path, "utf8");
-    const input = { workspaceId: "wks", proposalId: spawn.proposalId, compositionId: "economy", overrides: {},
-      edits: { removedMemberIds: ["child-1"] }, expectedSequence: null };
-    await expect(previewMemberSelection(input, h.ctx)).rejects.toThrow(/Only version 2 member proposals can be selected/i);
-    await expect(selectMemberProposal(input, h.ctx)).rejects.toThrow(/Only version 2 member proposals can be selected/i);
+    await expect(reviewModelGuideProposal({ workspaceId: "wks", proposalId: spawn.proposalId, decision: "approve" }, h.ctx)).rejects.toThrow(/not found/i);
     expect(await readFile(path, "utf8")).toBe(before);
     const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(proposal => proposal.id === spawn.proposalId);
     expect(view?.kind).toBe("spawn");

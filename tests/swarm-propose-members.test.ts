@@ -1,18 +1,21 @@
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { readFileSync as readSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { applyResearch, readResearch } from "../server/research-team";
+import { approveSpawnProposal, createSpawnMemberTool } from "../server/swarm-spawn";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import { LABEL } from "../shared/cleanup";
+import { launchIssues } from "../shared/launch-validation";
 import { CONFIG_LABEL, MEMBER_LABEL, runtimeFile, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
-import { StoredMemberProposalV2Schema, validateMemberProposalV2 } from "../shared/member-proposal-v2";
-import { validateSwarmProposal } from "../shared/swarm-proposal";
+import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
+import { SpawnMemberInputSchema, SpawnProposalSchema } from "../shared/swarm-spawn";
 import { TEAM_STATE_ENV } from "../shared/team-storage";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture, teamLabels, type ServerFixture } from "./fixtures/team-server";
@@ -138,76 +141,17 @@ function makeCompositions(members: Array<{
   ];
 }
 
-function validProposal(overrides: Record<string, unknown> = {}) {
-  const defaultMembers = [
-    {
-      id: "qa-1",
-      roleId: "qa",
-      name: "QA One",
-      knowledgeRefs: ["test/m"],
-      launchSnapshot: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "high" },
+function validSpawnRequest(overrides: Record<string, unknown> = {}) {
+  return {
+    memberId: "qa-1",
+    name: "QA One",
+    role: {
+      id: "qa",
+      name: "QA Engineer",
+      promptBody: "Verify requirements and edge cases.",
+      grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: "*" }],
     },
-  ];
-  return {
-    title: "Add QA specialist",
-    rationale: "Need independent verification before merge.",
-    references: [{ title: "Testing guide", url: "https://example.com/testing", note: "Baseline spec" }],
-    recommendedCompositionId: "economy",
-    roles: [
-      {
-        id: "qa",
-        name: "QA Engineer",
-        promptBody: "Verify requirements and edge cases.",
-        grants: [{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: "*" }],
-      },
-    ],
-    compositions: [
-      {
-        id: "economy",
-        label: "Economy",
-        tier: "economy",
-        rationale: "Low thinking.",
-        members: [{
-          id: "qa-1",
-          roleId: "qa",
-          name: "QA One",
-          knowledgeRefs: ["test/m"],
-          launchSnapshot: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
-        }],
-      },
-      {
-        id: "balanced",
-        label: "Balanced",
-        tier: "balanced",
-        rationale: "High thinking.",
-        members: defaultMembers,
-      },
-    ],
-    ...overrides,
-  };
-}
-
-function legacyV1Proposal(overrides: Record<string, unknown> = {}) {
-  return {
-    title: "Add QA specialist",
-    rationale: "Need independent verification before merge.",
-    references: [{ title: "Testing guide", url: "https://example.com/testing", note: "Baseline spec" }],
-    roles: [
-      {
-        id: "qa",
-        name: "QA Engineer",
-        promptBody: "Verify requirements and edge cases.",
-        tools: { allow: ["read_file", "custom_unlisted_tool"], permissionMode: "ask", canSpawn: true },
-      },
-    ],
-    members: [
-      {
-        id: "qa-1",
-        roleId: "qa",
-        name: "QA One",
-        launchSnapshot: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "high" },
-      },
-    ],
+    launchSnapshot: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
     ...overrides,
   };
 }
@@ -217,19 +161,28 @@ async function setupOrchestrator(catalog: unknown = expandedCatalog(), storageRo
   fixtures.push(f);
   f.setProvidersSnapshot(catalog);
   const team = teamFixture();
-  // Match teamFixture's existing member launchSnapshot against expanded/compact catalog when applying.
+  team.roles[0] = {
+    ...team.roles[0]!,
+    grants: [
+      { capability: "swarm.spawn" },
+      { capability: "files.read", scope: ["src/**"] },
+      { capability: "team.message", scope: "*" },
+    ],
+  };
   if (storageRoot === ".agents/paseo-agent-team") {
     await put(f.root, `${storageRoot}/${team.id}/PROJECT_STATE.md`, "# Legacy state\n");
   }
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
   const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead")!;
-  const opened = await teamSessionEnvironment({ request: openRequest(f, lead.id, team, "lead") }, f.ctx);
-  const tool = opened!.tools.find(entry => entry.name === "swarm_propose_members")!;
+  const tool = createSpawnMemberTool({
+    projectRoot: f.root, workspaceId: "wks", teamId: team.id,
+    senderMemberId: "lead", senderAgentId: lead.id, paseo: f.ctx.paseo,
+  });
   return { f, team, lead, tool };
 }
 
-describe("TASK-012 1. swarm_propose_members session injection", () => {
-  it("injects swarm_propose_members only into the Orchestrator interactive session", async () => {
+describe("TASK-012 1. swarm_propose_members session removal & Orchestrator model-guide injection", () => {
+  it("does not inject swarm_propose_members into Orchestrator or member interactive sessions", async () => {
     const f = await createServerFixture();
     fixtures.push(f);
     const team = teamFixture();
@@ -240,9 +193,11 @@ describe("TASK-012 1. swarm_propose_members session injection", () => {
     const coderB = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "coder-b")!;
 
     const leadSession = await teamSessionEnvironment({ request: openRequest(f, lead.id, team, "lead") }, f.ctx);
-    expect(leadSession?.tools.map(tool => tool.name)).toContain("swarm_propose_members");
+    expect(leadSession?.tools.map(tool => tool.name)).not.toContain("swarm_propose_members");
     expect(leadSession?.tools.map(tool => tool.name)).toContain("team_send_message");
-    expect(leadSession?.appendSystemPrompt?.join("\n")).toContain("swarm_propose_members");
+    expect(leadSession?.tools.map(tool => tool.name)).toContain("swarm_model_guide");
+    expect(leadSession?.tools.map(tool => tool.name)).toContain("swarm_propose_model_guide");
+    expect(leadSession?.appendSystemPrompt?.join("\n")).not.toContain("swarm_propose_members");
 
     for (const member of [
       { agent: coderA, id: "coder-a" },
@@ -279,7 +234,9 @@ describe("TASK-012 1. swarm_propose_members session injection", () => {
     const coderSession = await teamSessionEnvironment({ request: openRequest(f, coderA.id, switched, "coder-a") }, f.ctx);
 
     expect(leadSession?.tools.map(tool => tool.name)).not.toContain("swarm_propose_members");
-    expect(coderSession?.tools.map(tool => tool.name)).toContain("swarm_propose_members");
+    expect(leadSession?.tools.map(tool => tool.name)).not.toContain("swarm_model_guide");
+    expect(coderSession?.tools.map(tool => tool.name)).not.toContain("swarm_propose_members");
+    expect(coderSession?.tools.map(tool => tool.name)).toContain("swarm_model_guide");
   });
 
   it("does not alter member fingerprints or pending state", async () => {
@@ -303,154 +260,83 @@ describe("TASK-012 1. swarm_propose_members session injection", () => {
 });
 
 describe("TASK-012 2. Input limits", () => {
-  it("accepts up to 8 roles and 8 members per composition, and rejects >8 roles or >8 members", async () => {
-    const { f, lead, tool } = await setupOrchestrator();
-    const roles8 = Array.from({ length: 8 }, (_, i) => ({ id: `role-${i}`, name: `Role ${i}`, promptBody: "Prompt", grants: [{ capability: "files.read" }] }));
-    const members8 = Array.from({ length: 8 }, (_, i) => ({
-      id: `mem-${i}`, roleId: `role-${i}`, launchSnapshot: { provider: "test", model: "m" },
-    }));
-
-    const ok = await tool.execute(validProposal({ roles: roles8, compositions: makeCompositions(members8) }), toolCtx(f, lead.id));
-    expect(ok.isError).toBeUndefined();
-
-    const tooManyRoles = await tool.execute(validProposal({
-      roles: [...roles8, { id: "role-8", name: "Role 8", promptBody: "Prompt", grants: [] }],
-      compositions: makeCompositions([{ id: "mem-0", roleId: "anchor", launchSnapshot: { provider: "test", model: "m" } }]),
-    }), toolCtx(f, lead.id));
-    expect(tooManyRoles.isError).toBe(true);
-    expect(tooManyRoles.text).toContain("roles");
-
-    const tooManyMembers = await tool.execute(validProposal({
-      roles: roles8,
-      compositions: makeCompositions([...members8, { id: "mem-8", roleId: "role-0", launchSnapshot: { provider: "test", model: "m" } }]),
-    }), toolCtx(f, lead.id));
-    expect(tooManyMembers.isError).toBe(true);
-    expect(tooManyMembers.text).toContain("compositions.0.members");
-  });
-
-  it("enforces 64 KiB UTF-8 limit per promptBody and 256 KiB total proposal limit", async () => {
+  it("enforces UTF-8 promptBody size limits on spawn requests", async () => {
     const { f, lead, tool } = await setupOrchestrator();
 
-    // Exactly 64 KiB passes.
-    const exact64 = await tool.execute(validProposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "a".repeat(64 * 1024), grants: [] }],
-      compositions: makeCompositions([{ id: "mem-0", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } }]),
+    // 64,000 byte UTF-8 prompt passes, 64,001+ bytes (including multibyte UTF-8) fails cleanly.
+    const within = await tool.execute(validSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "a".repeat(64_000), grants: [] },
     }), toolCtx(f, lead.id));
-    expect(exact64.isError).toBeUndefined();
+    expect(within.isError).toBeUndefined();
 
-    // 64 KiB + 1 byte fails (including multi-byte UTF-8: 21,846 * 3 = 65,538 > 65,536 bytes).
-    const over64 = await tool.execute(validProposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "中".repeat(21_846), grants: [] }],
-      compositions: makeCompositions([{ id: "mem-0", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } }]),
+    const over64 = await tool.execute(validSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "中".repeat(21_846), grants: [] },
     }), toolCtx(f, lead.id));
     expect(over64.isError).toBe(true);
-    expect(over64.text).toContain("roles.0.promptBody");
-
-    // 6 roles * 48 KiB = 288 KiB > 256 KiB total fails even though each promptBody <= 64 KiB.
-    const bigRoles = Array.from({ length: 6 }, (_, i) => ({
-      id: `big-${i}`, name: `Big ${i}`, promptBody: "b".repeat(48 * 1024), grants: [],
-    }));
-    const over256 = await tool.execute(validProposal({
-      roles: bigRoles,
-      compositions: makeCompositions([{ id: "mem-0", roleId: "big-0", launchSnapshot: { provider: "test", model: "m" } }]),
-    }), toolCtx(f, lead.id));
-    expect(over256.isError).toBe(true);
-    expect(over256.text).toContain("256 KiB");
+    expect(over64.text).toMatch(/Invalid spawn request or prompt size/i);
+    expect(utf8Bytes("中".repeat(21_846))).toBe(65_538);
   });
 });
 
 describe("TASK-012 3. Validation, expanded/compact catalogs, and secret detection", () => {
-  it("reports issue paths for bad IDs, case-insensitive collisions, and dangling roleIds", async () => {
+  it("reports issue paths for bad IDs and case-insensitive collisions", async () => {
     const { f, lead, tool } = await setupOrchestrator();
 
-    const badIds = await tool.execute(validProposal({
-      roles: [{ id: "bad id!", name: "Bad", promptBody: "Prompt", grants: [] }],
-      compositions: makeCompositions([{ id: "-bad", roleId: "bad id!", launchSnapshot: { provider: "test", model: "m" } }]),
-    }), toolCtx(f, lead.id));
+    const badIdsInput = validSpawnRequest({
+      memberId: "-bad",
+      role: { id: "bad id!", name: "Bad", promptBody: "Prompt", grants: [] },
+    });
+    const badIdsParsed = SpawnMemberInputSchema.safeParse(badIdsInput);
+    expect(badIdsParsed.success).toBe(false);
+    if (!badIdsParsed.success) {
+      expect(badIdsParsed.error.issues.map(i => i.path.join("."))).toEqual(expect.arrayContaining(["memberId", "role.id"]));
+    }
+    const badIds = await tool.execute(badIdsInput, toolCtx(f, lead.id));
     expect(badIds.isError).toBe(true);
-    expect(badIds.text).toContain("roles.0.id");
-    expect(badIds.text).toContain("compositions.0.members.0.id");
+    expect(badIds.text).toMatch(/Invalid spawn request or prompt size/i);
 
-    const defCollision = await tool.execute(validProposal({
-      roles: [{ id: "ANCHOR", name: "Dup", promptBody: "Prompt", grants: [] }],
-      compositions: makeCompositions([{ id: "CODER-A", roleId: "ANCHOR", launchSnapshot: { provider: "test", model: "m" } }]),
+    const defCollision = await tool.execute(validSpawnRequest({
+      memberId: "CODER-A",
+      role: { id: "ANCHOR", name: "Dup", promptBody: "Prompt", grants: [] },
     }), toolCtx(f, lead.id));
     expect(defCollision.isError).toBe(true);
-    expect(defCollision.text).toContain("roles.0.id");
-    expect(defCollision.text).toContain("compositions.0.members.0.id");
-
-    const innerCollision = await tool.execute(validProposal({
-      roles: [
-        { id: "qa", name: "QA 1", promptBody: "Prompt", grants: [] },
-        { id: "QA", name: "QA 2", promptBody: "Prompt", grants: [] },
-      ],
-      compositions: makeCompositions([
-        { id: "qa-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } },
-        { id: "QA-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } },
-      ]),
-    }), toolCtx(f, lead.id));
-    expect(innerCollision.isError).toBe(true);
-    expect(innerCollision.text).toContain("roles.1.id");
-    expect(innerCollision.text).toContain("compositions.0.members.1.id");
-
-    const dangling = await tool.execute(validProposal({
-      roles: [],
-      compositions: makeCompositions([{ id: "qa-1", roleId: "nonexistent", launchSnapshot: { provider: "test", model: "m" } }]),
-    }), toolCtx(f, lead.id));
-    expect(dangling.isError).toBe(true);
-    expect(dangling.text).toContain("compositions.0.members.0.roleId");
-
-    const wrongCaseRole = await tool.execute(validProposal({
-      compositions: makeCompositions([{ id: "qa-1", roleId: "QA", launchSnapshot: { provider: "test", model: "m" } }]),
-    }), toolCtx(f, lead.id));
-    expect(wrongCaseRole.isError).toBe(true);
-    expect(wrongCaseRole.text).toContain("compositions.0.members.0.roleId");
+    expect(defCollision.text).toMatch(/memberId|role\.id|already|in use/i);
   });
 
-  it("validates provider/model/mode/thinking against expanded and compact catalogs (v2 + legacy pure validator)", async () => {
+  it("validates provider/model/mode/thinking against expanded and compact catalogs", async () => {
     const { f, lead, tool } = await setupOrchestrator();
 
     for (const [label, launch, expectedPath] of [
-      ["missing provider", { provider: "unknown", model: "m" }, "compositions.0.members.0.launchSnapshot.provider"],
-      ["disabled provider", { provider: "disabled-prov", model: "m" }, "compositions.0.members.0.launchSnapshot.provider"],
-      ["unready provider", { provider: "unready-prov", model: "m" }, "compositions.0.members.0.launchSnapshot.provider"],
-      ["missing model", { provider: "test", model: "nope" }, "compositions.0.members.0.launchSnapshot.model"],
-      ["non-selectable model", { provider: "test", model: "hidden" }, "compositions.0.members.0.launchSnapshot.model"],
-      ["invalid mode", { provider: "test", model: "m", modeId: "nope" }, "compositions.0.members.0.launchSnapshot.modeId"],
-      ["invalid thinking", { provider: "test", model: "m", thinkingOptionId: "ultra" }, "compositions.0.members.0.launchSnapshot.thinkingOptionId"],
+      ["missing provider", { provider: "unknown", model: "m" }, "launchSnapshot.provider"],
+      ["disabled provider", { provider: "disabled-prov", model: "m" }, "launchSnapshot.provider"],
+      ["unready provider", { provider: "unready-prov", model: "m" }, "launchSnapshot.provider"],
+      ["missing model", { provider: "test", model: "nope" }, "launchSnapshot.model"],
+      ["non-selectable model", { provider: "test", model: "hidden" }, "launchSnapshot.model"],
+      ["invalid mode", { provider: "test", model: "m", modeId: "nope" }, "launchSnapshot.modeId"],
+      ["invalid thinking", { provider: "test", model: "m", thinkingOptionId: "ultra" }, "launchSnapshot.thinkingOptionId"],
     ] as const) {
-      const res = await tool.execute(validProposal({
-        compositions: makeCompositions([{ id: "qa-1", roleId: "qa", launchSnapshot: launch }]),
-      }), toolCtx(f, lead.id));
+      const res = await tool.execute(validSpawnRequest({ launchSnapshot: launch }), toolCtx(f, lead.id));
       expect(res.isError, label).toBe(true);
-      expect(res.text, label).toContain(expectedPath);
+      const issues = launchIssues(launch, expandedCatalog() as never, "launchSnapshot");
+      expect(issues.map(i => i.path), label).toContain(expectedPath);
     }
 
-    // Compact catalog checks (v2 and legacy pure validator).
+    // Compact catalog checks via neutral launchIssues validator.
     const compact = compactCatalog();
-    const compactV2Ok = validateMemberProposalV2(validProposal({
-      compositions: makeCompositions([{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" } }]),
-    }), { roles: [], members: [] }, compact);
-    expect(compactV2Ok.proposal).toBeDefined();
-    expect(compactV2Ok.issues).toEqual([]);
-
-    const compactLegacyOk = validateSwarmProposal(legacyV1Proposal({
-      members: [{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" } }],
-    }), { roles: [], members: [] }, compact);
-    expect(compactLegacyOk.proposal).toBeDefined();
-    expect(compactLegacyOk.issues).toEqual([]);
+    expect(launchIssues(
+      { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" },
+      compact as never,
+      "launchSnapshot",
+    )).toEqual([]);
 
     for (const [launch, expectedPath] of [
-      [{ provider: "compact-disabled", model: "cm" }, "compositions.0.members.0.launchSnapshot.provider"],
-      [{ provider: "compact-prov", model: "cm-hidden" }, "compositions.0.members.0.launchSnapshot.model"],
-      [{ provider: "compact-prov", model: "cm", modeId: "plan" }, "compositions.0.members.0.launchSnapshot.modeId"],
-      [{ provider: "compact-prov", model: "cm", thinkingOptionId: "high" }, "compositions.0.members.0.launchSnapshot.thinkingOptionId"],
+      [{ provider: "compact-disabled", model: "cm" }, "launchSnapshot.provider"],
+      [{ provider: "compact-prov", model: "cm-hidden" }, "launchSnapshot.model"],
+      [{ provider: "compact-prov", model: "cm", modeId: "plan" }, "launchSnapshot.modeId"],
+      [{ provider: "compact-prov", model: "cm", thinkingOptionId: "high" }, "launchSnapshot.thinkingOptionId"],
     ] as const) {
-      const bad = validateMemberProposalV2(validProposal({
-        compositions: makeCompositions([{ id: "qa-1", roleId: "qa", launchSnapshot: launch }]),
-      }), { roles: [], members: [] }, compact);
-      expect(bad.proposal).toBeUndefined();
-      expect(bad.issues.map(i => i.path)).toContain(expectedPath);
+      const bad = launchIssues(launch, compact as never, "launchSnapshot");
+      expect(bad.map(i => i.path)).toContain(expectedPath);
     }
   });
 
@@ -459,68 +345,52 @@ describe("TASK-012 3. Validation, expanded/compact catalogs, and secret detectio
     const anthropic40 = `sk-ant-api03-${"aB3dE5fG7h".repeat(4)}`;
     const mixedCaseNoDigits = "mKpQxRzTwYvBnCdFgHjLnPqStVxZyAbCdEfGhJkM";
     const cases = [
-      { secret: "sk-proj-abc1234567890123456", path: "title", input: validProposal({ title: "Use sk-proj-abc1234567890123456" }) },
-      { secret: anthropic40, path: "roles.0.promptBody", input: validProposal({ roles: [{ id: "qa", name: "QA", promptBody: `key ${anthropic40}`, grants: [] }] }) },
-      { secret: "AKIAIOSFODNN7EXAMPLE", path: "rationale", input: validProposal({ rationale: "AWS AKIAIOSFODNN7EXAMPLE" }) },
-      { secret: "ghp_1234567890abcdef1234567890abcdef1234", path: "references.0.note", input: validProposal({ references: [{ title: "Ref", note: "ghp_1234567890abcdef1234567890abcdef1234" }] }) },
-      { secret: "xoxb-1234567890-abcdef123456", path: "roles.0.grants.0.scope.0", input: validProposal({ roles: [{ id: "qa", name: "QA", promptBody: "ok", grants: [{ capability: "files.read", scope: ["xoxb-1234567890-abcdef123456"] }] }] }) },
-      { secret: mixedCaseNoDigits, path: "roles.0.promptBody", input: validProposal({ roles: [{ id: "qa", name: "QA", promptBody: `Use token ${mixedCaseNoDigits} carefully.`, grants: [] }] }) },
-      { secret: "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d", path: "compositions.0.members.0.launchSnapshot.featureValues.token", input: validProposal({ compositions: makeCompositions([{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m", featureValues: { token: "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d" } } }]) }) },
-      { secret: "sk-key-12345678901234567890", path: "compositions.0.members.0.launchSnapshot.featureValues.[redacted]", input: validProposal({ compositions: makeCompositions([{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m", featureValues: { "sk-key-12345678901234567890": "v" } } }]) }) },
+      { secret: "sk-proj-abc1234567890123456", path: "name", input: validSpawnRequest({ name: "Use sk-proj-abc1234567890123456" }) },
+      { secret: anthropic40, path: "role.promptBody", input: validSpawnRequest({ role: { id: "qa", name: "QA", promptBody: `key ${anthropic40}`, grants: [] } }) },
+      { secret: "xoxb-1234567890-abcdef123456", path: "role.grants.0.scope.0", input: validSpawnRequest({ role: { id: "qa", name: "QA", promptBody: "ok", grants: [{ capability: "files.read", scope: ["xoxb-1234567890-abcdef123456"] }] } }) },
+      { secret: mixedCaseNoDigits, path: "role.promptBody", input: validSpawnRequest({ role: { id: "qa", name: "QA", promptBody: `Use token ${mixedCaseNoDigits} carefully.`, grants: [] } }) },
+      { secret: "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d", path: "launchSnapshot.featureValues.token", input: validSpawnRequest({ launchSnapshot: { provider: "test", model: "m", featureValues: { token: "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d" } } }) },
+      { secret: "sk-key-12345678901234567890", path: "launchSnapshot.featureValues.[redacted]", input: validSpawnRequest({ launchSnapshot: { provider: "test", model: "m", featureValues: { "sk-key-12345678901234567890": "v" } } }) },
     ];
 
     for (const { secret, path, input } of cases) {
+      expect(proposalSecretIssues(input).map(i => i.path)).toContain(path);
       const res = await tool.execute(input, toolCtx(f, lead.id));
       expect(res.isError).toBe(true);
-      expect(res.text).toContain(path);
+      expect(res.text).toMatch(/possible secret/i);
       expect(res.text).not.toContain(secret);
       expect(JSON.stringify(res.structuredContent ?? {})).not.toContain(secret);
     }
     expect(existsSync(join(f.root, ".agents/paseo-agent-swarm/research/proposals"))).toBe(false);
 
-    // (d) SDK-level input validation preserves secret-shaped extra keys for redacted execute rejection
-    // and never echoes secret values in ZodError messages on malformed input.
+    // Pure secret scanner checks AKIA, ghp_, query tokens, and redacted extra keys directly, while allowing prose & commit URLs/UUIDs.
+    expect(proposalSecretIssues({ rationale: "AWS AKIAIOSFODNN7EXAMPLE" })).toEqual([{ path: "rationale", message: "Possible secret" }]);
+    expect(proposalSecretIssues({ note: "ghp_1234567890abcdef1234567890abcdef1234" })).toEqual([{ path: "note", message: "Possible secret" }]);
+    const querySecret = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d";
+    expect(proposalSecretIssues({ url: `https://example.com/auth?token=${querySecret}` })).toEqual([{ path: "url", message: "Possible secret" }]);
+
     const extraSecretKey = `sk-ant-api03-${"zY9xW7vU5t".repeat(4)}`;
-    const parsedWithExtra = await tool.input.parseAsync({
-      ...validProposal(),
+    expect(proposalSecretIssues({ ...validSpawnRequest(), [extraSecretKey]: "extra" }).map(i => i.path)).toContain("[redacted]");
+    const extraRes = await tool.execute({
+      ...validSpawnRequest(),
       [extraSecretKey]: "extra",
-    });
-    const extraRes = await tool.execute(parsedWithExtra, toolCtx(f, lead.id));
+    } as never, toolCtx(f, lead.id));
     expect(extraRes.isError).toBe(true);
-    expect(extraRes.text).toContain("[redacted]");
     expect(extraRes.text).not.toContain(extraSecretKey);
 
-    const malformedInputs = [
-      validProposal({ references: [{ title: "Bad URL", url: `not-a-url-${anthropic40}` }] }),
-      validProposal({ roles: [{ id: `${anthropic40}!`, name: "Bad ID", promptBody: "ok", grants: [] }] }),
-    ];
-    for (const badInput of malformedInputs) {
-      const zodError = await tool.input.parseAsync(badInput).then(() => null, (error: Error) => error);
-      expect(zodError).toBeInstanceOf(Error);
-      expect(zodError?.message).not.toContain(anthropic40);
-    }
-
-    // (a) Common prose with -sk- substrings and (b) commit-pinned GitHub URLs + UUIDs are accepted.
-    const proseAndCommitOk = await tool.execute(validProposal({
-      title: "Add task-specific and risk-based QA",
-      rationale: "Run desk-research with ask-before-acting for 550e8400-e29b-41d4-a716-446655440000.",
-      references: [{ title: "Commit", url: "https://github.com/org/repo/commit/4e6c89d1234567890abcdef1234567890abcdef12" }],
-      roles: [{
+    const proseAndCommitOk = await tool.execute(validSpawnRequest({
+      name: "Add task-specific and risk-based QA",
+      role: {
         id: "qa",
         name: "QA Engineer",
         promptBody: "Perform task-specific, risk-based desk-research with ask-before-acting (ref 550e8400-e29b-41d4-a716-446655440000).",
-        grants: [{ capability: "files.read" }],
-      }],
+        grants: [{ capability: "files.read", scope: ["src/**"] }],
+      },
     }), toolCtx(f, lead.id));
     expect(proseAndCommitOk.isError).toBeUndefined();
-
-    const querySecret = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d";
-    const queryBad = await tool.execute(validProposal({
-      references: [{ title: "Leaked", url: `https://example.com/auth?token=${querySecret}` }],
-    }), toolCtx(f, lead.id));
-    expect(queryBad.isError).toBe(true);
-    expect(queryBad.text).toContain("references.0.url");
-    expect(queryBad.text).not.toContain(querySecret);
+    expect(proposalSecretIssues({
+      url: "https://github.com/org/repo/commit/4e6c89d1234567890abcdef1234567890abcdef12",
+    })).toEqual([]);
   });
 });
 
@@ -528,25 +398,23 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
   it.each([
     [".agents/paseo-agent-swarm", undefined],
     [".agents/paseo-agent-team", ".agents/paseo-agent-team" as const],
-  ])("stores proposal create-only under %s without modifying definition, prompts, runtime, or sessions", async (storageRoot, seedLegacy) => {
+  ])("stores spawn proposal create-only under %s without modifying definition, prompts, runtime, or sessions", async (storageRoot, seedLegacy) => {
     const { f, team, lead, tool } = await setupOrchestrator(expandedCatalog(), seedLegacy);
     const defBefore = await readFile(join(f.root, ".agents/swarms/research.yaml"), "utf8");
     const rtBefore = await readFile(join(f.root, runtimeFile(team.id)), "utf8");
     const promptBefore = await readFile(join(f.root, "prompts/common.md"), "utf8");
     const createsBefore = f.creates.length;
 
-    const result = await tool.execute(validProposal(), toolCtx(f, lead.id));
+    const result = await tool.execute(validSpawnRequest(), toolCtx(f, lead.id));
     expect(result.isError).toBeUndefined();
     const proposalId = (result.structuredContent as { proposalId: string }).proposalId;
 
     const storedPath = join(f.root, `${storageRoot}/${team.id}/proposals/${proposalId}.json`);
     expect(existsSync(storedPath)).toBe(true);
-    const stored = StoredMemberProposalV2Schema.parse(JSON.parse(await readFile(storedPath, "utf8")));
-    expect(stored.schemaVersion).toBe(2);
-    expect(stored.fromMemberId).toBe("lead");
-    expect(stored.fromAgentId).toBe(lead.id);
-    expect(stored.proposal.roles[0]?.grants).toEqual([{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: "*" }]);
-    expect(stored.estimates).toHaveLength(2);
+    const stored = SpawnProposalSchema.parse(JSON.parse(await readFile(storedPath, "utf8")));
+    expect(stored.parent.memberId).toBe("lead");
+    expect(stored.parent.agentId).toBe(lead.id);
+    expect(stored.request.role.grants).toEqual([{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: "*" }]);
 
     // Non-mutation invariants.
     expect(await readFile(join(f.root, ".agents/swarms/research.yaml"), "utf8")).toBe(defBefore);
@@ -554,12 +422,17 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
     expect(await readFile(join(f.root, "prompts/common.md"), "utf8")).toBe(promptBefore);
     expect(f.creates).toHaveLength(createsBefore);
     expect(f.agents.every(agent => !agent.archivedAt)).toBe(true);
+    expect(approveSpawnProposal).toBeDefined();
 
-    // Role switch after open rejects execution too.
-    await put(f.root, ".agents/swarms/research.yaml", serializeTeamConfig("research.yaml", { ...team, orchestratorMemberId: "coder-a" }));
-    const denied = await tool.execute(validProposal({
-      roles: [{ id: "qa-2", name: "QA2", promptBody: "Prompt", grants: [] }],
-      compositions: makeCompositions([{ id: "qa-2-mem", roleId: "qa-2", launchSnapshot: { provider: "test", model: "m" } }]),
+    // Grant revocation after open rejects execution too.
+    await put(f.root, ".agents/swarms/research.yaml", serializeTeamConfig("research.yaml", {
+      ...team,
+      orchestratorMemberId: "coder-a",
+      roles: team.roles.map(r => r.id === "anchor" ? { ...r, grants: [] } : r),
+    }));
+    const denied = await tool.execute(validSpawnRequest({
+      memberId: "qa-2-mem",
+      role: { id: "qa-2", name: "QA2", promptBody: "Prompt", grants: [] },
     }), toolCtx(f, lead.id));
     expect(denied.isError).toBe(true);
     expect(await readdir(join(f.root, `${storageRoot}/${team.id}/proposals`))).toEqual([`${proposalId}.json`]);
@@ -567,60 +440,25 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
 });
 
 describe("TASK-012 5. Proposal view sorting, read-time re-validation, read-only UI, and i18n", () => {
-  it("lists proposals newest-first and re-validates them on read against catalog and definition changes", async () => {
-    const { f, team, lead, tool } = await setupOrchestrator();
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date("2026-12-03T01:00:00.000Z"));
-      const first = await tool.execute(validProposal({ title: "Older proposal" }), toolCtx(f, lead.id));
-      vi.setSystemTime(new Date("2026-12-03T02:00:00.000Z"));
-      const second = await tool.execute(validProposal({
-        title: "Newer proposal",
-        roles: [{ id: "reviewer", name: "Reviewer", promptBody: "Review code", grants: [{ capability: "files.read" }] }],
-        compositions: makeCompositions([{ id: "rev-1", roleId: "reviewer", launchSnapshot: { provider: "test", model: "m" } }]),
-      }), toolCtx(f, lead.id));
-      expect(first.isError).toBeUndefined();
-      expect(second.isError).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
-
-    const initial = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    const memberProposals = initial.proposals.filter((p): p is Extract<typeof p, { kind: "members" }> => p.kind === "members");
-    expect(memberProposals).toHaveLength(initial.proposals.length);
-    expect(memberProposals.map(p => p.proposal.title)).toEqual(["Newer proposal", "Older proposal"]);
-    expect(memberProposals.map(p => p.status)).toEqual(["valid", "valid"]);
-
-    // 1) Definition change collides with Older proposal's role/member ID -> Older becomes stale.
-    await put(f.root, ".agents/swarms/research.yaml", serializeTeamConfig("research.yaml", {
-      ...team,
-      roles: [...team.roles, { id: "qa", name: "QA", promptFiles: ["prompts/anchor.md"] }],
+  it("ignores stored member proposals on readSwarmProposals without crashing or leaking secrets", async () => {
+    const { f } = await setupOrchestrator();
+    const proposalId = randomUUID();
+    await put(f.root, `.agents/paseo-agent-swarm/research/proposals/${proposalId}.json`, JSON.stringify({
+      kind: "members",
+      schemaVersion: 2,
+      id: proposalId,
+      createdAt: new Date().toISOString(),
+      fromMemberId: "lead",
+      fromAgentId: "agent-1",
+      title: "Historical member proposal",
+      rationale: "leaked ghp_1234567890abcdef1234567890abcdef1234",
+      recommendedCompositionId: "economy",
+      roles: [],
+      compositions: [],
+      estimates: [],
     }));
-    const afterDef = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    const afterDefMembers = afterDef.proposals.filter((p): p is Extract<typeof p, { kind: "members" }> => p.kind === "members");
-    expect(afterDefMembers.find(p => p.proposal.title === "Newer proposal")?.status).toBe("valid");
-    const olderStale = afterDefMembers.find(p => p.proposal.title === "Older proposal")!;
-    expect(olderStale.status).toBe("stale");
-    expect(olderStale.issues.map(i => i.path)).toContain("roles.0.id");
-
-    // 2) Catalog change disables provider -> both become stale.
-    f.setProvidersSnapshot({ entries: [{ provider: "test", enabled: false, status: "ready", models: [{ id: "m", label: "M" }] }] });
-    const afterCat = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(afterCat.proposals.every(p => p.status === "stale")).toBe(true);
-
-    // 3) Snapshot unavailability -> status unavailable with empty issues.
-    vi.spyOn(f.ctx.paseo.providers, "snapshot").mockRejectedValueOnce(new Error("offline"));
-    const unavailable = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(unavailable.proposals.every(p => p.status === "unavailable" && p.issues.length === 0)).toBe(true);
-
-    // 4) A stored proposal edited on disk to include a secret is filtered out of readSwarmProposals.
-    const [firstId] = await readdir(join(f.root, ".agents/paseo-agent-swarm/research/proposals"));
-    const file = join(f.root, `.agents/paseo-agent-swarm/research/proposals/${firstId}`);
-    const parsed = JSON.parse(await readFile(file, "utf8"));
-    parsed.proposal.rationale = "leaked ghp_1234567890abcdef1234567890abcdef1234";
-    await writeFile(file, JSON.stringify(parsed));
     const filtered = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(filtered.proposals).toHaveLength(1);
+    expect(filtered.proposals).toEqual([]);
     expect(JSON.stringify(filtered)).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
   });
 

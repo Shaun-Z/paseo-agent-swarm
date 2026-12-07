@@ -1,16 +1,17 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { claudeLimits, GENERATED_LABEL, generatedHash } from "../server/generated-layer";
-import { approveMemberProposal } from "../server/member-approvals";
-import { selectMemberProposal } from "../server/member-selections";
-import { applyResearch, readResearch } from "../server/research-team";
-import { readSwarmProposals } from "../server/swarm-proposals";
+import { claudeLimits, GENERATED_LABEL, generatedEntries, generatedHash, generatedPromptFile, generatedStore, type GeneratedIntent } from "../server/generated-layer";
+import { applyGeneratedIntent, generatedMemberProfile } from "../server/generated-members";
+import { applyResearch, readResearch, researchContext, withProjectWriteLock } from "../server/research-team";
+import { MemberSelectionSchema } from "../shared/generated-receipt";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import type { SwarmGrant } from "../shared/swarm-grants";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 
@@ -146,23 +147,57 @@ async function setupHarness(commandsBehavior: (memberId: string | undefined, pha
   const ctx = { ...f.ctx, paseo: wrappedPaseo } as typeof f.ctx;
   const team = teamFixture();
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, ctx);
-  const lead = f.agents.find(a => a.labels[MEMBER_LABEL] === "lead")!;
-  const session = await teamSessionEnvironment({
-    request: {
-      agentId: lead.id, workspaceId: "wks", cwd: f.root, provider: "test", purpose: "interactive",
-      reason: "resume", title: "lead", background: false, labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: "lead" },
-      metadata: {}, tools: [], mcpServers: {}, env: {},
-    },
-  }, ctx as never);
-  const proposeTool = session!.tools.find(t => t.name === "swarm_propose_members")!;
-  const submit = await proposeTool.execute(twoClaudeProposal(), { agent: { id: lead.id, workspaceId: "wks" } } as never);
-  expect(submit.isError, submit.text).toBeUndefined();
-  const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
-  const sel = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId: "economy", overrides: {} }, ctx);
-  const view = (await readSwarmProposals({ workspaceId: "wks" }, ctx)).proposals.find(p => p.id === proposalId)!;
-  const selectionHash = view.kind === "members" && view.schemaVersion === 2 ? view.selectionHash! : "";
+  const store = (await generatedStore(f.root, f.projects[0]!.id, team.id, true))!;
+  const proposalId = randomUUID();
+  const sequence = 1;
+  const key = `${proposalId}.${sequence}`;
+  const spec = twoClaudeProposal();
+  const revRole = spec.roles[0]!;
+  const runRole = spec.roles[1]!;
+  const revGrants = revRole.grants as SwarmGrant[];
+  const runGrants = runRole.grants as SwarmGrant[];
+  const revLaunch = { provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits", thinkingOptionId: "low" };
+  const runLaunch = { provider: "claude", model: "claude-sonnet-4-5", modeId: "default", thinkingOptionId: "medium" };
+  const prompts = new Map<string, string>([
+    ["reviewer", revRole.promptBody],
+    ["runner", runRole.promptBody],
+  ]);
+  const selection = MemberSelectionSchema.parse({
+    proposalId,
+    sequence,
+    compositionId: "economy",
+    overrides: {},
+    createdAt: new Date().toISOString(),
+  });
+  const intent: GeneratedIntent = {
+    policyRevision: 1,
+    projectId: f.projects[0]!.id,
+    workspaceId: "wks",
+    teamId: team.id,
+    orchestratorMemberId: team.orchestratorMemberId,
+    proposalId,
+    tier: "economy",
+    approvedAt: new Date().toISOString(),
+    selectionHash: generatedHash(selection),
+    selection,
+    roles: [
+      { id: "reviewer", name: "Reviewer", promptFiles: [generatedPromptFile(store, "reviewer", key)], promptHash: generatedHash(revRole.promptBody), grants: revGrants },
+      { id: "runner", name: "Runner", promptFiles: [generatedPromptFile(store, "runner", key)], promptHash: generatedHash(runRole.promptBody), grants: runGrants },
+    ],
+    members: [
+      await generatedMemberProfile(ctx.paseo, { id: "rev-1", name: "rev-1", roleId: "reviewer" }, revLaunch, revGrants),
+      await generatedMemberProfile(ctx.paseo, { id: "run-1", name: "run-1", roleId: "runner" }, runLaunch, runGrants),
+    ],
+  };
 
-  return { f, ctx, paseoHome, team, proposalId, sequence: sel.sequence, selectionHash, commandCalls, reloaded };
+  const applyPair = () => withProjectWriteLock(f.root, async () => {
+    const context = await researchContext({ workspaceId: "wks" }, ctx.paseo);
+    const activeStore = (await generatedStore(f.root, f.projects[0]!.id, team.id, true))!;
+    const history = await generatedEntries(activeStore);
+    return applyGeneratedIntent(context, ctx.paseo, activeStore, intent, prompts, history);
+  });
+
+  return { f, ctx, paseoHome, team, proposalId, sequence, commandCalls, reloaded, applyPair };
 }
 
 describe("TASK-024 1. claudeLimits omits --restricted while preserving other best-effort flags", () => {
@@ -208,9 +243,7 @@ describe("TASK-024 2. Idle commands() start preflight, scoped rollback, sanitiza
     const specBefore = await readFile(specPath, "utf8");
 
     // Pre-commit commands() error payload fails approval cleanly without leaking raw text/secrets.
-    const err = await approveMemberProposal({
-      workspaceId: "wks", proposalId: h.proposalId, sequence: h.sequence, selectionHash: h.selectionHash,
-    }, h.ctx).catch((e: Error) => e);
+    const err = await h.applyPair().catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/Generated member run-1: Claude exited with code 1\./);
     expect((err as Error).message).not.toContain("bypassPermissions");
@@ -230,15 +263,14 @@ describe("TASK-024 2. Idle commands() start preflight, scoped rollback, sanitiza
     const hostDir = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
     expect(await readdir(hostDir)).toContain(`${key}.failed.json`);
     expect(await readdir(hostDir)).not.toContain(`${key}.approved.json`);
-    const failedView = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(p => p.id === h.proposalId);
-    expect(failedView?.kind === "members" && failedView.schemaVersion === 2 && failedView.approval).toBe("failed");
+    const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, false);
+    const entry = (await generatedEntries(store!)).find(candidate => candidate.key === key);
+    expect(entry?.status).toBe("failed");
 
     // Retry after fix succeeds idempotently, verifying pre-commit and post-reload commands() both run with zero prompts.
     failMode = "pass";
     h.commandCalls.length = 0;
-    const retry = await approveMemberProposal({
-      workspaceId: "wks", proposalId: h.proposalId, sequence: h.sequence, selectionHash: h.selectionHash,
-    }, h.ctx);
+    const retry = await h.applyPair();
     expect(retry).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"] });
     expect(h.f.sends).toEqual([]);
     expect(h.commandCalls.filter(c => c.phase === "pre").map(c => c.memberId)).toEqual(["rev-1", "run-1"]);
@@ -263,26 +295,20 @@ describe("TASK-024 2. Idle commands() start preflight, scoped rollback, sanitiza
       return { commands: [], error: null };
     });
 
-    const timeoutErr = await approveMemberProposal({
-      workspaceId: "wks", proposalId: h.proposalId, sequence: h.sequence, selectionHash: h.selectionHash,
-    }, h.ctx).catch((e: Error) => e);
+    const timeoutErr = await h.applyPair().catch((e: Error) => e);
     expect((timeoutErr as Error).message).toMatch(/Generated member rev-1: Claude initialization timed out\./);
     expect((timeoutErr as Error).message).not.toContain(token);
     expect((timeoutErr as Error).message).not.toContain("5000ms");
 
     mode = "throw";
-    const throwErr = await approveMemberProposal({
-      workspaceId: "wks", proposalId: h.proposalId, sequence: h.sequence, selectionHash: h.selectionHash,
-    }, h.ctx).catch((e: Error) => e);
+    const throwErr = await h.applyPair().catch((e: Error) => e);
     expect((throwErr as Error).message).toMatch(/Generated member rev-1: Claude did not initialize\./);
     expect((throwErr as Error).message).not.toContain("/etc/shadow");
     expect((throwErr as Error).message).not.toContain(token);
 
     // Pre-commit passes, post-reload commands() fails for run-1 -> committed as approved with reopenFailed: ["run-1"].
     mode = "post-fail";
-    const res = await approveMemberProposal({
-      workspaceId: "wks", proposalId: h.proposalId, sequence: h.sequence, selectionHash: h.selectionHash,
-    }, h.ctx);
+    const res = await h.applyPair();
     expect(res).toEqual({ status: "approved", memberIds: ["rev-1", "run-1"], reopenFailed: ["run-1"] });
     expect(h.f.sends).toEqual([]);
   });
@@ -295,13 +321,10 @@ describe("TASK-024 3. Docs and 4-language UI note user/project/local Claude sett
     expect(readme).toMatch(/user, Project and local settings/i);
     expect(overview).toMatch(/User, Project and local Claude settings/i);
 
-    expect(en.generatedMembers.bestEffort).toMatch(/User, Project and local Claude settings/i);
+    expect(en.generatedMembers.limitClaude).toMatch(/best effort/i);
     for (const resource of [en, ko, ja, zh]) {
-      expect(resource.generatedMembers.bestEffort.trim().length).toBeGreaterThan(0);
-      expect(resource.generatedMembers.bestEffort).toContain("Claude");
+      expect(resource.generatedMembers.limitClaude.trim().length).toBeGreaterThan(0);
+      expect(resource.generatedMembers.limitClaude).toContain("Claude");
     }
-    expect(ko.generatedMembers.bestEffort).toMatch(/사용자.*프로젝트.*로컬/);
-    expect(ja.generatedMembers.bestEffort).toMatch(/ユーザー.*プロジェクト.*ローカル/);
-    expect(zh.generatedMembers.bestEffort).toMatch(/用户.*项目.*本地/);
   });
 });

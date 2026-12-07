@@ -1,3 +1,4 @@
+import { resolveTeamWorkspaces, type TeamWorkspace } from "./team-workspaces";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
@@ -11,13 +12,15 @@ import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock } 
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { projectImportText } from "./project-files";
 import { activeGenerated, effectiveGenerated } from "./generated-layer";
+import { existingRuntimeFile } from "./swarm-paths";
+import { readResearchRuntimeFile } from "./team-runtime";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
 export type Project = { id: string; name: string; root: string };
 export type TeamFile = { file: string; team: ResearchTeam };
-type TeamConfigIssue = { files: string[]; message: string };
-type TeamListing = { teams: TeamFile[]; names: string[]; errors: string[]; issues: TeamConfigIssue[] };
+type TeamConfigIssue = { files: string[]; message: string; kind?: "duplicate-workspace" };
+export type TeamListing = { teams: TeamFile[]; names: string[]; errors: string[]; issues: TeamConfigIssue[] };
 const key = (value: string) => value.trim().toLowerCase();
 const workspaces = (paseo: Api) => allPages(cursor => paseo.workspaces.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
 
@@ -77,10 +80,13 @@ export async function projectTeams(project: Project): Promise<TeamListing> {
     const idOwner = ids.get(key(team.id)), workspaceOwner = owners.get(key(team.workspace));
     if (idOwner) issues.push({ files: [idOwner, file], message: `${idOwner} and ${file}: duplicate swarm ID ${team.id}` });
     else ids.set(key(team.id), file);
-    if (workspaceOwner) issues.push({ files: [workspaceOwner, file], message: `${workspaceOwner} and ${file}: multiple swarms use workspace ${team.workspace}` });
+    if (workspaceOwner) issues.push({ kind: "duplicate-workspace", files: [workspaceOwner, file], message: `${workspaceOwner} and ${file}: multiple swarms use workspace ${team.workspace}` });
     else owners.set(key(team.workspace), file);
   }
   return { teams, names, issues, errors: issues.map(issue => issue.message) };
+}
+export async function projectTeamWorkspaces(project: Project, paseo: Api, entries?: readonly TeamWorkspace[]) {
+  return resolveTeamWorkspaces(project, await projectTeams(project), entries ?? await workspaces(paseo));
 }
 export function teamFileErrors(listing: TeamListing, file: string): string[] {
   return listing.issues.filter(issue => issue.files.includes(file)).map(issue => issue.message);
@@ -103,27 +109,30 @@ export function teamFileFor(team: ResearchTeam, files: readonly TeamFile[], name
 export async function projectTeamsList(_input: RpcInput<typeof teamProjectsRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamProjectsRpc>> {
   const [allProjects, entries] = await Promise.all([projects(paseo), workspaces(paseo)]);
   return Promise.all(allProjects.map(async project => {
-    const { teams, errors } = await projectTeams(project);
+    const resolution = await projectTeamWorkspaces(project, paseo, entries);
+    const { teams, errors } = resolution.listing;
     const own = entries.filter(entry => entry.projectId === project.id && !entry.archivingAt);
     const rows = await Promise.all(teams.map(async ({ file, team }) => {
-      const workspaceId = own.find(entry => key(workspaceLabel(entry)) === key(team.workspace))?.id ?? null;
+      const matched = resolution.byTeamFile.get(file);
+      const workspaceId = matched?.id ?? null;
       try {
         if (workspaceId) ({ team } = effectiveGenerated(team, await activeGenerated(await realpath(project.root), project.id, team, workspaceId)));
-        return { file, goal: team.goal, orchestratorWorkspace: team.workspace, workspaceId, roles: team.roles.length, members: team.members.length };
+        return { file, goal: team.goal, orchestratorWorkspace: matched ? workspaceLabel(matched) : team.workspace, workspaceId, roles: team.roles.length, members: team.members.length };
       } catch (error) {
-        return { file, goal: team.goal, orchestratorWorkspace: team.workspace, workspaceId, roles: team.roles.length, members: team.members.length,
+        return { file, goal: team.goal, orchestratorWorkspace: matched ? workspaceLabel(matched) : team.workspace, workspaceId, roles: team.roles.length, members: team.members.length,
           error: `${file}: ${String(error)}` };
       }
     }));
     return { ...project, workspaces: own.map(entry => ({ id: entry.id, title: workspaceLabel(entry) })),
-      errors: [...errors, ...rows.flatMap(row => row.error ? [row.error] : [])], teams: rows.map(({ error, ...row }) => row) };
+      titleConflicts: resolution.titleConflicts, bindingWarnings: resolution.bindingWarnings, errors: [...errors, ...rows.flatMap(row => row.error ? [row.error] : [])], teams: rows.map(({ error, ...row }) => row) };
   }));
 }
 export { deleteTeam, previewTeamDelete } from "./team-delete";
 export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<typeof teamReconnectRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamReconnectRpc>> {
   const project = await projectOf(paseo, { projectId });
   return withProjectWriteLock(project.root, async () => {
-    const listing = await projectTeams(project);
+    const resolution = await projectTeamWorkspaces(project, paseo);
+    const { listing } = resolution;
     const errors = teamFileErrors(listing, file);
     if (errors.length) return { ok: false, errors };
     const own = listing.teams.find(entry => entry.file === file);
@@ -135,9 +144,14 @@ export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<t
       if (path && await realpath(path).catch(() => null) !== root) return { ok: false, errors: [`Workspace ${workspaceId} must use the Project checkout.`] };
     }
     const title = workspaceLabel(workspace);
-    if (listing.teams.some(entry => entry.file !== file && key(entry.team.workspace) === key(title))) return { ok: false, errors: [`Workspace "${title}" belongs to another swarm.`] };
+    if (listing.teams.some(entry => entry.file !== file && key(entry.team.workspace) === key(title)) ||
+        (resolution.byWorkspaceId.get(workspaceId)?.file !== undefined && resolution.byWorkspaceId.get(workspaceId)?.file !== file)) return { ok: false, errors: [`Workspace "${title}" belongs to another swarm.`] };
     const source = await readFile(join(project.root, file), "utf8");
+    const runtime = await existingRuntimeFile(project.root, own.team.id).catch(() => null);
+    const saved = runtime ? await readResearchRuntimeFile(project.root, runtime).catch(() => null) : null;
     await atomic(join(project.root, file), serializeTeamConfig(file, { ...own.team, workspace: title }, source));
+    // Explicit Reconnect moves the binding; implicit title resolution must never do so.
+    if (runtime && saved && saved.workspaceId !== workspaceId) await atomic(join(project.root, runtime), JSON.stringify({ ...saved, workspaceId }, null, 2) + "\n");
     return { ok: true, files: [file] };
   });
 }

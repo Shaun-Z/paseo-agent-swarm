@@ -1,3 +1,8 @@
+import { teamForWorkspaceTitle } from "./team-workspaces";
+import { readResearchRuntime, readResearchRuntimeFile } from "./team-runtime";
+export { readResearchRuntime, readResearchRuntimeFile } from "./team-runtime";
+import { clearStoredCreateDraft } from "./create-draft-store";
+import { writeDraftPrompts } from "./draft-prompt-writes";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { createHash, randomUUID } from "node:crypto";
@@ -13,11 +18,11 @@ import { HintIdSchema, HintRoleIdsSchema, researchDismissHintRpc, type HintId, t
 import { rolesWithSpawnGrant } from "../shared/swarm-grants";
 import { launchCatalog } from "./launch-catalog";
 import { seedProjectModelGuide } from "./model-guide";
-import { projectOf, projectTeams, teamFileErrors, teamFileFor, type Project } from "./team-directory";
+import { projectOf, projectTeamWorkspaces, teamFileErrors, teamFileFor, type Project } from "./team-directory";
 import { allPages } from "./pagination";
 import { sessionSettingsDiffer, sessionSettingsOf } from "../shared/member-settings";
 import { memberSessionStatus } from "../shared/member-status";
-import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
+import { isTeamConfigFile, parseTeamConfig, serializeCommentedConfig, serializeTeamConfig } from "./team-config";
 import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from "./prompt-storage";
 import { assertNoPendingMigration } from "./migration-guard";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
@@ -32,10 +37,6 @@ import { recordSpawnPlacement } from "./generated-events";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
-const RuntimeSchema = z.object({
-  workspaceId: z.string(), bindings: z.record(z.string(), z.string()).default({}),
-  members: z.array(z.object({ id: z.string(), agentId: z.string(), fingerprint: z.string() })).default([]),
-});
 const queues = new Map<string, Promise<unknown>>();
 export async function exclusive<T>(key: string, work: () => Promise<T>): Promise<T> {
   const previous = queues.get(key) ?? Promise.resolve();
@@ -52,14 +53,6 @@ async function hasAppliedTeam(project: Project, teamId: string, workspaces: Awai
   const workspaceIds = new Set(workspaces.filter(workspace => workspace.projectId === project.id).map(workspace => workspace.id));
   if (entries.some(({ agent }) => !agent.archivedAt && agent.workspaceId && workspaceIds.has(agent.workspaceId) && agent.labels[TEAM_LABEL] === teamId)) return true;
   return !!await existingRuntimeFile(project.root, teamId);
-}
-export async function readResearchRuntime(root: string, teamId: string) {
-  const file = await existingRuntimeFile(root, teamId);
-  return file ? readResearchRuntimeFile(root, file) : null;
-}
-export async function readResearchRuntimeFile(root: string, file: string) {
-  try { return RuntimeSchema.parse(JSON.parse(await readFile(join(root, file), "utf8"))); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
 export async function atomic(file: string, text: string, overwrite = true) {
   await mkdir(dirname(file), { recursive: true });
@@ -156,9 +149,10 @@ export async function researchContext(target: Target, paseo: Api, lockedProject?
   const workspaces = await allWorkspaces(paseo);
   const workspace = "workspaceId" in target ? workspaces.find(entry => entry.id === target.workspaceId && entry.projectId === project.id && !entry.archivingAt) : undefined;
   if ("workspaceId" in target && !workspace) throw new Error("Workspace is not active in this project");
-  const listing = await projectTeams(project);
-  const own = workspace ? listing.teams.find(entry => entry.team.workspace.trim().toLowerCase() === workspaceLabel(workspace).toLowerCase()) : undefined;
-  return { project, workspaces, workspace, listing, own };
+  const resolution = await projectTeamWorkspaces(project, paseo, workspaces);
+  const { listing } = resolution;
+  const own = workspace ? resolution.byWorkspaceId.get(workspace.id) : undefined;
+  return { project, workspaces, workspace, listing, own, resolution };
 }
 const SpawnRolesDismissalSchema = z.object({ hintId: z.literal("spawn-roles"), roleIds: HintRoleIdsSchema });
 type StoredHintDismissal = Exclude<HintId, "spawn-roles"> | z.infer<typeof SpawnRolesDismissalSchema>;
@@ -206,7 +200,7 @@ export async function dismissResearchHint(input: RpcInput<typeof researchDismiss
   });
 }
 export async function readResearch(target: RpcInput<typeof researchReadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchReadRpc>> {
-  const { project, workspaces, workspace, listing, own } = await researchContext(target, paseo);
+  const { project, workspaces, workspace, listing, own, resolution } = await researchContext(target, paseo);
   const errors = [...listing.errors];
   let profiles: z.infer<typeof AgentProfileSchema>[] = [];
   try {
@@ -285,19 +279,33 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
         ...(spawnParentMemberId ? { spawnParentMemberId } : {}) });
     }
   }
-  return { project, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
+  return { project, titleConflicts: resolution.titleConflicts, bindingWarnings: resolution.bindingWarnings, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
     ...(dismissedHints?.length ? { dismissedHints } : {}),
     ...(rateStatus ? { spawnRateStatus: rateStatus } : {}),
     ...(concurrencyStatus ? { concurrencyStatus } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */
-export async function applyResearchUnlocked({ project, workspaces, workspace, listing }: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
+export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
+  const { project, workspaces, workspace, listing, own, resolution } = context;
   const { resetId, storageOriginId, approval } = options;
-  if (workspace && workspaceLabel(workspace).toLowerCase() !== team.workspace.toLowerCase()) throw new Error("Swarm workspace must match the current workspace");
-  const sameWorkspace = listing.teams.find(entry => entry.team.workspace.toLowerCase() === team.workspace.toLowerCase());
+  const key = (value: string) => value.trim().toLowerCase();
+  const sameWorkspace = workspace ? own : listing.teams.find(entry => key(entry.team.id) === key(team.id) &&
+    [entry.team.workspace, resolution.byTeamFile.get(entry.file) && workspaceLabel(resolution.byTeamFile.get(entry.file)!)].some(title => title && key(title) === key(team.workspace))) ??
+    listing.teams.find(entry => resolution.matchByFile.get(entry.file) !== "binding" && key(entry.team.workspace) === key(team.workspace));
+  const matchingWorkspaces = workspaces.filter(entry => entry.projectId === project.id && !entry.archivingAt &&
+    !resolution.byWorkspaceId.has(entry.id) && key(workspaceLabel(entry)) === key(team.workspace));
+  if (!workspace && !sameWorkspace && matchingWorkspaces.length > 1) throw new Error("Multiple Workspaces have this title. Open the intended Workspace and Apply there.");
+  const activeWorkspace = workspace ?? (sameWorkspace && resolution.byTeamFile.get(sameWorkspace.file)) ?? matchingWorkspaces[0];
+  if (activeWorkspace) {
+    const currentTitle = workspaceLabel(activeWorkspace);
+    if (key(team.workspace) !== key(currentTitle) && (!sameWorkspace || key(team.workspace) !== key(sameWorkspace.team.workspace))) {
+      throw new Error(`Swarm workspace must match the current Workspace (${currentTitle}). Reload the configuration or rename the Workspace in Paseo first.`);
+    }
+    team = { ...team, workspace: currentTitle };
+  }
   const inPackage = !!(sameWorkspace && swarmPackageDirectory(sameWorkspace.file));
   team = (inPackage ? PackageResearchTeamSchema : ResearchTeamSchema).parse(team);
-  if (listing.teams.some(entry => entry.team.workspace.toLowerCase() !== team.workspace.toLowerCase() && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Swarm ID ${team.id} already belongs to another Workspace`);
+  if (listing.teams.some(entry => entry.file !== sameWorkspace?.file && key(entry.team.id) === key(team.id))) throw new Error(`Swarm ID ${team.id} already belongs to another Workspace. Choose a different Team ID or open its bound Workspace.`);
   const errors = sameWorkspace ? teamFileErrors(listing, sameWorkspace.file) : listing.errors;
   if (errors.length) throw new Error(errors.join("\n"));
   let originId = sameWorkspace ? undefined : storageOriginId;
@@ -311,7 +319,6 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const root = await realpath(project.root);
   await assertNoPendingMigration(root, project.id, team.id);
   const spec = team;
-  const activeWorkspace = workspace ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase());
   const approved = activeWorkspace ? await activeGenerated(root, project.id, team, activeWorkspace.id) : [];
   const spawnIntents = new Map(approved.filter(entry => entry.intent.parent).map(entry => [entry.key, entry.intent]));
   const restoring = approval && approved.some(entry => entry.key === generatedKey(approval));
@@ -330,12 +337,12 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   const invalidFeatures = featureErrors.filter(Boolean);
   if (invalidFeatures.length) throw new Error(invalidFeatures.join("\n"));
   entries ??= await allAgents(paseo);
-  const file = sameWorkspace?.file ?? teamFileFor(team, listing.teams, listing.names);
+  const file = sameWorkspace?.file ?? teamFileFor(team, [], listing.names);
   const copies = !inPackage && originId && originId.toLowerCase() !== team.id.toLowerCase()
     ? await planStorageMigration(root, team, originId)
     : undefined;
   let prompts = await compiled(root, team, file, copies, generated);
-  let leadWorkspace = activeWorkspace;
+  let leadWorkspace: (typeof workspaces)[number] | undefined = activeWorkspace;
   const runtime = await existingRuntimeFile(root, team.id) ?? runtimeFile(team.id);
   let previous: Awaited<ReturnType<typeof readResearchRuntimeFile>> = null;
   try {
@@ -397,7 +404,13 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
   await ignoreRuntime(project.root);
   if (!approval) {
     const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
-    await atomic(join(project.root, file), serializeTeamConfig(file, spec, source));
+    const workspaceOnly = source !== undefined && sameWorkspace && spec.workspace !== sameWorkspace.team.workspace &&
+      canonical({ ...spec, workspace: sameWorkspace.team.workspace }) === canonical(sameWorkspace.team);
+    if (workspaceOnly) {
+      const raw = parseTeamConfig(file, source);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("The swarm definition changed while applying. Reload and try again.");
+      await atomic(join(project.root, file), serializeCommentedConfig(file, { ...raw, workspace: spec.workspace }, source, undefined, true));
+    } else await atomic(join(project.root, file), serializeTeamConfig(file, spec, source));
   }
   const guideWarning = options.seedModelGuide ? await seedProjectModelGuide(root) : undefined;
   await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
@@ -446,19 +459,34 @@ export async function applyResearchUnlocked({ project, workspaces, workspace, li
     }
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
-  return { workspaceId, orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
+  return { workspaceId, workspace: workspaceLabel(leadWorkspace), orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
+    emptyPromptRoles: team.roles.filter(role => !role.promptFiles.length).map(role => role.name),
     ...(guideWarning ? { warnings: [guideWarning] } : {}), ...(staleSessions.size ? { staleSessionsArchived: [...staleSessions] } : {}) };
 }
-export async function applyResearch({ team: input, bindings, storageOriginId, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
+export async function applyResearch({ team: input, bindings, storageOriginId, promptWrites, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
   const team = PackageResearchTeamSchema.parse(input);
   const origin = ResearchIdSchema.optional().parse(storageOriginId);
   const project = await projectOf(paseo, target);
   return withProjectWriteLock(project.root, async () => {
     const context = await researchContext(target, paseo, project);
     const existing = context.own?.team;
+    if (promptWrites?.length) {
+      if (existing || (!context.workspace && teamForWorkspaceTitle(context.resolution, team.workspace))) throw new Error("Prompt text can be applied only when creating a new swarm.");
+      const validated = ResearchTeamSchema.parse(team);
+      const file = teamFileFor(validated, [], context.listing.names);
+      await writeDraftPrompts(project.root, validated, promptWrites, [file, runtimeFile(team.id), ...context.listing.teams.map(entry => entry.file)]);
+    }
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
     const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy, concurrency: existing.concurrency } : team;
-    return applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true, archiveStaleSessions: true });
+    const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true, archiveStaleSessions: true });
+    try {
+      await clearStoredCreateDraft(project.root, target);
+      await clearStoredCreateDraft(project.root, { workspaceId: result.workspaceId });
+    } catch {
+      // Apply has committed; report cleanup separately rather than misreporting a failed Apply.
+      result.warnings = [...result.warnings ?? [], "create-draft-cleanup-failed"];
+    }
+    return result;
   });
 }
 
@@ -509,7 +537,10 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
     const incoming = schema.parse(value);
     const team = schema.parse({ ...incoming, id: own?.team.id ?? incoming.id, workspace: workspaceLabel(workspace!) });
     if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === team.id.toLowerCase())) throw new Error(`Swarm ID ${team.id} already belongs to another Workspace`);
-    const file = own?.file ?? teamFileFor(team, listing.teams, listing.names);
+    if (!own && listing.teams.some(entry => entry.team.workspace.trim().toLowerCase() === team.workspace.trim().toLowerCase())) {
+      throw new Error("Another swarm definition still uses this Workspace title. Apply its renamed Workspace first, then Load again; no files were changed.");
+    }
+    const file = own?.file ?? teamFileFor(team, [], listing.names);
     if (directory) {
       const paths = [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...team.recordFiles ?? []];
       await Promise.all(paths.map(path => projectFileInfo(project.root, `${directory}/${ProjectPathSchema.parse(path)}`)));

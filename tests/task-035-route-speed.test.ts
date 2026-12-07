@@ -7,7 +7,6 @@ import { reviewModelGuideProposal } from "../server/model-guide";
 import { applyResearch } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { teamSessionEnvironment } from "../server/team-environment";
-import { estimateCompositions, type MemberProposalV2 } from "../shared/member-proposal-v2";
 import { en, ja, ko, zh } from "../shared/messages";
 import {
   MODEL_GUIDE_FILE,
@@ -217,20 +216,10 @@ describe("TASK-035 B 2. effective speed origin, route confidence, and cost invar
     for (const route of res.available[0]!.catalogRoutes) {
       expect(route.costTier).toEqual({ value: 3, basis: "cited", sourceIndexes: [0], source: "entry" });
     }
-
-    const proposal = {
-      compositions: [
-        { id: "base", label: "Base", tier: "economy", rationale: "Base route.", members: [
-          { id: "m-base", roleId: "worker", knowledgeRefs: ["base-prov/mimo"], launchSnapshot: { provider: "base-prov", model: "mimo" } },
-        ] },
-        { id: "fast", label: "Fast", tier: "economy", rationale: "Fast route.", members: [
-          { id: "m-fast", roleId: "worker", knowledgeRefs: ["fast-prov/mimo-ultraspeed"], launchSnapshot: { provider: "fast-prov", model: "mimo-ultraspeed" } },
-        ] },
-      ],
-    } as unknown as MemberProposalV2;
-    const estimates = estimateCompositions(proposal, guide, new Date("2026-11-30T00:00:00Z"));
-    expect(estimates.find(item => item.id === "base")?.knownSum).toBe(3);
-    expect(estimates.find(item => item.id === "fast")?.knownSum).toBe(3);
+    const baseRoute = res.available[0]!.catalogRoutes.find(route => route.provider === "base-prov");
+    const fastRoute = res.available[0]!.catalogRoutes.find(route => route.provider === "fast-prov");
+    expect(baseRoute?.speedTier).toEqual({ value: 3, basis: "cited", sourceIndexes: [0], source: "entry" });
+    expect(fastRoute?.speedTier).toEqual({ value: 5, basis: "cited", sourceIndexes: [0], source: "route" });
   });
 });
 

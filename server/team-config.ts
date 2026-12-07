@@ -61,6 +61,21 @@ export function serializeTeamConfig(file: string, team: ResearchTeam, source?: s
 }
 
 export function serializeCommentedConfig(file: string, content: unknown, source?: string, identify = idOf, preserveComments = false): string {
+  // A Workspace rename must not reformat unrelated bytes, including trailing blank lines.
+  if (source !== undefined && object(content) && typeof content.workspace === "string") {
+    let patch: string | undefined;
+    try {
+      const { doc, value } = yamlDocument(source);
+      const node = doc.get("workspace", true);
+      if (object(value) && value.workspace !== content.workspace && isScalar(node) && node.range &&
+          canonical({ ...value, workspace: content.workspace }) === canonical(content)) {
+        const scalar = isJson(file) ? JSON.stringify(content.workspace) : stringify(content.workspace, { lineWidth: 0 }).trimEnd();
+        const candidate = source.slice(0, node.range[0]) + scalar + source.slice(node.range[1]);
+        if (canonical(parseTeamConfig(file, candidate)) === canonical(content)) patch = candidate;
+      }
+    } catch { /* Unsafe scalar/alias layouts use the normal verified serializer below. */ }
+    if (patch !== undefined) return patch;
+  }
   if (isJson(file)) return JSON.stringify(content, null, 2) + "\n";
   if (source !== undefined) {
     const { doc, value } = yamlDocument(source);

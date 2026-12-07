@@ -152,16 +152,17 @@ describe("TASK-052 prompt preservation contract", () => {
     expect(rest.indexOf("swarm_spawn_member")).toBeGreaterThan(rest.indexOf("swarm_propose_model_guide"));
   });
 
-  it("keeps the orchestrator order (messenger, then proposal) and never reads the daemon-wide text", async () => {
+  it("keeps the orchestrator order (messenger, then model-guide) without swarmProposalPrompt and never reads the daemon-wide text", async () => {
     const f = await hookFixture(["Earlier plugin contribution"], "lead");
     const result = await teamSessionEnvironment({ request: f.request }, f.context);
     const appended = result?.appendSystemPrompt ?? [];
     expect(appended[0]).toBe("Earlier plugin contribution");
     const joined = appended.join("\n\n");
-    expect(joined).toContain(swarmProposalPrompt);
-    expect(joined.indexOf("## Structured swarm messaging")).toBeLessThan(joined.indexOf(swarmProposalPrompt));
-    // The standalone guide and spawn lines belong to non-Orchestrator members with grants.
-    expect(joined).not.toContain("Use swarm_propose_model_guide to propose sourced Project model guide additions");
+    expect(joined).not.toContain(swarmProposalPrompt);
+    expect(joined).toContain("## Structured swarm messaging");
+    expect(joined).toContain("Use swarm_propose_model_guide to propose sourced Project model guide additions");
+    expect(joined.indexOf("## Structured swarm messaging")).toBeLessThan(joined.indexOf("Use swarm_propose_model_guide"));
+    // The standalone spawn line belongs to members with the swarm.spawn grant.
     expect(joined).not.toContain("swarm_spawn_member");
     expect(joined).not.toContain(DAEMON_SENTINEL);
     expect(f.configGet).not.toHaveBeenCalled();

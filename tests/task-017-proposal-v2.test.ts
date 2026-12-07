@@ -1,23 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { selectMemberProposal } from "../server/member-selections";
 import { applyResearch } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
+import { createSpawnMemberTool } from "../server/swarm-spawn";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { createTeamSendMessageTool } from "../server/team-messenger";
-import { en, ja, ko, zh } from "../shared/messages";
-import { MODEL_GUIDE_FILE } from "../shared/model-guide";
-import {
-  MemberProposalV2Schema,
-  StoredMemberProposalV2Schema,
-  estimateCompositions,
-  validateMemberProposalV2,
-} from "../shared/member-proposal-v2";
 import { MEMBER_LABEL, ResearchTeamSchema, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
-import { PASEO_READ_TOOLS, SwarmGrantSchema, SwarmGrantsSchema, allowsSwarmTool, deniedCapabilityIssue } from "../shared/swarm-grants";
+import { PASEO_READ_TOOLS, SwarmGrantSchema, SwarmGrantsSchema, allowsSwarmTool, deniedCapabilityIssue, withinSwarmGrant, type SwarmGrant } from "../shared/swarm-grants";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 
@@ -82,53 +74,22 @@ function compactCatalog() {
   };
 }
 
-function makeV2Proposal(overrides: Record<string, unknown> = {}) {
+function makeSpawnRequest(overrides: Record<string, unknown> = {}) {
   return {
-    title: "Add reviewer and specialist",
-    rationale: "Need independent verification before landing changes.",
-    references: [{ title: "ADR", url: "https://example.com/adr", note: "T1 and T7" }],
-    recommendedCompositionId: "economy",
-    roles: [
-      {
-        id: "qa",
-        name: "QA",
-        promptBody: "Verify behavior independently.",
-        grants: [
-          { capability: "files.read", scope: ["tests/**", "shared/*.ts"] },
-          { capability: "team.message", scope: ["lead", "coder-a"] },
-          { capability: "web.fetch", scope: ["docs.example.com"] },
-          { capability: "paseo.read", scope: ["list_providers", "list_models"] },
-        ],
-      },
-    ],
-    compositions: [
-      {
-        id: "economy",
-        label: "Economy",
-        tier: "economy",
-        rationale: "Single low-thinking reviewer.",
-        members: [{
-          id: "qa-1",
-          roleId: "qa",
-          name: "QA One",
-          knowledgeRefs: ["test/m"],
-          launchSnapshot: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
-        }],
-      },
-      {
-        id: "balanced",
-        label: "Balanced",
-        tier: "balanced",
-        rationale: "Higher-cost alternative model.",
-        members: [{
-          id: "qa-1",
-          roleId: "qa",
-          name: "QA One",
-          knowledgeRefs: ["test/alternative"],
-          launchSnapshot: { provider: "test", model: "alternative", modeId: "ask", thinkingOptionId: "high" },
-        }],
-      },
-    ],
+    memberId: "qa-1",
+    name: "QA One",
+    role: {
+      id: "qa",
+      name: "QA",
+      promptBody: "Verify behavior independently.",
+      grants: [
+        { capability: "files.read", scope: ["tests/**", "shared/*.ts"] },
+        { capability: "team.message", scope: ["lead", "coder-a"] },
+        { capability: "web.fetch", scope: ["docs.example.com"] },
+        { capability: "paseo.read", scope: ["list_providers", "list_models"] },
+      ],
+    },
+    launchSnapshot: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
     ...overrides,
   };
 }
@@ -160,48 +121,16 @@ async function setupTeam(teamOverride?: (team: ResearchTeam) => ResearchTeam) {
     }, f.ctx as never);
 
   const leadSession = await open(lead.id, "lead");
-  const proposeTool = leadSession!.tools.find(t => t.name === "swarm_propose_members")!;
+  const spawnTool = createSpawnMemberTool({
+    projectRoot: f.root, workspaceId: "wks", teamId: team.id,
+    senderMemberId: "lead", senderAgentId: lead.id, paseo: f.ctx.paseo,
+  });
   const guideTool = leadSession!.tools.find(t => t.name === "swarm_model_guide")!;
   const proposeGuideTool = leadSession!.tools.find(t => t.name === "swarm_propose_model_guide")!;
   const sendTool = leadSession!.tools.find(t => t.name === "team_send_message")!;
   const toolCtx = (agentId = lead.id) => ({ agent: { id: agentId, workspaceId: "wks" } }) as never;
 
-  return { f, team, lead, coderA, leadSession, proposeTool, guideTool, proposeGuideTool, sendTool, toolCtx, open };
-}
-
-async function seedModelsYaml(root: string, opts: { testMTier?: number; altTier?: number; verifiedAt?: string } = {}) {
-  const verifiedAt = opts.verifiedAt ?? new Date().toISOString().slice(0, 10);
-  await mkdir(join(root, ".agents/swarm-knowledge"), { recursive: true });
-  await writeFile(join(root, MODEL_GUIDE_FILE), [
-    "version: 1",
-    "staleAfterDays: 90",
-    "entries:",
-    ...(opts.testMTier !== undefined ? [
-      "  - provider: test",
-      "    model: m",
-      "    vendor: TestVendor",
-      "    strengths: [coding]",
-      "    weaknesses: []",
-      `    costTier: ${opts.testMTier}`,
-      "    speedTier: 4",
-      "    sources: []",
-      `    verifiedAt: ${verifiedAt}`,
-      "    confidence: inferred",
-    ] : []),
-    ...(opts.altTier !== undefined ? [
-      "  - provider: test",
-      "    model: alternative",
-      "    vendor: TestVendor",
-      "    strengths: [coding, research-synthesis]",
-      "    weaknesses: []",
-      `    costTier: ${opts.altTier}`,
-      "    speedTier: 2",
-      "    sources: []",
-      `    verifiedAt: ${verifiedAt}`,
-      "    confidence: inferred",
-    ] : []),
-    "",
-  ].join("\n"));
+  return { f, team, lead, coderA, leadSession, spawnTool, guideTool, proposeGuideTool, sendTool, toolCtx, open };
 }
 
 describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
@@ -248,224 +177,113 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
     }
   });
 
-  it("enforces Swarm-owned grant subset ceiling against Orchestrator parent grants in proposal validation", async () => {
-    const { f, lead, proposeTool, toolCtx } = await setupTeam(team => ({
+  it("enforces Swarm-owned grant subset ceiling against Orchestrator parent grants in spawn validation", async () => {
+    const parentGrants: SwarmGrant[] = [
+      { capability: "swarm.spawn" },
+      { capability: "paseo.read", scope: ["list_providers"] },
+      { capability: "team.message", scope: ["coder-a"] },
+    ];
+    const { f, lead, spawnTool, toolCtx } = await setupTeam(team => ({
       ...team,
-      roles: team.roles.map(role => role.id === "anchor" ? {
-        ...role,
-        grants: [
-          { capability: "swarm.propose" },
-          { capability: "paseo.read", scope: ["list_providers"] },
-          { capability: "team.message", scope: ["coder-a"] },
-        ],
-      } : role),
+      roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: parentGrants } : role),
     }));
 
     // Exceeding parent team.message recipient scope -> rejected.
-    const exceedMsg = await proposeTool.execute(makeV2Proposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "team.message", scope: ["coder-a", "coder-b"] }] }],
+    expect(withinSwarmGrant({ capability: "team.message", scope: ["coder-a", "coder-b"] }, parentGrants)).toBe(false);
+    const exceedMsg = await spawnTool.execute(makeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "team.message", scope: ["coder-a", "coder-b"] }] },
     }), toolCtx(lead.id));
     expect(exceedMsg.isError).toBe(true);
-    expect(exceedMsg.text).toContain("roles.0.grants.0");
+    expect(exceedMsg.text).toMatch(/team\.message|scope|grant/i);
 
     // Exceeding parent paseo.read tool scope -> rejected.
-    const exceedPaseo = await proposeTool.execute(makeV2Proposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "paseo.read" }] }],
+    expect(withinSwarmGrant({ capability: "paseo.read" }, parentGrants)).toBe(false);
+    const exceedPaseo = await spawnTool.execute(makeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "paseo.read" }] },
     }), toolCtx(lead.id));
     expect(exceedPaseo.isError).toBe(true);
-    expect(exceedPaseo.text).toContain("roles.0.grants.0");
+    expect(exceedPaseo.text).toMatch(/paseo\.read|scope|grant/i);
 
-    // A parent Role without swarm.spawn cannot delegate it.
-    const noSpawn = await proposeTool.execute(makeV2Proposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] }],
-    }), toolCtx(lead.id));
-    expect(noSpawn.isError).toBe(true);
-    expect(noSpawn.text).toMatch(/roles\.0\.grants\.0.*exceeds the Orchestrator/i);
+    // A parent Role without swarm.spawn cannot delegate or execute spawn.
+    expect(withinSwarmGrant({ capability: "swarm.spawn" }, [{ capability: "swarm.propose" }])).toBe(false);
 
-    // Denied capabilities reported cleanly even in tool execute.
-    for (const [cap, expected] of [
-      ["paseo.manage", /denied/i],
-      ["connectors.cloud", /denied/i],
-    ] as const) {
-      const denied = await proposeTool.execute(makeV2Proposal({
-        roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: cap }] }],
+    // Denied capabilities reported cleanly via pure helper & tool execute.
+    for (const cap of ["paseo.manage", "connectors.cloud"] as const) {
+      expect(deniedCapabilityIssue({ capability: cap })).toMatch(/denied/i);
+      const denied = await spawnTool.execute(makeSpawnRequest({
+        role: { id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: cap }] },
       }), toolCtx(lead.id));
       expect(denied.isError, cap).toBe(true);
-      expect(denied.text, cap).toMatch(expected);
     }
 
-    // Native capabilities (files.read, shell) stay advisory alongside Swarm subset grants -> accepted.
-    const ok = await proposeTool.execute(makeV2Proposal({
-      roles: [{
+    // Native capabilities (files.read, shell) stay advisory for withinSwarmGrant alongside Swarm subset grants;
+    // spawnTool delegates a subset of parent grants cleanly -> queued without creating a session yet.
+    expect(withinSwarmGrant({ capability: "files.read", scope: ["tests/**"] }, parentGrants)).toBe(true);
+    expect(withinSwarmGrant({ capability: "shell" }, parentGrants)).toBe(true);
+    const ok = await spawnTool.execute(makeSpawnRequest({
+      role: {
         id: "qa",
         name: "QA",
         promptBody: "Check",
         grants: [
-          { capability: "files.read", scope: ["tests/**"] },
-          { capability: "shell" },
           { capability: "team.message", scope: ["coder-a"] },
           { capability: "paseo.read", scope: ["list_providers"] },
         ],
-      }],
+      },
     }), toolCtx(lead.id));
     expect(ok.isError).toBeUndefined();
     expect(f.agents.some(a => a.labels[MEMBER_LABEL] === "qa-1")).toBe(false);
   });
 
-  it("allows a parent Role with swarm.spawn to delegate it to a child Role", async () => {
-    const { proposeTool, lead, toolCtx } = await setupTeam(team => ({
+  it("allows a parent Role with swarm.spawn to delegate it to a child Role and respects no-spawn parent grants", async () => {
+    const { spawnTool: noSpawnTool, lead: noSpawnLead, toolCtx: noSpawnCtx } = await setupTeam(team => ({
+      ...team,
+      roles: team.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [{ capability: "swarm.propose" }] }
+        : role),
+    }));
+    const rejected = await noSpawnTool.execute(makeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] },
+    }), noSpawnCtx(noSpawnLead.id));
+    expect(rejected.isError).toBe(true);
+
+    const { spawnTool, lead, toolCtx } = await setupTeam(team => ({
       ...team,
       roles: team.roles.map(role => role.id === "anchor"
         ? { ...role, grants: [{ capability: "swarm.propose" }, { capability: "swarm.spawn" }] }
         : role),
     }));
-    const spawn = await proposeTool.execute(makeV2Proposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] }],
+    const spawn = await spawnTool.execute(makeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] },
     }), toolCtx(lead.id));
     expect(spawn.isError, spawn.text).toBeUndefined();
-    const plain = await proposeTool.execute(makeV2Proposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "Check", grants: [] }],
+    const plain = await spawnTool.execute(makeSpawnRequest({
+      memberId: "qa-2",
+      role: { id: "qa2", name: "QA2", promptBody: "Check", grants: [] },
     }), toolCtx(lead.id));
     expect(plain.isError, plain.text).toBeUndefined();
   });
 });
 
-describe("TASK-017 2 & 3. Compositions, cost computation, recommendation rationale, and legacy v1 handling", () => {
-  it("requires 2-4 compositions, supports all 4 tiers, rejects raw featureValues/cost claims, and checks compact + loading catalogs", async () => {
-    const team = teamFixture();
-    const snap = catalogSnapshot();
-
-    // <2 and >4 compositions rejected.
-    const comps = makeV2Proposal().compositions;
-    expect(validateMemberProposalV2(makeV2Proposal({ compositions: [comps[0]] }), team, snap).proposal).toBeUndefined();
-    const fourOk = validateMemberProposalV2(makeV2Proposal({
-      compositions: [
-        comps[0],
-        { ...comps[1], id: "balanced", tier: "balanced" },
-        { ...comps[1], id: "premium", tier: "premium" },
-        { ...comps[1], id: "custom", tier: "custom" },
-      ],
-    }), team, snap);
-    expect(fourOk.proposal).toBeDefined();
-    expect(validateMemberProposalV2(makeV2Proposal({
-      compositions: [
-        comps[0], comps[1],
-        { ...comps[1], id: "c3", tier: "premium" },
-        { ...comps[1], id: "c4", tier: "custom" },
-        { ...comps[1], id: "c5", tier: "custom" },
-      ],
-    }), team, snap).proposal).toBeUndefined();
-
-    // Unknown tier, raw featureValues, and client cost claims rejected.
-    expect(validateMemberProposalV2(makeV2Proposal({
-      compositions: [{ ...comps[0], tier: "ultra" }, comps[1]],
-    }), team, snap).proposal).toBeUndefined();
-    expect(validateMemberProposalV2(makeV2Proposal({
-      compositions: [
-        { ...comps[0], members: [{ ...comps[0].members[0], launchSnapshot: { provider: "test", model: "m", featureValues: { a: true } } }] },
-        comps[1],
-      ],
-    }), team, snap).proposal).toBeUndefined();
-    expect(validateMemberProposalV2(makeV2Proposal({
-      compositions: [{ ...comps[0], estimatedCost: 1 }, comps[1]],
-    }), team, snap).proposal).toBeUndefined();
-
-    // Secret in recommendationRationale is never echoed.
-    const secret = "sk-ant-api03-SecretRationaleNeverEcho1234567890";
-    const secretRes = validateMemberProposalV2(makeV2Proposal({ recommendationRationale: `because ${secret}` }), team, snap);
-    expect(secretRes.proposal).toBeUndefined();
-    expect(JSON.stringify(secretRes)).not.toContain(secret);
-
-    // Compact catalog + cold loading catalog work via tool.
-    const { f, lead, proposeTool, toolCtx } = await setupTeam();
+describe("TASK-017 4. Cold compact catalog waitForReady, legacy read filter, and UI static guards", () => {
+  it("waits on cold compact catalog, ignores legacy member proposals in readSwarmProposals, and keeps Apply removed from SwarmProposals", async () => {
+    const { f, team, lead, spawnTool, toolCtx } = await setupTeam(t => ({
+      ...t,
+      roles: t.roles.map(role => role.id === "anchor"
+        ? { ...role, grants: [{ capability: "swarm.spawn" }] }
+        : role),
+    }));
     const waitForReady = vi.fn(async () => compactCatalog());
     const snapshotMock = vi.fn(async () => ({ entries: [{ provider: "compact-prov", enabled: true, status: "loading" }] }));
     (f.ctx.paseo.providers as unknown as { snapshot: typeof snapshotMock; waitForReady: typeof waitForReady }).snapshot = snapshotMock;
     (f.ctx.paseo.providers as unknown as { waitForReady: typeof waitForReady }).waitForReady = waitForReady;
 
-    const compactProposal = makeV2Proposal({
-      compositions: [
-        {
-          id: "economy", label: "Eco", tier: "economy", rationale: "Compact 1.",
-          members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["compact-prov/cm"], launchSnapshot: { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" } }],
-        },
-        {
-          id: "balanced", label: "Bal", tier: "balanced", rationale: "Compact 2.",
-          members: [{ id: "qa-1", roleId: "qa", knowledgeRefs: ["compact-prov/cm"], launchSnapshot: { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" } }],
-        },
-      ],
-    });
-    const coldRes = await proposeTool.execute(compactProposal, toolCtx(lead.id));
+    const coldRes = await spawnTool.execute(makeSpawnRequest({
+      launchSnapshot: { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" },
+      role: { id: "qa", name: "QA", promptBody: "Compact test.", grants: [] },
+    }), toolCtx(lead.id));
     expect(coldRes.isError).toBeUndefined();
     expect(waitForReady).toHaveBeenCalledTimes(1);
-  });
-
-  it("computes relative cost from models.yaml, tracks missing/stale knowledge refs, and requires rationale when not cheapest known", async () => {
-    const { f, team, lead, proposeTool, toolCtx } = await setupTeam();
-    await seedModelsYaml(f.root, { testMTier: 2, altTier: 5, verifiedAt: "2026-09-04" });
-
-    // Balanced (cost 5) recommended over Economy (cost 2) without recommendationRationale -> rejected.
-    const noRationale = await proposeTool.execute(makeV2Proposal({
-      recommendedCompositionId: "balanced",
-    }), toolCtx(lead.id));
-    expect(noRationale.isError).toBe(true);
-    expect(noRationale.text).toContain("recommendationRationale");
-
-    // With recommendationRationale -> accepted; verify estimates & stale/current status on boundary dates.
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-03T12:00:00Z")); // 2026-09-04 is day 90 (current)
-    const withRationale = await proposeTool.execute(makeV2Proposal({
-      recommendedCompositionId: "balanced",
-      recommendationRationale: "Higher synthesis tier justifies extra cost.",
-    }), toolCtx(lead.id));
-    expect(withRationale.isError).toBeUndefined();
-
-    const day90View = (await readSwarmProposals({ workspaceId: "wks" }, f.ctx)).proposals[0]!;
-    expect(day90View.kind === "members" && day90View.schemaVersion === 2).toBe(true);
-    if (day90View.kind === "members" && day90View.schemaVersion === 2) {
-      expect(day90View.estimates).toEqual([
-        { id: "economy", knownSum: 2, missingMemberIds: [], knowledge: [{ reference: "test/m", status: "current" }] },
-        { id: "balanced", knownSum: 5, missingMemberIds: [], knowledge: [{ reference: "test/alternative", status: "current" }] },
-      ]);
-    }
-
-    // Advance one day -> day 91 -> knowledge refs become stale; remove altTier -> partially unknown (missingMemberIds).
-    vi.setSystemTime(new Date("2026-12-04T12:00:00Z"));
-    const day91View = (await readSwarmProposals({ workspaceId: "wks" }, f.ctx)).proposals[0]!;
-    if (day91View.kind === "members" && day91View.schemaVersion === 2) {
-      expect(day91View.estimates.every(e => e.knowledge[0]?.status === "stale")).toBe(true);
-    }
-
-    await seedModelsYaml(f.root, { testMTier: 2, verifiedAt: "2026-12-03" }); // altTier removed
-    const missingView = (await readSwarmProposals({ workspaceId: "wks" }, f.ctx)).proposals[0]!;
-    if (missingView.kind === "members" && missingView.schemaVersion === 2) {
-      expect(missingView.estimates.find(e => e.id === "balanced")).toEqual({
-        id: "balanced", knownSum: 0, missingMemberIds: ["qa-1"], knowledge: [{ reference: "test/alternative", status: "missing" }],
-      });
-    }
-
-    // Partially unknown composition recommended over complete known-cost composition without rationale -> rejected.
-    const partialNoRationale = validateMemberProposalV2(makeV2Proposal({ recommendedCompositionId: "balanced" }), team, catalogSnapshot(), undefined);
-    // When both lack knowledge entries, neither is known complete, so estimateCompositions records missingMemberIds for both.
-    expect(estimateCompositions(MemberProposalV2Schema.parse(makeV2Proposal()), undefined, new Date())).toEqual([
-      { id: "economy", knownSum: 0, missingMemberIds: ["qa-1"], knowledge: [{ reference: "test/m", status: "missing" }] },
-      { id: "balanced", knownSum: 0, missingMemberIds: ["qa-1"], knowledge: [{ reference: "test/alternative", status: "missing" }] },
-    ]);
-    expect(partialNoRationale.proposal).toBeDefined();
-
-    const mixedRes = await proposeTool.execute(makeV2Proposal({ recommendedCompositionId: "balanced" }), toolCtx(lead.id));
-    expect(mixedRes.isError).toBe(true);
-    expect(mixedRes.text).toContain("recommendationRationale");
-  });
-
-  it("rejects new v1 submissions and renders legacy v1 files as needs-resubmission and non-selectable", async () => {
-    const { f, team, lead, proposeTool, toolCtx } = await setupTeam();
-    const v1Reject = await proposeTool.execute({
-      title: "Old v1", rationale: "Legacy",
-      roles: [{ id: "qa", name: "QA", promptBody: "Test" }],
-      members: [{ id: "qa-1", roleId: "qa", launchSnapshot: { provider: "test", model: "m" } }],
-    }, toolCtx(lead.id));
-    expect(v1Reject.isError).toBe(true);
 
     const legacyId = "22222222-2222-4222-8222-222222222222";
     const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
@@ -479,123 +297,13 @@ describe("TASK-017 2 & 3. Compositions, cost computation, recommendation rationa
       },
       validation: { checkedAt: "2026-12-03T01:00:00.000Z", issues: [], canSpawnRoleIds: [] },
     }) + "\n");
+    const listed = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
+    expect(listed.proposals.some(p => p.kind === "spawn" && p.proposalId === legacyId)).toBe(false);
+    expect(listed.proposals).toHaveLength(1);
 
-    const list = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(list.proposals).toHaveLength(1);
-    expect(list.proposals[0]).toMatchObject({ kind: "members", schemaVersion: 1, status: "needs-resubmission" });
-
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId: legacyId, compositionId: "economy", overrides: {},
-    }, f.ctx)).rejects.toThrow(/version 2/i);
-  });
-});
-
-describe("TASK-017 4. Selection, catalog validation, append-only concurrency, no Apply, and 4 languages", () => {
-  it("validates catalog choices/features, saves append-only <id>.selection.<n>.json without mutating earlier files, preserves overrides across nulls/concurrency, and has no Apply", async () => {
-    const { f, team, lead, proposeTool, toolCtx } = await setupTeam();
-    (f.ctx.paseo.providers as unknown as {
-      listFeatures: (opts: { featureValues?: Record<string, unknown> }) => Promise<unknown>;
-    }).listFeatures = vi.fn(async () => ({
-      provider: "test/alternative",
-      requestId: "f1",
-      fetchedAt: new Date().toISOString(),
-      error: null,
-      features: [
-        { id: "sandbox", type: "toggle" },
-        { id: "effort", type: "select", options: [{ id: "max", label: "Max" }] },
-      ],
-    }));
-
-    const submit = await proposeTool.execute(makeV2Proposal(), toolCtx(lead.id));
-    expect(submit.isError).toBeUndefined();
-    const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
-
-    // Off-catalog overrides (provider, model, mode, thinking, feature, unknown member/composition) rejected.
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId, compositionId: "missing-comp", overrides: {},
-    }, f.ctx)).rejects.toThrow(/composition not found/i);
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId, compositionId: "economy", overrides: { ghost: { model: "alternative" } },
-    }, f.ctx)).rejects.toThrow(/member of the selected composition/i);
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId, compositionId: "economy", overrides: { "qa-1": { model: "hidden" } },
-    }, f.ctx)).rejects.toThrow(/launch settings/i);
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId, compositionId: "economy", overrides: { "qa-1": { thinkingOptionId: "ultra" } },
-    }, f.ctx)).rejects.toThrow(/launch settings/i);
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId, compositionId: "economy", overrides: { "qa-1": { model: "alternative", featureValues: { effort: "bogus" } } },
-    }, f.ctx)).rejects.toThrow(/provider features/i);
-
-    // Selection 1 with custom overrides + features.
-    const sel1 = await selectMemberProposal({
-      workspaceId: "wks",
-      proposalId,
-      compositionId: "balanced",
-      overrides: { "qa-1": { model: "m", modeId: "auto", thinkingOptionId: "medium", featureValues: { sandbox: true } } },
-    }, f.ctx);
-    expect(sel1).toMatchObject({
-      proposalId,
-      sequence: 1,
-      compositionId: "balanced",
-      overrides: { "qa-1": { model: "m", modeId: "auto", thinkingOptionId: "medium", featureValues: { sandbox: true } } },
-    });
-
-    const dir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
-    const sourcePath = join(dir, `${proposalId}.json`);
-    const sourceBytes = await readFile(sourcePath, "utf8");
-    const sel1Path = join(dir, `${proposalId}.selection.1.json`);
-    const sel1Bytes = await readFile(sel1Path, "utf8");
-
-    // Concurrent selections serialize under Project lock and append .selection.2.json & .selection.3.json without modifying .selection.1.json or source proposal.
-    const [r2, r3] = await Promise.all([
-      selectMemberProposal({
-        workspaceId: "wks", proposalId, compositionId: "economy",
-        overrides: { "qa-1": { modeId: null, thinkingOptionId: null, featureValues: null } },
-      }, f.ctx),
-      selectMemberProposal({
-        workspaceId: "wks", proposalId, compositionId: "economy",
-        overrides: { "qa-1": { provider: "other", model: "m", modeId: "auto", thinkingOptionId: null } },
-      }, f.ctx),
-    ]);
-    expect([r2.sequence, r3.sequence].sort()).toEqual([2, 3]);
-    expect(await readFile(sourcePath, "utf8")).toBe(sourceBytes);
-    expect(await readFile(sel1Path, "utf8")).toBe(sel1Bytes);
-    expect(existsSync(join(dir, `${proposalId}.selection.2.json`))).toBe(true);
-    expect(existsSync(join(dir, `${proposalId}.selection.3.json`))).toBe(true);
-
-    // Malformed stored proposal JSON fails with a generic error without leaking raw JSON syntax errors.
-    const corruptId = "33333333-3333-4333-8333-333333333333";
-    await writeFile(join(dir, `${corruptId}.json`), "{broken_json");
-    await expect(selectMemberProposal({
-      workspaceId: "wks", proposalId: corruptId, compositionId: "economy", overrides: {},
-    }, f.ctx)).rejects.toThrow("The stored member proposal is invalid.");
-
-    // Reading proposals preserves latest selection without overwriting user overrides or creating sessions.
-    const views = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    const v = views.proposals[0]!;
-    if (v.kind === "members" && v.schemaVersion === 2) {
-      expect(v.selection?.sequence).toBe(3);
-      expect(v.selection?.overrides).toEqual(r3.sequence === 3 ? r3.overrides : r2.overrides);
-    }
-    expect(f.creates.some(c => c.labels[MEMBER_LABEL] === "qa-1")).toBe(false);
-
-    // UI static guards: catalogOnly & Map-backed drafts in MemberProposalReview, NO Apply action, 4-language parity.
-    const reviewUi = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
+    expect(existsSync(resolve(__dirname, "../client/MemberProposalReview.tsx"))).toBe(false);
     const proposalsUi = readFileSync(resolve(__dirname, "../client/SwarmProposals.tsx"), "utf8");
-    expect(reviewUi).toContain("catalogOnly");
-    expect(reviewUi).toContain("new Map");
-    expect(reviewUi).toContain("researchMemberSelectionRpc");
-    expect(reviewUi).not.toMatch(/\bresearchApplyRpc\b|\bapplyResearch\b/i);
     expect(proposalsUi).not.toMatch(/\bresearchApplyRpc\b|\bapplyResearch\b/i);
-    expect(proposalsUi).toContain("memberProposal.legacy");
-    expect(reviewUi).toContain("colors.");
-    expect(reviewUi).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(en.memberProposal.legacy).toMatch(/v1|resubmission/i);
-    for (const resource of [en, ko, ja, zh]) {
-      expect(Object.keys(resource.memberProposal).sort()).toEqual(Object.keys(en.memberProposal).sort());
-      for (const value of Object.values(resource.memberProposal)) expect(value.trim().length).toBeGreaterThan(0);
-    }
   });
 });
 
@@ -658,20 +366,20 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
     expect(corrupt.isError).toBe(true);
   });
 
-  it("enforces swarm.propose on propose tools and either read grant on swarm_model_guide across live revocations", async () => {
-    const { f, team, lead, proposeTool, guideTool, proposeGuideTool, toolCtx } = await setupTeam();
+  it("enforces swarm.spawn and swarm.propose and either read grant on swarm_model_guide across live revocations", async () => {
+    const { f, team, lead, spawnTool, guideTool, proposeGuideTool, toolCtx } = await setupTeam();
     expect(ResearchTeamSchema.safeParse({
       ...team,
       roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.propose" }, { capability: "paseo.read" }] } : role),
     }).success).toBe(true);
 
-    // Grant only paseo.read -> swarm_model_guide allowed, swarm_propose_members & swarm_propose_model_guide denied.
+    // Grant only paseo.read -> swarm_model_guide allowed, spawnTool & swarm_propose_model_guide denied.
     await writeFile(join(f.root, ".agents/swarms/research.yaml"), serializeTeamConfig("research.yaml", {
       ...team,
       roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "paseo.read" }] } : role),
     }));
     expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBeUndefined();
-    expect((await proposeTool.execute(makeV2Proposal(), toolCtx(lead.id))).isError).toBe(true);
+    expect((await spawnTool.execute(makeSpawnRequest(), toolCtx(lead.id))).isError).toBe(true);
     expect((await proposeGuideTool.execute({
       upserts: [{
         modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],
@@ -679,19 +387,15 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
       }],
     }, toolCtx(lead.id))).isError).toBe(true);
 
-    // Switch to only swarm.propose -> both proposal and guide reads pass without a reset.
+    // Switch to only swarm.propose -> model guide reads and guide proposals pass, spawn remains denied without swarm.spawn.
     await writeFile(join(f.root, ".agents/swarms/research.yaml"), serializeTeamConfig("research.yaml", {
       ...team,
       roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.propose" }] } : role),
     }));
     expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBeUndefined();
-    // Proposing team.message / paseo.read exceeds the Orchestrator's swarm.propose-only grant ceiling:
-    expect((await proposeTool.execute(makeV2Proposal(), toolCtx(lead.id))).isError).toBe(true);
-    // Proposing only advisory native capabilities succeeds under swarm.propose:
-    const nativeOnlyProposal = makeV2Proposal({
-      roles: [{ id: "qa", name: "QA", promptBody: "Check.", grants: [{ capability: "files.read" }] }],
-    });
-    expect((await proposeTool.execute(nativeOnlyProposal, toolCtx(lead.id))).isError).toBeUndefined();
+    expect((await spawnTool.execute(makeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "Check.", grants: [{ capability: "files.read" }] },
+    }), toolCtx(lead.id))).isError).toBe(true);
     expect((await proposeGuideTool.execute({
       upserts: [{
         modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],
@@ -699,13 +403,30 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
       }],
     }, toolCtx(lead.id))).isError).toBeUndefined();
 
+    // Switch to only swarm.spawn -> empty-grant spawn allowed immediately, model guide tools denied.
+    const noExtraGrantsSpawn = makeSpawnRequest({
+      role: { id: "qa", name: "QA", promptBody: "Check.", grants: [] },
+    });
+    await writeFile(join(f.root, ".agents/swarms/research.yaml"), serializeTeamConfig("research.yaml", {
+      ...team,
+      roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.spawn" }] } : role),
+    }));
+    expect((await spawnTool.execute(noExtraGrantsSpawn, toolCtx(lead.id))).isError).toBeUndefined();
+    expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBe(true);
+    expect((await proposeGuideTool.execute({
+      upserts: [{
+        modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],
+        costTier: { value: 2, basis: "inferred" }, speedTier: { value: 4, basis: "inferred" }, sources: [], verifiedAt: "2026-12-03",
+      }],
+    }, toolCtx(lead.id))).isError).toBe(true);
+
     // grants: [] denies all three tools immediately.
     await writeFile(join(f.root, ".agents/swarms/research.yaml"), serializeTeamConfig("research.yaml", {
       ...team,
       roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [] } : role),
     }));
     expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBe(true);
-    expect((await proposeTool.execute(nativeOnlyProposal, toolCtx(lead.id))).isError).toBe(true);
+    expect((await spawnTool.execute(noExtraGrantsSpawn, toolCtx(lead.id))).isError).toBe(true);
     expect((await proposeGuideTool.execute({
       upserts: [{
         modelId: "m", vendor: "V", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: [],

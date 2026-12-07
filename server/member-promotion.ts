@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { CONFIG_LABEL, PackageResearchTeamSchema, ResearchTeamSchema } from "../shared/research-team";
+import { CONFIG_LABEL, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import type { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "../shared/research-rpc";
 import { activeGenerated, effectiveGenerated, generatedHash, generatedStore } from "./generated-layer";
 import { assertNoPendingMigration } from "./migration-guard";
-import { generatedAgents } from "./member-approvals";
+import { generatedAgents } from "./generated-members";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { commitPromotion, promotionCommitted, readPromotion, writePromotion, type PromotionRecord } from "./promotion-records";
 import { compiled, readResearchRuntimeFile, researchContext, withProjectWriteLock } from "./research-team";
@@ -49,7 +49,7 @@ async function planPromotion(input: Request, paseo: Api, context: Awaited<Return
     ...own.team.roles.map(role => role.id.toLowerCase()),
     ...effective.members.filter(member => !originals.has(member.id)).map(member => member.roleId.toLowerCase()),
   ]);
-  const prompts = new Map<string, { path: string; body: string; sourceRole: string; role: PreviewItem["role"] }>();
+  const prompts = new Map<string, { path: string; body: string; sourceRole: string; role: ResearchTeam["roles"][number] }>();
   const items: PreviewItem[] = [];
   const bindings: PromotionRecord["items"] = [];
   const packageDir = swarmPackageDirectory(own.file);

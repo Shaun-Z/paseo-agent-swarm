@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
-import { MemberSelectionSchema } from "../shared/member-proposal-v2";
+import { MemberSelectionSchema } from "../shared/generated-receipt";
 import { MEMBER_LABEL, TEAM_LABEL, canonical, MemberSchema, ResearchIdSchema, ResearchRoleSchema, type ResearchTeam } from "../shared/research-team";
 import type { SpawnPolicy, SpawnRateStatus } from "../shared/spawn-policy";
 import { utf8Bytes } from "../shared/swarm-proposal";

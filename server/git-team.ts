@@ -1,3 +1,4 @@
+import { teamForWorkspaceTitle } from "./team-workspaces";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
@@ -78,10 +79,10 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
   return withGitSource(input.sourceId, input, paseo, async (source, lockedProject) => {
     const { team: remote, prompts: sourcePrompts, records: sourceRecords, source: configSource } = await extractGitTeam(source.snapshot, input.configFile);
     return withProjectWriteLock(source.root, async () => {
-      const { project, workspace, workspaces, listing, own: workspaceTeam } = await researchContext(input, paseo, lockedProject);
+      const { project, workspace, workspaces, listing, resolution, own: workspaceTeam } = await researchContext(input, paseo, lockedProject);
       if (listing.errors.length) throw new Error(listing.errors.join("\n"));
       const workspaceName = workspace ? workspaceLabel(workspace) : input.workspaceName || remote.workspace;
-      const own = workspaceTeam ?? listing.teams.find(entry => entry.team.workspace.toLowerCase() === workspaceName.toLowerCase());
+      const own = workspace ? workspaceTeam : teamForWorkspaceTitle(resolution, workspaceName);
       if (own && swarmPackageDirectory(own.file)) throw new Error("Git import is not supported into a Swarm package.");
       const teamId = own?.team.id ?? remote.id;
       const store = await resolveTeamStorageRoot(source.root, teamId);
@@ -93,7 +94,7 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
         commonPromptFiles: remote.commonPromptFiles.map(destination), roles: remote.roles.map(role => ({ ...role, promptFiles: role.promptFiles.map(destination) })) };
       const prompts = new Map([...sourcePrompts].map(([path, text]) => [destination(path), text]));
       if (listing.teams.some(entry => entry.file !== own?.file && entry.team.id.toLowerCase() === incoming.id.toLowerCase())) throw new Error(`Swarm ID ${incoming.id} already belongs to another Workspace`);
-      const before = own?.team ?? null, file = own?.file ?? teamFileFor(incoming, listing.teams, listing.names);
+      const before = own?.team ?? null, file = own?.file ?? teamFileFor(incoming, [], listing.names);
       const fileSource = await projectImportText(source.root, file);
       const changes = gitTeamChanges(before, incoming), baseline = new Map<string, string | null>();
       let localBytes = Buffer.byteLength(fileSource ?? "");
@@ -112,7 +113,7 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
       const planId = randomUUID();
       // Replacing a comparison bounds retained prompt contents without discarding its fetched commit.
       for (const [id, plan] of plans) if (plan.sourceId === input.sourceId) plans.delete(id);
-      plans.set(planId, { sourceId: input.sourceId, file, fileSource, configSource: /\.ya?ml$/i.test(input.configFile) ? configSource : "", before, incoming, changes, prompts, records, baseline, store, workspaceId: workspace?.id ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && workspaceLabel(entry).toLowerCase() === workspaceName.toLowerCase())?.id });
+      plans.set(planId, { sourceId: input.sourceId, file, fileSource, configSource: /\.ya?ml$/i.test(input.configFile) ? configSource : "", before, incoming, changes, prompts, records, baseline, store, workspaceId: workspace?.id ?? (own && resolution.byTeamFile.get(own.file)?.id) ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && !resolution.byWorkspaceId.has(entry.id) && workspaceLabel(entry).toLowerCase() === workspaceName.toLowerCase())?.id });
       return { planId, commit: source.snapshot.commit, configFile: input.configFile, before, incoming, changes };
     });
   });
@@ -153,11 +154,16 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
   if (!plan) throw new Error("Git comparison expired. Compare again before importing.");
   return withGitSource(plan.sourceId, input, paseo, (source, project) => withProjectWriteLock(source.root, async () => {
     if (plans.get(input.planId) !== plan) throw new Error("Git comparison expired. Compare again before importing.");
-    const { listing, workspace, workspaces } = await researchContext(input, paseo, project);
+    const { listing, workspace, workspaces, resolution } = await researchContext(input, paseo, project);
     if (listing.errors.length) throw new Error(listing.errors.join("\n"));
     const own = listing.teams.find(entry => entry.file === plan.file);
+    if (workspace && own && resolution.byWorkspaceId.get(workspace.id)?.file !== own.file) throw new Error("The Workspace binding changed after comparison. Compare again before importing.");
     if (canonical(own?.team ?? null) !== canonical(plan.before) || await projectImportText(source.root, plan.file) !== plan.fileSource || workspace && workspaceLabel(workspace) !== plan.incoming.workspace) throw new Error("The local swarm changed after comparison. Compare again before importing.");
-    if (listing.teams.some(entry => entry.file !== plan.file && (entry.team.id.toLowerCase() === plan.incoming.id.toLowerCase() || entry.team.workspace.toLowerCase() === plan.incoming.workspace.toLowerCase()))) throw new Error("Another swarm now uses this Swarm ID or Workspace. Compare again.");
+    const titleOwner = teamForWorkspaceTitle(resolution, plan.incoming.workspace);
+    if ((titleOwner && titleOwner.file !== plan.file) || listing.teams.some(entry => entry.file !== plan.file &&
+        (entry.team.id.toLowerCase() === plan.incoming.id.toLowerCase() || (!own && entry.team.workspace.toLowerCase() === plan.incoming.workspace.toLowerCase())))) {
+      throw new Error("Another swarm now uses this Swarm ID or Workspace title. Apply any renamed Workspace first, then compare again; no files were changed.");
+    }
     if (await resolveTeamStorageRoot(source.root, plan.incoming.id) !== plan.store) throw new Error("Swarm storage changed after comparison. Compare again before importing.");
     for (const [path, before] of plan.baseline) if (!plan.records.has(path) && await projectImportText(source.root, path) !== before) throw new Error(`Local file changed after comparison: ${path}. Compare again.`);
     if (input.selected.some(id => !plan.changes.some(change => change.id === id))) throw new Error("Unknown Git change selection");
@@ -172,7 +178,7 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     }
     const selectedRecords = new Set(recordWrites.map(write => write.file));
     for (const path of (team.recordFiles ?? []).map(promptImportPath)) if (!selectedRecords.has(path) && !await projectFileInfo(source.root, path)) throw new Error(`Required shared record is missing: ${path}. Select its import or keep the local record list.`);
-    const workspaceId = plan.workspaceId ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt &&
+    const workspaceId = plan.workspaceId ?? (own && resolution.byTeamFile.get(own.file)?.id) ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && !resolution.byWorkspaceId.has(entry.id) &&
       workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase())?.id;
     const writes = [...promptWrites, ...recordWrites, ...await researchDefinitionWrites(source.root, project.id, workspaceId, plan.file, plan.before, team, plan.fileSource ?? (plan.configSource || undefined))];
     const ignore = await teamIgnoreWrite(source.root, plan.store);

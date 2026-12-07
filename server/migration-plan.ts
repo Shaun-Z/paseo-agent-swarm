@@ -34,10 +34,10 @@ export async function readMigrationPrompt(root: string, path: string) {
   return readFile(join(root, path));
 }
 
-export function existingMigrationTargets({ project, own, listing, workspaces }: Context) {
+export function existingMigrationTargets({ own, listing, resolution }: Context) {
   return listing.teams.filter(entry => entry.team.id !== own?.team.id && !teamFileErrors(listing, entry.file).length).map(({ file, team }) => ({
-    file, teamId: team.id, workspace: team.workspace,
-    workspaceId: workspaces.find(ws => ws.projectId === project.id && !ws.archivingAt && key(workspaceLabel(ws)) === key(team.workspace))?.id ?? null,
+    file, teamId: team.id, workspace: resolution.byTeamFile.get(file) ? workspaceLabel(resolution.byTeamFile.get(file)!) : team.workspace,
+    workspaceId: resolution.byTeamFile.get(file)?.id ?? null,
   }));
 }
 
@@ -48,8 +48,7 @@ async function resolveTarget(input: MemberMigrationRequest, context: Context, ro
     if (key(target.teamId) === key(own!.team.id)) throw new Error("Choose a different Swarm.");
     const candidate = existingMigrationTargets(context).find(entry => entry.teamId === target.teamId);
     if (!candidate) throw new Error("The target Swarm is unavailable in this Project.");
-    const matching = workspaces.filter(ws =>
-      ws.projectId === project.id && !ws.archivingAt && key(workspaceLabel(ws)) === key(candidate.workspace));
+    const matching = workspaces.filter(ws => ws.id === candidate.workspaceId && !ws.archivingAt);
     if (matching.length > 1) throw new Error("The target Swarm matches multiple active Workspaces.");
     const workspace = matching[0];
     if (workspace && await realpath(workspace.workspaceDirectory).catch(() => null) !== root) {

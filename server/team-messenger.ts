@@ -17,7 +17,7 @@ import { teamFeedFile } from "../shared/team-storage";
 import { allPages } from "./pagination";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { exclusive, readResearchRuntime, researchContext, withProjectWriteLock } from "./research-team";
-import { projectOf, projectTeams, resolveProjectTeam, teamFileErrors } from "./team-directory";
+import { projectOf, projectTeamWorkspaces, resolveProjectTeam, teamFileErrors } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "./generated-layer";
 
@@ -219,11 +219,12 @@ export function createTeamSendMessageTool(params: MessengerScope) {
       catch (error) { return { isError: true, text: `Could not read the Project checkout: ${String(error)}` }; }
       const acquireOutboxLock = Symbol("Provider queue requires outbox lock");
       const prepare = (outboxLocked: boolean) => exclusive(`${root}:${params.teamId}:feed`, async () => {
-        const { own, errors } = resolveProjectTeam(await projectTeams({ id: params.projectId, name: params.projectName, root }), params.teamId, params.teamFile);
+        const resolution = await projectTeamWorkspaces({ id: params.projectId, name: params.projectName, root }, params.paseo);
+        const { own, errors } = resolveProjectTeam(resolution.listing, params.teamId, params.teamFile);
         if (errors.length) {
           return { isError: true, text: `Swarm configuration has errors: ${errors.join("; ")}` };
         }
-        if (!own) {
+        if (!own || resolution.byWorkspaceId.get(params.workspaceId)?.file !== own.file) {
           return { isError: true, text: `Swarm ${params.teamId} is no longer configured in this Project.` };
         }
         let generated: ReturnType<typeof effectiveGenerated>;
@@ -505,11 +506,10 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
     async authorized(item) {
       const { fromAgentId, fromMemberId, toAgentId, toMemberId } = item.message;
       await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
-      const { own: current, errors } = resolveProjectTeam(await projectTeams({
-        id: scope.projectId, name: scope.projectId, root: scope.root,
-      }), scope.teamId);
+      const resolution = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
+      const { own: current, errors } = resolveProjectTeam(resolution.listing, scope.teamId);
       if (errors.length) throw new Error("The Swarm definition is changing.");
-      if (!current) return false;
+      if (!current || resolution.byWorkspaceId.get(scope.workspaceId)?.file !== current.file) return false;
       const runtime = await readResearchRuntime(scope.root, scope.teamId);
       const bound = (memberId: string, agentId: string) => {
         if (runtime?.workspaceId !== scope.workspaceId) return false;
@@ -545,13 +545,14 @@ export async function drainTeamQueue(scope: QueueScope, paseo: Api) {
     await expireOverdueMessages(outbox, Date.now());
     const workspace = await paseo.workspaces.ref(scope.workspaceId).refresh();
     const project = { id: scope.projectId, root: scope.root, name: scope.projectId };
-    const { own, errors } = resolveProjectTeam(await projectTeams(project), scope.teamId);
+    const resolution = await projectTeamWorkspaces(project, paseo);
+    const { own, errors } = resolveProjectTeam(resolution.listing, scope.teamId);
     if (errors.length) {
       await projectOutboxStatus(scope, outbox, paseo);
       return outbox.items.some(needsOutboxWork);
     }
     if (!workspace || workspace.archivingAt || workspace.projectId !== scope.projectId ||
-        await realpath(workspace.workspaceDirectory).catch(() => null) !== scope.root || !own) {
+        await realpath(workspace.workspaceDirectory).catch(() => null) !== scope.root || !own || resolution.byWorkspaceId.get(scope.workspaceId)?.file !== own.file) {
       for (const item of outbox.items) {
         if (isWaiting(item)) {
           item.status = item.status === "sending" ? "uncertain" : "expired";

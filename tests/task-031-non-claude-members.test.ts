@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,13 +9,15 @@ import {
   GENERATED_LABEL,
   generatedEntries,
   generatedHash,
+  generatedPromptFile,
   generatedStore,
+  type GeneratedIntent,
 } from "../server/generated-layer";
+import { applyGeneratedIntent, generatedMemberProfile, requireAcknowledgements } from "../server/generated-members";
 import { generatedHarnessVersion, openCodeLimits } from "../server/generated-providers";
-import { approveMemberProposal } from "../server/member-approvals";
-import { selectMemberProposal } from "../server/member-selections";
-import { applyResearch, readResearch } from "../server/research-team";
-import { readSwarmProposals } from "../server/swarm-proposals";
+import { applyResearch, readResearch, researchContext, withProjectWriteLock } from "../server/research-team";
+import { generatedLimit } from "../shared/generated-profiles";
+import { MemberSelectionSchema } from "../shared/generated-receipt";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { en, ja, ko, zh } from "../shared/messages";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
@@ -239,83 +242,109 @@ async function setupHarness(opts: {
   const team = teamFixture();
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, ctx);
   const lead = f.agents.find(a => a.labels[MEMBER_LABEL] === "lead")!;
-  const session = await teamSessionEnvironment({
-    request: {
-      agentId: lead.id, workspaceId: "wks", cwd: f.root, provider: "test", purpose: "interactive",
-      reason: "resume", title: "lead", background: false,
-      labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: "lead" }, metadata: {}, tools: [], mcpServers: {}, env: {},
-    },
-  }, ctx as never);
-  const proposeTool = session!.tools.find(t => t.name === "swarm_propose_members")!;
 
-  async function proposeMixed(overrideRoles?: unknown[]) {
-    const sub = await proposeTool.execute({
-      title: "Mixed provider members",
-      rationale: "Compare OpenCode, Pi, Claude and Codex.",
-      recommendedCompositionId: "mixed",
-      roles: overrideRoles ?? [
-        {
-          id: "reader",
-          name: "Reader",
-          promptBody: "Read project files safely.",
-          grants: [
-            { capability: "files.read", scope: ["src/**"] },
-            { capability: "web.search" },
-            { capability: "web.fetch" },
-            { capability: "team.message", scope: ["lead"] },
-          ],
-        },
-        {
-          id: "writer",
-          name: "Writer",
-          promptBody: "Write files or run tasks.",
-          grants: [
-            { capability: "files.read", scope: ["src/**"] },
-            { capability: "files.write", scope: ["src/**"] },
-            { capability: "team.message", scope: ["lead"] },
-          ],
-        },
+  const DEFAULT_ROLES = [
+    {
+      id: "reader",
+      name: "Reader",
+      promptBody: "Read project files safely.",
+      grants: [
+        { capability: "files.read" as const, scope: ["src/**"] },
+        { capability: "web.search" as const },
+        { capability: "web.fetch" as const },
+        { capability: "team.message" as const, scope: ["lead"] },
       ],
-      compositions: [
-        {
-          id: "mixed",
-          label: "Mixed OpenCode + Pi",
-          tier: "economy",
-          rationale: "OpenCode reader plus Pi writer.",
-          members: [
-            { id: "oc-1", roleId: "reader", knowledgeRefs: ["opencode/deepseek-free"], launchSnapshot: { provider: "opencode", model: "deepseek-free" } },
-            { id: "pi-1", roleId: "writer", knowledgeRefs: ["pi/deepseek-flash"], launchSnapshot: { provider: "pi", model: "deepseek-flash" } },
-          ],
-        },
-        {
-          id: "claude-pair",
-          label: "Claude pair",
-          tier: "balanced",
-          rationale: "Claude comparison.",
-          members: [
-            { id: "oc-1", roleId: "reader", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet", modeId: "acceptEdits" } },
-            { id: "pi-1", roleId: "writer", knowledgeRefs: ["claude/sonnet"], launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" } },
-          ],
-        },
+    },
+    {
+      id: "writer",
+      name: "Writer",
+      promptBody: "Write files or run tasks.",
+      grants: [
+        { capability: "files.read" as const, scope: ["src/**"] },
+        { capability: "files.write" as const, scope: ["src/**"] },
+        { capability: "team.message" as const, scope: ["lead"] },
       ],
-    }, { agent: { id: lead.id, workspaceId: "wks" } } as never);
-    expect(sub.isError, sub.text).toBeUndefined();
-    const proposalId = (sub.structuredContent as { proposalId: string }).proposalId;
-    return proposalId;
+    },
+  ];
+
+  type LaunchSpec = Record<string, { provider: string; model: string; modeId?: string; featureValues?: Record<string, boolean | string> }>;
+  function createDraftSpec(composition: "mixed" | "claude-pair" = "mixed", overrides: LaunchSpec = {}) {
+    const proposalId = randomUUID();
+    const sequence = 1;
+    const baseMembers = composition === "mixed"
+      ? [
+          { id: "oc-1", roleId: "reader", launchSnapshot: { provider: "opencode", model: "deepseek-free" } },
+          { id: "pi-1", roleId: "writer", launchSnapshot: { provider: "pi", model: "deepseek-flash" } },
+        ]
+      : [
+          { id: "oc-1", roleId: "reader", launchSnapshot: { provider: "claude", model: "sonnet", modeId: "acceptEdits" } },
+          { id: "pi-1", roleId: "writer", launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" } },
+        ];
+    const members = baseMembers.map(m => ({ ...m, launchSnapshot: { ...m.launchSnapshot, ...(overrides[m.id] ?? {}) } }));
+    const selection = MemberSelectionSchema.parse({
+      proposalId,
+      sequence,
+      compositionId: composition,
+      overrides: {},
+      createdAt: new Date().toISOString(),
+    });
+    return { proposalId, sequence, approvedAt: new Date().toISOString(), selection, roles: DEFAULT_ROLES, members };
   }
 
-  async function selectWith(proposalId: string, compositionId = "mixed", overrides: Record<string, unknown> = {}) {
-    const sel = await selectMemberProposal({ workspaceId: "wks", proposalId, compositionId, overrides: overrides as never }, ctx);
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, ctx)).proposals.find(p => p.id === proposalId);
-    const selectionHash = view?.kind === "members" && view.schemaVersion === 2 ? view.selectionHash! : "";
-    return { sequence: sel.sequence, selectionHash, view };
+  async function applyDraftSpec(
+    spec: ReturnType<typeof createDraftSpec>,
+    acks: { piAcknowledgements?: Record<string, boolean>; acknowledgements?: Record<string, boolean> } = {},
+  ) {
+    return withProjectWriteLock(f.root, async () => {
+      requireAcknowledgements(
+        spec.members.map(m => ({ id: m.id, provider: m.launchSnapshot.provider })),
+        (acks.acknowledgements ?? {}) as Record<string, true>,
+        (acks.piAcknowledgements ?? {}) as Record<string, true>,
+      );
+      const store = (await generatedStore(f.root, f.projects[0]!.id, team.id, true))!;
+      const history = await generatedEntries(store);
+      const previousApproval = history.find(entry => entry.status === "approved" && entry.intent.proposalId === spec.proposalId);
+      if (previousApproval) {
+        return { status: "approved" as const, memberIds: previousApproval.intent.members.map(member => member.id) };
+      }
+      const versions = new Map<string, Promise<string>>();
+      const members = await Promise.all(spec.members.map(member => {
+        const grants = spec.roles.find(r => r.id === member.roleId)!.grants;
+        return generatedMemberProfile(ctx.paseo, { id: member.id, name: member.id, roleId: member.roleId }, member.launchSnapshot, grants, versions);
+      }));
+      const key = `${spec.proposalId}.${spec.sequence}`;
+      const prompts = new Map(spec.roles.map(role => [role.id, role.promptBody]));
+      const intent: GeneratedIntent = {
+        policyRevision: 1,
+        projectId: f.projects[0]!.id,
+        workspaceId: "wks",
+        teamId: team.id,
+        orchestratorMemberId: team.orchestratorMemberId,
+        proposalId: spec.proposalId,
+        tier: spec.selection.compositionId === "mixed" ? "economy" : "balanced",
+        approvedAt: spec.approvedAt,
+        selectionHash: generatedHash(spec.selection),
+        selection: spec.selection,
+        roles: spec.roles.map(role => ({
+          id: role.id,
+          name: role.name,
+          promptFiles: [generatedPromptFile(store, role.id, key)],
+          promptHash: generatedHash(role.promptBody),
+          grants: role.grants,
+        })),
+        members,
+      };
+      const context = await researchContext({ workspaceId: "wks" }, ctx.paseo);
+      return applyGeneratedIntent(context, ctx.paseo, store, intent, prompts, history);
+    });
   }
 
   return {
     f, paseoHome, team, lead, ctx, reloadCalls, commandCalls,
     setCreateError(fn: typeof createError) { createError = fn; },
     setCommandBehavior(fn: typeof commandBehavior) { commandBehavior = fn; },
-    proposeMixed, selectWith,
+    createDraftSpec,
+    applyDraftSpec,
   };
 }
 
@@ -358,45 +387,38 @@ describe("TASK-031 1. OpenCode options, Role refusals, and v2 service-version ve
       xdgStateHome: xdgState,
       diagnostic: async provider => ({ diagnostic: provider === "opencode" ? diagText : "  Version: 1.8.0\n" }),
     });
-    const proposalId = await h.proposeMixed();
-    const sel = await h.selectWith(proposalId, "mixed");
+    const spec = h.createDraftSpec("mixed");
 
     // 1) service.json missing -> fails closed despite Version: opencode v2.4.4
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/verifiable OpenCode v2/i);
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/verifiable OpenCode v2/i);
 
     // 2) service.json with mismatched URL -> fails closed
     await writeFile(join(xdgState, "opencode/service.json"), JSON.stringify({ url: "http://127.0.0.1:4999", version: "2.4.4" }));
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/verifiable OpenCode v2/i);
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/verifiable OpenCode v2/i);
 
     // 3) service.json with version < 2.0.10 -> fails closed
     await writeFile(join(xdgState, "opencode/service.json"), JSON.stringify({ url: "http://127.0.0.1:4096", version: "2.0.9" }));
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/verifiable OpenCode v2/i);
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/verifiable OpenCode v2/i);
 
     // 4) non-loopback endpoint -> fails closed even if service.json has that URL
     diagText = "OpenCode server: https://remote.example:4096\n  Version: opencode v2.4.4\n";
     await writeFile(join(xdgState, "opencode/service.json"), JSON.stringify({ url: "https://remote.example:4096", version: "2.4.4" }));
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/verifiable OpenCode v2/i);
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/verifiable OpenCode v2/i);
 
     // Verify invalid OpenCode modes, auto_accept: true override, and Pi < 1.8.0 are refused BEFORE approval commits.
     await writeFile(join(xdgState, "opencode/service.json"), JSON.stringify({ url: "http://127.0.0.1:4096", version: "2.0.10" }));
     diagText = "OpenCode server: http://127.0.0.1:4096\n  Version: opencode v2.4.4\n";
-    const badModeSel = await h.selectWith(proposalId, "mixed", { "oc-1": { modeId: "acceptEdits" } });
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...badModeSel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/OpenCode members cannot use the selected mode/i);
+    const badModeSpec = h.createDraftSpec("mixed", { "oc-1": { provider: "opencode", model: "deepseek-free", modeId: "acceptEdits" } });
+    await expect(h.applyDraftSpec(badModeSpec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/OpenCode members cannot use the selected mode/i);
 
-    const badFeatureSel = await h.selectWith(proposalId, "mixed", { "oc-1": { featureValues: { auto_accept: true } } });
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...badFeatureSel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/Unsupported provider feature/i);
+    const badFeatureSpec = h.createDraftSpec("mixed", { "oc-1": { provider: "opencode", model: "deepseek-free", featureValues: { auto_accept: true } } });
+    await expect(h.applyDraftSpec(badFeatureSpec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/Unsupported provider feature/i);
 
     await expect(generatedHarnessVersion({
       ...h.ctx.paseo,
@@ -407,10 +429,7 @@ describe("TASK-031 1. OpenCode options, Role refusals, and v2 service-version ve
     } as never, "pi")).rejects.toThrow(/Pi 1\.x installation \(1\.8\.0 or later\)/i);
 
     // 5) Matching loopback service.json >= 2.0.10 (2.0.10 while CLI is 2.4.4) -> succeeds and records SERVICE version 2.0.10!
-    const validSel = await h.selectWith(proposalId, "mixed");
-    const res = await approveMemberProposal({
-      workspaceId: "wks", proposalId, ...validSel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx);
+    const res = await h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } });
     expect(res).toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
 
     const store = await generatedStore(h.f.root, h.f.projects[0]!.id, h.team.id, true);
@@ -431,25 +450,21 @@ describe("TASK-031 1. OpenCode options, Role refusals, and v2 service-version ve
 describe("TASK-031 2. Pi acknowledgement, get_state rollback, dormant pre-commit gate, and Phase-2 structural guard", () => {
   it("requires exact per-member Pi acknowledgement, records profile + approvedAt receipt, skips reload/commands for Pi, and blocks unacknowledged receipts", async () => {
     const h = await setupHarness();
-    const proposalId = await h.proposeMixed();
-    const sel = await h.selectWith(proposalId, "mixed");
+    const spec = h.createDraftSpec("mixed");
 
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
 
     // Missing or mismatched acknowledgements fail BEFORE any host receipt or mirror file is written.
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...sel }, h.ctx))
+    await expect(h.applyDraftSpec(spec))
       .rejects.toThrow(/Acknowledge unrestricted Pi access for member pi-1/i);
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...sel, piAcknowledgements: {} }, h.ctx))
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: {} }))
       .rejects.toThrow(/Acknowledge unrestricted Pi access for member pi-1/i);
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true, "oc-1": true },
-    }, h.ctx)).rejects.toThrow(/must refer to Pi members/i);
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true, "oc-1": true } }))
+      .rejects.toThrow(/must refer to Pi members/i);
     expect(await readdir(hostRoot).catch(() => [])).toEqual([]);
 
     // Now approve with exact per-member acknowledgement.
-    const approved = await approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx);
+    const approved = await h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } });
     expect(approved).toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
 
     // OpenCode gets pre+post commands and post-commit reload; Pi skips BOTH commands and reload!
@@ -472,15 +487,14 @@ describe("TASK-031 2. Pi acknowledgement, get_state rollback, dormant pre-commit
 
     // Same-selection idempotent retry also requires Pi acknowledgement and returns original members without re-creating.
     const createsBeforeRetry = h.f.creates.length;
-    await expect(approveMemberProposal({ workspaceId: "wks", proposalId, ...sel }, h.ctx))
+    await expect(h.applyDraftSpec(spec))
       .rejects.toThrow(/Acknowledge unrestricted Pi access for member pi-1/i);
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).resolves.toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
+    await expect(h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } }))
+      .resolves.toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
     expect(h.f.creates).toHaveLength(createsBeforeRetry);
 
     // Structural Phase-2 guard: tampering a Pi host receipt to remove `acknowledged: true` fails generatedEntries validation closed!
-    const key = `${proposalId}.${sel.sequence}`;
+    const key = `${spec.proposalId}.${spec.sequence}`;
     const receiptPath = join(hostRoot, `${key}.json`);
     const rawIntent = JSON.parse(await readFile(receiptPath, "utf8")) as { members: Array<Record<string, unknown>> };
     const tampered = {
@@ -493,16 +507,13 @@ describe("TASK-031 2. Pi acknowledgement, get_state rollback, dormant pre-commit
 
   it("rolls back on Pi get_state create failure without leaks and gates reserved create-time messenger strictly until approval commits", async () => {
     const h = await setupHarness();
-    const proposalId = await h.proposeMixed();
-    const sel = await h.selectWith(proposalId, "mixed");
+    const spec = h.createDraftSpec("mixed");
 
     const secret = "sk-ant-api03-PiGetStateSecretNeverEcho1234567890";
     h.setCreateError((memberId, provider) => provider === "pi" && memberId === "pi-1"
       ? new Error(`get_state timed out after 5000ms (${secret})`) : null);
 
-    const err = await approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx).catch((e: Error) => e);
+    const err = await h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } }).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/Generated member pi-1: Pi initialization timed out\./);
     expect((err as Error).message).not.toContain(secret);
@@ -513,7 +524,7 @@ describe("TASK-031 2. Pi acknowledgement, get_state rollback, dormant pre-commit
     // (1) tool IS attached on reserved create, (2) pre-commit call is REFUSED server-side with zero side effects,
     // (3) post-commit call succeeds with zero reload!
     h.setCreateError(undefined);
-    const key = `${proposalId}.${sel.sequence}`;
+    const key = `${spec.proposalId}.${spec.sequence}`;
     let piPreCommitSession: Awaited<ReturnType<typeof teamSessionEnvironment>> | undefined;
     const realCreate = h.ctx.paseo.workspaces.ref;
     h.ctx.paseo.workspaces.ref = (wsId: string) => {
@@ -561,9 +572,7 @@ describe("TASK-031 2. Pi acknowledgement, get_state rollback, dormant pre-commit
       };
     };
 
-    const retry = await approveMemberProposal({
-      workspaceId: "wks", proposalId, ...sel, piAcknowledgements: { "pi-1": true },
-    }, h.ctx);
+    const retry = await h.applyDraftSpec(spec, { piAcknowledgements: { "pi-1": true } });
     expect(retry).toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
 
     // Now invoke the SAME pre-commit attached tool instance post-commit without calling reload(): succeeds!
@@ -581,56 +590,33 @@ describe("TASK-031 2. Pi acknowledgement, get_state rollback, dormant pre-commit
 });
 
 describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt compatibility, UI, docs, and 4 locales", () => {
-  it("refuses Codex without writes, preserves legacy untagged Claude receipts, and exposes memberLimits per selection override", async () => {
+  it("refuses unacknowledged Codex & unsupported providers without writes and preserves legacy untagged Claude receipts", async () => {
     const h = await setupHarness();
-    const proposalId = await h.proposeMixed();
 
-    // Verify memberLimits reflects base composition providers and tracks overrides cleanly.
-    const selCodex = await h.selectWith(proposalId, "mixed", {
-      "oc-1": { provider: "codex", model: "gpt-codex", modeId: "auto" },
-    });
-    expect(selCodex.view?.kind === "members" && selCodex.view.schemaVersion === 2 ? selCodex.view.memberLimits : undefined).toEqual([
-      { compositionId: "mixed", memberId: "oc-1", limit: "codex" },
-      { compositionId: "mixed", memberId: "pi-1", limit: "pi" },
-      { compositionId: "claude-pair", memberId: "oc-1", limit: "claude" },
-      { compositionId: "claude-pair", memberId: "pi-1", limit: "claude" },
-    ]);
+    // Verify generatedLimit maps providers cleanly.
+    expect(generatedLimit("codex")).toBe("codex");
+    expect(generatedLimit("pi")).toBe("pi");
+    expect(generatedLimit("claude")).toBe("claude");
+    expect(generatedLimit("opencode")).toBe("opencode");
+    expect(generatedLimit("test")).toBe("unsupported");
 
     const hostRoot = join(h.paseoHome, `plugin-data/paseo-agent-swarm/${generatedHash(h.f.projects[0]!.id)}/approvals/${h.team.id}`);
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, sequence: selCodex.sequence, selectionHash: selCodex.selectionHash,
-      piAcknowledgements: { "pi-1": true },
-    }, h.ctx)).rejects.toThrow(/Acknowledge the Codex sandbox limits/i);
+    const codexSpec = h.createDraftSpec("mixed", { "oc-1": { provider: "codex", model: "gpt-codex", modeId: "auto" } });
+    await expect(h.applyDraftSpec(codexSpec, { piAcknowledgements: { "pi-1": true } }))
+      .rejects.toThrow(/Acknowledge the Codex sandbox limits/i);
     expect(await readdir(hostRoot).catch(() => [])).toEqual([]);
 
     // Unsupported provider refused cleanly.
-    const selTest = await h.selectWith(proposalId, "claude-pair", {
-      "oc-1": { provider: "test", model: "m", modeId: "auto" },
-    });
-    expect(selTest.view?.kind === "members" && selTest.view.schemaVersion === 2 ? selTest.view.memberLimits?.find(l => l.compositionId === "claude-pair" && l.memberId === "oc-1")?.limit : undefined)
-      .toBe("unsupported");
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId, sequence: selTest.sequence, selectionHash: selTest.selectionHash,
-    }, h.ctx)).rejects.toThrow(/provider is unavailable for generated members/i);
-
-    // Approve valid OpenCode + Pi selection where OpenCode was checked without override.
-    const selOpenCodeOnlyPi = await h.selectWith(proposalId, "mixed", {
-      "oc-1": { provider: "opencode", model: "deepseek-free", modeId: "plan" },
-    });
-    expect(selOpenCodeOnlyPi.view?.kind === "members" && selOpenCodeOnlyPi.view.schemaVersion === 2
-      ? selOpenCodeOnlyPi.view.memberLimits?.find(l => l.compositionId === "mixed" && l.memberId === "oc-1")?.limit : undefined)
-      .toBe("opencode");
+    const unsupportedSpec = h.createDraftSpec("claude-pair", { "oc-1": { provider: "test", model: "m", modeId: "auto" } });
+    await expect(h.applyDraftSpec(unsupportedSpec))
+      .rejects.toThrow(/provider is unavailable for generated members/i);
 
     // Verify legacy untagged Claude host receipt (without `profile`) remains readable by activeGenerated & readResearch!
-    const claudeProposalId = await h.proposeMixed();
-    // Approve claude-pair via second setup? Simpler: write a legacy untagged Claude approval or approve claude-pair on a fresh fixture:
-    // Verify activeGenerated accepts omitting `profile` on Claude member receipt.
-    const claudeSel = await h.selectWith(claudeProposalId, "claude-pair");
-    await expect(approveMemberProposal({
-      workspaceId: "wks", proposalId: claudeProposalId, ...claudeSel,
-    }, h.ctx)).resolves.toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
+    const claudeSpec = h.createDraftSpec("claude-pair");
+    await expect(h.applyDraftSpec(claudeSpec))
+      .resolves.toEqual({ status: "approved", memberIds: ["oc-1", "pi-1"] });
 
-    const key = `${claudeProposalId}.${claudeSel.sequence}`;
+    const key = `${claudeSpec.proposalId}.${claudeSpec.sequence}`;
     const receiptFile = join(hostRoot, `${key}.json`);
     const stored = JSON.parse(await readFile(receiptFile, "utf8")) as { members: Array<Record<string, unknown>> };
     const untagged = {
@@ -651,12 +637,11 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     const manifest = JSON.parse(readFileSync(resolve(__dirname, "../paseo-plugin.json"), "utf8")) as { requirements: { paseo: string } };
     expect(manifest.requirements.paseo).toBe(">=0.19.0");
 
-    const view = readFileSync(resolve(__dirname, "../client/MemberProposalReview.tsx"), "utf8");
-    expect(view).toContain("limitOpencode");
-    expect(view).toContain("limitPi");
-    expect(view).toContain("limitCodex");
-    expect(view).toContain("acknowledgements");
-    expect(view).toContain('accessibilityRole="checkbox"');
+    const spawnView = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
+    expect(spawnView).toContain("limitPi");
+    expect(spawnView).toContain("limitCodex");
+    expect(spawnView).toContain("acknowledgements");
+    expect(spawnView).toContain('accessibilityRole="checkbox"');
 
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
