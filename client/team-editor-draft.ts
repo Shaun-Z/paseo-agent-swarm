@@ -1,6 +1,7 @@
 import type { SwarmDraft } from "../shared/swarm-draft";
 import { ProjectPathSchema, ResearchIdSchema, type Member, type ResearchTeam } from "../shared/research-team";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOT } from "../shared/team-storage";
+import { serializeRoleGrants } from "./role-permissions";
 
 import type { TeamEditorDraft } from "../shared/create-draft";
 export type { TeamEditorDraft } from "../shared/create-draft";
@@ -28,7 +29,8 @@ export function serializeTeamEditorDraft(draft: TeamEditorDraft): { team: Resear
   return {
     team: {
       ...team,
-      roles: roles.map(({ rowKey: _rowKey, promptSources: _promptSources, promptText: _text, promptPath: _path, promptPathDefault: _default, ...role }) => role),
+      roles: roles.map(({ rowKey: _rowKey, promptSources: _promptSources, promptText: _text, promptPath: _path, promptPathDefault: _default, grants, ...role }) =>
+        grants === undefined ? role : { ...role, grants: serializeRoleGrants(grants) }),
       members: members.map(({ rowKey: _rowKey, roleRowKey: _roleRowKey, profileBinding: _binding, saved: _saved, ...member }) => member),
     },
     ...(!draft.hasSavedDefinition && (roles.some(role => role.promptText?.trim()) || draft.commonPromptText?.trim()) ? { promptWrites: [

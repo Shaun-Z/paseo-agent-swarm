@@ -81,6 +81,8 @@ function setupPersistedRpc(initial: CreateDraftState | null = null) {
   let applied = false;
   let releaseLateWrite: (() => void) | null = null;
   let holdReviewWrite = false;
+  const writeHistory: CreateDraftState[] = [];
+  let writeWaiters: Array<{ match(state: CreateDraftState): boolean; resolve(state: CreateDraftState): void }> = [];
 
   mockRpc.mockImplementation(async (name, input) => {
     if (name === "research.read") return emptyReadState("Workspace Alpha");
@@ -91,7 +93,14 @@ function setupPersistedRpc(initial: CreateDraftState | null = null) {
         await new Promise<void>(resolve => { releaseLateWrite = resolve; });
       }
       if (applied) return { saved: false };
-      persistedState = (input as { state: CreateDraftState }).state;
+      const next = (input as { state: CreateDraftState }).state;
+      persistedState = next;
+      writeHistory.push(next);
+      writeWaiters = writeWaiters.filter(waiter => {
+        if (!waiter.match(next)) return true;
+        waiter.resolve(next);
+        return false;
+      });
       return { saved: true };
     }
     if (name === "research.create-draft.clear") {
@@ -136,6 +145,13 @@ function setupPersistedRpc(initial: CreateDraftState | null = null) {
     get releaseLateWrite() { return releaseLateWrite; },
     setReplayedDone(v: boolean) { replayedDone = v; },
     setHoldReviewWrite(v: boolean) { holdReviewWrite = v; },
+    waitForWrite(match: (state: CreateDraftState) => boolean) {
+      const existing = writeHistory.find(match);
+      if (existing) return Promise.resolve(existing);
+      return new Promise<CreateDraftState>(resolve => {
+        writeWaiters.push({ match, resolve });
+      });
+    },
   };
 }
 
@@ -143,6 +159,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
   it("AC1a-write: persists step, goal, and pendingDrafter via create-draft.write RPC", async () => {
     setupPaseo();
     const h = setupPersistedRpc();
+    const pendingWritten = h.waitForWrite(state => state.pendingDrafter === "drafter-1");
 
     const view = renderClient(
       <ResearchTeamEditor
@@ -156,11 +173,11 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     fireEvent.change(screen.getByLabelText("Task brief"), { target: { value: "Recovered task brief" } });
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.start") }));
-    await waitFor(() => {
-      expect(h.persistedState?.pendingDrafter).toBe("drafter-1");
-      expect(h.persistedState?.step).toBe("team");
-      expect(h.persistedState?.draft.goal).toBe("Recovered task brief");
-    });
+
+    const saved = await pendingWritten;
+    expect(saved.pendingDrafter).toBe("drafter-1");
+    expect(saved.step).toBe("team");
+    expect(saved.draft.goal).toBe("Recovered task brief");
     view.unmount();
   });
 
@@ -178,6 +195,8 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     }, {}, false);
     const h = setupPersistedRpc({ step: "team", draft: initialDraft, pendingDrafter: "drafter-1" });
     h.setReplayedDone(true);
+    const replayedWritten = h.waitForWrite(state => state.pendingDrafter === null && state.draft.roles.some(r => r.name === "Anchor"));
+    const rolesStepWritten = h.waitForWrite(state => state.step === "roles");
 
     const view = renderClient(
       <ResearchTeamEditor
@@ -187,20 +206,23 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
       />,
     );
 
+    const saved = await replayedWritten;
+    expect(saved.pendingDrafter).toBeNull();
+    expect(saved.draft.roles.map(r => r.name)).toContain("Anchor");
+
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: translate("research.setup.createConfiguration") })).toBeNull();
       expect(screen.getByText(translate("createFlow.progress", { step: 1, total: 4 }))).toBeDefined();
       expect(screen.queryByText(translate("drafter.running"))).toBeNull();
       expect(valueOf(screen.getByLabelText("Task brief"))).toBe("Recovered task brief");
-      expect(h.persistedState?.pendingDrafter).toBeNull();
-      expect(h.persistedState?.draft.roles.map(r => r.name)).toContain("Anchor");
       expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
     });
 
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
+    const rolesSaved = await rolesStepWritten;
+    expect(rolesSaved.step).toBe("roles");
     expect(await screen.findByText(translate("createFlow.progress", { step: 2, total: 4 }))).toBeDefined();
     expect(await screen.findByText("Anchor")).toBeDefined();
-    expect(h.persistedState?.step).toBe("roles");
     view.unmount();
   });
 

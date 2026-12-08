@@ -5,6 +5,7 @@ import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
 import { ConcurrencyControls } from "./ConcurrencyControls";
 import { SpawnControls } from "./SpawnControls";
+import { RolePermissionSummary, RolePermissions, SharedRolePermissionWarning } from "./RolePermissions";
 import { deriveConstellation } from "../shared/constellation";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
@@ -17,7 +18,8 @@ import { z } from "zod";
 import { researchApplyRpc, researchGeneratedRemoveRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { buildMemberVisuals } from "../shared/member-identity";
 import { memberStatusLabel, memberStatusTone } from "../shared/member-status";
-import { canonical, launchFromProfile, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { canonical, launchFromProfile, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
+import { rolesWithSpawnGrant, SwarmGrantsSchema } from "../shared/swarm-grants";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { OverviewRangeSchema, overviewWindow, summarizeOverview, type OverviewRange } from "../shared/team-overview";
@@ -40,6 +42,7 @@ import { invalidateTeamQueries } from "./team-cache";
 import { addEditorMember, addEditorRole, createEditorRoleForMember, fillTeamEditorDraft, updateEditorRolePrompt, updateEditorCommonPrompt, createTeamEditorDraft, removeEditorMember, removeEditorRole, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorMember, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
 
 import { CREATE_STEPS, createFlowIssues, type CreateStep } from "./team-create-flow";
+import { addRoleGrants, defaultRoleGrants, membersWithChangedSwarmTools, serializeRoleGrants, unknownRoleRecipients } from "./role-permissions";
 
 type Target = { workspaceId: string } | { projectId: string };
 type Surface = Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation">;
@@ -420,9 +423,13 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     if ("workspaceId" in target && data?.team && data.workspace && submitted.workspace === data.team.workspace) {
       serialized.team = { ...serialized.team, workspace: data.workspace };
     }
-    return apply({ ...target, ...serialized,
+    const reloadToolMembers = data?.team
+      ? membersWithChangedSwarmTools(data.team, serialized.team, new Set(data.members.filter(member => member.agentId).map(member => member.id)))
+      : [];
+    const result = await apply({ ...target, ...serialized,
       ...(!submitted.hasSavedDefinition ? { storageOriginId: submitted.storageOriginId } : {}),
     });
+    return { ...result, reloadToolMembers };
   }, onSuccess: async (result, submitted) => {
     persisted.applied();
     const appliedWorkspace = result.workspace ?? data?.workspace ?? submitted.workspace;
@@ -516,6 +523,20 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const tabs = proposalWorkspace ? (["team", "roles", "members", "proposals"] as const) : (["team", "roles", "members"] as const);
   const guided = createFlow && !draft.hasSavedDefinition;
   const visibleSection = guided ? createStep : section === "proposals" && !proposalWorkspace ? "team" : section;
+  const orchestrator = draft.members.find(member => member.rowKey === draft.orchestratorRowKey);
+  const orchestratorRole = draft.roles.find(role => role.rowKey === orchestrator?.roleRowKey);
+  const sharedOrchestratorRoleMembers = draft.members.filter(member => orchestratorRole &&
+    member.roleRowKey === orchestratorRole.rowKey && member.rowKey !== orchestrator?.rowKey)
+    .map(member => member.name?.trim() || member.id);
+  const memberIds = [...new Set([...draft.members, ...(data.generatedMembers ?? [])].flatMap(member => {
+    const id = ResearchIdSchema.safeParse(member.id);
+    return id.success ? [id.data] : [];
+  }))];
+  const hasUnknownRecipients = draft.roles.some(role => unknownRoleRecipients(role.grants, memberIds).length);
+  const draftSpawningRoles = rolesWithSpawnGrant(draft.roles);
+  const pendingSpawnRole = draftSpawningRoles.find(role => role === orchestratorRole) ?? draftSpawningRoles[0];
+  const orchestratorCannotMessage = orchestratorRole?.grants !== undefined &&
+    !orchestratorRole.grants.some(grant => grant.capability === "team.message");
   const stepIssues = guided ? createFlowIssues(draft, !!packageDirectory, catalog.status === "success" ? catalog.data : undefined) : [];
   const busy = save.isPending || restart.isPending || reload.isPending || transferring || cancelCreation.isPending || drafterBusy;
   const activeGeneratedMembers = data.generatedMembers?.filter(member =>
@@ -531,10 +552,13 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <GitTeamImport target={target} workspaceName={draft.workspace} theme={surface.theme} disabled={save.isPending || restart.isPending || reload.isPending || transferring || drafterBusy || !!pendingDrafter} onBusyChange={setTransferring} onImported={importDraft} />
         {button(t("research.ui.reloadFile"), () => reload.mutate(), save.isPending || restart.isPending || reload.isPending || transferring || drafterBusy || !!pendingDrafter, "RotateCw", true)}
         {button(t("review.cancel"), () => cancelCreation.mutate(), save.isPending || restart.isPending || reload.isPending || transferring || cancelCreation.isPending || drafterBusy, "X", true)}
-        {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || busy || (guided && (createStep !== "review" || stepIssues.length > 0)), "Check", false, true)}
+        {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || hasUnknownRecipients || busy || (guided && (createStep !== "review" || stepIssues.length > 0)), "Check", false, true)}
         {save.error && <Text selectable style={{ color: c.statusDanger, flexBasis: "100%" }}>{String(save.error)}</Text>}
         </>}
       </View>
+      {save.isSuccess && save.data.reloadToolMembers.length > 0 && <Text accessibilityRole="alert" style={{ color: c.foregroundMuted }}>
+        {t("permissions.reloadSwarmTools", { members: save.data.reloadToolMembers.join(", ") })}
+      </Text>}
       {data.team && data.workspace && data.team.workspace !== data.workspace && !(save.isSuccess && draft.workspace === data.workspace) && <Text style={{ color: c.statusWarning }}>{t("research.workspaceRenamed", { old: data.team.workspace, new: data.workspace })}</Text>}
       {data.titleConflicts?.map((pair, index) => <Text key={index} style={{ color: c.statusWarning }}>{t("research.workspaceTitleConflict", pair)}</Text>)}
       {guided ? <View style={{ gap: 6 }}>
@@ -573,14 +597,37 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     </View>}
     {visibleSection === "team" && hintPreferences && <SpawnControls key={proposalWorkspace} preferences={hintPreferences}
       saved={data.team?.spawnPolicy} rateStatus={data.spawnRateStatus} roles={data.team?.roles ?? []}
+      pendingSpawnRole={pendingSpawnRole && (pendingSpawnRole.name || pendingSpawnRole.id)}
+      beforeAllowSpawn={sharedOrchestratorRoleMembers.length > 0 ? <View style={{ gap: 4 }}>
+        <Text style={{ color: c.statusWarning }}>
+          {t("permissions.sharedRoleSpawnWarning", { members: sharedOrchestratorRoleMembers.join(", ") })}
+        </Text>
+        {orchestratorRole?.grants === undefined && <SharedRolePermissionWarning members={sharedOrchestratorRoleMembers} colors={c} />}
+      </View> : undefined}
+      onAllowSpawn={orchestratorRole && !busy ? () => {
+        changeDraft(current => {
+          const role = current.roles.find(role => role.rowKey === orchestratorRole.rowKey);
+          return role ? updateEditorRole(current, role.rowKey, {
+            grants: addRoleGrants(role.grants ?? defaultRoleGrants(true), ["swarm.spawn"]),
+          }) : current;
+        });
+      } : undefined}
       hasMembers={!!data.generatedMembers?.length} colors={c} />}
     {visibleSection === "team" && proposalWorkspace && data.team && <ConcurrencyControls key={`concurrency:${proposalWorkspace}`}
       workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} colors={c} />}
     {visibleSection === "roles" && <>
     {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
-    {draft.roles.map((role, index) => <View key={role.rowKey} style={card}>
+    {draft.roles.map((role, index) => {
+      const assignedMembers = draft.members.filter(member => member.roleRowKey === role.rowKey);
+      const sharedMembers = role === orchestratorRole ? sharedOrchestratorRoleMembers : assignedMembers.length > 1
+        ? assignedMembers.map(member => member.name?.trim() || member.id) : [];
+      return <View key={role.rowKey} style={card}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: openRole === role.rowKey }} onPress={() => setOpenRole(openRole === role.rowKey ? null : role.rowKey)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View style={{ flex: 1, gap: 4 }}><Text style={{ color: c.foreground, fontWeight: "600" }}>{role.name || role.id}</Text><Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{role.promptFiles.join(", ") || t("research.rolePrompts")}</Text></View><Text style={{ color: c.foregroundMuted }}>{openRole === role.rowKey ? "▾" : "▸"}</Text>
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text style={{ color: c.foreground, fontWeight: "600" }}>{role.name || role.id}</Text>
+          <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{role.promptFiles.join(", ") || t("research.rolePrompts")}</Text>
+          <RolePermissionSummary grants={role.grants} isOrchestratorRole={role === orchestratorRole} colors={c} />
+        </View><Text style={{ color: c.foregroundMuted }}>{openRole === role.rowKey ? "▾" : "▸"}</Text>
       </Pressable>
       {openRole === role.rowKey && <View style={{ gap: 10, paddingTop: 6 }}>
       {field(t("research.roleId"), role.id, id => changeDraft(current => updateEditorRole(current, role.rowKey, { id })))}
@@ -590,10 +637,18 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <Text style={{ color: c.foregroundMuted }}>{t("drafter.roleText")}</Text>
         <TextInput accessibilityLabel={t("drafter.roleText")} multiline value={role.promptText} onChangeText={text => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { text }))} style={input} />
       </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />}
+      <RolePermissions grants={role.grants} isOrchestratorRole={role === orchestratorRole}
+        sharedRoleMembers={sharedMembers} memberIds={memberIds} colors={c}
+        onChange={grants => changeDraft(current => updateEditorRole(current, role.rowKey, { grants }))} />
       {button(t("role.remove"), () => { setOpenRole(null); changeDraft(current => removeEditorRole(current, role.rowKey)); }, false, "Trash2", true, false, true)}
       </View>}
+      {!guided && role.grants && !SwarmGrantsSchema.safeParse(serializeRoleGrants(role.grants)).success &&
+        <Text style={{ color: c.statusDanger }}>{t("createFlow.issues.roleGrants", { name: role.name || role.id })}</Text>}
+      {!guided && unknownRoleRecipients(role.grants, memberIds).map(recipient =>
+        <Text key={recipient} style={{ color: c.statusDanger }}>{t("createFlow.issues.roleRecipients", { name: role.name || role.id, recipient })}</Text>)}
       {storageErrors("roles", index)}
-    </View>)}
+    </View>;
+    })}
     {button(t("review.addRole"), () => { setOpenRole(draft.nextRowKey); changeDraft(addEditorRole); })}
     </>}
     {visibleSection === "members" && <>
@@ -714,6 +769,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     </View>}
     </>}
     {(!guided || createStep === "review") && draft.roles.filter(role => !role.promptFiles.length).map(role => <Text key={role.rowKey} style={{ color: c.statusWarning }}>{t("research.emptyRolePrompts", { role: role.name || role.id })}</Text>)}
+    {orchestratorCannotMessage && (visibleSection === "roles" || visibleSection === "review") &&
+      <Text style={{ color: c.statusWarning }}>{t("permissions.orchestratorCannotMessage")}</Text>}
     {guided && createStep === "review" && <View style={card}>
       <Text style={{ color: c.foreground }}>{t("createFlow.reviewHint")}</Text>
       <Text selectable style={{ color: c.foreground }}>{draft.workspace} · {draft.id}</Text>
@@ -730,7 +787,12 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {!!data.team && persisted.query.isError && <View style={{ gap: 4 }}><Text style={{ color: c.statusWarning }}>{t("createDraft.restoreError")}</Text><Text selectable style={{ color: c.foregroundMuted }}>{String(persisted.query.error)}</Text></View>}
     {guided && persisted.error && <Text style={{ color: c.statusWarning }}>{t("createDraft.saveError")}</Text>}
     {guided && (createStep === "members" || createStep === "review") && catalog.status === "error" && <Text style={{ color: c.statusWarning }}>{t("drafter.catalogWarning")}</Text>}
-    {guided && stepIssues.filter(issue => createStep === "review" || issue.step === createStep).map((issue, index) => <Text key={`${issue.kind}:${index}`} style={{ color: c.statusDanger }}>{t(`createFlow.issues.${issue.kind}`, { name: issue.name })}</Text>)}
+    {guided && stepIssues.filter(issue => createStep === "review" || issue.step === createStep).map((issue, index) =>
+      <Text key={`${issue.kind}:${index}`} style={{ color: c.statusDanger }}>
+        {issue.kind === "roleRecipients"
+          ? t("createFlow.issues.roleRecipients", { name: issue.name, recipient: issue.recipient })
+          : t(`createFlow.issues.${issue.kind}`, { name: issue.name })}
+      </Text>)}
     {guided && <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
       {createStep !== "team" && button(t("createFlow.back"), () => setCreateStep(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) - 1]!), busy, "ArrowLeft")}
       {createStep !== "review" && button(t("createFlow.next"), () => setCreateStep(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) + 1]!), busy || !!pendingDrafter, "ArrowRight")}

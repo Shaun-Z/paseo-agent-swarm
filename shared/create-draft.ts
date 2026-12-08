@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { LaunchSchema, MemberSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
 import { SwarmDraftSchema } from "./swarm-draft";
+import { DraftSwarmGrantsSchema } from "./swarm-grants";
 
 export const CreateTargetSchema = z.union([z.object({ workspaceId: z.string().min(1) }), z.object({ projectId: z.string().min(1) })]);
 export type CreateTarget = z.infer<typeof CreateTargetSchema>;
@@ -12,7 +13,7 @@ const rowKey = z.number().int().nonnegative();
 export const CreateEditorDraftSchema = z.object({
   ...ResearchTeamSchema.shape, id: z.string(), workspace: z.string(), goal: z.string(), commonPromptFiles: strings,
   recordFiles: strings.optional(), orchestratorMemberId: z.string(),
-  roles: z.array(ResearchRoleSchema.extend({ id: z.string(), name: z.string(), promptFiles: strings, rowKey, promptSources: strings,
+  roles: z.array(ResearchRoleSchema.extend({ id: z.string(), name: z.string(), promptFiles: strings, grants: DraftSwarmGrantsSchema.optional(), rowKey, promptSources: strings,
     promptText: z.string().optional(), promptPath: z.string().optional(), promptPathDefault: z.boolean().optional() })),
   members: z.array(MemberSchema.extend({ id: z.string(), name: z.string().optional(), roleId: z.string(), rowKey,
     launchSnapshot: LaunchSchema.extend({ provider: z.string(), model: z.string(), modeId: z.string().optional(), thinkingOptionId: z.string().optional() }),

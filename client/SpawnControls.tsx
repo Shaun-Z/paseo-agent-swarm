@@ -1,7 +1,7 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, Switch, Text, TextInput, View } from "react-native";
 import type { z } from "zod";
 import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
@@ -23,8 +23,9 @@ const limitKeys = {
   unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
-export function SpawnControls({ preferences, saved, rateStatus, hasMembers, roles, colors }: {
+export function SpawnControls({ preferences, saved, rateStatus, hasMembers, roles, colors, pendingSpawnRole, beforeAllowSpawn, onAllowSpawn }: {
   preferences: HintPreferences; saved?: SpawnPolicy; rateStatus?: SpawnRateStatus; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
+  pendingSpawnRole?: string; beforeAllowSpawn?: ReactNode; onAllowSpawn?: () => void;
 }) {
   const { t } = useTranslation(messages);
   const { workspaceId } = preferences;
@@ -62,7 +63,16 @@ export function SpawnControls({ preferences, saved, rateStatus, hasMembers, role
     <DismissibleHint preferences={preferences} hintId="spawn-roles" roleIds={spawningRoles.map(role => role.id).sort()} colors={colors}>
       <Text style={{ color: colors.foregroundMuted }}>{roleHint}</Text>
     </DismissibleHint>
-    {policy.autoApprove && !spawningRoles.length && <Text style={{ color: colors.statusWarning }}>{t("guidance.autoWithoutSpawn")}</Text>}
+    {policy.autoApprove && !spawningRoles.length && <View style={{ gap: 4 }}>
+      {pendingSpawnRole
+        ? <Text style={{ color: colors.statusWarning }}>{t("permissions.applySpawn", { role: pendingSpawnRole })}</Text>
+        : <>
+          <Text style={{ color: colors.statusWarning }}>{t("guidance.autoWithoutSpawn")}</Text>
+          {beforeAllowSpawn}
+          {onAllowSpawn && <TeamAction label={t("permissions.allowOrchestratorSpawn")} icon="Plus"
+            onPress={onAllowSpawn} disabled={busy} colors={colors} />}
+        </>}
+    </View>}
     {!policy.autoApprove && spawningRoles.length > 0 && <DismissibleHint preferences={preferences} hintId="manual-spawn" colors={colors}>
       <Text style={{ color: colors.foregroundMuted }}>{t("guidance.manualSpawn")}</Text>
     </DismissibleHint>}

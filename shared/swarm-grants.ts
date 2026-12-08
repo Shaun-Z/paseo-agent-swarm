@@ -12,18 +12,25 @@ const projectGlob = z.string().trim().min(1).refine(value =>
 const httpsHost = z.string().trim().regex(/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/, "Use an HTTPS hostname without scheme, port or path")
   .refine(value => !value.includes(".."), "Use an HTTPS hostname").transform(value => value.toLowerCase());
 
-export const SwarmGrantSchema = z.discriminatedUnion("capability", [
-  z.strictObject({ capability: z.literal("files.read"), scope: z.array(projectGlob).min(1).optional() }),
-  z.strictObject({ capability: z.literal("files.write"), scope: z.array(projectGlob).min(1).optional() }),
+const filesReadGrant = z.strictObject({ capability: z.literal("files.read"), scope: z.array(projectGlob).min(1).optional() });
+const filesWriteGrant = z.strictObject({ capability: z.literal("files.write"), scope: z.array(projectGlob).min(1).optional() });
+const webFetchGrant = z.strictObject({ capability: z.literal("web.fetch"), scope: z.array(httpsHost).min(1).optional() });
+const otherGrants = [
   z.strictObject({ capability: z.literal("shell") }),
   z.strictObject({ capability: z.literal("web.search") }),
-  z.strictObject({ capability: z.literal("web.fetch"), scope: z.array(httpsHost).min(1).optional() }),
   z.strictObject({ capability: z.literal("team.message"), scope: z.union([z.literal("*"), z.array(memberId).min(1)]).optional() }),
   z.strictObject({ capability: z.literal("swarm.propose") }),
   z.strictObject({ capability: z.literal("swarm.spawn") }),
   z.strictObject({ capability: z.literal("paseo.read"), scope: z.array(z.enum(PASEO_READ_TOOLS)).min(1).optional() }),
-]);
+] as const;
+export const SwarmGrantSchema = z.discriminatedUnion("capability", [filesReadGrant, filesWriteGrant, webFetchGrant, ...otherGrants]);
 export const SwarmGrantsSchema = z.array(SwarmGrantSchema).max(32);
+// Draft persistence keeps unfinished text entries and lets Apply validate the full list.
+const draftScope = z.array(z.string()).optional();
+export const DraftSwarmGrantsSchema = z.array(z.discriminatedUnion("capability", [
+  filesReadGrant.extend({ scope: draftScope }), filesWriteGrant.extend({ scope: draftScope }),
+  webFetchGrant.extend({ scope: draftScope }), ...otherGrants,
+]));
 
 export type SwarmGrant = z.infer<typeof SwarmGrantSchema>;
 type RoleGrantSource = { grants?: readonly SwarmGrant[] };
