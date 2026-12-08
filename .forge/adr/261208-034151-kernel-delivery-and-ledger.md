@@ -38,15 +38,20 @@ decided: 2026-12-08 04:30
 | 状态 | 含义 | 可以迁移到 |
 |------|------|------------|
 | `admitted` | 已校验、已授权、已持久提交。只有写入成功后才回复发送方 | `queued` |
-| `queued` | 等待并发配额、接收方空闲或 FIFO 前序完成 | `dispatching`、`expired` |
+| `queued` | 等待并发配额、接收方空闲或 FIFO 前序完成 | `dispatching`、`expired`（仅当 `outcome_unknown` 为假）、`uncertain`（仅当 `outcome_unknown` 为真） |
 | `dispatching` | 已发出带 `lease_epoch` 的租约 | `handed_off`、`queued`（可重试的拒绝，或者驱动声明了幂等后重新租出）、`failed`、`uncertain` |
 | `handed_off` | 驱动确认已交给 harness（例如 Paseo 已接收）。**不代表**模型已经读到 | 终态（`consumed` 预留） |
-| `uncertain` | 不知道驱动那边发生了什么 | 只能通过驱动的对账报告，或 Operator 操作离开 |
+| `uncertain` | 不知道驱动那边发生了什么 | 对账证据 → `handed_off` 或 `failed`；Operator 操作 → `failed`（放弃）或 `queued` |
 | `failed` | 驱动明确拒绝，且不可重试 | 终态 |
 | `expired` | 在 `queued` 阶段超时，或在派发前授权已失效 | 终态 |
 | `consumed` | 预留状态，v1 中不可达（R4） | — |
 
 - `dispatching` 永远不会变成 `expired`。处于派发中的消息超时会变成 `uncertain`，与今天插件里 `sending` 状态的处理一致。
+- **`outcome_unknown` 标记**（P0-4r C10，修订于 2026-12-08）：投递记录上持久保存这个标记。
+  - **置位**：投递离开 `dispatching`，但既不是因为 `handed_off`，也不是因为驱动明确拒绝。典型情况是 kernel 重启后宽限期已过，于是带着同一个 `delivery_id` 回到 `queued`。
+  - **清除**：驱动之后明确给出可重试的拒绝，此时可以确定消息没有交出去，标记清除。
+  - **效果**：带这个标记的 `queued` 投递，如果超时或授权失效，进入 `uncertain`，不能进入 `expired`。`expired` 只表示“确定从未交出”。
+- **从 Operator 操作回到 `queued`**：如果驱动没有声明 `idempotent_deliver`，这个操作必须显式标为“接受可能的重复投递”，并写入审计记录。
 - `handed_off`、`failed` 和 `expired` 是终态。
 - 过期只是让 kernel 停止重试，不会撤回已经交出去的消息。
 - 被拒绝的请求不成为消息，只写一条审计事件。
