@@ -359,16 +359,14 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     // Tapping icon-only TeamAction invokes onPress without opening tooltip.
     fireEvent.click(loadBtn);
     expect(onLoad).toHaveBeenCalledTimes(1);
-    expect(screen.queryByTestId("infotip-hosted")).toBeNull();
+    expect(screen.queryByText("Load file")).toBeNull();
 
     // Hovering TeamAction renders hosted bubble as host's last child, outside action row.
     fireEvent.mouseEnter(loadBtn);
-    const hostedBubble = await screen.findByTestId("infotip-hosted");
-    expect(hostEl.contains?.(hostedBubble)).toBe(true);
+    const hostedBubble = domOf(await screen.findByText("Load file")).parentElement!;
     expect(rowEl.contains?.(hostedBubble)).toBe(false);
-    expect(hostEl.lastElementChild === domOf(hostedBubble) || hostEl.lastElementChild?.contains?.(hostedBubble)).toBe(true);
-    expect(domOf(hostedBubble).className).toContain("pointerEvents");
-    expect(screen.getByText("Load file")).toBeDefined();
+    expect(hostEl.lastElementChild).toBe(hostedBubble);
+    expect(hostedBubble.className).toContain("pointerEvents");
 
     // Opening InfoTip replaces TeamAction tooltip (single bubble at a time).
     fireEvent.click(tipBtn);
@@ -381,10 +379,10 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     expect(screen.queryByText("Tip body")).toBeNull();
     fireEvent.click(exportBtn);
     expect(onExport).toHaveBeenCalledTimes(1);
-    expect(screen.queryByTestId("infotip-hosted")).toBeNull();
+    expect(screen.queryByText("Export file")).toBeNull();
     hosted.unmount();
 
-    // Without InfoTipHost, icon-only TeamAction renders inline infotip-inline inside its row.
+    // Without InfoTipHost, icon-only TeamAction renders its tooltip inside the action row.
     renderClient(
       <View testID="inline-action-row">
         <TeamAction label="Reload" icon="RotateCw" iconOnly colors={colors} onPress={() => {}} />
@@ -393,11 +391,10 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     const inlineRow = domOf(screen.getByTestId("inline-action-row"));
     const reloadBtn = screen.getByRole("button", { name: "Reload" });
     fireEvent.mouseEnter(reloadBtn);
-    const inlineBubble = screen.getByTestId("infotip-inline");
+    const inlineBubble = domOf(screen.getByText("Reload")).parentElement!;
     expect(inlineRow.contains?.(inlineBubble)).toBe(true);
-    expect(screen.getByText("Reload")).toBeDefined();
     fireEvent.mouseLeave(reloadBtn);
-    expect(screen.queryByTestId("infotip-inline")).toBeNull();
+    expect(screen.queryByText("Reload")).toBeNull();
   });
 
   it("merges Spawn policy descriptive hints into one InfoTip without dismiss X while keeping inline warnings visible", async () => {

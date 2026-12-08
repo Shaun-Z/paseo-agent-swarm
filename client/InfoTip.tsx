@@ -61,7 +61,7 @@ export function InfoTip({ label, text, colors }: { label: string; text: string; 
         backgroundColor: visible ? colors.surface2 : "transparent" }}>
       <Icon name="Info" size={16} color={visible ? colors.accent : colors.foregroundMuted} />
     </Pressable>
-    {!host && visible && <InfoTipBubble text={text} colors={colors} debugPath="inline"
+    {!host && visible && <InfoTipBubble text={text} colors={colors}
       style={{ left, width: tipWidth, ...(above ? { bottom: 28 } : { top: 28 }) }} />}
   </View>;
 }

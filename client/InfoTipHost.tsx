@@ -28,15 +28,14 @@ export function useDismissInfoTipOnScroll() {
   return useContext(InfoTipContext)?.dismiss;
 }
 
-export function InfoTipBubble({ text, colors, style, onLayout, control, debugPath }: {
+export function InfoTipBubble({ text, colors, style, onLayout, control }: {
   text: string;
   colors: TeamColors;
   style: ViewStyle;
   onLayout?: ViewProps["onLayout"];
   control?: boolean;
-  debugPath: "hosted" | "inline";
 }) {
-  return <View testID={`infotip-${debugPath}`} pointerEvents="none" onLayout={onLayout}
+  return <View pointerEvents="none" onLayout={onLayout}
     style={{ position: "absolute", ...(control ? { paddingHorizontal: 9, paddingVertical: 6 } : { padding: 8 }),
       borderRadius: 6, borderWidth: 1, borderColor: colors.border,
       backgroundColor: colors.surface2, ...style }}>
@@ -82,7 +81,7 @@ function PositionedTip({ tip, host }: { tip: Tip; host: RefObject<View | null> }
   const horizontalStyle = control
     ? { left: 0, transform: [{ translateX: left }], minWidth: Math.min(90, maxWidth), maxWidth }
     : { left, width: tipWidth };
-  return <InfoTipBubble text={tip.text} colors={tip.colors} control={control} debugPath="hosted"
+  return <InfoTipBubble text={tip.text} colors={tip.colors} control={control}
     style={{ zIndex: 1000, top, ...horizontalStyle }}
     onLayout={({ nativeEvent: { layout } }) => setSize({ width: layout.width, height: layout.height })} />;
 }

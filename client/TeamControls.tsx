@@ -33,7 +33,7 @@ export function TeamAction({ label, icon, onPress, colors: c, disabled, primary,
       <Icon name={icon} size={16} color={color} />
       {!iconOnly && <Text style={{ color, fontSize: 13, fontWeight: "600" }}>{label}</Text>}
     </Pressable>
-    {inlineTip && <InfoTipBubble text={label} colors={c} control debugPath="inline"
+    {inlineTip && <InfoTipBubble text={label} colors={c} control
       style={{ top: 40, ...(tooltipAlign === "start" ? { left: 0 } : { right: 0 }), minWidth: 90, maxWidth: 250 }} />}
   </View>;
 }
