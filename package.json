@@ -2,6 +2,7 @@
   "name": "paseo-agent-swarm",
   "private": true,
   "version": "0.5.17",
+  "license": "MIT",
   "description": "Project-scoped agent swarms with reusable member sessions and profile-based research collaboration.",
   "files": [
     "paseo-plugin.json",
