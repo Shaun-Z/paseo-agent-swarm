@@ -1,7 +1,7 @@
 ---
 author: Shaun-Z
-status: proposed
-decided:
+status: accepted
+decided: 2026-12-08 04:30
 ---
 # 通信 kernel：迁移模式与分阶段路线图
 
@@ -40,6 +40,8 @@ decided:
 - 插件行为发生变化的阶段（第二阶段起），同步更新 OVERVIEW 和 README Limitations。
 
 ## 需要人类决定
+
+**人类决定（2026-12-08）：** 批准本组 ADR（034149–034153，已按 P0-4r 评审修订）和第一阶段的范围及验收标准。另开一条 main 修复线，修复威胁模型第 6 节列出的、不需要写权限即可利用的缺陷（DEF-01、04、05、06）。修复在单独的 git worktree 里进行，只提交到本地。
 
 - 批准第一阶段的范围和验收标准（上表）。
 - Operator 认证方案必须在第二阶段开始前决定，不能拖到第三阶段（P0-4r integration-dev 第 3、7 条）。第一阶段不受影响。

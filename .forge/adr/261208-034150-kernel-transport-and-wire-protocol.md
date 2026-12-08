@@ -1,7 +1,7 @@
 ---
 author: Shaun-Z
-status: proposed
-decided:
+status: accepted
+decided: 2026-12-08 04:30
 ---
 # 通信 kernel：传输层与线协议
 
