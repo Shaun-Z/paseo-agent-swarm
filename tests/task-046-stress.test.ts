@@ -397,7 +397,7 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
       expect(preview.conflicts).toEqual([]);
       const sourceFile = (await readResearch({ workspaceId: "wks" }, h.f.ctx)).file!;
       fault.code = "EACCES";
-      fault.match = boundary === "prompts" ? "roles/" : boundary === "target" ? preview.target!.file
+      fault.match = boundary === "prompts" ? preview.roles[0]!.promptPaths[0]! : boundary === "target" ? preview.target!.file
         : boundary === "source" ? sourceFile : `.json.${boundary}`;
       const input = { ...(request as object), migrationId: preview.migrationId, previewHash: preview.previewHash! } as never;
       await expect(confirmMemberMigration(input, h.f.ctx as never)).rejects.toThrow();

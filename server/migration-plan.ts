@@ -12,6 +12,7 @@ import { migrationHash, type MigrationRecord } from "./migration-records";
 import { allPages } from "./pagination";
 import { projectFileInfo, projectImportText } from "./project-files";
 import { researchContext } from "./research-team";
+import { managedRolePromptDirectory } from "./swarm-paths";
 import { parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { teamFileErrors, teamFileFor } from "./team-directory";
 
@@ -196,7 +197,7 @@ export async function planMemberMigration(input: MemberMigrationRequest, context
   const promptCopies: Plan["prompts"] = [];
   const usedTargetRoles = new Set(destination.team.roles.map(role => key(role.id)));
   const targetRecipients = new Set([...selected.values(), ...destination.team.members.map(member => member.id)]);
-  const targetDir = swarmPackageDirectory(target.file);
+  const promptDirectory = await managedRolePromptDirectory(root, target.teamId, target.file);
   const sourceDir = swarmPackageDirectory(own.file);
 
   for (const id of copiedRoles) {
@@ -215,8 +216,8 @@ export async function planMemberMigration(input: MemberMigrationRequest, context
     const promptFiles = [];
     for (const [index, file] of original.promptFiles.entries()) {
       const name = `${roleId}${index ? `.${index + 1}` : ""}.md`;
-      const relative = targetDir ? `roles/${name}` : `roles/${target.teamId}/${name}`;
-      const to = targetDir ? `${targetDir}/${relative}` : relative;
+      const relative = `${promptDirectory.reference}/${name}`;
+      const to = `${promptDirectory.project}/${name}`;
       const from = sourceDir && !source.roleIds.has(id) ? `${sourceDir}/${file}` : file;
       if (await projectFileInfo(root, to)) preview.conflicts.push(`Target prompt ${to} already exists. Choose a different Role ID.`);
       promptCopies.push({ from, to, hash: migrationHash(await readMigrationPrompt(root, from)) });

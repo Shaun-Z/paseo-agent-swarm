@@ -334,7 +334,9 @@ describe("TASK-041 drafter UI integration", () => {
 
     expect(await screen.findByLabelText(translate("drafter.commonPath"))).toBeDefined();
     expect(inputValueOf(screen.getByLabelText(translate("research.goal")))).toBe("Reloaded finished swarm");
-    expect(await screen.findByText(translate("drafter.hint"))).toBeDefined();
+    expect(screen.queryByText(translate("drafter.hint"))).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: translate("info.more", { label: translate("drafter.withAgent") }) }));
+    expect(screen.getByText(translate("drafter.hint"))).toBeDefined();
     expect(screen.getByRole("button", { name: translate("drafter.start") })).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
   });
@@ -465,7 +467,7 @@ describe("TASK-041 drafter UI integration", () => {
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
 
     // Fix invalid member launch in Members -> recomputes availability and unlocks Apply on Review!
-    expect(screen.getByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
+    expect(await screen.findByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /Verifier/ }));
     fireEvent.change(launchInput("role.provider"), { target: { value: "other" } });
     fireEvent.change(launchInput("role.model"), { target: { value: "alternative" } });

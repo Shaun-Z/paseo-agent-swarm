@@ -34,6 +34,7 @@ import {
 } from "../shared/subagents";
 import { messages } from "./i18n";
 import { useProviderSubagentEvents } from "./useProviderSubagentEvents";
+import { InfoTipHost, useDismissInfoTipOnScroll } from "./InfoTipHost";
 
 const stateSchema = z.object({
   showClosed: z.boolean(),
@@ -1176,7 +1177,11 @@ function AnimationAnchor({ value }: { value: Animated.Value }) {
   );
 }
 
-export function AgentDashboard(props: PluginWorkspacePanelProps & { openConfiguration?(): void }) {
+type AgentDashboardProps = PluginWorkspacePanelProps & { openConfiguration?(): void };
+export function AgentDashboard(props: AgentDashboardProps) {
+  return <InfoTipHost><AgentDashboardContent {...props} /></InfoTipHost>;
+}
+function AgentDashboardContent(props: AgentDashboardProps) {
   const { t } = useTranslation(messages);
   const query = useResearch({ workspaceId: props.workspaceId });
   if (query.data?.team) return <ResearchGraph {...props} data={query.data} />;
@@ -1595,6 +1600,7 @@ export function AgentDashboardView(props: {
     expandedSubagents,
     toggleSubagents,
   };
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const content = (
     <>
           {agents.isLoading || workspaces.isLoading ? (
@@ -1669,6 +1675,7 @@ export function AgentDashboardView(props: {
       <AnimationAnchor value={glow} />
       <AnimationAnchor value={packet} />
       <ScrollView
+        onScroll={dismissTipOnScroll}
         horizontal
         style={props.embedded ? undefined : { flex: 1 }}
         contentContainerStyle={{ flexGrow: 1 }}
@@ -1678,6 +1685,7 @@ export function AgentDashboardView(props: {
           <View style={{ flexGrow: 1, flexShrink: 0, padding: pad, gap: 16 }}>{content}</View>
         ) : (
           <ScrollView
+            onScroll={dismissTipOnScroll}
             style={{ flexGrow: 1, flexShrink: 0 }}
             contentContainerStyle={{
               padding: pad,

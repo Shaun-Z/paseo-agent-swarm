@@ -1,47 +1,67 @@
 // @vitest-environment jsdom
-import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { Text } from "react-native";
+import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockRpc, renderClient } from "./helpers/render-client";
-import { DismissibleHint } from "../client/DismissibleHint";
+import { mockRpc, renderClient, translate } from "./helpers/render-client";
+import { GuidanceTip, type HintPreferences } from "../client/GuidanceTip";
 import type { TeamColors } from "../client/TeamControls";
 import type { HintId } from "../shared/research-rpc";
 
 const colors = {} as TeamColors;
-const preferences = { workspaceId: "wks", teamId: "research", dismissedHints: [] as HintId[] };
+const preferences = (dismissedHints: HintId[] = []): HintPreferences => ({ workspaceId: "wks", dismissedHints });
 
-describe("TASK-054 persistent hint rendering", () => {
-  it("renders a hint, dismisses it through the host-local RPC, and hides a dismissed hint", async () => {
-    mockRpc.mockResolvedValue({ hintId: "spawn-grant" });
-    const { unmount } = renderClient(
-      <DismissibleHint preferences={preferences} hintId="spawn-grant" colors={colors}>
-        <Text>Hint body</Text>
-      </DismissibleHint>,
+describe("TASK-054 persistent hint rendering via passive GuidanceTip", () => {
+  it("renders passive merged InfoTip paragraphs with no dismiss control and respects legacy dismissedHints", () => {
+    const first = renderClient(
+      <GuidanceTip
+        preferences={preferences()}
+        label="Spawn policy"
+        hints={[
+          { id: "spawn-grant", text: "First hint paragraph." },
+          { id: "spawn-roles", text: "Second hint paragraph." },
+        ]}
+        colors={colors}
+      />,
     );
-    expect(screen.getByText("Hint body")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss hint" }));
-    await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.hint.dismiss", {
-      workspaceId: "wks", teamId: "research", hintId: "spawn-grant",
-    }));
-    unmount();
 
-    renderClient(
-      <DismissibleHint preferences={{ ...preferences, dismissedHints: ["spawn-grant"] as HintId[] }} hintId="spawn-grant" colors={colors}>
-        <Text>Hint body</Text>
-      </DismissibleHint>,
-    );
-    expect(screen.queryByText("Hint body")).toBeNull();
-  });
+    expect(screen.queryByRole("button", { name: translate("guidance.dismiss") })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Dismiss hint" })).toBeNull();
+    const tips = screen.getAllByRole("button", { name: translate("info.more", { label: "Spawn policy" }) });
+    expect(tips).toHaveLength(1);
+    expect(screen.queryByText(/First hint paragraph/)).toBeNull();
 
-  it("shows a localized error when the dismissal fails", async () => {
-    mockRpc.mockRejectedValue(new Error("offline"));
-    renderClient(
-      <DismissibleHint preferences={preferences} hintId="spawn-roles" colors={colors}>
-        <Text>Hint body</Text>
-      </DismissibleHint>,
+    fireEvent.click(tips[0]!);
+    expect(screen.getByText("First hint paragraph.\n\nSecond hint paragraph.", { normalizer: value => value })).toBeDefined();
+    expect(mockRpc).not.toHaveBeenCalled();
+
+    // Partially dismissed legacy record leaves the remaining paragraph visible.
+    first.rerender(
+      <GuidanceTip
+        preferences={preferences(["spawn-grant"])}
+        label="Spawn policy"
+        hints={[
+          { id: "spawn-grant", text: "First hint paragraph." },
+          { id: "spawn-roles", text: "Second hint paragraph." },
+        ]}
+        colors={colors}
+      />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss hint" }));
-    expect(await screen.findByText("Could not dismiss the hint. Try again.")).toBeDefined();
+    expect(screen.getByText("Second hint paragraph.")).toBeDefined();
+    expect(screen.queryByText(/First hint paragraph/)).toBeNull();
+
+    // Fully dismissed legacy record renders nothing.
+    first.rerender(
+      <GuidanceTip
+        preferences={preferences(["spawn-grant", "spawn-roles"])}
+        label="Spawn policy"
+        hints={[
+          { id: "spawn-grant", text: "First hint paragraph." },
+          { id: "spawn-roles", text: "Second hint paragraph." },
+        ]}
+        colors={colors}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: translate("info.more", { label: "Spawn policy" }) })).toBeNull();
+    expect(screen.queryByText(/Second hint paragraph/)).toBeNull();
   });
 });

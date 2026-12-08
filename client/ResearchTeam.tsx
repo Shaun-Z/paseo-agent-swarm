@@ -33,9 +33,11 @@ import { useOverviewSubagents } from "./useOverviewSubagents";
 import { subagentKey } from "../shared/subagents";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
 import { PromptFilePicker } from "./PromptFilePicker";
-import { DismissibleHint } from "./DismissibleHint";
+import { GuidanceTip } from "./GuidanceTip";
 import { SwarmProposals } from "./SwarmProposals";
 import { TeamAction } from "./TeamControls";
+import { InfoTip } from "./InfoTip";
+import { useDismissInfoTipOnScroll } from "./InfoTipHost";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { GitTeamImport } from "./GitTeamImport";
 import { invalidateTeamQueries } from "./team-cache";
@@ -49,11 +51,16 @@ type Surface = Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation"
 type State = RpcOutput<typeof researchReadRpc>;
 type Applied = RpcOutput<typeof researchApplyRpc>;
 function PromptFilesInput({ label, files, onChange, colors, target, packageDirectory }: { label: string; files: string[]; onChange(files: string[]): void; colors: Surface["theme"]["colors"]; target: Target; packageDirectory?: string }) {
+  const { t } = useTranslation(messages);
   const [value, setValue] = useState(files.join(", "));
   const own = useRef(JSON.stringify(files));
   const key = JSON.stringify(files);
   useEffect(() => { if (key !== own.current) { own.current = key; setValue(files.join(", ")); } }, [key]);
-  return <View style={{ gap: 6 }}><Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text>
+  return <View style={{ gap: 6 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 1 }}>{label}</Text>
+      <InfoTip label={label} text={t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")} colors={colors} />
+    </View>
     <PromptFilePicker key={packageDirectory ?? ""} packageDirectory={packageDirectory} target={target} selected={files} onChange={onChange} colors={colors} input={<TextInput accessibilityLabel={label} value={value}
       onChangeText={text => { const next = text.split(/[,\n]/).map(path => path.trim()).filter(Boolean); own.current = JSON.stringify(next); setValue(text); onChange(next); }}
       style={{ flex: 1, minWidth: 0, borderWidth: 1, borderColor: colors.border, borderRadius: 9, padding: 10, fontSize: 13, color: colors.foreground, backgroundColor: colors.surface0 }} />} /></View>;
@@ -94,6 +101,7 @@ export function ResearchGraph({
   tab: PluginWorkspacePanelProps["tab"];
   openConfiguration?(): void;
 }) {
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const [tabState, setTabState] = useTabState(panelTab, DashboardTabStateSchema, DEFAULT_DASHBOARD_TAB_STATE);
@@ -293,7 +301,7 @@ export function ResearchGraph({
         />
       </View>
     ) : (
-    <ScrollView testID="constellation-overview-scroll" scrollEnabled={!expanded && !scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
+    <ScrollView onScroll={dismissTipOnScroll} testID="constellation-overview-scroll" scrollEnabled={!expanded && !scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
     {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
     {!expanded && rangeControls}
@@ -341,6 +349,7 @@ export function ResearchGraph({
 }
 
 export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, ...surface }: Surface & { target: Target; onBack?(): void; onApplied?(result: Applied): void; openDashboard?(): void }) {
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const { t } = useTranslation(messages);
   const toast = useToast();
   const paseo = usePaseo();
@@ -478,23 +487,30 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const card = { borderWidth: 1, borderColor: c.border, borderRadius: 12, padding: 18, gap: 14, backgroundColor: c.surface1 };
   const input = { borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, fontSize: 13, color: c.foreground, backgroundColor: c.surface0 };
   const button = (label: string, action: () => void, disabled = false, icon = "Plus", iconOnly = false, primary = false, danger = false) => <TeamAction label={label} onPress={action} disabled={disabled} icon={icon} iconOnly={iconOnly} primary={primary} danger={danger} colors={c} />;
-  const field = (label: string, value: string, change: (value: string) => void, editable = true) => <View style={{ gap: 6 }}><Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text><TextInput accessibilityLabel={label} editable={editable} value={value} onChangeText={change} style={input} /></View>;
+  const infoLabel = (label: string, text: string) => <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
+    <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 1 }}>{label}</Text>
+    <InfoTip label={label} text={text} colors={c} />
+  </View>;
+  const field = (label: string, value: string, change: (value: string) => void, editable = true, help?: string) => <View style={{ gap: 6 }}>
+    {help ? infoLabel(label, help) : <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text>}
+    <TextInput accessibilityLabel={label} editable={editable} value={value} onChangeText={change} style={input} />
+  </View>;
   if (!data) return <Text style={{ color: query.error ? c.statusDanger : c.foregroundMuted }}>{query.error ? String(query.error) : t("loading")}</Text>;
   if (!draft) {
     if (data.team || persisted.query.isPending || persisted.query.isFetching) return <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text>;
-    return <ScrollView style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: surface.layout.compact ? 16 : 28, gap: 20 }}>
+    return <ScrollView onScroll={dismissTipOnScroll} style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: surface.layout.compact ? 16 : 28, gap: 20 }}>
       <View style={{ width: "100%", maxWidth: 620, alignSelf: "center", gap: 18, paddingTop: 30 }}>
         <View style={{ width: 48, height: 48, borderRadius: 14, backgroundColor: c.surface2, alignItems: "center", justifyContent: "center" }}><Icon name="Users" size={24} color={c.accent} /></View>
         <View style={{ gap: 6 }}><Text style={{ color: c.foreground, fontSize: 24, fontWeight: "600" }}>{t("research.create")}</Text><Text selectable numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{data.project.root}</Text></View>
         {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
-        <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{t("research.setup.createHint")}</Text>
         {persisted.query.isError && <View style={{ gap: 8 }}><Text style={{ color: c.statusWarning }}>{t("createDraft.restoreError")}</Text><Text selectable style={{ color: c.foregroundMuted }}>{String(persisted.query.error)}</Text>{button(t("createDraft.cancelSaved"), () => cancelCreation.mutate(), cancelCreation.isPending, "X")}{button(t("createDraft.retry"), () => { void persisted.query.refetch(); }, false, "RotateCw")}</View>}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           {button(t("research.setup.createConfiguration"), () => {
             discard(); persisted.activate(); reload.reset(); setCreateFlow(true);
             setDraft(createTeamEditorDraft({ version: 2, id: "research-team", workspace: data.workspace ?? "research", goal: "", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" }, {}, false));
           }, reload.isPending || transferring || persisted.query.isError, "Plus", false, true)}
+          <InfoTip label={t("research.setup.createConfiguration")} text={t("research.setup.createHint")} colors={c} />
           <TeamConfigTransfer target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={reload.isPending || transferring || persisted.query.isError} theme={surface.theme} onLoaded={loadDraft} onBusyChange={setTransferring} />
         <GitTeamImport target={target} theme={surface.theme} disabled={reload.isPending || transferring || persisted.query.isError} onBusyChange={setTransferring} onImported={importDraft} />
         </View>
@@ -518,7 +534,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   });
   const proposalWorkspace = "workspaceId" in target && data.team ? target.workspaceId : undefined;
   const hintPreferences = proposalWorkspace && data.team ? {
-    workspaceId: proposalWorkspace, teamId: data.team.id, dismissedHints: data.dismissedHints,
+    workspaceId: proposalWorkspace, dismissedHints: data.dismissedHints,
   } : undefined;
   const tabs = proposalWorkspace ? (["team", "roles", "members", "proposals"] as const) : (["team", "roles", "members"] as const);
   const guided = createFlow && !draft.hasSavedDefinition;
@@ -553,6 +569,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         {button(t("research.ui.reloadFile"), () => reload.mutate(), save.isPending || restart.isPending || reload.isPending || transferring || drafterBusy || !!pendingDrafter, "RotateCw", true)}
         {button(t("review.cancel"), () => cancelCreation.mutate(), save.isPending || restart.isPending || reload.isPending || transferring || cancelCreation.isPending || drafterBusy, "X", true)}
         {button(t("review.apply"), () => { setSaved(false); save.mutate(draft); }, !parsed.success || hasUnknownRecipients || busy || (guided && (createStep !== "review" || stepIssues.length > 0)), "Check", false, true)}
+        {guided && createStep === "review" && <InfoTip label={t("review.apply")} text={t("createFlow.reviewHint")} colors={c} />}
         {save.error && <Text selectable style={{ color: c.statusDanger, flexBasis: "100%" }}>{String(save.error)}</Text>}
         </>}
       </View>
@@ -566,8 +583,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>{CREATE_STEPS.map(step => <Text key={step} accessibilityState={{ selected: createStep === step }} style={{ color: createStep === step ? c.foreground : c.foregroundMuted, fontWeight: createStep === step ? "700" : "400" }}>{t(`createFlow.steps.${step}`)}</Text>)}</View>
       </View> : <View style={{ flexDirection: "row", flexWrap: "wrap", alignSelf: "flex-start", padding: 3, gap: 3, borderRadius: 10, backgroundColor: c.surface1 }}>{tabs.map(id => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: visibleSection === id }} onPress={() => setSection(id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 7, backgroundColor: visibleSection === id ? c.surface2 : "transparent" }}><Text style={{ color: visibleSection === id ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : id === "members" ? "research.members" : "proposals.title")}</Text>{(id === "roles" || id === "members") && <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{id === "roles" ? draft.roles.length : draft.members.length}</Text>}</Pressable>)}</View>}
     </View>
-    <ScrollView contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
-    {(visibleSection === "team" || visibleSection === "roles") && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")}</Text>}
+    <ScrollView onScroll={dismissTipOnScroll} contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
     {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
     {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} colors={c} />}
@@ -577,23 +593,27 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         : renameEditorTeam({ ...current, teamIdEditable }, id)), teamIdEditable)}
       {field(t("role.workspace"), draft.workspace, workspace => setDraft({ ...draft, workspace }), !data.workspace && !data.team)}
       <View style={{ gap: 6 }}>
-        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{t("research.goal")}</Text>
+        {infoLabel(t("research.goal"), t("research.goalHint"))}
         <TextInput accessibilityLabel={t("research.goal")} value={draft.goal} onChangeText={goal => setDraft({ ...draft, goal })} multiline style={[input, { minHeight: 80, textAlignVertical: "top" }]} />
-        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.goalHint")}</Text>
       </View>
       {guided && <SwarmDrafter initialAgentId={pendingDrafter ?? undefined} target={target} goal={draft.goal} cwd={data.project.root} colors={c} onPending={setPendingDrafter} onBusyChange={setDrafterBusy}
         onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
         onResult={(proposed, goal) => changeDraft(current => fillTeamEditorDraft({ ...current, goal: current.goal || goal }, proposed))} />}
       {guided && draft.commonPromptText !== undefined ? <>
-        {field(t("drafter.commonPath"), draft.commonPromptPath ?? "", path => changeDraft(current => updateEditorCommonPrompt(current, { path })))}
+        {field(t("drafter.commonPath"), draft.commonPromptPath ?? "", path => changeDraft(current => updateEditorCommonPrompt(current, { path })), true, t("research.promptHint"))}
         <Text style={{ color: c.foregroundMuted }}>{t("drafter.commonText")}</Text>
         <TextInput accessibilityLabel={t("drafter.commonText")} multiline value={draft.commonPromptText} onChangeText={text => changeDraft(current => updateEditorCommonPrompt(current, { text }))} style={input} />
       </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />}
       {storageErrors("commonPromptFiles")}
-      {!!draft.recordFiles?.length && <View style={{ gap: 6 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.git.record")}</Text><Text selectable style={{ color: c.foreground, fontSize: 12 }}>{draft.recordFiles.join("\n")}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.git.recordsHint")}</Text></View>}
+      {!!draft.recordFiles?.length && <View style={{ gap: 6 }}>
+        {infoLabel(t("research.git.record"), t("research.git.recordsHint"))}
+        <Text selectable style={{ color: c.foreground, fontSize: 12 }}>{draft.recordFiles.join("\n")}</Text>
+      </View>}
       {storageErrors("recordFiles")}
-      {data.file && <Text selectable style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.ui.teamDefinition")}: {data.file}</Text>}
-      {data.file && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.fileHint")}</Text>}
+      {data.file && <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
+        <Text selectable style={{ color: c.foregroundMuted, fontSize: 11, flexShrink: 1 }}>{t("research.ui.teamDefinition")}: {data.file}</Text>
+        <InfoTip label={t("research.ui.teamDefinition")} text={t("research.ui.fileHint")} colors={c} />
+      </View>}
     </View>}
     {visibleSection === "team" && hintPreferences && <SpawnControls key={proposalWorkspace} preferences={hintPreferences}
       saved={data.team?.spawnPolicy} rateStatus={data.spawnRateStatus} roles={data.team?.roles ?? []}
@@ -633,7 +653,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {field(t("research.roleId"), role.id, id => changeDraft(current => updateEditorRole(current, role.rowKey, { id })))}
       {field(t("role.name"), role.name, name => changeDraft(current => updateEditorRole(current, role.rowKey, { name })))}
       {guided && role.promptText !== undefined ? <>
-        {field(t("drafter.rolePath"), role.promptPath ?? "", path => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { path })))}
+        {field(t("drafter.rolePath"), role.promptPath ?? "", path => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { path })), true, t("research.promptHint"))}
         <Text style={{ color: c.foregroundMuted }}>{t("drafter.roleText")}</Text>
         <TextInput accessibilityLabel={t("drafter.roleText")} multiline value={role.promptText} onChangeText={text => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { text }))} style={input} />
       </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />}
@@ -698,21 +718,22 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         {button(t("review.cancel"), () => setNewRoleFor(null), busy, "X")}
       </View>}
       <View style={{ gap: 6 }}>
-        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{t("research.memberColor")}</Text>
+        {infoLabel(t("research.memberColor"), t("research.memberColorHint"))}
         <MemberColorPicker
           value={member.color}
           autoVisual={autoVisual}
           colors={c}
           onChange={color => changeDraft(current => updateEditorMember(current, member.rowKey, { color }))}
         />
-        <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.memberColorHint")}</Text>
       </View>
-      <Pressable accessibilityRole="button" accessibilityLabel={t("research.selectProfile")} accessibilityState={{ expanded: profilePicker === member.rowKey }} onPress={() => setProfilePicker(profilePicker === member.rowKey ? null : member.rowKey)} style={{ flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, backgroundColor: c.surface0 }}><Icon name="Settings2" size={15} color={c.foregroundMuted} /><Text style={{ flex: 1, color: c.foreground, fontSize: 13 }}>{data.profiles.find(profile => profile.id === member.profileBinding)?.name ?? t("research.selectProfile")}</Text><Icon name={profilePicker === member.rowKey ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /></Pressable>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("research.selectProfile")} accessibilityState={{ expanded: profilePicker === member.rowKey }} onPress={() => setProfilePicker(profilePicker === member.rowKey ? null : member.rowKey)} style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, backgroundColor: c.surface0 }}><Icon name="Settings2" size={15} color={c.foregroundMuted} /><Text style={{ flex: 1, color: c.foreground, fontSize: 13 }}>{data.profiles.find(profile => profile.id === member.profileBinding)?.name ?? t("research.selectProfile")}</Text><Icon name={profilePicker === member.rowKey ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /></Pressable>
+        <InfoTip label={t("research.selectProfile")} text={t("research.launch.profileHint")} colors={c} />
+      </View>
       {profilePicker === member.rowKey && <View style={{ gap: 2, borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 4, backgroundColor: c.surface0 }}><Pressable accessibilityRole="button" onPress={() => { changeDraft(current => updateEditorMember(current, member.rowKey, { profileBinding: "" })); setProfilePicker(null); }} style={{ padding: 10 }}><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.launch.manual")}</Text></Pressable>{!data.profiles.length && <Text style={{ color: c.foregroundMuted }}>{t("research.noProfiles")}</Text>}{data.profiles.map(profile => <Pressable key={profile.id} accessibilityRole="button" onPress={() => { changeDraft(current => updateEditorMember(current, member.rowKey, { profileBinding: profile.id, launchSnapshot: launchFromProfile(profile) })); setProfilePicker(null); }} style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderRadius: 6, backgroundColor: member.profileBinding === profile.id ? c.surface2 : "transparent" }}><View style={{ flex: 1, gap: 3 }}><Text style={{ color: c.foreground, fontSize: 13 }}>{profile.name}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{profile.provider}/{profile.model ?? "—"}</Text></View>{member.profileBinding === profile.id && <Icon name="Check" size={14} color={c.accent} />}</Pressable>)}</View>}
-      <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.launch.profileHint")}</Text>
       {data.profiles.some(profile => profile.id === member.profileBinding && canonical(launchFromProfile(profile)) !== canonical(member.launchSnapshot)) && <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.launch.customized")}</Text>}
-      <MemberLaunchEditor key={member.rowKey} value={member.launchSnapshot} cwd={data.project.root} colors={c} onChange={launchSnapshot => changeDraft(current => updateEditorMember(current, member.rowKey, { launchSnapshot }))} />
-      <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.launch.sessionHint")}</Text>
+      <MemberLaunchEditor key={member.rowKey} value={member.launchSnapshot} cwd={data.project.root} colors={c}
+        description={t("research.launch.sessionHint")} onChange={launchSnapshot => changeDraft(current => updateEditorMember(current, member.rowKey, { launchSnapshot }))} />
       {savedLaunch && <SettingsLine settings={savedLaunch} saved colors={c} />}
       <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} launchSnapshot={savedLaunch} colors={c} />
       {(() => { const state = data.members.find(m => m.id === member.id); return <>
@@ -742,11 +763,12 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       }} />}
     {button(t("research.addMember"), () => { setOpenMember(draft.nextRowKey); changeDraft(current => addEditorMember(current, guided)); })}
     {!!data.generatedMembers?.length && <View style={card}>
-      <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
-      {hintPreferences && activeGeneratedMembers.length > 0 &&
-        <DismissibleHint preferences={hintPreferences} hintId="promote" colors={c}>
-          <Text style={{ color: c.foregroundMuted }}>{t("guidance.promote")}</Text>
-        </DismissibleHint>}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+        <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
+        {hintPreferences && activeGeneratedMembers.length > 0 &&
+          <GuidanceTip preferences={hintPreferences} colors={c}
+            label={t("generatedMembers.title")} hints={[{ id: "promote", text: t("guidance.promote") }]} />}
+      </View>
       {"workspaceId" in target && data.team && <MemberPromotion workspaceId={target.workspaceId} colors={c}
         members={activeGeneratedMembers}
         disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}
@@ -772,7 +794,6 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {orchestratorCannotMessage && (visibleSection === "roles" || visibleSection === "review") &&
       <Text style={{ color: c.statusWarning }}>{t("permissions.orchestratorCannotMessage")}</Text>}
     {guided && createStep === "review" && <View style={card}>
-      <Text style={{ color: c.foreground }}>{t("createFlow.reviewHint")}</Text>
       <Text selectable style={{ color: c.foreground }}>{draft.workspace} · {draft.id}</Text>
       {!!draft.goal && <Text selectable style={{ color: c.foreground }}>{draft.goal}</Text>}
       {!!draft.draftRationale && <View style={{ gap: 4 }}><Text style={{ color: c.foregroundMuted }}>{t("drafter.rationale")}</Text><Text selectable style={{ color: c.foreground }}>{draft.draftRationale}</Text></View>}

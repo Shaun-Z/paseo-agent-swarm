@@ -6,7 +6,7 @@ import { Text, View } from "react-native";
 import { researchProposalsRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { ModelGuideConflicts, ModelGuideProposal } from "./ModelGuideProposal";
-import { DismissibleHint, type HintPreferences } from "./DismissibleHint";
+import { GuidanceTip, type HintPreferences } from "./GuidanceTip";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -26,11 +26,10 @@ export function SwarmProposals({ preferences, colors }: { preferences: HintPrefe
   const proposals = query.data.proposals.filter(record => record.kind === "spawn" || record.kind === "model-guide");
   const conflicts = query.data.migrationConflicts ?? [];
   return <View style={{ gap: 12 }}>
-    {!proposals.length && !conflicts.length && <View style={{ gap: 5 }}>
+    {!proposals.length && !conflicts.length && <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
       <Text style={{ color: colors.foreground }}>{t("proposals.empty")}</Text>
-      <DismissibleHint preferences={preferences} hintId="proposals-empty" colors={colors}>
-        <Text style={{ color: colors.foregroundMuted }}>{t("guidance.proposalsEmpty")}</Text>
-      </DismissibleHint>
+      <GuidanceTip preferences={preferences} colors={colors}
+        label={t("proposals.title")} hints={[{ id: "proposals-empty", text: t("guidance.proposalsEmpty") }]} />
     </View>}
     <ModelGuideConflicts conflicts={conflicts} colors={colors} />
     {proposals.map(record => {

@@ -11,7 +11,7 @@ import { generatedAgents } from "./generated-members";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { commitPromotion, promotionCommitted, readPromotion, writePromotion, type PromotionRecord } from "./promotion-records";
 import { compiled, readResearchRuntimeFile, researchContext, withProjectWriteLock } from "./research-team";
-import { existingRuntimeFile } from "./swarm-paths";
+import { existingRuntimeFile, managedRolePromptDirectory } from "./swarm-paths";
 import { parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { projectOf, teamFileErrors } from "./team-directory";
 
@@ -53,6 +53,7 @@ async function planPromotion(input: Request, paseo: Api, context: Awaited<Return
   const items: PreviewItem[] = [];
   const bindings: PromotionRecord["items"] = [];
   const packageDir = swarmPackageDirectory(own.file);
+  const promptDirectory = await managedRolePromptDirectory(root, own.team.id, own.file);
   const fingerprints = await compiled(root, effective.team, own.file, undefined, effective);
 
   for (const row of members) {
@@ -87,8 +88,8 @@ async function planPromotion(input: Request, paseo: Api, context: Awaited<Return
     if (existing && (existing.sourceRole !== originalRole.id || existing.role.id !== roleId)) {
       throw new Error(`Role ID ${roleId} collides with another selected Role.`);
     }
-    const promptFile = `roles/${roleId}.md`;
-    const path = packageDir ? `${packageDir}/${promptFile}` : promptFile;
+    const promptFile = `${promptDirectory.reference}/${roleId}.md`;
+    const path = `${promptDirectory.project}/${roleId}.md`;
     const role = { ...originalRole, id: roleId, promptFiles: [promptFile], grants: launch.member.grants };
     if (!existing) {
       const fromGenerated = effective.roleIds.has(originalRole.id);

@@ -221,7 +221,10 @@ describe("TASK-049 Role permission editor UI", () => {
       <StatefulPermissions initial={[{ capability: "team.message" }]} isOrchestratorRole={false} onChanged={onChanged} />,
     );
     expect(screen.getByText(translate("permissions.groups.swarm"))).toBeDefined();
+    const workspaceTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.groups.workspace") }) });
+    fireEvent.click(workspaceTip);
     expect(screen.getByText(translate("permissions.workspaceHelp"))).toBeDefined();
+    fireEvent.click(workspaceTip);
 
     // Checking swarm.spawn auto-expands Workspace limits and shows noWorkspaceGrants warning until one is checked.
     fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.swarmSpawn.label") }));
@@ -232,7 +235,11 @@ describe("TASK-049 Role permission editor UI", () => {
     for (const box of boxes) {
       expect(attrOf(box, "role")).toBe("checkbox");
     }
+    const filesReadLabel = translate("permissions.capabilities.filesRead.label");
+    const filesReadTip = screen.getByRole("button", { name: translate("info.more", { label: filesReadLabel }) });
+    fireEvent.click(filesReadTip);
     expect(screen.getByText(translate("permissions.capabilities.filesRead.help"))).toBeDefined();
+    fireEvent.click(filesReadTip);
 
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.selectAll") }));
     expect(onChanged.mock.lastCall?.[0]).toHaveLength(9);
@@ -285,10 +292,16 @@ describe("TASK-049 Role permission editor UI", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.allMembers") }));
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "team.message")).toEqual({ capability: "team.message" });
 
-    // paseo.read scope: delegation limit note, Codex warning, tool subset, and unchecking last tool drops grant.
-    expect(screen.getByText(translate("permissions.capabilities.paseoRead.warning"))).toBeDefined();
+    // paseo.read scope: delegation limit note in All listed tools InfoTip, Codex warning in paseo.read InfoTip, tool subset, and unchecking last tool drops grant.
+    const paseoTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.capabilities.paseoRead.label") }) });
+    fireEvent.click(paseoTip);
+    expect(screen.getByText(new RegExp(translate("permissions.capabilities.paseoRead.warning")))).toBeDefined();
+    fireEvent.click(paseoTip);
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.paseoRead.label") }) }));
-    expect(screen.getByText(translate("permissions.paseoScope"))).toBeDefined();
+    const allToolsTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.allTools") }) });
+    fireEvent.click(allToolsTip);
+    expect(screen.getByText(new RegExp(translate("permissions.paseoScope")))).toBeDefined();
+    fireEvent.click(allToolsTip);
     fireEvent.click(screen.getByRole("checkbox", { name: "list_models" }));
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "paseo.read")).toEqual({
       capability: "paseo.read",
@@ -299,9 +312,14 @@ describe("TASK-049 Role permission editor UI", () => {
 
     // Expand Workspace limits group, then edit files.read multiline globs & web.fetch hosts preserving invalid lines & showing provider notes.
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.groups.workspace") }));
-    expect(screen.queryByText(translate("permissions.capabilities.shell.warning"))).toBeNull();
+    const shellTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.capabilities.shell.label") }) });
+    fireEvent.click(shellTip);
+    expect(screen.queryByText(new RegExp(translate("permissions.capabilities.shell.warning")))).toBeNull();
+    fireEvent.click(shellTip);
     fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.shell.label") }));
-    expect(screen.getByText(translate("permissions.capabilities.shell.warning"))).toBeDefined();
+    fireEvent.click(shellTip);
+    expect(screen.getByText(new RegExp(translate("permissions.capabilities.shell.warning")))).toBeDefined();
+    fireEvent.click(shellTip);
 
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.filesRead.label") }) }));
     fireEvent.change(screen.getByLabelText(translate("permissions.globs")), { target: { value: "src/**\n../bad" } });
@@ -310,14 +328,18 @@ describe("TASK-049 Role permission editor UI", () => {
       scope: ["src/**", "../bad"],
     });
 
-    expect(screen.queryByText(translate("permissions.capabilities.webFetch.warning"))).toBeNull();
+    const webFetchTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.capabilities.webFetch.label") }) });
+    fireEvent.click(webFetchTip);
+    expect(screen.queryByText(new RegExp(translate("permissions.capabilities.webFetch.warning")))).toBeNull();
+    fireEvent.click(webFetchTip);
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.webFetch.label") }) }));
     fireEvent.change(screen.getByLabelText(translate("permissions.hosts")), { target: { value: "https://evil.com/path" } });
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "web.fetch")).toEqual({
       capability: "web.fetch",
       scope: ["https://evil.com/path"],
     });
-    expect(screen.getByText(translate("permissions.capabilities.webFetch.warning"))).toBeDefined();
+    fireEvent.click(webFetchTip);
+    expect(screen.getByText(new RegExp(translate("permissions.capabilities.webFetch.warning")))).toBeDefined();
   });
 
   it("blocks invalid scopes & unknown recipients on Review and shows non-blocking Orchestrator messaging warning", async () => {

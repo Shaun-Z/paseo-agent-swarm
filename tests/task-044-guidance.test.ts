@@ -11,7 +11,7 @@ describe("TASK-044 contextual guidance", () => {
     expect(team).not.toContain("ProposalNextStep");
     expect(team).not.toContain("canRequestProposals");
     expect(team).toContain("dismissedHints: data.dismissedHints");
-    expect(team).toContain("teamId: data.team.id");
+    expect(team).toContain("workspaceId: proposalWorkspace");
     expect(team).toContain("preferences={hintPreferences}");
   });
 
@@ -29,7 +29,7 @@ describe("TASK-044 contextual guidance", () => {
     expect(team).toContain("activeGeneratedMembers.length > 0");
     expect(team).toContain("members={activeGeneratedMembers}");
     expect(team).toContain("guidance.promote");
-    expect(team).toContain('hintId="promote"');
+    expect(team).toContain('id: "promote"');
   });
 
   it("derives configured spawn Roles and policy hints from saved Roles/policy, not generated Roles or draft policy", () => {
@@ -37,11 +37,11 @@ describe("TASK-044 contextual guidance", () => {
     const team = source("ResearchTeam.tsx");
     expect(spawn).toContain('roles: ResearchTeam["roles"]');
     expect(spawn).toContain("const spawningRoles = rolesWithSpawnGrant(roles);");
-    expect(spawn).toContain("roleIds={spawningRoles.map(role => role.id).sort()}");
+    expect(spawn).toContain('{ id: "spawn-roles", text: roleHint }');
     expect(spawn).toContain("policy.autoApprove && !spawningRoles.length");
     expect(spawn).toContain("!policy.autoApprove && spawningRoles.length");
-    // TASK-057: the condition-only auto-without-spawn hint is not dismissible.
-    expect(spawn).not.toContain('hintId="auto-without-spawn"');
+    // TASK-057: the condition-only auto-without-spawn hint stays inline (not passive GuidanceTip).
+    expect(spawn).not.toContain('"auto-without-spawn"');
     expect(spawn).toContain("guidance.spawnGrant");
     expect(spawn).toContain("guidance.spawnRoles");
     expect(spawn).toContain("guidance.noSpawnRoles");

@@ -10,6 +10,7 @@ import { SpawnProviderSchema } from "../shared/spawn-policy";
 import { messages } from "./i18n";
 import { invalidateTeamQueries } from "./team-cache";
 import { TeamAction } from "./TeamControls";
+import { InfoTip } from "./InfoTip";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -44,8 +45,10 @@ export function ConcurrencyControls({ workspaceId, saved, status, colors }: {
   const editable = !!status?.available && !save.isPending;
   const field = { color: colors.foreground, borderColor: colors.border, borderWidth: 1, borderRadius: 6, padding: 8 };
   return <View style={{ padding: 14, gap: 8, borderColor: colors.border, borderWidth: 1, borderRadius: 10 }}>
-    <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("concurrency.title")}</Text>
-    <Text style={{ color: colors.foregroundMuted }}>{t("concurrency.hint")}</Text>
+    <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
+      <Text style={{ color: colors.foreground, fontWeight: "600", flexShrink: 1 }}>{t("concurrency.title")}</Text>
+      <InfoTip label={t("concurrency.title")} text={t("concurrency.hint")} colors={colors} />
+    </View>
     {status?.available === false && <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t("concurrency.unavailable")}</Text>}
     {providers.map(provider => {
       const label = t("concurrency.cap", { provider });

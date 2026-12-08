@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockRpc, renderClient } from "./helpers/render-client";
+import { renderClient, translate } from "./helpers/render-client";
 import { SpawnControls } from "../client/SpawnControls";
 import type { TeamColors } from "../client/TeamControls";
 import type { ResearchTeam } from "../shared/research-team";
@@ -24,43 +24,52 @@ const render = (roles: ResearchTeam["roles"], saved = autoOn, dismissedHints: st
   renderClient(<SpawnControls preferences={preferences(dismissedHints)} saved={saved} hasMembers={false} roles={roles} colors={colors} />);
 
 describe("TASK-057 condition-aware hint rendering", () => {
-  it("shows auto-without-spawn with no dismiss control while its condition holds", () => {
+  it("shows auto-without-spawn inline with no dismiss control while its condition holds", () => {
     render([tester], autoOn, ["spawn-grant", "spawn-roles", "manual-spawn"]);
-    expect(screen.getByText("Automatic approval is on, but no configured Role can spawn members.")).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Dismiss hint" })).toBeNull();
+    expect(screen.getByText(translate("guidance.autoWithoutSpawn"))).toBeDefined();
+    expect(screen.queryByRole("button", { name: translate("guidance.dismiss") })).toBeNull();
   });
 
   it("hides auto-without-spawn when a spawning Role exists or automatic approval is off", () => {
     const first = render([anchor], autoOn, ["spawn-grant", "spawn-roles", "manual-spawn"]);
-    expect(screen.queryByText("Automatic approval is on, but no configured Role can spawn members.")).toBeNull();
+    expect(screen.queryByText(translate("guidance.autoWithoutSpawn"))).toBeNull();
     first.unmount();
 
     render([tester], autoOff, ["spawn-grant", "spawn-roles", "manual-spawn"]);
-    expect(screen.queryByText("Automatic approval is on, but no configured Role can spawn members.")).toBeNull();
+    expect(screen.queryByText(translate("guidance.autoWithoutSpawn"))).toBeNull();
   });
 
-  it("sends the sorted spawning Role IDs when spawn-roles is dismissed, then hides it", async () => {
-    mockRpc.mockResolvedValue({ hintId: "spawn-roles" });
-    const view = render([reviewer, anchor, tester], autoOn, ["spawn-grant"]);
-    expect(screen.getByText("Configured Roles with swarm.spawn: Reviewer (reviewer), Anchor (anchor)")).toBeDefined();
+  it("merges spawn-grant and spawn-roles into one Spawn policy InfoTip without a dismiss control", () => {
+    const view = render([reviewer, anchor, tester], autoOn, []);
+    expect(screen.queryByRole("button", { name: translate("guidance.dismiss") })).toBeNull();
+    expect(screen.queryByRole("button", {
+      name: translate("info.more", { label: translate("permissions.capabilities.swarmSpawn.label") }),
+    })).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss hint" }));
-    await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.hint.dismiss", {
-      workspaceId: "wks", teamId: "research", hintId: "spawn-roles", roleIds: ["anchor", "reviewer"],
-    }));
+    const policyTips = screen.getAllByRole("button", { name: translate("info.more", { label: translate("spawn.policy") }) });
+    expect(policyTips).toHaveLength(1);
+    expect(screen.queryByText(/Configured Roles with swarm\.spawn/)).toBeNull();
 
+    fireEvent.click(policyTips[0]!);
+    const merged = screen.getByText(/Configured Roles with swarm\.spawn: Reviewer \(reviewer\), Anchor \(anchor\)/) as unknown as { textContent?: string | null };
+    expect(merged.textContent).toContain(translate("guidance.spawnGrant"));
+
+    // Legacy stored dismissal hides both when both are listed.
     view.rerender(<SpawnControls preferences={preferences(["spawn-grant", "spawn-roles"])} saved={autoOn}
       hasMembers={false} roles={[reviewer, anchor, tester]} colors={colors} />);
-    expect(screen.queryByText(/Configured Roles with swarm\.spawn/)).toBeNull();
+    expect(screen.queryByRole("button", { name: translate("info.more", { label: translate("spawn.policy") }) })).toBeNull();
   });
 
-  it("keeps manual-spawn dismissible without a condition", async () => {
-    mockRpc.mockResolvedValue({ hintId: "manual-spawn" });
-    render([anchor], autoOff, ["spawn-grant", "spawn-roles"]);
-    expect(screen.getByText("Automatic approval is off, so spawn requests go to Proposals for review.")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss hint" }));
-    await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.hint.dismiss", {
-      workspaceId: "wks", teamId: "research", hintId: "manual-spawn",
-    }));
+  it("renders manual-spawn as a passive InfoTip without dismiss X and honors legacy dismissal", () => {
+    const view = render([anchor], autoOff, ["spawn-grant", "spawn-roles"]);
+    expect(screen.queryByRole("button", { name: translate("guidance.dismiss") })).toBeNull();
+    expect(screen.queryByText(translate("guidance.manualSpawn"))).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: translate("info.more", { label: translate("spawn.auto") }) }));
+    expect(screen.getByText(translate("guidance.manualSpawn"))).toBeDefined();
+
+    view.rerender(<SpawnControls preferences={preferences(["spawn-grant", "spawn-roles", "manual-spawn"])} saved={autoOff}
+      hasMembers={false} roles={[anchor]} colors={colors} />);
+    expect(screen.queryByRole("button", { name: translate("info.more", { label: translate("spawn.auto") }) })).toBeNull();
   });
 });

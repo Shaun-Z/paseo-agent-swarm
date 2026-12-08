@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { RUNTIME_ROOTS, runtimeFile } from "../shared/swarm-paths";
-import { TEAM_STORAGE_ROOTS, teamStateDirectory, type TeamStorageRoot } from "../shared/team-storage";
+import { RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
+import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory, type TeamStorageRoot } from "../shared/team-storage";
 import { projectFileInfo } from "./project-files";
 
 export async function resolveTeamStorageRoot(root: string, id: string, plannedFiles: readonly string[] = []): Promise<TeamStorageRoot> {
@@ -26,4 +26,13 @@ export async function existingRuntimeFile(root: string, id: string) {
     if (await projectFileInfo(root, file)) return file;
   }
   return null;
+}
+
+/** Package references are relative to their definition directory. */
+export async function managedRolePromptDirectory(root: string, teamId: string, definition: string) {
+  const directory = swarmPackageDirectory(definition);
+  if (directory) return { reference: "prompts", project: `${directory}/prompts` };
+  const store = await resolveTeamStorageRoot(root, teamId);
+  const prompts = teamPromptsDirectory(teamId, store);
+  return { reference: prompts, project: prompts };
 }

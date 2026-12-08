@@ -7,6 +7,7 @@ import { Text, View } from "react-native";
 import { researchBrowseHostRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { TeamAction, TeamFileRow } from "./TeamControls";
+import { useDismissInfoTipOnScroll } from "./InfoTipHost";
 
 type Target = { workspaceId: string } | { projectId: string };
 
@@ -14,6 +15,7 @@ export function HostConfigBrowser({ target, mode, suggestedName, value, onSelect
   target: Target; mode: "load" | "export"; suggestedName: string; value: string; onSelect(path: string): void; disabled: boolean;
   colors: PluginWorkspacePanelProps["theme"]["colors"];
 }) {
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const { t } = useTranslation(messages), browse = useRpc(researchBrowseHostRpc);
   const [directory, setDirectory] = useState(""), [address, setAddress] = useState(""), [filter, setFilter] = useState("");
   const [name, setName] = useState(suggestedName.split(/[\\/]/).pop() || "team.yaml");
@@ -39,7 +41,7 @@ export function HostConfigBrowser({ target, mode, suggestedName, value, onSelect
       <TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly tooltipAlign="start" colors={c} disabled={disabled || listing.isFetching} onPress={() => { void listing.refetch(); }} />
       <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 10, borderWidth: 1, borderColor: c.border, borderRadius: 9 }}><Icon name="Search" size={14} color={c.foregroundMuted} /><TextInput accessibilityLabel={t("research.picker.filter")} placeholder={t("research.picker.filter")} placeholderTextColor={c.foregroundMuted} value={filter} onChangeText={setFilter} editable={!disabled} autoCapitalize="none" autoCorrect={false} style={{ flex: 1, minWidth: 0, color: c.foreground, padding: 9, fontSize: 12 }} /></View>
     </View>
-    <ScrollView style={{ flex: 1, minHeight: 0, borderWidth: 1, borderColor: c.border, borderRadius: 10, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: 4, gap: 1 }}>
+    <ScrollView onScroll={dismissTipOnScroll} style={{ flex: 1, minHeight: 0, borderWidth: 1, borderColor: c.border, borderRadius: 10, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: 4, gap: 1 }}>
       {listing.isFetching && <Text style={{ color: c.foregroundMuted, padding: 8 }}>{t("loading")}</Text>}
       {listing.error && <Text selectable style={{ color: c.statusDanger, padding: 8 }}>{String(listing.error)}</Text>}
       {entries.map(entry => <TeamFileRow key={entry.path} name={entry.name} directory={entry.kind === "directory"} selected={entry.path === value} onPress={() => entry.kind === "directory" ? navigate(entry.path) : mode === "load" ? onSelect(entry.path) : setName(entry.name)} colors={c} disabled={disabled} />)}

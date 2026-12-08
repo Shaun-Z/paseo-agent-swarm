@@ -150,7 +150,8 @@ export const researchMigrationTargetsRpc = defineRpc({
   input: z.object({ workspaceId: z.string() }),
   output: z.object({
     targets: z.array(MigrationTargetSchema),
-    pending: z.array(z.object({ request: MigrationConfirmSchema, preview: MigrationPreviewSchema })),
+    pending: z.array(z.object({ request: MigrationConfirmSchema, preview: MigrationPreviewSchema,
+      legacyPromptConflicts: z.array(z.string()).optional(), canCancel: z.boolean().optional() })),
   }),
 });
 export const researchMigrationPreviewRpc = defineRpc({
@@ -158,4 +159,9 @@ export const researchMigrationPreviewRpc = defineRpc({
 });
 export const researchMigrationConfirmRpc = defineRpc({
   name: "research.member-migration.confirm", input: MigrationConfirmSchema, output: MigrationResultSchema,
+});
+export const researchMigrationCancelRpc = defineRpc({
+  name: "research.member-migration.cancel",
+  input: MigrationConfirmSchema.pick({ workspaceId: true, migrationId: true, previewHash: true }),
+  output: z.object({}),
 });

@@ -15,6 +15,7 @@ import { AgentDashboardView, ClosedControls, DEFAULT_STATE, DensityToggle, useDa
 import { TeamEditor } from "./TeamPanel";
 import { CREATE_DRAFTS_KEY, invalidateTeamQueries, PROJECT_TEAMS_KEY } from "./team-cache";
 import { Button, styles } from "./ui";
+import { InfoTipHost, useDismissInfoTipOnScroll } from "./InfoTipHost";
 
 export const SCREEN_ID = "team";
 
@@ -33,7 +34,12 @@ export function TeamSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
 }
 
 /** Browse every project's agent swarms, open an existing swarm's panel, or create a new swarm. */
-export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginScreenProps & { openTeamPanel?: (workspaceId: string) => void }) {
+type TeamScreenProps = PluginScreenProps & { openTeamPanel?: (workspaceId: string) => void };
+export function TeamScreen(props: TeamScreenProps) {
+  return <InfoTipHost><TeamScreenContent {...props} /></InfoTipHost>;
+}
+function TeamScreenContent({ theme, layout, navigation, openTeamPanel }: TeamScreenProps) {
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const s = useMemo(() => styles(theme.colors, layout.compact), [theme, layout.compact]);
   const { t } = useTranslation(messages);
   const projects = useProjectTeams();
@@ -297,7 +303,7 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
                   </View>
   );
   return (
-    <ScrollView style={s.screen} contentContainerStyle={s.body}>
+    <ScrollView onScroll={dismissTipOnScroll} style={s.screen} contentContainerStyle={s.body}>
       <Text style={[s.title, { fontSize: 20, fontWeight: "700" }]}>{t("screen.title")}</Text>
       <View style={{ flexDirection: "row", borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
         {(["teams", "agents"] as const).map((id) => (

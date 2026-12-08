@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { MemberMigrationRequest, MigrationPreview } from "../shared/member-migration";
 import { canonical, type Member } from "../shared/research-team";
-import { researchMigrationConfirmRpc, researchMigrationPreviewRpc, researchMigrationTargetsRpc } from "../shared/research-rpc";
+import { researchMigrationCancelRpc, researchMigrationConfirmRpc, researchMigrationPreviewRpc, researchMigrationTargetsRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { SettingsLine } from "./MemberSettings";
 import { TeamAction, type TeamColors } from "./TeamControls";
@@ -28,6 +28,7 @@ export function MemberMigration({ workspaceId, sourceOrchestrator, specMembers, 
   const targets = useRpc(researchMigrationTargetsRpc);
   const preview = useRpc(researchMigrationPreviewRpc);
   const confirm = useRpc(researchMigrationConfirmRpc);
+  const cancelLegacy = useRpc(researchMigrationCancelRpc);
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [target, setTarget] = useState<MemberMigrationRequest["target"]>({ kind: "new", name: "", workspace: "" });
@@ -57,8 +58,12 @@ export function MemberMigration({ workspaceId, sourceOrchestrator, specMembers, 
     },
     onError: () => { void options.refetch(); },
   });
+  const cancelled = useMutation({
+    mutationFn: cancelLegacy,
+    onSuccess: async () => { review.reset(); move.reset(); await options.refetch(); },
+  });
   const pending = options.data?.pending[0];
-  const busy = review.isPending || move.isPending;
+  const busy = review.isPending || move.isPending || cancelled.isPending;
   const blocked = busy || disabled || !!pending;
   const previewResult = pending?.preview ?? review.data?.preview;
   const currentReview = review.data && canonical(review.data.request) === canonical(input) ? review.data : undefined;
@@ -115,18 +120,30 @@ export function MemberMigration({ workspaceId, sourceOrchestrator, specMembers, 
       </View>)}
       <TeamAction label={t("migration.preview")} icon="FileText" colors={colors} disabled={!canReview} onPress={() => review.mutate()} />
     </>}
+    {!!pending?.legacyPromptConflicts?.length && <View style={{ gap: 4 }}>
+      <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>
+        {t(pending.canCancel ? "migration.legacyCancelNote" : "migration.legacyRestoreNote")}
+      </Text>
+      {pending.legacyPromptConflicts.map(path => <Text key={path} selectable style={{ color: colors.foregroundMuted }}>{path}</Text>)}
+    </View>}
     {previewResult && <MigrationDiff result={previewResult} colors={colors} />}
     {pending ? <TeamAction label={t("migration.resume")} icon="RotateCcw" colors={colors} disabled={busy || disabled}
       onPress={() => move.mutate(pending.request)} /> : currentReview?.preview.previewHash &&
       <TeamAction label={t("migration.confirm")} icon="ArrowRight" colors={colors} disabled={blocked}
         onPress={() => move.mutate({ ...currentReview.request, migrationId: currentReview.preview.migrationId, previewHash: currentReview.preview.previewHash! })} />}
+    {pending?.canCancel && <TeamAction label={t("migration.cancelLegacy")} icon="X" colors={colors} disabled={busy || disabled}
+      onPress={() => {
+        const { workspaceId, migrationId, previewHash } = pending.request;
+        move.reset();
+        cancelled.mutate({ workspaceId, migrationId, previewHash });
+      }} />}
     {move.data && <View style={{ gap: 5 }}>
       <Text style={{ color: colors.statusSuccess }}>{t("migration.completed", { workspace: move.data.target.workspace })}</Text>
       {move.data.archives.map(row => <TeamAction key={row.agentId} colors={colors} icon="MessageSquare" disabled={!onOpenAgent}
         label={t("migration.archivedSession", { member: row.memberId })} onPress={() => onOpenAgent?.(row.agentId)} />)}
     </View>}
-    {(options.error ?? review.error ?? move.error) && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
-      {String(options.error ?? review.error ?? move.error)}
+    {(options.error ?? review.error ?? move.error ?? cancelled.error) && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
+      {String(options.error ?? review.error ?? move.error ?? cancelled.error)}
     </Text>}
     <TeamAction label={t("review.cancel")} icon="X" colors={colors} disabled={busy} onPress={() => setOpen(false)} />
   </View>;

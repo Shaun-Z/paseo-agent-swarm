@@ -135,7 +135,7 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained sp
 
     renderClient(
       <SwarmProposals
-        preferences={{ workspaceId: "wks", teamId: "research" }}
+        preferences={{ workspaceId: "wks" }}
         colors={colors}
       />,
     );
@@ -161,7 +161,7 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained sp
 
     renderClient(
       <SwarmProposals
-        preferences={{ workspaceId: "wks", teamId: "research" }}
+        preferences={{ workspaceId: "wks" }}
         colors={colors}
       />,
     );

@@ -8,15 +8,18 @@ import { changeLaunchProvider, type Member } from "../shared/research-team";
 import { messages } from "./i18n";
 import { launchCatalogChoices, launchDropdown, type CatalogStatus, type LaunchOption } from "./launch-dropdown";
 import { TeamAction } from "./TeamControls";
+import { InfoTip } from "./InfoTip";
+import { useDismissInfoTipOnScroll } from "./InfoTipHost";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type Launch = Member["launchSnapshot"];
 
 /** Typed values remain editable even when discovery is unavailable or a saved value is absent from the catalog. */
-function LaunchField({ label, value, options, onChange, colors: c, optional, selectionOnly, catalogStatus, retryCatalog }: {
+function LaunchField({ label, value, options, onChange, colors: c, optional, selectionOnly, catalogStatus, retryCatalog, description }: {
   label: string; value: string; options: readonly LaunchOption[]; onChange(value: string): void; colors: Colors;
-  optional?: boolean; selectionOnly?: boolean; catalogStatus?: CatalogStatus; retryCatalog?(): void;
+  optional?: boolean; selectionOnly?: boolean; catalogStatus?: CatalogStatus; retryCatalog?(): void; description?: string;
 }) {
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const { t } = useTranslation(messages);
   const [open, setOpen] = useState(false), [search, setSearch] = useState("");
   const { choices, status, searchable } = launchDropdown(options, search, catalogStatus);
@@ -27,7 +30,10 @@ function LaunchField({ label, value, options, onChange, colors: c, optional, sel
     : status === "empty" && !optional ? t(selectionOnly ? "research.launch.noCatalogChoices" : "research.launch.noChoices") : null;
   const choose = (id: string) => { onChange(id); setOpen(false); setSearch(""); };
   return <View style={{ flexGrow: 1, flexBasis: 220, minWidth: 0, gap: 6 }}>
-    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{label}</Text>
+    <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }}>{label}</Text>
+      {!!description && <InfoTip label={label} text={description} colors={c} />}
+    </View>
     <View style={{ flexDirection: "row", alignItems: "center", borderWidth: 1, borderColor: c.border, borderRadius: 9, backgroundColor: c.surface0 }}>
       {selectionOnly ? <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: open }} onPress={() => setOpen(value => !value)} style={{ flex: 1, padding: 10 }}><Text style={{ color: value ? c.foreground : c.foregroundMuted, fontSize: 13 }}>{options.find(option => option.id === value)?.label ?? (value || placeholder)}</Text></Pressable>
         : <TextInput accessibilityLabel={label} value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={c.foregroundMuted} autoCapitalize="none" autoCorrect={false} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13, padding: 10 }} />}
@@ -39,7 +45,7 @@ function LaunchField({ label, value, options, onChange, colors: c, optional, sel
         <Text accessibilityLiveRegion="polite" style={{ flex: 1, color: status === "error" ? c.statusDanger : c.foregroundMuted, fontSize: 12 }}>{hint}</Text>
         {status === "error" && retryCatalog && <TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} onPress={retryCatalog} />}
       </View>}
-      {(optional || choices.length > 0) && <ScrollView nestedScrollEnabled style={{ maxHeight: 180 }} keyboardShouldPersistTaps="handled">
+      {(optional || choices.length > 0) && <ScrollView onScroll={dismissTipOnScroll} nestedScrollEnabled style={{ maxHeight: 180 }} keyboardShouldPersistTaps="handled">
         {optional && <Pressable accessibilityRole="button" onPress={() => choose("")} style={{ padding: 9 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.providerDefault")}</Text></Pressable>}
         {choices.map(option => <Pressable key={option.id} accessibilityRole="button" accessibilityState={{ selected: value === option.id }} onPress={() => choose(option.id)} style={{ padding: 9, borderRadius: 6, backgroundColor: value === option.id ? c.surface2 : "transparent", flexDirection: "row", gap: 8, alignItems: "center" }}><Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>{option.label}</Text>{value === option.id && <Icon name="Check" size={14} color={c.accent} />}</Pressable>)}
       </ScrollView>}
@@ -47,8 +53,8 @@ function LaunchField({ label, value, options, onChange, colors: c, optional, sel
   </View>;
 }
 
-export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnly = false }: {
-  value: Launch; onChange(value: Launch): void; cwd: string; colors: Colors; catalogOnly?: boolean;
+export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnly = false, description }: {
+  value: Launch; onChange(value: Launch): void; cwd: string; colors: Colors; catalogOnly?: boolean; description?: string;
 }) {
   const { t } = useTranslation(messages), paseo = usePaseo(), cache = useQueryClient();
   const [showFeatures, setShowFeatures] = useState(false);
@@ -75,7 +81,7 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnl
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => onChange(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} colors={c} {...catalogField} />
+      <LaunchField label={t("role.provider")} description={description} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => onChange(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} colors={c} {...catalogField} />
       <LaunchField label={t("role.model")} value={value.model} options={models} selectionOnly={catalogOnly} onChange={text => {
         if (catalogOnly && text !== value.model) onChange({ provider: value.provider, model: text, modeId: value.modeId });
         else setField("model", text);

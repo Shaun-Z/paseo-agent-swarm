@@ -450,8 +450,8 @@ describe("TASK-010 2. Storage: swarm default, legacy preservation, swarm-wins pr
   });
 });
 
-describe("TASK-010 3. Runtime: swarm default, legacy update-in-place, root .gitignore", () => {
-  it("writes new team runtime to .agents/.runtime/paseo-agent-swarm/<id>.json and adds the swarm rule to .gitignore", async () => {
+describe("TASK-010 3. Runtime: swarm default, legacy update-in-place, runtime-local .gitignore", () => {
+  it("writes new team runtime to .agents/.runtime/paseo-agent-swarm/<id>.json, leaves root .gitignore untouched, and self-ignores .agents/.runtime", async () => {
     const f = await createServerFixture();
     fixtures.push(f);
     const team = teamFixture();
@@ -464,19 +464,19 @@ describe("TASK-010 3. Runtime: swarm default, legacy update-in-place, root .giti
     expect(existsSync(join(f.root, TEAM_RUNTIME))).toBe(false);
     expect(JSON.parse(await readFile(swarmRuntimeFile, "utf8")).bindings).toEqual({ lead: "profile-1" });
 
-    const gitignoreLines = (await readFile(join(f.root, ".gitignore"), "utf8")).split(/\r?\n/);
-    expect(gitignoreLines).toContain("dist/");
-    expect(gitignoreLines).toContain("/.agents/.runtime/paseo-agent-swarm/");
+    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toBe("dist/\n");
+    expect(await readFile(join(f.root, ".agents/.runtime/.gitignore"), "utf8")).toBe("*\n");
   });
 
-  it("reads and updates an existing legacy runtime file in place and preserves any legacy .gitignore rule", async () => {
+  it("reads and updates an existing legacy runtime file in place, preserves any legacy root .gitignore rule untouched, and self-ignores .agents/.runtime", async () => {
     const f = await createServerFixture();
     fixtures.push(f);
     const team = teamFixture();
     const legacyRuntime = `${TEAM_RUNTIME}/${team.id}.json`;
+    const rootGitignore = "/.agents/.runtime/paseo-agent-team/\n";
     await put(f.root, `${TEAMS_DIR}/research.yaml`, serializeTeamConfig("research.yaml", team));
     await put(f.root, legacyRuntime, JSON.stringify({ workspaceId: "wks", bindings: { lead: "legacy-profile" }, members: [] }, null, 2) + "\n");
-    await put(f.root, ".gitignore", "/.agents/.runtime/paseo-agent-team/\n");
+    await put(f.root, ".gitignore", rootGitignore);
 
     const read = await readResearch({ workspaceId: "wks" }, f.ctx);
     expect(read.bindings).toEqual({ lead: "legacy-profile" });
@@ -499,9 +499,8 @@ describe("TASK-010 3. Runtime: swarm default, legacy update-in-place, root .giti
     expect(existsSync(join(f.root, `${SWARM_RUNTIME}/${team.id}.json`))).toBe(false);
     expect(JSON.parse(await readFile(join(f.root, legacyRuntime), "utf8")).bindings).toEqual({ lead: "legacy-profile" });
 
-    const gitignoreLines = (await readFile(join(f.root, ".gitignore"), "utf8")).split(/\r?\n/);
-    expect(gitignoreLines).toContain("/.agents/.runtime/paseo-agent-team/");
-    expect(gitignoreLines).toContain("/.agents/.runtime/paseo-agent-swarm/");
+    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toBe(rootGitignore);
+    expect(await readFile(join(f.root, ".agents/.runtime/.gitignore"), "utf8")).toBe("*\n");
   });
 });
 

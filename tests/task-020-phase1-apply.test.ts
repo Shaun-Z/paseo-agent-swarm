@@ -755,13 +755,13 @@ describe("TASK-042 promotion", () => {
     expect(preview.items).toHaveLength(1);
     const promptPath = preview.items[0]!.promptPath;
     expect(preview.items[0]).toMatchObject({ memberId: "rev-1", keepsSession: true });
-    expect(promptPath).toMatch(/(^|\/)roles\/reviewer\.md$/);
+    expect(promptPath).toBe(".agents/paseo-agent-swarm/research/prompts/reviewer.md");
     const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
     expect(confirmed.memberIds).toEqual(["rev-1"]);
     expect(await readFile(join(h.f.root, promptPath), "utf8")).toBe("Review changes with file and web bounds.");
 
     const after = await readResearch({ workspaceId: "wks" }, h.ctx);
-    expect(after.team?.roles.find(role => role.id === "reviewer")?.promptFiles).toEqual(["roles/reviewer.md"]);
+    expect(after.team?.roles.find(role => role.id === "reviewer")?.promptFiles).toEqual([".agents/paseo-agent-swarm/research/prompts/reviewer.md"]);
     expect(after.team?.members.find(member => member.id === "rev-1")?.launchSnapshot).toEqual({ provider: "claude", model: "claude-sonnet-4-5", modeId: "acceptEdits", thinkingOptionId: "low" });
     expect(after.members.find(member => member.id === "rev-1")?.agentId).toBe(agent.id);
     expect(after.members.find(member => member.id === "rev-1")?.pending).toBe(false);
@@ -802,7 +802,7 @@ describe("TASK-042 promotion", () => {
     const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
     expect(confirmed.memberIds).toEqual(["rev-1"]);
     const after = await readResearch({ workspaceId: "wks" }, h.ctx);
-    expect(after.team?.roles.find(role => role.id === "reviewer-promoted")?.promptFiles).toEqual(["roles/reviewer-promoted.md"]);
+    expect(after.team?.roles.find(role => role.id === "reviewer-promoted")?.promptFiles).toEqual([".agents/paseo-agent-swarm/research/prompts/reviewer-promoted.md"]);
     expect(after.generatedMembers?.find(member => member.id === "rev-2")?.roleId).toBe("reviewer");
     expect(after.generatedMembers?.some(member => member.id === "rev-2")).toBe(true);
     expect(after.members.find(member => member.id === "rev-2")?.agentId).toBeTruthy();
@@ -1066,7 +1066,7 @@ describe("TASK-042 promotion", () => {
     const createsBefore = h.f.creates.length;
     const request = promotionRequest("wks", [{ memberId: "rev-1", specMemberId: "rev-spec", specRoleId: "reviewer-spec" }]);
     const preview = await previewMemberPromotion(request, h.ctx);
-    expect(preview.items[0]).toMatchObject({ memberId: "rev-1", keepsSession: false, promptPath: "roles/reviewer-spec.md" });
+    expect(preview.items[0]).toMatchObject({ memberId: "rev-1", keepsSession: false, promptPath: ".agents/paseo-agent-swarm/research/prompts/reviewer-spec.md" });
     const confirmed = await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
     expect(confirmed.memberIds).toEqual(["rev-spec"]);
     expect(h.f.agents.find(candidate => candidate.id === oldAgent.id)?.archivedAt).toBeTruthy();
@@ -1219,13 +1219,13 @@ describe("TASK-045 member migration", () => {
     const request = migrationRequest({ kind: "existing", teamId: "pkg-target" }, [{ memberId: "coder-a" }]);
     const preview = await previewMemberMigration(request as never, h.ctx);
     expect(preview.conflicts).toEqual([]);
-    expect(preview.roles.find(role => role.sourceRoleId === "programmer")?.promptPaths[0]).toBe(".agents/swarms/pkg-target/roles/programmer.md");
+    expect(preview.roles.find(role => role.sourceRoleId === "programmer")?.promptPaths[0]).toBe(".agents/swarms/pkg-target/prompts/programmer.md");
     const confirmed = await confirmMemberMigration({ ...request, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
     const target = await readResearch({ workspaceId: "wks-pkg-target" }, h.ctx);
     expect(target.errors).toEqual([]);
     const prompt = target.team?.roles.find(role => role.id === "programmer")?.promptFiles?.[0]!;
-    expect(prompt).toBe("roles/programmer.md");
-    expect(await readFile(join(h.f.root, ".agents/swarms/pkg-target/roles/programmer.md"), "utf8")).toBe("Programmer");
+    expect(prompt).toBe("prompts/programmer.md");
+    expect(await readFile(join(h.f.root, ".agents/swarms/pkg-target/prompts/programmer.md"), "utf8")).toBe("Programmer");
     await applyResearch({ workspaceId: "wks-pkg-target", team: target.team as typeof h.team, bindings: {} }, h.ctx);
     const source = await readResearch({ workspaceId: "wks" }, h.ctx);
     expect(source.errors).toEqual([]);
@@ -1243,7 +1243,7 @@ describe("TASK-045 member migration", () => {
     (newTarget as { workspaceId: string }).workspaceId = "wks-pkg";
     const preview = await previewMemberMigration(newTarget as never, h.ctx);
     expect(preview.conflicts).toEqual([]);
-    expect(preview.roles[0]?.promptPaths[0]).toMatch(/roles\/pkg-new\/pkg-role\.md$/);
+    expect(preview.roles[0]?.promptPaths[0]).toBe(".agents/paseo-agent-swarm/pkg-new/prompts/pkg-role.md");
     const confirmed = await confirmMemberMigration({ ...newTarget, migrationId: preview.migrationId, previewHash: preview.previewHash! } as never, h.ctx);
     const target = await readResearch({ workspaceId: confirmed.target.workspaceId! }, h.ctx);
     const targetPrompt = target.team?.roles.find(role => role.id === "pkg-role")?.promptFiles?.[0]!;
@@ -1264,7 +1264,7 @@ describe("TASK-045 member migration", () => {
     const existingConfirmed = await confirmMemberMigration({ ...existing, migrationId: existingPreview.migrationId, previewHash: existingPreview.previewHash! } as never, h.ctx);
     const existingTarget = await readResearch({ workspaceId: "wks-single" }, h.ctx);
     const existingPrompt = existingTarget.team?.roles.find(role => role.id === "pkg-role")?.promptFiles?.[0]!;
-    expect(existingPrompt).toMatch(/roles\/single-target\/pkg-role\.md$/);
+    expect(existingPrompt).toBe(".agents/paseo-agent-swarm/single-target/prompts/pkg-role.md");
     expect(await readFile(join(h.f.root, existingPrompt), "utf8")).toBe("Package prompt bytes");
     await applyResearch({ workspaceId: "wks-single", team: existingTarget.team as typeof h.team, bindings: {} }, h.ctx);
     const sourceAfter = await readResearch({ workspaceId: "wks-pkg" }, h.ctx);

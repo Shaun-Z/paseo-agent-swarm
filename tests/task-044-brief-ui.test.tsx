@@ -107,7 +107,10 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
     const briefInput = screen.getByLabelText("Task brief");
     expect(tagOf(briefInput)).toBe("TEXTAREA");
+    const briefInfo = screen.getByRole("button", { name: translate("info.more", { label: translate("research.goal") }) });
+    fireEvent.click(briefInfo);
     expect(screen.getByText(translate("research.goalHint"))).toBeDefined();
+    fireEvent.click(briefInfo);
 
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
     expect(await screen.findByText(translate("drafter.briefRequired"))).toBeDefined();

@@ -27,7 +27,7 @@ import { PROMPT_STORE, RECORD_STORE, promptIgnoreWrite, recordIgnoreWrite } from
 import { assertNoPendingMigration } from "./migration-guard";
 import { ensureTeamStorage, teamEnvironment } from "./team-environment";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOTS, teamStoragePathParts } from "../shared/team-storage";
-import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, SWARM_RUNTIME_ROOT, swarmPackageDirectory } from "../shared/swarm-paths";
+import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, swarmPackageDirectory } from "../shared/swarm-paths";
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
@@ -71,10 +71,7 @@ export async function atomic(file: string, text: string, overwrite = true) {
   finally { await unlink(temp).catch(() => {}); }
 }
 async function ignoreRuntime(root: string) {
-  const file = join(root, ".gitignore");
-  const text = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
-  const rule = `/${SWARM_RUNTIME_ROOT}/`;
-  if (!text.split(/\r?\n/).includes(rule)) await atomic(file, `${text}${text && !text.endsWith("\n") ? "\n" : ""}${rule}\n`);
+  await writeProjectFile(root, ".agents/.runtime/.gitignore", "*\n", false);
 }
 export async function readPrompt(root: string, path: string): Promise<string> {
   if (isAbsolute(path)) throw new Error(`Prompt path must be project-relative: ${path}`);

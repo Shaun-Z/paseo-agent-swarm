@@ -5,7 +5,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { workspaceLabel } from "../shared/apply-plan";
 import type { MemberMigrationRequest } from "../shared/member-migration";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
-import type { researchMigrationConfirmRpc, researchMigrationTargetsRpc } from "../shared/research-rpc";
+import type { researchMigrationCancelRpc, researchMigrationConfirmRpc, researchMigrationTargetsRpc } from "../shared/research-rpc";
 import { finishGeneratedApproval, generatedEntries, generatedHash, generatedStore, projectMigrationStore, writeGeneratedMirror } from "./generated-layer";
 import { emptyMigrationPreview, existingMigrationTargets, planMemberMigration, readMigrationPrompt } from "./migration-plan";
 import { markMigration, migrationHash, migrationStep, migrationWorkspace, pendingMigrations, readMigration, writeMigration, type MigrationRecord } from "./migration-records";
@@ -29,9 +29,14 @@ export function memberMigrationTargets({ workspaceId }: RpcInput<typeof research
   return withMigrationContext(workspaceId, paseo, async context => {
     const { project: { root, id } } = context;
     const store = await projectMigrationStore(root, id);
-    const pending = store ? (await pendingMigrations(store)).filter(record =>
-      record.projectId === id && record.request.workspaceId === workspaceId) : [];
-    return { targets: existingMigrationTargets(context), pending: pending.map(({ request, preview }) => ({ request, preview })) };
+    const pending = store ? await Promise.all((await pendingMigrations(store)).filter(record =>
+      record.projectId === id && record.request.workspaceId === workspaceId).map(async record => {
+      const { request, preview } = record;
+      const legacyPromptConflicts = await blockedLegacyPrompts(root, record);
+      return legacyPromptConflicts.length ? { request, preview, legacyPromptConflicts,
+        canCancel: await canCancelLegacyMove(root, store, record) } : { request, preview };
+    })) : [];
+    return { targets: existingMigrationTargets(context), pending };
   });
 }
 
@@ -56,6 +61,41 @@ async function definitionState(root: string, definition: MigrationRecord["source
   throw new Error(`A Swarm definition changed outside this move: ${definition.file}. Restore the reviewed file before retrying.`);
 }
 
+async function blockedLegacyPrompts(root: string, record: MigrationRecord) {
+  const legacy = record.prompts.filter(prompt => !prompt.to.startsWith(".agents/"));
+  const conflicts = await Promise.all(legacy.map(async prompt => {
+    const bytes = await readMigrationPrompt(root, prompt.to).catch(() => null);
+    return bytes === null || migrationHash(bytes) !== prompt.hash ? prompt.to : undefined;
+  }));
+  return conflicts.filter(path => path !== undefined);
+}
+
+async function canCancelLegacyMove(root: string, store: MigrationStore, record: MigrationRecord) {
+  const { migrationId } = record.request;
+  const [source, target, ...progress] = await Promise.all([
+    definitionState(root, record.source).catch(() => null),
+    definitionState(root, record.target).catch(() => null),
+    ...(["target", "source", "archived", "workspace", "complete"] as const).map(step => migrationStep(store, migrationId, step)),
+  ]);
+  return source === "before" && target === "before" && progress.every(step => !step);
+}
+
+export function cancelLegacyMemberMigration({ workspaceId, migrationId, previewHash }: RpcInput<typeof researchMigrationCancelRpc>, { paseo }: PluginHandlerContext) {
+  return withMigrationContext(workspaceId, paseo, async ({ project: { root, id } }) => {
+    const store = await projectMigrationStore(root, id, true);
+    const record = await readMigration(store, migrationId);
+    if (!record || record.projectId !== id || record.request.workspaceId !== workspaceId || record.request.previewHash !== previewHash) {
+      throw new Error("The move does not match the reviewed migration.");
+    }
+    if (await migrationStep(store, migrationId, "cancelled")) return {};
+    if (!(await blockedLegacyPrompts(root, record)).length || !await canCancelLegacyMove(root, store, record)) {
+      throw new Error("Only an interrupted legacy move with unchanged definitions and unresolved Project-root prompts can be cancelled.");
+    }
+    await markMigration(store, migrationId, "cancelled");
+    return {};
+  });
+}
+
 async function publishDefinition(root: string, definition: MigrationRecord["source"]) {
   if (await definitionState(root, definition) === "after") return;
   if (!await writeProjectFile(root, definition.file, definition.text, definition.before !== null)) {
@@ -70,6 +110,8 @@ async function publishPrompts(root: string, prompts: MigrationRecord["prompts"],
       if (migrationHash(await readMigrationPrompt(root, prompt.to)) !== prompt.hash) throw new Error(`The target prompt changed: ${prompt.to}`);
       continue;
     }
+    // A checked legacy prompt can disappear between preflight and publishing.
+    if (!prompt.to.startsWith(".agents/")) throw new Error(`The legacy target prompt is missing: ${prompt.to}`);
     if (alreadyWritten) throw new Error(`The copied target prompt disappeared: ${prompt.to}`);
     const bytes = await readMigrationPrompt(root, prompt.from);
     if (migrationHash(bytes) !== prompt.hash) throw new Error(`The source prompt changed: ${prompt.from}`);
@@ -130,7 +172,15 @@ async function ensureTargetWorkspace(paseo: Api, root: string, record: Migration
 
 async function completeMigration(root: string, paseo: Api, store: MigrationStore, record: MigrationRecord) {
   const { migrationId } = record.request;
+  if (await migrationStep(store, migrationId, "cancelled")) throw new Error("This migration was cancelled. Preview a new move.");
   if (!await migrationStep(store, migrationId, "complete")) {
+    const legacyConflicts = await blockedLegacyPrompts(root, record);
+    if (legacyConflicts.length) {
+      const recovery = await canCancelLegacyMove(root, store, record)
+        ? "Cancel it and start the migration again to use the Team prompts directory."
+        : "Restore the listed prompts to their reviewed contents before resuming.";
+      throw new Error(`This migration was planned by an older version that writes outside .agents. ${recovery}\n${legacyConflicts.join("\n")}`);
+    }
     const source = await definitionState(root, record.source);
     const target = await definitionState(root, record.target);
     if ((target === "before" && await migrationStep(store, migrationId, "target")) ||

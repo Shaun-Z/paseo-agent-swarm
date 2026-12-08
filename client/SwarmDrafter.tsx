@@ -6,6 +6,7 @@ import { drafterPreferences, researchDraftCancelRpc, researchDraftContextRpc, re
 import type { Member } from "../shared/research-team";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { TeamAction, type TeamColors } from "./TeamControls";
+import { InfoTip } from "./InfoTip";
 import { messages } from "./i18n";
 
 export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResult, onPending, onBusyChange, onOpenAgent }: {
@@ -64,9 +65,9 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResu
         if (result?.pending) stop.mutate(); else setMode("blank");
       }} />
       <TeamAction label={t("drafter.withAgent")} icon="Sparkles" selected={mode === "agent"} colors={colors} onPress={() => setMode("agent")} />
+      {mode === "agent" && <InfoTip label={t("drafter.withAgent")} text={t("drafter.hint")} colors={colors} />}
     </View>
     {mode === "agent" && <>
-      <Text style={{ color: colors.foregroundMuted }}>{t("drafter.hint")}</Text>
       <MemberLaunchEditor value={launch} cwd={cwd} colors={colors} onChange={value => { edited.current = true; setLaunch(value); }} />
       <TeamAction label={t("drafter.start")} icon="Sparkles" primary colors={colors} disabled={running || stop.isPending || (!goal.trim() && projectContext.data?.briefRequired !== false) || !launch.provider.trim() || !launch.model.trim()} onPress={() => begin.mutate()} />
       {!goal.trim() && projectContext.data?.briefRequired && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.briefRequired")}</Text>}

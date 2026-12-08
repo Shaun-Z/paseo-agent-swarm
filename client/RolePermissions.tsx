@@ -5,6 +5,7 @@ import { PASEO_READ_TOOLS, SwarmGrantSchema, type SwarmGrant } from "../shared/s
 import { messages } from "./i18n";
 import { addRoleGrants, capabilities, defaultRoleGrants, differsFromDefault, permissionGroups, removeRoleRecipient, serializeRoleGrants, type Capability } from "./role-permissions";
 import { TeamAction, type TeamColors } from "./TeamControls";
+import { InfoTip } from "./InfoTip";
 
 const capabilityKeys = {
   "team.message": "teamMessage", "swarm.propose": "swarmPropose", "swarm.spawn": "swarmSpawn", "paseo.read": "paseoRead",
@@ -35,22 +36,25 @@ export function SharedRolePermissionWarning({ members, isOrchestratorRole = true
   </Text>;
 }
 
-function Check({ label, description, checked, onPress, colors }: {
-  label: string; description?: string; checked: boolean; onPress(): void; colors: TeamColors;
+function Check({ label, description, warning, checked, onPress, colors }: {
+  label: string; description?: string; warning?: string; checked: boolean; onPress(): void; colors: TeamColors;
 }) {
-  return <Pressable accessibilityRole="checkbox" accessibilityLabel={label} accessibilityHint={description}
-    accessibilityState={{ checked }} onPress={onPress} style={{
-      flexDirection: "row", alignItems: "flex-start", gap: 9, paddingVertical: 6, minHeight: 32,
-    }}>
-    <View style={{ width: 18, height: 18, borderWidth: 1, borderRadius: 4, alignItems: "center", justifyContent: "center",
-      borderColor: checked ? colors.accent : colors.border, backgroundColor: checked ? colors.accent : colors.surface0 }}>
-      {checked && <Text style={{ color: colors.accentForeground, fontSize: 12 }}>✓</Text>}
+  return <View style={{ gap: 2 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <Pressable accessibilityRole="checkbox" accessibilityLabel={label} accessibilityHint={warning ?? description}
+        accessibilityState={{ checked }} onPress={onPress} style={{
+          flexDirection: "row", alignItems: "center", flexShrink: 1, gap: 9, paddingVertical: 6, minHeight: 32,
+        }}>
+        <View style={{ width: 18, height: 18, borderWidth: 1, borderRadius: 4, alignItems: "center", justifyContent: "center",
+          borderColor: checked ? colors.accent : colors.border, backgroundColor: checked ? colors.accent : colors.surface0 }}>
+          {checked && <Text style={{ color: colors.accentForeground, fontSize: 12 }}>✓</Text>}
+        </View>
+        <Text style={{ flexShrink: 1, color: colors.foreground }}>{label}</Text>
+      </Pressable>
+      {!!description && <InfoTip label={label} text={description} colors={colors} />}
     </View>
-    <View style={{ flex: 1, gap: 2 }}>
-      <Text style={{ color: colors.foreground }}>{label}</Text>
-      {!!description && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{description}</Text>}
-    </View>
-  </Pressable>;
+    {!!warning && <Text style={{ color: colors.statusWarning, paddingLeft: 27, fontSize: 12 }}>{warning}</Text>}
+  </View>;
 }
 
 function GrantScope({ capability, grants, memberIds, onChange, onRemoveRecipient, colors }: {
@@ -62,7 +66,7 @@ function GrantScope({ capability, grants, memberIds, onChange, onRemoveRecipient
   const byGrant = scopes.filter(Array.isArray);
   const values: string[] | undefined = byGrant.length !== scopes.length ? undefined
     : byGrant.length === 1 ? byGrant[0] : [...new Set(byGrant.flat())];
-  const scopeHint = <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("permissions.emptyScope")}</Text>;
+  const scopeHint = t("permissions.emptyScope");
   if (capability === "team.message" || capability === "paseo.read") {
     // A YAML list may contain both unrestricted and scoped entries for this capability.
     // Keep unknown scoped IDs removable even when an unrestricted entry also exists.
@@ -73,15 +77,14 @@ function GrantScope({ capability, grants, memberIds, onChange, onRemoveRecipient
       if (grant.success) onChange(grant.data);
     };
     return <View style={{ gap: 4 }}>
-      {scopeHint}
-      {capability === "paseo.read" && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("permissions.paseoScope")}</Text>}
       <Check label={t(capability === "team.message" ? "permissions.allMembers" : "permissions.allTools")} checked={!values?.length}
+        description={capability === "paseo.read" ? `${scopeHint}\n${t("permissions.paseoScope")}` : scopeHint}
         onPress={() => update([])} colors={colors} />
       {choices.map(choice => {
         const unknown = unknownRecipients.includes(choice);
         const checked = unknown || (values?.includes(choice) ?? false);
         return <Check key={choice} label={choice} checked={checked} colors={colors}
-          description={unknown ? t("permissions.unknownRecipient") : undefined}
+          warning={unknown ? t("permissions.unknownRecipient") : undefined}
           onPress={() => {
             if (!checked) { update([...(values ?? []), choice]); return; }
             if (capability === "team.message") { onRemoveRecipient(choice); return; }
@@ -95,8 +98,7 @@ function GrantScope({ capability, grants, memberIds, onChange, onRemoveRecipient
   if (capability !== "files.read" && capability !== "files.write" && capability !== "web.fetch") return null;
   const label = t(capability === "web.fetch" ? "permissions.hosts" : "permissions.globs");
   return <View style={{ gap: 4 }}>
-    <Text style={{ color: colors.foreground }}>{label}</Text>
-    {scopeHint}
+    <View style={actionRow}><Text style={{ color: colors.foreground, flexShrink: 1 }}>{label}</Text><InfoTip label={label} text={scopeHint} colors={colors} /></View>
     <TextInput accessibilityLabel={label} value={values?.join("\n") ?? ""} multiline autoCorrect={false} autoCapitalize="none"
       onChangeText={text => onChange({ capability, scope: text.split("\n") })}
       style={{ color: colors.foreground, backgroundColor: colors.surface0, borderColor: colors.border, borderWidth: 1,
@@ -140,15 +142,15 @@ export function RolePermissions({ grants, isOrchestratorRole, sharedRoleMembers,
   return <View style={{ gap: 8 }}>
     <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("permissions.title")}</Text>
     <View style={actionRow}>
-      {(["default", "custom"] as const).map(option => <Pressable key={option} accessibilityRole="radio"
-        accessibilityState={{ checked: option === mode }} onPress={() => chooseMode(option)}
-        style={{ borderWidth: 1, borderColor: option === mode ? colors.accent : colors.border, padding: 8, borderRadius: 6 }}>
-        <Text style={{ color: option === mode ? colors.accent : colors.foreground }}>{t(`permissions.${option}`)}</Text>
-      </Pressable>)}
+      {(["default", "custom"] as const).map(option => <View key={option} style={actionRow}>
+        <Pressable accessibilityRole="radio" accessibilityState={{ checked: option === mode }} onPress={() => chooseMode(option)}
+          style={{ borderWidth: 1, borderColor: option === mode ? colors.accent : colors.border, padding: 8, borderRadius: 6 }}>
+          <Text style={{ color: option === mode ? colors.accent : colors.foreground }}>{t(`permissions.${option}`)}</Text>
+        </Pressable>
+        {option === mode && <InfoTip label={t(`permissions.${option}`)}
+          text={t(mode === "default" ? "permissions.defaultHelp" : "permissions.customHelp")} colors={colors} />}
+      </View>)}
     </View>
-    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-      {t(mode === "default" ? "permissions.defaultHelp" : "permissions.customHelp")}
-    </Text>
     {confirm && <View style={{ gap: 4 }}>
       {confirm === "custom" ? <SharedRolePermissionWarning members={sharedRoleMembers} isOrchestratorRole={isOrchestratorRole} colors={colors} />
         : <Text style={{ color: colors.statusWarning }}>{t("permissions.confirmDefault")}</Text>}
@@ -166,11 +168,13 @@ export function RolePermissions({ grants, isOrchestratorRole, sharedRoleMembers,
         const expandedGroup = group !== "workspace" || workspaceExpanded;
         return <View key={group} style={{ gap: 4, borderColor: colors.border, borderTopWidth: 1, paddingTop: 8 }}>
           {group === "workspace" ? <>
-            <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: workspaceExpanded }}
-              onPress={() => setWorkspaceOpen(!workspaceExpanded)}>
-              <Text style={{ color: colors.foreground, fontWeight: "600" }}>{label} {workspaceExpanded ? "▾" : "▸"}</Text>
-            </Pressable>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("permissions.workspaceHelp")}</Text>
+            <View style={actionRow}>
+              <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: workspaceExpanded }}
+                onPress={() => setWorkspaceOpen(!workspaceExpanded)} style={{ flexShrink: 1 }}>
+                <Text style={{ color: colors.foreground, fontWeight: "600" }}>{label} {workspaceExpanded ? "▾" : "▸"}</Text>
+              </Pressable>
+              <InfoTip label={label} text={t("permissions.workspaceHelp")} colors={colors} />
+            </View>
             {spawnEnabled && !grants.some(grant => set.includes(grant.capability)) &&
               <Text style={{ color: colors.statusWarning }}>{t("permissions.noWorkspaceGrants")}</Text>}
           </> : <Text style={{ color: colors.foreground, fontWeight: "600" }}>{label}</Text>}
@@ -184,13 +188,13 @@ export function RolePermissions({ grants, isOrchestratorRole, sharedRoleMembers,
               : capability === "web.fetch" && rows.some(grant =>
                 grant.capability === "web.fetch" && grant.scope?.some(host => host.trim()))
                 ? t("permissions.capabilities.webFetch.warning") : undefined;
+            const description = t(`permissions.capabilities.${capabilityKeys[capability]}.help`);
             return <View key={capability} style={{ gap: 3 }}>
-              <Check label={label} description={t(`permissions.capabilities.${capabilityKeys[capability]}.help`)}
+              <Check label={label} description={checked && providerWarning ? `${description}\n${providerWarning}` : description}
                 checked={checked} colors={colors} onPress={() => {
                   if (checked && expanded === capability) setExpanded(undefined);
                   onChange(checked ? grants.filter(grant => grant.capability !== capability) : addRoleGrants(grants, [capability]));
                 }} />
-              {checked && providerWarning && <Text style={{ paddingLeft: 27, color: colors.statusWarning, fontSize: 12 }}>{providerWarning}</Text>}
               {checked && scopeCapabilities.includes(capability) && <View style={{ paddingLeft: 27, gap: 4 }}>
                 <Pressable accessibilityRole="button" accessibilityLabel={t("permissions.scopeFor", { capability: label })}
                   accessibilityState={{ expanded: expanded === capability }}

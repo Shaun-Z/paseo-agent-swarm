@@ -41,7 +41,7 @@ export async function pendingMigrations(store: Store) {
   for (const name of files) {
     if (!/^[\da-f-]{36}\.json$/.test(name)) continue;
     const id = name.slice(0, -5);
-    if (files.includes(name + ".complete")) continue;
+    if (files.includes(name + ".complete") || files.includes(name + ".cancelled")) continue;
     const record = await readMigration(store, id);
     if (record) pending.push(record);
   }
@@ -56,7 +56,7 @@ export async function writeMigration(store: Store, record: MigrationRecord) {
   await mkdir(join(store.home, store.dir), { recursive: true, mode: 0o700 });
   return writeProjectFile(store.home, file, data, false);
 }
-type Step = "prompts" | "target" | "source" | "archived" | "workspace" | "complete";
+type Step = "prompts" | "target" | "source" | "archived" | "workspace" | "complete" | "cancelled";
 export const migrationStep = (store: Store, id: string, step: Step) =>
   projectFileInfo(store.home, recordFile(store, id) + "." + step);
 export const markMigration = (store: Store, id: string, step: Step, workspaceId?: string | null) =>

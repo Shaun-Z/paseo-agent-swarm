@@ -1,6 +1,7 @@
 // UI text. English is the default; Paseo picks the resource for the app's language.
 
 export const en = {
+  info: { more: "More information about {{label}}" },
   permissions: {
     title: "Permissions",
     default: "Default",
@@ -140,6 +141,9 @@ export const en = {
     "model-guide-seed-failed": "Apply succeeded. The Project model guide could not be seeded. Check .agents/swarm-knowledge and try Apply again.",
   },
   migration: {
+    cancelLegacy: "Cancel interrupted move",
+    legacyCancelNote: "This interrupted move has unresolved Project-root prompts. Cancel it and preview a new move to use the Team prompts directory.",
+    legacyRestoreNote: "This interrupted move has unresolved Project-root prompts. Restore the listed prompts to their reviewed contents before resuming.",
     start: "Move to another swarm",
     resumeNote: "An interrupted move is ready to resume.",
     target: "Target swarm",
@@ -585,6 +589,7 @@ export const en = {
 type Shape<T> = { readonly [K in keyof T]: T[K] extends string ? string : Shape<T[K]> };
 
 export const ko: Shape<typeof en> = {
+  info: { more: "{{label}}에 대한 자세한 정보" },
   permissions: {
     title: "권한",
     default: "기본값",
@@ -724,6 +729,9 @@ export const ko: Shape<typeof en> = {
     "model-guide-seed-failed": "적용했습니다. 프로젝트 모델 가이드의 초기 파일을 만들지 못했습니다. .agents/swarm-knowledge를 확인하고 다시 적용하세요.",
   },
   migration: {
+    cancelLegacy: "중단된 이동 취소",
+    legacyCancelNote: "이전에 중단된 이동이 프로젝트 루트의 프롬프트를 확인할 수 없습니다. 팀 프롬프트 디렉터리를 쓰려면 이동을 취소하고 새 이동을 미리 보세요.",
+    legacyRestoreNote: "이전에 중단된 이동이 프로젝트 루트의 프롬프트를 확인할 수 없습니다. 다시 시작하기 전에 목록의 프롬프트를 검토한 내용으로 복원하세요.",
     start: "다른 스웜으로 이동",
     resumeNote: "중단된 이동을 재개할 수 있습니다.",
     target: "대상 스웜",
@@ -1163,6 +1171,7 @@ export const ko: Shape<typeof en> = {
 };
 
 export const ja: Shape<typeof en> = {
+  info: { more: "{{label}}の詳細情報" },
   permissions: {
     title: "権限",
     default: "デフォルト",
@@ -1302,6 +1311,9 @@ export const ja: Shape<typeof en> = {
     "model-guide-seed-failed": "適用しました。プロジェクトのモデルガイドの初期ファイルを作成できませんでした。.agents/swarm-knowledge を確認して、もう一度適用してください。",
   },
   migration: {
+    cancelLegacy: "中断した移動をキャンセル",
+    legacyCancelNote: "中断した移動に未解決のプロジェクト直下のプロンプトがあります。チームのプロンプトディレクトリを使うには、移動をキャンセルして再度プレビューしてください。",
+    legacyRestoreNote: "中断した移動に未解決のプロジェクト直下のプロンプトがあります。再開する前に、一覧のプロンプトをレビュー時の内容に戻してください。",
     start: "別のスウォームに移動",
     resumeNote: "中断した移動を再開できます。",
     target: "移動先のスウォーム",
@@ -1741,6 +1753,7 @@ export const ja: Shape<typeof en> = {
 };
 
 export const zh: Shape<typeof en> = {
+  info: { more: "有关{{label}}的更多信息" },
   permissions: {
     title: "权限",
     default: "默认",
@@ -1880,6 +1893,9 @@ export const zh: Shape<typeof en> = {
     "model-guide-seed-failed": "已应用，但未能创建项目模型指南的初始文件。请检查 .agents/swarm-knowledge 后重试应用。",
   },
   migration: {
+    cancelLegacy: "取消中断的移动",
+    legacyCancelNote: "此中断的移动仍有未解决的项目根目录提示词。取消并重新预览移动，即可使用团队提示词目录。",
+    legacyRestoreNote: "此中断的移动仍有未解决的项目根目录提示词。继续前请将列出的提示词恢复为审核时的内容。",
     start: "移动到另一个蜂群",
     resumeNote: "可以继续上次中断的移动。",
     target: "目标蜂群",

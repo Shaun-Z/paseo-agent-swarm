@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { parse } from "yaml";
 import { tmpdir } from "node:os";
@@ -338,15 +339,16 @@ describe("research sessions", () => {
     const directory = JSON.parse(await readFile(join(f.root, runtimeFile(team.id)), "utf8"));
     expect(new Set(directory.members.map((m: {agentId: string}) => m.agentId)).size).toBe(3);
     expect(directory.bindings["coder-a"]).toBe("profile");
-    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toContain("/.agents/.runtime/paseo-agent-swarm/");
+    expect(existsSync(join(f.root, ".gitignore"))).toBe(false);
+    expect(await readFile(join(f.root, ".agents/.runtime/.gitignore"), "utf8")).toBe("*\n");
   });
-  it("preserves an existing legacy runtime .gitignore rule alongside the swarm rule", async () => {
+  it("preserves an existing legacy runtime .gitignore rule untouched without creating a swarm root rule", async () => {
     const f = await fixture(), team = teamFixture();
-    await writeFile(join(f.root, ".gitignore"), "/.agents/.runtime/paseo-agent-team/\n");
+    const rootGitignore = "/.agents/.runtime/paseo-agent-team/\n";
+    await writeFile(join(f.root, ".gitignore"), rootGitignore);
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
-    const lines = (await readFile(join(f.root, ".gitignore"), "utf8")).split(/\r?\n/);
-    expect(lines).toContain("/.agents/.runtime/paseo-agent-team/");
-    expect(lines).toContain("/.agents/.runtime/paseo-agent-swarm/");
+    expect(await readFile(join(f.root, ".gitignore"), "utf8")).toBe(rootGitignore);
+    expect(await readFile(join(f.root, ".agents/.runtime/.gitignore"), "utf8")).toBe("*\n");
   });
   it("uses member overrides instead of its source Profile and saves manual changes without resetting sessions", async () => {
     const f = await fixture(), team = teamFixture();

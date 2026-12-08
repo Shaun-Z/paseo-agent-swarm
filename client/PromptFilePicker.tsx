@@ -8,13 +8,15 @@ import { researchPromptFilesRpc } from "../shared/research-rpc";
 import { packageRelativePath, ProjectPathSchema } from "../shared/research-team";
 import { messages } from "./i18n";
 import { TeamAction, TeamFileRow } from "./TeamControls";
+import { InfoTip } from "./InfoTip";
+import { useDismissInfoTipOnScroll } from "./InfoTipHost";
 
 export function PromptFilePicker({ target, selected, onChange, colors: c, input, packageDirectory }: {
   target: { workspaceId: string } | { projectId: string }; selected: string[]; onChange(files: string[]): void;
   colors: PluginWorkspacePanelProps["theme"]["colors"]; input?: ReactNode; packageDirectory?: string;
 }) {
+  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const { t } = useTranslation(messages), browse = useRpc(researchPromptFilesRpc);
-  const [help, setHelp] = useState(false);
   const [open, setOpen] = useState(false), [directory, setDirectory] = useState(packageDirectory ?? ""), [search, setSearch] = useState("");
   const [outsidePackage, setOutsidePackage] = useState(false);
   const listing = useQuery({ queryKey: ["research-prompt-files", target, directory], queryFn: () => browse({ ...target, directory }), enabled: open, retry: false });
@@ -34,12 +36,11 @@ export function PromptFilePicker({ target, selected, onChange, colors: c, input,
         <TeamAction label={t("research.picker.up")} icon="ArrowUp" iconOnly tooltipAlign="start" colors={c} disabled={listing.data?.parent == null} onPress={() => navigate(listing.data!.parent!)} />
         <Text selectable numberOfLines={1} style={{ flex: 1, minWidth: 0, color: c.foregroundMuted, fontSize: 12 }}>{listing.data?.directory || "/"}</Text>
         <TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} disabled={listing.isFetching} onPress={() => { void listing.refetch(); }} />
-        <TeamAction label={t("research.ui.help")} icon="Info" iconOnly selected={help} colors={c} onPress={() => setHelp(value => !value)} />
+        <InfoTip label={t("research.picker.choose")} text={t(packageDirectory ? "swarmPackage.hint" : "research.picker.hint")} colors={c} />
       </View>
-      {help && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(packageDirectory ? "swarmPackage.hint" : "research.picker.hint")}</Text>}
       {outsidePackage && <Text accessibilityLiveRegion="polite" style={{ color: c.statusDanger, fontSize: 12 }}>{t("swarmPackage.outside")}</Text>}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderColor: c.border, borderRadius: 8, paddingLeft: 10 }}><Icon name="Search" size={14} color={c.foregroundMuted} /><TextInput accessibilityLabel={t("research.picker.filter")} placeholder={t("research.picker.filter")} placeholderTextColor={c.foregroundMuted} value={search} onChangeText={setSearch} autoCapitalize="none" autoCorrect={false} style={{ color: c.foreground, flex: 1, minWidth: 0, padding: 8, fontSize: 12 }} /></View>
-      <ScrollView nestedScrollEnabled style={{ height: 220, flexGrow: 0, flexShrink: 0 }} contentContainerStyle={{ gap: 1 }}>
+      <ScrollView onScroll={dismissTipOnScroll} nestedScrollEnabled style={{ height: 220, flexGrow: 0, flexShrink: 0 }} contentContainerStyle={{ gap: 1 }}>
         {listing.isFetching && <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text>}
         {listing.error && <Text style={{ color: c.statusDanger }}>{String(listing.error)}</Text>}
         {entries.map(entry => {
