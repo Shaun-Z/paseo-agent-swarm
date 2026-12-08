@@ -4,3 +4,6 @@ node_modules/
 .forge/*
 !.forge/CONTEXT.md
 !.forge/adr/
+
+# local swarm configuration used to develop this plugin
+/.agents/
