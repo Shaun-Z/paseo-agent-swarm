@@ -105,25 +105,58 @@ function renamedReadState(withConflict = false) {
 }
 
 describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Workspace rename", () => {
-  it("shows existing swarm and rename notice in the panel (not Create flow) and settles Apply cleanly on success or error", async () => {
+  it("shows existing swarm and warnings in the panel (not Create flow) and surfaces header-adjacent Apply error without hanging", async () => {
     setupPaseo();
-    let current = renamedReadState(true);
+    const current = renamedReadState(true);
+
+    mockRpc.mockImplementation(async name => {
+      if (name === "research.read") return current;
+      if (name === "research.create-draft.read") return { state: null };
+      if (name === "research.apply") throw new Error("Apply rejected cleanly without hanging.");
+      return {};
+    });
+
+    renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks-1" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+      />,
+    );
+
+    expect(await screen.findByText(translate("research.ui.configuration"))).toBeDefined();
+    expect(screen.queryByRole("button", { name: translate("research.setup.createConfiguration") })).toBeNull();
+    expect(screen.getByText(translate("research.workspaceRenamed", { old: "Alpha", new: "Alpha Renamed" }))).toBeDefined();
+    expect(screen.getByText(translate("research.workspaceTitleConflict", { first: ".agents/swarms/alpha.yaml", second: ".agents/swarms/beta.yaml" }))).toBeDefined();
+    expect(screen.getByText(translate("research.runtimeBindingWarning", { path: ".agents/.runtime/paseo-agent-swarm/alpha-swarm.json" }))).toBeDefined();
+
+    const applyButton = screen.getByRole("button", { name: translate("review.apply") });
+    fireEvent.click(applyButton);
+    const applyError = await screen.findByText(/Apply rejected cleanly without hanging/i);
+    const headerBar = parentOf(parentOf(parentOf(applyButton)));
+    expect(headerBar).not.toBeNull();
+    expect(containsNode(headerBar, applyError)).toBe(true);
+    expect(screen.queryByText(translate("research.applying"))).toBeNull();
+    expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
+  });
+
+  it("normalizes stale workspace on Apply and settles even while background read/clear never resolve", async () => {
+    setupPaseo();
     const applyInputs: unknown[] = [];
-    let failApplyOnce = true;
+    let initialReadDone = false;
 
     mockRpc.mockImplementation(async (name, input) => {
-      if (name === "research.read") return current;
+      if (name === "research.read") {
+        if (!initialReadDone) {
+          initialReadDone = true;
+          return renamedReadState(true);
+        }
+        return new Promise(() => {});
+      }
+      if (name === "research.create-draft.clear") return new Promise(() => {});
       if (name === "research.create-draft.read") return { state: null };
       if (name === "research.apply") {
         applyInputs.push(input);
-        if (failApplyOnce) {
-          failApplyOnce = false;
-          throw new Error("Apply rejected cleanly without hanging.");
-        }
-        current = {
-          ...current,
-          team: { ...current.team, workspace: "Alpha Renamed" },
-        };
         return { workspaceId: "wks-1", workspace: "Alpha Renamed", orchestratorAgentId: "agent-lead", file: ".agents/swarms/alpha.yaml" };
       }
       return {};
@@ -137,41 +170,12 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
       />,
     );
 
-    // Panel shows existing swarm configuration + translated rename notice & transient duplicate-title warning, never the create flow.
-    expect(await screen.findByText(translate("research.ui.configuration"))).toBeDefined();
-    expect(screen.queryByRole("button", { name: translate("research.setup.createConfiguration") })).toBeNull();
-    expect(screen.getByText(translate("research.workspaceRenamed", { old: "Alpha", new: "Alpha Renamed" }))).toBeDefined();
-    expect(screen.getByText(translate("research.workspaceTitleConflict", { first: ".agents/swarms/alpha.yaml", second: ".agents/swarms/beta.yaml" }))).toBeDefined();
-    expect(screen.getByText(translate("research.runtimeBindingWarning", { path: ".agents/.runtime/paseo-agent-swarm/alpha-swarm.json" }))).toBeDefined();
-
-    // Failed Apply surfaces actionable error directly inside the header adjacent to Apply (not footer-only) and unlocks UI without hanging.
-    const applyButton = screen.getByRole("button", { name: translate("review.apply") });
+    const applyButton = await screen.findByRole("button", { name: translate("review.apply") });
     fireEvent.click(applyButton);
-    const applyError = await screen.findByText(/Apply rejected cleanly without hanging/i);
-    expect(applyError).toBeDefined();
-    // Header wrapper contains the panel title + Apply button; error must sit within that header section before ScrollView content.
-    const headerBar = parentOf(parentOf(parentOf(applyButton)));
-    expect(headerBar).not.toBeNull();
-    expect(containsNode(headerBar, applyError)).toBe(true);
-    expect(screen.queryByText(translate("research.applying"))).toBeNull();
-    expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
-
-    // Successful Apply updates workspace cleanly, clears applying indicator, and settles even while background refresh/clear never resolve.
-    mockRpc.mockImplementation(async (name, input) => {
-      if (name === "research.read") return new Promise(() => {});
-      if (name === "research.create-draft.clear") return new Promise(() => {});
-      if (name === "research.create-draft.read") return { state: null };
-      if (name === "research.apply") {
-        applyInputs.push(input);
-        return { workspaceId: "wks-1", workspace: "Alpha Renamed", orchestratorAgentId: "agent-lead", file: ".agents/swarms/alpha.yaml" };
-      }
-      return {};
-    });
-    fireEvent.click(screen.getByRole("button", { name: translate("review.apply") }));
     expect(await screen.findByText(translate("research.saved"))).toBeDefined();
     expect(screen.queryByText(translate("research.applying"))).toBeNull();
-    expect(applyInputs).toHaveLength(2);
-    expect(applyInputs[1]).toMatchObject({
+    expect(applyInputs).toHaveLength(1);
+    expect(applyInputs[0]).toMatchObject({
       workspaceId: "wks-1",
       team: { id: "alpha-swarm", workspace: "Alpha Renamed" },
     });

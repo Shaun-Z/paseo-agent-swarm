@@ -2,6 +2,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { researchCreateDraftClearRpc, researchCreateDraftReadRpc, researchCreateDraftWriteRpc, type CreateDraftState, type CreateTarget } from "../shared/create-draft";
+import { CREATE_DRAFTS_KEY } from "./team-cache";
 
 // The plugin's QueryClient is host-scoped. Keep ordering across editor unmount/remount.
 const queues = new WeakMap<QueryClient, Map<string, Promise<unknown>>>();
@@ -30,7 +31,7 @@ export function useCreateDraft(target: CreateTarget, enabled: boolean, state: Cr
     if (json === last.current) return;
     last.current = json;
     void enqueue(() => write({ ...target, state: snapshot })).then(() => {
-      setError(false); void cache.invalidateQueries({ queryKey: ["research", "create-drafts"] });
+      setError(false); void cache.invalidateQueries({ queryKey: CREATE_DRAFTS_KEY });
     }, () => { last.current = undefined; setError(true); });
   };
   useEffect(() => { save(state); }, [state?.draft, state?.step, state?.pendingDrafter]);
@@ -41,13 +42,13 @@ export function useCreateDraft(target: CreateTarget, enabled: boolean, state: Cr
       // Apply already cleared the server record under its Project lock. Never await a second RPC.
       suppressed.current = true; latest.current = null;
       cache.setQueryData(["research", "create-draft", target], { state: null });
-      void cache.invalidateQueries({ queryKey: ["research", "create-drafts"] });
+      void cache.invalidateQueries({ queryKey: CREATE_DRAFTS_KEY });
     },
     clear: async () => {
       suppressed.current = true; latest.current = null;
       await enqueue(() => remove(target));
       cache.setQueryData(["research", "create-draft", target], { state: null });
-      void cache.invalidateQueries({ queryKey: ["research", "create-drafts"] });
+      void cache.invalidateQueries({ queryKey: CREATE_DRAFTS_KEY });
     },
   };
 }

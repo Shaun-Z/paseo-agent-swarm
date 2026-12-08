@@ -1,5 +1,5 @@
-import { readCreateDraft, writeCreateDraft, clearCreateDraft, listCreateDrafts } from "./server/create-drafts";
-import { researchCreateDraftReadRpc, researchCreateDraftWriteRpc, researchCreateDraftClearRpc, researchCreateDraftListRpc } from "./shared/create-draft";
+import { readCreateDraft, writeCreateDraft, clearCreateDraft, discardCreateDraft, listCreateDrafts } from "./server/create-drafts";
+import { researchCreateDraftReadRpc, researchCreateDraftWriteRpc, researchCreateDraftClearRpc, researchCreateDraftDiscardRpc, researchCreateDraftListRpc } from "./shared/create-draft";
 import { startSwarmDraft, swarmDraftStatus, swarmDraftContext, cancelSwarmDraft } from "./server/swarm-draft";
 import { drafterPreferences, researchDraftContextRpc, researchDraftStartRpc, researchDraftStatusRpc, researchDraftCancelRpc } from "./shared/swarm-draft";
 import { memberMigrationTargets, previewMemberMigration, confirmMemberMigration } from "./server/member-migration";
@@ -27,6 +27,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchCreateDraftReadRpc, readCreateDraft);
   server.handle(researchCreateDraftWriteRpc, writeCreateDraft);
   server.handle(researchCreateDraftClearRpc, clearCreateDraft);
+  server.handle(researchCreateDraftDiscardRpc, discardCreateDraft);
   server.handle(researchCreateDraftListRpc, listCreateDrafts);
   server.registerSettings(drafterPreferences);
   server.handle(researchDraftContextRpc, swarmDraftContext);

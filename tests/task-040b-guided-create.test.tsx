@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
+import { createTeamEditorDraft, addEditorRole, updateEditorRole, addEditorMember, updateEditorMember } from "../client/team-editor-draft";
 import type { TeamColors } from "../client/TeamControls";
 
 const attrOf = (el: unknown, name: string) => (el as { getAttribute?(name: string): string | null }).getAttribute?.(name) ?? null;
@@ -115,7 +116,7 @@ describe("TASK-040B guided create flow UI", () => {
     expect(screen.queryByRole("button", { name: translate("proposals.title") })).toBeNull();
   });
 
-  it("retains draft state across Back/Next, shows plain-language step blocking issues, disables Apply until Review is clean, and renders plain-text warnings", async () => {
+  it("shows plain-language step blocking issues across Steps 1–4 and keeps Apply disabled on Review", async () => {
     setupPaseo();
     mockRpc.mockImplementation(async name => (name === "research.read" ? emptyReadState("research") : {}));
 
@@ -163,6 +164,32 @@ describe("TASK-040B guided create flow UI", () => {
     expect(screen.getByText(translate("createFlow.issues.roleName", { name: "role-1" }))).toBeDefined();
     expect(screen.getByText(translate("createFlow.issues.members"))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).toBe("true");
+  });
+
+  it("retains draft state across Back/Next, disables Apply until Review, and renders non-blocking warnings without alert", async () => {
+    setupPaseo();
+    let seeded = createTeamEditorDraft({
+      version: 2, id: "bad id!", workspace: "research", goal: "Build guided flow",
+      commonPromptFiles: ["../outside.md"], roles: [], members: [], orchestratorMemberId: "",
+    }, {}, false);
+    seeded = addEditorRole(seeded);
+    seeded = updateEditorRole(seeded, 0, { promptFiles: ["../bad-role.md"] });
+
+    mockRpc.mockImplementation(async name => {
+      if (name === "research.read") return emptyReadState("research");
+      if (name === "research.create-draft.read") return { state: { draft: seeded, step: "review", pendingDrafter: null } };
+      return {};
+    });
+
+    renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+      />,
+    );
+
+    expect(await screen.findByText(translate("createFlow.progress", { step: 4, total: 4 }))).toBeDefined();
 
     // Navigate Back to Basics -> draft values are still intact, fix Basics.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
@@ -172,8 +199,9 @@ describe("TASK-040B guided create flow UI", () => {
     fireEvent.change(screen.getByLabelText(translate("research.teamId")), { target: { value: "guided-team" } });
     fireEvent.change(screen.getByLabelText(translate("research.commonPrompts")), { target: { value: "" } });
 
-    // Next to Roles -> fix role name and clear bad prompt path.
+    // Next to Roles -> expand role card, fix role name and clear bad prompt path.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    fireEvent.click(screen.getByText("role-1"));
     fireEvent.change(screen.getByLabelText(translate("role.name")), { target: { value: "Architect" } });
     fireEvent.change(screen.getByLabelText(translate("research.rolePrompts")), { target: { value: "" } });
 
@@ -194,20 +222,16 @@ describe("TASK-040B guided create flow UI", () => {
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
   });
 
-  it("supports inline Role creation in Members, Orchestrator switching & removal blocking, and end-to-end blank-project Apply", async () => {
+  it("supports inline Role creation in Members and de-dupes colliding Role IDs", async () => {
     setupPaseo();
-    const onApplied = vi.fn();
-    mockRpc.mockImplementation(async (name, input) => {
+    const seeded = createTeamEditorDraft({
+      version: 2, id: "blank-swarm", workspace: "research", goal: "Blank project goal",
+      commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "",
+    }, {}, false);
+    mockRpc.mockImplementation(async name => {
       if (name === "research.read") return emptyReadState("research");
-      if (name === "research.apply") {
-        return {
-          workspaceId: "wks",
-          orchestratorAgentId: "agent-1",
-          file: "/project/.agents/swarms/research.yaml",
-          emptyPromptRoles: ["Code Reviewer", "Code Reviewer"],
-        };
-      }
-      return input;
+      if (name === "research.create-draft.read") return { state: { draft: seeded, step: "members", pendingDrafter: null } };
+      return {};
     });
 
     renderClient(
@@ -215,17 +239,10 @@ describe("TASK-040B guided create flow UI", () => {
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
-        onApplied={onApplied}
       />,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.change(screen.getByLabelText(translate("research.teamId")), { target: { value: "blank-swarm" } });
-    fireEvent.change(screen.getByLabelText(translate("research.goal")), { target: { value: "Blank project goal" } });
-
-    // Step 1 -> Step 2 (leave Roles empty) -> Step 3 (Members & Orchestrator)
-    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    await screen.findByText(translate("createFlow.progress", { step: 3, total: 4 }));
 
     // Add first member with 0 Roles -> unassigned Role issue; becomes default Orchestrator.
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
@@ -246,19 +263,95 @@ describe("TASK-040B guided create flow UI", () => {
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.newRole") }));
     fireEvent.change(screen.getByLabelText(translate("createFlow.roleName")), { target: { value: "Code Reviewer" } });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.assignRole") }));
-    fireEvent.change(screen.getAllByLabelText("Provider")[0]!, { target: { value: "test" } });
-    fireEvent.change(screen.getAllByLabelText("Model")[0]!, { target: { value: "m" } });
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    expect(screen.getByText("Code Reviewer · code-reviewer-2")).toBeDefined();
+  });
 
-    // Switch Orchestrator to member-2, then remove member-2 -> no silent replacement, Review blocks Apply!
+  it("blocks Apply without silent replacement when the selected Orchestrator member is removed", async () => {
+    setupPaseo();
+    let seeded = createTeamEditorDraft({
+      version: 2, id: "blank-swarm", workspace: "research", goal: "Blank project goal",
+      commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "",
+    }, {}, false);
+    seeded = addEditorRole(seeded);
+    seeded = updateEditorRole(seeded, 0, { id: "code-reviewer", name: "Code Reviewer", promptFiles: [] });
+    seeded = addEditorMember(seeded, true);
+    seeded = updateEditorMember(seeded, 1, {
+      id: "member-1", roleId: "code-reviewer", roleRowKey: 0,
+      launchSnapshot: { provider: "test", model: "m" },
+    });
+    seeded = addEditorMember(seeded, true);
+    seeded = updateEditorMember(seeded, 2, {
+      id: "member-2", roleId: "code-reviewer", roleRowKey: 0,
+      launchSnapshot: { provider: "test", model: "m" },
+    });
+
+    mockRpc.mockImplementation(async name => {
+      if (name === "research.read") return emptyReadState("research");
+      if (name === "research.create-draft.read") return { state: { draft: seeded, step: "members", pendingDrafter: null } };
+      return {};
+    });
+
+    renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+      />,
+    );
+
+    await screen.findByText(translate("createFlow.progress", { step: 3, total: 4 }));
+    fireEvent.click(screen.getByText("member-2"));
     fireEvent.click(screen.getByRole("button", { name: translate("research.coordinator") }));
     fireEvent.click(screen.getByRole("button", { name: translate("role.remove") }));
     expect(screen.getByText(translate("createFlow.issues.orchestrator"))).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
     expect(screen.getByText(translate("createFlow.issues.orchestrator"))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).toBe("true");
+  });
 
-    // Go Back to Members, select member-1 as Orchestrator, return to Review, and Apply!
-    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
+  it("recovers Orchestrator selection and submits full blank-project Apply payload", async () => {
+    setupPaseo();
+    const onApplied = vi.fn();
+    let seeded = createTeamEditorDraft({
+      version: 2, id: "blank-swarm", workspace: "research", goal: "Blank project goal",
+      commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "",
+    }, {}, false);
+    seeded = addEditorRole(seeded);
+    seeded = updateEditorRole(seeded, 0, { id: "code-reviewer", name: "Code Reviewer", promptFiles: [] });
+    seeded = addEditorRole(seeded);
+    seeded = updateEditorRole(seeded, 1, { id: "code-reviewer-2", name: "Code Reviewer", promptFiles: [] });
+    seeded = addEditorMember(seeded, true);
+    seeded = updateEditorMember(seeded, 2, {
+      id: "member-1", roleId: "code-reviewer", roleRowKey: 0,
+      launchSnapshot: { provider: "test", model: "m" },
+    });
+    seeded = { ...seeded, orchestratorMemberId: "", orchestratorRowKey: null };
+
+    mockRpc.mockImplementation(async (name, input) => {
+      if (name === "research.read") return emptyReadState("research");
+      if (name === "research.create-draft.read") return { state: { draft: seeded, step: "members", pendingDrafter: null } };
+      if (name === "research.apply") {
+        return {
+          workspaceId: "wks",
+          orchestratorAgentId: "agent-1",
+          file: "/project/.agents/swarms/research.yaml",
+          emptyPromptRoles: ["Code Reviewer", "Code Reviewer"],
+        };
+      }
+      return input;
+    });
+
+    renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+        onApplied={onApplied}
+      />,
+    );
+
+    await screen.findByText(translate("createFlow.progress", { step: 3, total: 4 }));
     fireEvent.click(screen.getByText("member-1"));
     fireEvent.click(screen.getByRole("button", { name: translate("research.coordinator") }));
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));

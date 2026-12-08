@@ -19,11 +19,13 @@ const CREATE_ONLY_ERROR = "Drafting is available only when creating a new swarm.
 // Providers such as OpenCode use draft-7 validators, without the 2020-12 meta-schema.
 const { $schema: _dialect, ...outputContract } = z.toJSONSchema(SwarmDraftSchema, { target: "draft-7" });
 const unsupportedOutputSchema = (error: unknown) => /(?:does not support|unsupported|not supported)[^\n]*output[_. -]?schema|output[_. -]?schema[^\n]*(?:not supported|unsupported)/i.test(error instanceof Error ? error.message : String(error));
+// A bare Bearer value needs token characters beyond ordinary prose words.
+const bareBearerToken = /\bbearer (?=[a-z\d._~+/-]{8})[a-z\d._~+/-]*(?:\d|[._~+/][a-z\d]|=)/i;
 
 function providerError(error: unknown): string {
   const text = (error instanceof Error ? error.message : String(error ?? "")).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\s\x00-\x1f\x7f]+/g, " ").trim();
   // Redact the whole detail if necessary: partial redaction can leave fragments of credentials.
-  if (proposalSecretIssues(text).length || /(?:api[ _-]?key|token|secret|password|authorization|bearer|credential)["']?\s*[=: ]\s*\S+|[a-z][a-z\d+.-]*:\/\/[^\s/]*@/i.test(text)) return "Provider detail redacted because it may contain credentials.";
+  if (proposalSecretIssues(text).length || bareBearerToken.test(text) || /(?:api[ _-]?key|token|secret|password|authorization|bearer|credential|\bkey)["']?\s*[=:]\s*\S+|[a-z][a-z\d+.-]*:\/\/[^\s/?#]*@/i.test(text)) return "Provider detail redacted because it may contain credentials.";
   return text.length > 500 ? `${text.slice(0, 499)}…` : text;
 }
 

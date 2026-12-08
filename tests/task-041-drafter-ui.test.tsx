@@ -339,14 +339,12 @@ describe("TASK-041 drafter UI integration", () => {
     expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
   });
 
-  it("populates draft, edits/clears role prompts, retains invalid member launches as blocking issues, and surfaces Apply conflicts", async () => {
+  it("populates draft _common/role paths, clears Reviewer promptText -> emptyPromptRoles warning, and retains invalid member launch issues", async () => {
     setupPaseo();
     mockSettings.mockReset();
     let draftCompleted = false;
-    const applyRequests: Array<Record<string, unknown>> = [];
-    let failApplyOnce = true;
 
-    mockRpc.mockImplementation(async (name, input) => {
+    mockRpc.mockImplementation(async name => {
       if (name === "research.read") return emptyReadState("research");
       if (name === "research.draft.start") {
         draftCompleted = true;
@@ -361,19 +359,6 @@ describe("TASK-041 drafter UI integration", () => {
           draft: GENERATED_DRAFT,
           launchIssues: [{ memberId: "reviewer-1", field: "provider" }],
           warnings: [],
-        };
-      }
-      if (name === "research.apply") {
-        applyRequests.push(input as Record<string, unknown>);
-        if (failApplyOnce) {
-          failApplyOnce = false;
-          throw new Error("Prompt file conflicts. Choose other paths or matching text before Apply:\n.agents/paseo-agent-swarm/research-team/prompts/common.md");
-        }
-        return {
-          workspaceId: "wks",
-          orchestratorAgentId: "agent-orch",
-          file: "/project/.agents/swarms/research.yaml",
-          emptyPromptRoles: ["Reviewer"],
         };
       }
       return {};
@@ -404,6 +389,9 @@ describe("TASK-041 drafter UI integration", () => {
     );
 
     // Step 2 (Roles): Common role path is prompts/common.md (non-colliding); clear Reviewer prompt text -> empty promptFiles.
+    await waitFor(() => {
+      expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
+    });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
     fireEvent.click(screen.getByRole("button", { name: /Common Specialist/ }));
     expect(inputValueOf(screen.getByLabelText(translate("drafter.rolePath")))).toBe(
@@ -428,14 +416,62 @@ describe("TASK-041 drafter UI integration", () => {
     expect(screen.getByText(translate("research.emptyRolePrompts", { role: "Reviewer" }))).toBeDefined();
     expect(screen.getByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).toBe("true");
+  });
+
+  it("fixes invalid member launch in Members, surfaces Apply prompt-file conflicts retaining draft, and succeeds on retry", async () => {
+    setupPaseo();
+    mockSettings.mockReset();
+    const applyRequests: Array<Record<string, unknown>> = [];
+    let failApplyOnce = true;
+
+    mockRpc.mockImplementation(async (name, input) => {
+      if (name === "research.read") return emptyReadState("research");
+      if (name === "research.draft.status") {
+        return {
+          status: "done",
+          agentId: "drafter-42",
+          goal: "Drafted QA swarm",
+          draft: GENERATED_DRAFT,
+          launchIssues: [{ memberId: "reviewer-1", field: "provider" }],
+          warnings: [],
+        };
+      }
+      if (name === "research.apply") {
+        applyRequests.push(input as Record<string, unknown>);
+        if (failApplyOnce) {
+          failApplyOnce = false;
+          throw new Error("Prompt file conflicts. Choose other paths or matching text before Apply:\n.agents/paseo-agent-swarm/research-team/prompts/common.md");
+        }
+        return {
+          workspaceId: "wks",
+          orchestratorAgentId: "agent-orch",
+          file: "/project/.agents/swarms/research.yaml",
+          emptyPromptRoles: [],
+        };
+      }
+      return {};
+    });
+
+    renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+      />,
+    );
+
+    expect(await screen.findByLabelText(translate("drafter.commonPath"))).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
 
     // Fix invalid member launch in Members -> recomputes availability and unlocks Apply on Review!
-    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
+    expect(screen.getByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: /Verifier/ }));
     fireEvent.change(launchInput("role.provider"), { target: { value: "other" } });
     fireEvent.change(launchInput("role.model"), { target: { value: "alternative" } });
     expect(screen.queryByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Review
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
 
     // Apply #1 -> surfaces conflict error listing path while keeping draft intact for re-Apply.
@@ -443,6 +479,7 @@ describe("TASK-041 drafter UI integration", () => {
     expect(await screen.findByText(/Prompt file conflicts/i)).toBeDefined();
     expect(applyRequests[0]?.promptWrites).toEqual([
       { path: ".agents/paseo-agent-swarm/research-team/prompts/common.md", text: "Handle shared integration checks." },
+      { path: ".agents/paseo-agent-swarm/research-team/prompts/reviewer.md", text: "Review diffs carefully." },
       { path: ".agents/paseo-agent-swarm/research-team/prompts/_common.md", text: "Keep updates factual and concise." },
     ]);
 

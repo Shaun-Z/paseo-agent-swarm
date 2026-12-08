@@ -21,7 +21,12 @@ export async function readCreateDraftFile(root: string, file: string) {
     const info = await projectFileInfo(root, file);
     if (!info) return null;
     if (info.size > MAX_CREATE_DRAFT_BYTES) throw new Error("oversized draft");
-    return CreateDraftRecordSchema.parse(JSON.parse(await readFile(join(root, file), "utf8")));
+    // A concurrent clear can remove the record between stat and read.
+    const source = await readFile(join(root, file), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    return source === null ? null : CreateDraftRecordSchema.parse(JSON.parse(source));
   } catch {
     throw new Error(`Cannot read saved create draft: ${file}. It is unreadable, invalid, or exceeds 2 MiB. Cancel the saved creation or repair this file before starting again.`);
   }

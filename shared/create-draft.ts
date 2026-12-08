@@ -33,6 +33,8 @@ export const CreateDraftRecordSchema = z.object({ version: z.literal(1), target:
 export const researchCreateDraftReadRpc = defineRpc({ name: "research.create-draft.read", input: CreateTargetSchema, output: z.object({ state: CreateDraftStateSchema.nullable() }) });
 export const researchCreateDraftWriteRpc = defineRpc({ name: "research.create-draft.write", input: CreateTargetSchema.and(z.object({ state: CreateDraftStateSchema })), output: z.object({ saved: z.boolean() }) });
 export const researchCreateDraftClearRpc = defineRpc({ name: "research.create-draft.clear", input: CreateTargetSchema, output: z.object({}) });
+export const researchCreateDraftDiscardRpc = defineRpc({ name: "research.create-draft.discard", input: z.object({ projectId: z.string().min(1), workspaceId: z.string().min(1) }), output: z.object({}) });
 export const researchCreateDraftListRpc = defineRpc({ name: "research.create-draft.list", input: z.object({}), output: z.object({ drafts: z.array(z.object({
   target: CreateTargetSchema, projectId: z.string(), projectName: z.string(), workspace: z.string(), teamId: z.string(), updatedAt: z.string(),
-})), warnings: z.array(z.object({ projectId: z.string(), path: z.string(), message: z.string() })) }) });
+})), staleDrafts: z.array(z.object({ projectId: z.string(), projectName: z.string(), workspaceId: z.string(), updatedAt: z.string() })),
+  warnings: z.array(z.object({ projectId: z.string(), path: z.string(), message: z.string() })) }) });

@@ -11,8 +11,10 @@ const mocks = vi.hoisted(() => ({
   paseo: vi.fn<() => unknown>(),
   copyText: vi.fn<(text: string) => Promise<void>>(),
   settings: vi.fn<() => unknown>(),
+  toastShow: vi.fn<(message: string) => void>(),
+  toastError: vi.fn<(message: string) => void>(),
 }));
-export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText, settings: mockSettings } = mocks;
+export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText, settings: mockSettings, toastShow: mockToastShow, toastError: mockToastError } = mocks;
 
 function lookup(key: string): unknown {
   let value: unknown = en;
@@ -85,7 +87,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
       { Content: ({ children }: ModalContentProps) => <View>{children}</View> },
     ),
     copyText: mocks.copyText,
-    useToast: () => ({ show: vi.fn(), error: vi.fn() }),
+    useToast: () => ({ show: mocks.toastShow, error: mocks.toastError }),
   };
 });
 
@@ -97,6 +99,8 @@ afterEach(() => {
   mockRpc.mockReset();
   mockPaseo.mockReset();
   mockCopyText.mockReset();
+  mockToastShow.mockReset();
+  mockToastError.mockReset();
 });
 
 export function renderClient(ui: ReactElement) {

@@ -146,6 +146,7 @@ describe("TASK-045 Server create-draft store, RPC handlers, and listing", () => 
     const listed = await listCreateDrafts({}, f.ctx);
     expect(researchCreateDraftListRpc.output.safeParse(listed).success).toBe(true);
     expect(listed.warnings).toEqual([]);
+    expect(listed.staleDrafts.map(item => item.workspaceId)).toEqual(["wks-arch"]);
     expect(listed.drafts.map(item => item.teamId).sort()).toEqual(["bad team id!", "proj-draft"].sort());
     expect(listed.drafts.find(item => "projectId" in item.target)).toMatchObject({
       projectId: f.projects[0]!.id,
@@ -213,7 +214,7 @@ describe("TASK-045 Server create-draft store, RPC handlers, and listing", () => 
       updatedAt: new Date().toISOString(),
       state: { ...validState, draft: { ...validState.draft, workspace: "Alpha", id: "alpha-team" } },
     }) + "\n");
-    expect(await listCreateDrafts({}, f.ctx)).toEqual({ drafts: [], warnings: [] });
+    expect(await listCreateDrafts({}, f.ctx)).toEqual({ drafts: [], staleDrafts: [], warnings: [] });
     expect(existsSync(join(f.root, createDraftFile({ projectId: f.projects[0]!.id })))).toBe(false);
 
     // Regression (#179): duplicate Team ID ("alpha-team") or edited draft.workspace ("Alpha") on a DIFFERENT target is preserved so users can repair it.
@@ -424,7 +425,7 @@ describe("TASK-045 Server create-draft store, RPC handlers, and listing", () => 
     await applyResearch({ ...serializeTeamEditorDraft(filled), workspaceId: "wks-1" }, f.ctx);
     expect(await readCreateDraft({ workspaceId: "wks-1" }, f.ctx)).toEqual({ state: null });
     expect(await readCreateDraft({ projectId: f.projects[0]!.id }, f.ctx)).toEqual({ state: null });
-    expect(await listCreateDrafts({}, f.ctx)).toEqual({ drafts: [], warnings: [] });
+    expect(await listCreateDrafts({}, f.ctx)).toEqual({ drafts: [], staleDrafts: [], warnings: [] });
   });
 
   it("persists completed drafterResult inside create-draft across unmount/retry and clears it on clearCreateDraft", async () => {

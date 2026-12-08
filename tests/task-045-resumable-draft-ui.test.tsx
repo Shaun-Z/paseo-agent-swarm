@@ -6,6 +6,7 @@ import { mockPaseo, mockRpc, mockSettings, renderClient, translate } from "./hel
 import contribute from "../index.client";
 import { CreateDraftBadge } from "../client/CreateDraftBadge";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
+import { createTeamEditorDraft, fillTeamEditorDraft } from "../client/team-editor-draft";
 import { TeamScreen } from "../client/TeamScreen";
 import type { TeamColors } from "../client/TeamControls";
 import type { CreateDraftState } from "../shared/create-draft";
@@ -73,64 +74,77 @@ function setupPaseo() {
   });
 }
 
-describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarms Resume", () => {
-  it("AC1: persists step/draft/pendingDrafter via RPC without localStorage, restores across unmount/remount, replays completed result, and clears on Cancel and Apply", async () => {
-    setupPaseo();
-    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
-    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+function setupPersistedRpc(initial: CreateDraftState | null = null) {
+  let persistedState: CreateDraftState | null = initial;
+  let replayedDone = false;
+  let clearCalls = 0;
+  let applied = false;
+  let releaseLateWrite: (() => void) | null = null;
+  let holdReviewWrite = false;
 
-    let persistedState: CreateDraftState | null = null;
-    const currentPersisted = () => persistedState;
-    let replayedDone = false;
-    let clearCalls = 0;
-    let applied = false;
-
-    mockRpc.mockImplementation(async (name, input) => {
-      if (name === "research.read") return emptyReadState("Workspace Alpha");
-      if (name === "research.draft.context") return { briefRequired: false };
-      if (name === "research.create-draft.read") return { state: persistedState };
-      if (name === "research.create-draft.write") {
-        if (applied) return { saved: false };
-        persistedState = (input as { state: CreateDraftState }).state;
-        return { saved: true };
+  mockRpc.mockImplementation(async (name, input) => {
+    if (name === "research.read") return emptyReadState("Workspace Alpha");
+    if (name === "research.draft.context") return { briefRequired: false };
+    if (name === "research.create-draft.read") return { state: persistedState };
+    if (name === "research.create-draft.write") {
+      if (holdReviewWrite && !applied && releaseLateWrite === null && (input as { state?: { step?: string } })?.state?.step === "review") {
+        await new Promise<void>(resolve => { releaseLateWrite = resolve; });
       }
-      if (name === "research.create-draft.clear") {
-        clearCalls += 1;
-        persistedState = null;
-        return {};
-      }
-      if (name === "research.draft.start") return { agentId: "drafter-1", warnings: [] };
-      if (name === "research.draft.cancel") return { warnings: [] };
-      if (name === "research.draft.status") {
-        const req = input as { agentId?: string };
-        if (replayedDone && req.agentId === "drafter-1") {
-          return {
-            status: "done",
-            agentId: "drafter-1",
-            goal: "Recovered task brief",
-            draft: {
-              roles: [{ id: "anchor", name: "Anchor", promptText: "Recovered prompt." }],
-              members: [{ id: "anchor-1", roleId: "anchor", launch: { provider: "test", model: "m", modeId: "auto" } }],
-              orchestratorMemberId: "anchor-1",
-              rationale: "Recovered after unmount.",
-            },
-            warnings: [],
-            launchIssues: [],
-          };
-        }
-        if (req.agentId === "drafter-1") return { status: "running", pending: true, agentId: "drafter-1", goal: "Recovered task brief" };
-        return { status: "idle" };
-      }
-      if (name === "research.apply") {
-        applied = true;
-        persistedState = null;
-        return { workspaceId: "wks-1", file: ".agents/swarms/alpha.yaml" };
-      }
+      if (applied) return { saved: false };
+      persistedState = (input as { state: CreateDraftState }).state;
+      return { saved: true };
+    }
+    if (name === "research.create-draft.clear") {
+      clearCalls += 1;
+      persistedState = null;
       return {};
-    });
+    }
+    if (name === "research.draft.start") return { agentId: "drafter-1", warnings: [] };
+    if (name === "research.draft.cancel") return { warnings: [] };
+    if (name === "research.draft.status") {
+      const req = input as { agentId?: string };
+      if (replayedDone && req.agentId === "drafter-1") {
+        return {
+          status: "done",
+          agentId: "drafter-1",
+          goal: "Recovered task brief",
+          draft: {
+            roles: [{ id: "anchor", name: "Anchor", promptText: "Recovered prompt." }],
+            members: [{ id: "anchor-1", roleId: "anchor", launch: { provider: "test", model: "m", modeId: "auto" } }],
+            orchestratorMemberId: "anchor-1",
+            rationale: "Recovered after unmount.",
+          },
+          warnings: [],
+          launchIssues: [],
+        };
+      }
+      if (req.agentId === "drafter-1") return { status: "running", pending: true, agentId: "drafter-1", goal: "Recovered task brief" };
+      return { status: "idle" };
+    }
+    if (name === "research.apply") {
+      applied = true;
+      persistedState = null;
+      return { workspaceId: "wks-1", file: ".agents/swarms/alpha.yaml" };
+    }
+    return {};
+  });
 
-    // 1. Mount #1: create configuration, fill brief, start drafter, move to Roles step, add an incomplete Role, then unmount.
-    const view1 = renderClient(
+  return {
+    get persistedState() { return persistedState; },
+    get clearCalls() { return clearCalls; },
+    get applied() { return applied; },
+    get releaseLateWrite() { return releaseLateWrite; },
+    setReplayedDone(v: boolean) { replayedDone = v; },
+    setHoldReviewWrite(v: boolean) { holdReviewWrite = v; },
+  };
+}
+
+describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarms Resume", () => {
+  it("AC1a-write: persists step, goal, and pendingDrafter via create-draft.write RPC", async () => {
+    setupPaseo();
+    const h = setupPersistedRpc();
+
+    const view = renderClient(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -143,15 +157,29 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.start") }));
     await waitFor(() => {
-      expect(persistedState?.pendingDrafter).toBe("drafter-1");
+      expect(h.persistedState?.pendingDrafter).toBe("drafter-1");
+      expect(h.persistedState?.step).toBe("team");
+      expect(h.persistedState?.draft.goal).toBe("Recovered task brief");
     });
+    view.unmount();
+  });
 
-    // Simulate drafter finishing while unmounted after user navigated/edited.
-    view1.unmount();
-    replayedDone = true;
+  it("AC1a-restore: restores pending drafter from RPC, replays completed drafter result into Anchor, and persists step transition", async () => {
+    setupPaseo();
+    const initialDraft = createTeamEditorDraft({
+      version: 2,
+      id: "alpha",
+      workspace: "Workspace Alpha",
+      goal: "Recovered task brief",
+      commonPromptFiles: [],
+      roles: [],
+      members: [],
+      orchestratorMemberId: "",
+    }, {}, false);
+    const h = setupPersistedRpc({ step: "team", draft: initialDraft, pendingDrafter: "drafter-1" });
+    h.setReplayedDone(true);
 
-    // 2. Mount #2: restores persisted state, keeps user in create flow without showing "Create configuration", and replays completed drafterResult.
-    const view2 = renderClient(
+    const view = renderClient(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -164,48 +192,70 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
       expect(screen.getByText(translate("createFlow.progress", { step: 1, total: 4 }))).toBeDefined();
       expect(screen.queryByText(translate("drafter.running"))).toBeNull();
       expect(valueOf(screen.getByLabelText("Task brief"))).toBe("Recovered task brief");
-      expect(currentPersisted()?.pendingDrafter).toBeNull();
-      expect(currentPersisted()?.draft.roles.map(r => r.name)).toContain("Anchor");
+      expect(h.persistedState?.pendingDrafter).toBeNull();
+      expect(h.persistedState?.draft.roles.map(r => r.name)).toContain("Anchor");
       expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
     });
 
-    // Replayed draft populates Roles & Members when navigating Next -> Next -> Next -> Review.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
     expect(await screen.findByText(translate("createFlow.progress", { step: 2, total: 4 }))).toBeDefined();
     expect(await screen.findByText("Anchor")).toBeDefined();
-    expect(currentPersisted()?.step).toBe("roles");
+    expect(h.persistedState?.step).toBe("roles");
+    view.unmount();
+  });
 
-    // 3. Cancel creation clears persisted draft and returns to initial "Create configuration" landing.
-    fireEvent.click(screen.getByRole("button", { name: translate("review.cancel") }));
-    await waitFor(() => {
-      expect(clearCalls).toBe(1);
-      expect(persistedState).toBeNull();
-      expect(screen.getByRole("button", { name: translate("research.setup.createConfiguration") })).toBeDefined();
-    });
-    view2.unmount();
+  it("AC1b: Cancel creation clears restored create draft via single clear RPC and returns to Create configuration landing", async () => {
+    setupPaseo();
+    const initialDraft = fillTeamEditorDraft(
+      createTeamEditorDraft({
+        version: 2, id: "research-team", workspace: "Workspace Alpha", goal: "Recovered task brief",
+        commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "",
+      }, {}, false),
+      {
+        roles: [{ id: "anchor", name: "Anchor", promptText: "Recovered prompt." }],
+        members: [{ id: "anchor-1", roleId: "anchor", launch: { provider: "test", model: "m", modeId: "auto" } }],
+        orchestratorMemberId: "anchor-1",
+        rationale: "Recovered after unmount.",
+      },
+    );
+    const h = setupPersistedRpc({ step: "roles", pendingDrafter: null, draft: initialDraft });
 
-    // 4. Re-enter create flow, hold a late create-draft write in-flight across Apply -> Apply settles with clearCalls=1 (Cancel only),
-    // server clears persistedState, and late in-flight write completion cannot resurrect or issue a post-Apply write.
-    replayedDone = false;
-    let releaseLateWrite: (() => void) | null = null;
-    const baseImpl = mockRpc.getMockImplementation()!;
-    mockRpc.mockImplementation(async (name, input) => {
-      if (name === "research.create-draft.write" && applied === false && releaseLateWrite === null && (input as { state?: { step?: string } })?.state?.step === "review") {
-        await new Promise<void>(resolve => { releaseLateWrite = resolve; });
-      }
-      return baseImpl(name, input);
-    });
-    const view3 = renderClient(
+    renderClient(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    expect(applied).toBe(false);
+
+    await screen.findByText("Anchor");
+    fireEvent.click(screen.getByRole("button", { name: translate("review.cancel") }));
+    await waitFor(() => {
+      expect(h.clearCalls).toBe(1);
+      expect(h.persistedState).toBeNull();
+      expect(screen.getByRole("button", { name: translate("research.setup.createConfiguration") })).toBeDefined();
+    });
+  });
+
+  it("AC1c: Apply clears persisted draft without clear RPC, blocks late in-flight write resurrection, and leaves localStorage unused", async () => {
+    setupPaseo();
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const h = setupPersistedRpc();
+    h.setHoldReviewWrite(true);
+
+    const view = renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks-1" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+      />,
+    );
+
+    expect(h.applied).toBe(false);
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
     await waitFor(() => {
-      expect(persistedState?.step).toBe("team");
+      expect(h.persistedState?.step).toBe("team");
     });
 
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
@@ -213,32 +263,29 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     fireEvent.change(screen.getByLabelText(translate("role.name")), { target: { value: "Lead" } });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
-    const providerInputs = screen.getAllByLabelText(translate("role.provider"));
-    fireEvent.change(providerInputs[0]!, { target: { value: "test" } });
-    const modelInputs = screen.getAllByLabelText(translate("role.model"));
-    fireEvent.change(modelInputs[0]!, { target: { value: "m" } });
+    fireEvent.change(screen.getAllByLabelText(translate("role.provider"))[0]!, { target: { value: "test" } });
+    fireEvent.change(screen.getAllByLabelText(translate("role.model"))[0]!, { target: { value: "m" } });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Review
 
-    await waitFor(() => expect(releaseLateWrite).not.toBeNull());
+    await waitFor(() => expect(h.releaseLateWrite).not.toBeNull());
     const writesBeforeApply = mockRpc.mock.calls.filter(([n]) => n === "research.create-draft.write").length;
-    expect(applied).toBe(false);
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
     fireEvent.click(screen.getByRole("button", { name: translate("review.apply") }));
     await waitFor(() => {
-      expect(applied).toBe(true);
-      expect(clearCalls).toBe(1);
-      expect(persistedState).toBeNull();
+      expect(h.applied).toBe(true);
+      expect(h.clearCalls).toBe(0);
+      expect(h.persistedState).toBeNull();
     });
-    releaseLateWrite!();
+    h.releaseLateWrite!();
     await new Promise(resolve => setTimeout(resolve, 25));
     expect(mockRpc.mock.calls.filter(([n]) => n === "research.create-draft.write").length).toBe(writesBeforeApply);
-    expect(persistedState).toBeNull();
+    expect(h.persistedState).toBeNull();
 
     expect(getItemSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
     getItemSpy.mockRestore();
     setItemSpy.mockRestore();
-    view3.unmount();
+    view.unmount();
   });
 
   it("AC1: surfaces restore failure with path, blocks Create/Load/Import without overwriting/clearing silently, surfaces cancel error, warns on existing team, and recovers on Cancel saved creation or Retry", async () => {

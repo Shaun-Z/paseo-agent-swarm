@@ -4,12 +4,12 @@ import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { researchCreateDraftListRpc } from "../shared/create-draft";
 import { messages } from "./i18n";
+import { CREATE_DRAFTS_KEY } from "./team-cache";
 
-export const CREATE_DRAFTS_KEY = ["research", "create-drafts"] as const;
 export function useCreateDraftList() {
   const list = useRpc(researchCreateDraftListRpc);
   // Every row observes this same lightweight host-wide query, never a per-row RPC.
-  return useQuery({ queryKey: CREATE_DRAFTS_KEY, queryFn: () => list({}), staleTime: 5000, refetchInterval: 5000, retry: false });
+  return useQuery({ queryKey: CREATE_DRAFTS_KEY, queryFn: () => list({}), staleTime: 15000, refetchInterval: 15000, retry: false });
 }
 export function CreateDraftBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const { t } = useTranslation(messages);

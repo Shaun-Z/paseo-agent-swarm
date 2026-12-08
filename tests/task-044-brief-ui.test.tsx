@@ -59,38 +59,42 @@ function setupPaseo() {
   });
 }
 
+function mockBlankDraftRpc(startCalls: unknown[]) {
+  mockRpc.mockImplementation(async (name, input) => {
+    if (name === "research.read") return emptyReadState("Workspace");
+    if (name === "research.draft.context") return { briefRequired: true };
+    if (name === "research.draft.start") {
+      startCalls.push(input);
+      return { agentId: "draft-1", warnings: [] };
+    }
+    if (name === "research.draft.status") {
+      const req = input as { agentId?: string };
+      if (req.agentId === "draft-1") {
+        return {
+          status: "done",
+          agentId: "draft-1",
+          goal: "Run QA verification",
+          draft: {
+            roles: [{ id: "anchor", name: "Anchor", promptText: "Coordinate QA." }],
+            members: [{ id: "anchor-1", roleId: "anchor", launch: { provider: "test", model: "m", modeId: "auto" } }],
+            orchestratorMemberId: "anchor-1",
+            rationale: "Project README has TypeScript tests; brief requests QA.",
+          },
+          warnings: [],
+          launchIssues: [],
+        };
+      }
+      return { status: "idle" };
+    }
+    return {};
+  });
+}
+
 describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and Review rationale", () => {
-  it("renders Task brief as multiline input with hint, blocks empty/whitespace brief on blank project, and shows rationale heading in Review", async () => {
+  it("renders Task brief as multiline textarea with hint and blocks empty or whitespace brief on blank project", async () => {
     setupPaseo();
     const startCalls: unknown[] = [];
-    mockRpc.mockImplementation(async (name, input) => {
-      if (name === "research.read") return emptyReadState("Workspace");
-      if (name === "research.draft.context") return { briefRequired: true };
-      if (name === "research.draft.start") {
-        startCalls.push(input);
-        return { agentId: "draft-1", warnings: [] };
-      }
-      if (name === "research.draft.status") {
-        const req = input as { agentId?: string };
-        if (req.agentId === "draft-1") {
-          return {
-            status: "done",
-            agentId: "draft-1",
-            goal: "Run QA verification",
-            draft: {
-              roles: [{ id: "anchor", name: "Anchor", promptText: "Coordinate QA." }],
-              members: [{ id: "anchor-1", roleId: "anchor", launch: { provider: "test", model: "m", modeId: "auto" } }],
-              orchestratorMemberId: "anchor-1",
-              rationale: "Project README has TypeScript tests; brief requests QA.",
-            },
-            warnings: [],
-            launchIssues: [],
-          };
-        }
-        return { status: "idle" };
-      }
-      return {};
-    });
+    mockBlankDraftRpc(startCalls);
 
     renderClient(
       <ResearchTeamEditor
@@ -114,8 +118,24 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
     expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).toBe("true");
     expect(screen.getByText(translate("drafter.briefRequired"))).toBeDefined();
     expect(startCalls).toHaveLength(0);
+  });
 
-    // Non-empty brief unlocks Start and populates Review rationale.
+  it("runs drafter with non-empty brief, populates Role promptText, and shows rationale heading in Review", async () => {
+    setupPaseo();
+    const startCalls: unknown[] = [];
+    mockBlankDraftRpc(startCalls);
+
+    renderClient(
+      <ResearchTeamEditor
+        target={{ workspaceId: "wks" }}
+        theme={{ colors } as never}
+        layout={{ compact: false, width: 1000, height: 800 } as never}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
+    const briefInput = screen.getByLabelText("Task brief");
+    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
     fireEvent.change(briefInput, { target: { value: "Run QA verification" } });
     await waitFor(() => {
       expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).not.toBe("true");

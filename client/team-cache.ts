@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 export const PROJECT_TEAMS_KEY = ["workspace-agents", "projects"] as const;
+export const CREATE_DRAFTS_KEY = ["research", "create-drafts"] as const;
 export const TEAM_QUERY_KEYS = [PROJECT_TEAMS_KEY, ["research"], ["workspace-agents"], ["dashboard"]] as const;
 
 const headerListeners = new Set<() => void>();

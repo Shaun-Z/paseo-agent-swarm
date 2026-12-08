@@ -7,12 +7,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Switch, Text, View } from "react-native";
 import { withAlpha } from "../shared/color";
+import { researchCreateDraftDiscardRpc } from "../shared/create-draft";
 import { activityCounts, filterForest, forestActivityCounts, type ActivityFilter, type AgentForest, type AgentNode } from "../shared/agent-tree";
 import { messages } from "./i18n";
 import { teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { AgentDashboardView, ClosedControls, DEFAULT_STATE, DensityToggle, useDashboardData, type DashboardState } from "./AgentDashboard";
 import { TeamEditor } from "./TeamPanel";
-import { invalidateTeamQueries, PROJECT_TEAMS_KEY } from "./team-cache";
+import { CREATE_DRAFTS_KEY, invalidateTeamQueries, PROJECT_TEAMS_KEY } from "./team-cache";
 import { Button, styles } from "./ui";
 
 export const SCREEN_ID = "team";
@@ -78,6 +79,12 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
   }
   const closedIds = useMemo(() => [...new Set(Object.values(closedByProject).flat())], [closedByProject]);
   const queryClient = useQueryClient();
+  const discardDraft = useRpc(researchCreateDraftDiscardRpc);
+  const discardedDraft = useMutation({
+    mutationFn: (target: { projectId: string; workspaceId: string }) => discardDraft(target),
+    onError: () => toast.error(t("createDraft.discardError")),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: CREATE_DRAFTS_KEY }),
+  });
   const remove = useRpc(teamDeleteRpc);
   const readDeletePreview = useRpc(teamDeletePreviewRpc);
   const reconnect = useRpc(teamReconnectRpc);
@@ -365,6 +372,16 @@ export function TeamScreen({ theme, layout, navigation, openTeamPanel }: PluginS
               if (openTeamPanel) openTeamPanel(draft.target.workspaceId); else setResumeWorkspaceId(draft.target.workspaceId);
             } else setProjectId(draft.target.projectId);
           }} />
+        </View>)}
+      </View>}
+      {!!drafts.data?.staleDrafts?.length && <View style={s.card}>
+        <Text style={[s.text, { fontWeight: "600" }]}>{t("createDraft.staleTitle")}</Text>
+        {drafts.data.staleDrafts.map(({ projectId, projectName, workspaceId, updatedAt }) => <View key={`${projectId}:${workspaceId}`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <View style={{ flex: 1, gap: 4 }}>
+            <Text style={s.text}>{projectName} · {workspaceId}</Text>
+            <Text style={s.muted}>{t("createDraft.updatedAt", { date: new Date(updatedAt).toLocaleString() })}</Text>
+          </View>
+          <Button s={s} label={t("createDraft.discard")} disabled={discardedDraft.isPending} onPress={() => discardedDraft.mutate({ projectId, workspaceId })} />
         </View>)}
       </View>}
 
