@@ -200,8 +200,9 @@ describe("dual-track team feed reconstruction", () => {
 
     const defaultFeed = buildTeamFeed({ pages, identities, orchestratorMemberId: "anchor-main" });
     expect(defaultFeed.allItems.map(m => m.kind)).toEqual(["message", "message", "orchestrator_reply"]);
-    // #1 is the explicit peer thread's root so it remains visible in Channel with #2 collapsed under it!
-    expect(defaultFeed.mainItems.map(i => i.message.shortId ?? "reply")).toEqual(["#1", "reply"]);
+    // The native peer thread's root remains visible in Channel with its response collapsed underneath.
+    expect(defaultFeed.mainItems.map(i => i.message.summary)).toEqual(["Quick math check", "Orchestrator summary"]);
+    expect(defaultFeed.mainItems[0]?.message.shortId).toBeUndefined();
     expect(defaultFeed.mainItems[0]?.threadAnchor?.hiddenCount).toBe(1);
 
     const verboseFeed = buildTeamFeed({

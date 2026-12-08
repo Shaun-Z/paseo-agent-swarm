@@ -32,8 +32,8 @@ const ToolInputSchema = z.object({
   toMemberId: z.string().trim().min(1).describe("Recipient member ID (not agentId or roleId)."),
   threadId: z.string().trim().regex(THREAD_ID_PATTERN, "Use a short alphanumeric/hyphen/underscore thread slug.").describe("Short thread slug; reuse the incoming thread ID when replying, or pick a short kebab-case slug for a new topic."),
   threadTitle: z.string().trim().min(1).max(80).optional().describe("Optional short human-readable title when starting a new thread."),
-  replyTo: z.string().trim().regex(/^#[1-9]\d*$/, "Use #N format such as #3.").optional().describe("Optional #N message ID this message replies to or cites."),
-  summary: z.string().trim().min(1).max(160).describe("Required concise 1-sentence summary shown in the swarm chat feed."),
+  replyTo: z.string().trim().regex(/^#[1-9]\d*$/, "Use #N format such as #3.").optional().describe("Optional #N of a swarm message you sent or received."),
+  summary: z.string().trim().min(1).max(160).regex(/^[^\r\n]*$/, "Use a single-line summary.").describe("Required concise single-line summary shown in the swarm chat feed."),
   body: z.string().trim().min(1).max(65_536).describe("Full message content delivered to the recipient."),
   tag: FeedTagSchema.optional().describe("Optional semantic tag: task, question, update, report, blocker, or decision."),
 });
@@ -92,14 +92,14 @@ async function readLedger(root: string, rel: string) {
     if (parsed.success) records.set(seq, { message: parsed.data, pending: status === "pending" });
   }
   const messages: StructuredFeedMessage[] = [];
-  const statuses = new Map<number, DeliveryStatus | "pending" | "expired">();
+  const references = new Map<number, { message: StructuredFeedMessage; status: DeliveryStatus | "pending" | "expired" }>();
   for (const [seq, { message, pending }] of records) {
     const key = deliveryKey(seq, message.deliveryId);
     const status = expiryNotices.has(key) ? "expired" : outcomes.get(key) ?? (pending ? "pending" : "delivered");
-    statuses.set(seq, status);
+    references.set(seq, { message, status });
     if (status === "delivered") messages.push(message);
   }
-  return { messages, statuses, maxSeq, expiryNotices, noted, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
+  return { messages, references, maxSeq, expiryNotices, noted, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
 }
 
 export async function readFeedLedger(projectRoot: string, teamId: string): Promise<StructuredFeedMessage[]> {
@@ -145,7 +145,9 @@ function formatDeliveredEnvelope(record: StructuredFeedMessage & { threadId: str
   const parts = [`#${record.seq}`, `thread: ${record.threadId}`];
   if (record.replyToSeq !== undefined) parts.push(`re: #${record.replyToSeq}`);
   if (record.tag) parts.push(record.tag);
-  return `[${parts.join(" | ")}] Summary: ${record.summary}\n\n${record.body}`;
+  // Outbox records from older versions may still carry a multi-line summary.
+  const summary = record.summary.replace(/[\r\n]+/g, " ");
+  return `[${parts.join(" | ")}] Summary: ${summary}\n\n${record.body}`;
 }
 
 type MessengerScope = {
@@ -189,22 +191,29 @@ async function checkSender(params: Omit<QueueScope, "root"> & Pick<MessengerScop
     return "The current Role requires a team.message grant for this recipient.";
   }
 
-  if (role?.grants || deferred) {
-
-    const lookup = Promise.all([
-      params.paseo.agents.ref(params.senderAgentId).refresh(), params.paseo.workspaces.ref(params.workspaceId).refresh(),
-    ]);
-    const [agentResult, workspace] = deferred ? await lookup : await lookup.catch(() => [null, null] as const);
-    const active = agentResult?.agent;
-    if (actor.id !== params.senderAgentId || actor.workspaceId !== params.workspaceId || !active || active.archivedAt ||
-      active.workspaceId !== params.workspaceId || active.labels[TEAM_LABEL] !== params.teamId || active.labels[MEMBER_LABEL] !== params.senderMemberId ||
-      (active.labels[GENERATED_LABEL] !== senderApproval?.key &&
-        !promotedSession(generated, params.workspaceId, params.senderMemberId, active)) ||
-      (senderApproval && senderApproval.sessions.get(active.id) !== params.senderMemberId) ||
-      !workspace || workspace.archivingAt || workspace.projectId !== params.projectId || await realpath(deferred ? workspace.workspaceDirectory : workspace.projectRootPath).catch(() => null) !== root) {
-      return "The team.message grant could not be verified for this session.";
-    }
+  const lookup = Promise.all([
+    params.paseo.agents.ref(params.senderAgentId).refresh(), params.paseo.workspaces.ref(params.workspaceId).refresh(),
+  ]);
+  const [agentResult, workspace] = deferred ? await lookup : await lookup.catch(() => [null, null] as const);
+  const active = agentResult?.agent;
+  if (actor.id !== params.senderAgentId || actor.workspaceId !== params.workspaceId || !active || active.archivedAt ||
+    active.workspaceId !== params.workspaceId || active.labels[TEAM_LABEL] !== params.teamId || active.labels[MEMBER_LABEL] !== params.senderMemberId ||
+    (active.labels[GENERATED_LABEL] !== senderApproval?.key &&
+      !promotedSession(generated, params.workspaceId, params.senderMemberId, active)) ||
+    (senderApproval && senderApproval.sessions.get(active.id) !== params.senderMemberId) ||
+    !workspace || workspace.archivingAt || workspace.projectId !== params.projectId || await realpath(deferred ? workspace.workspaceDirectory : workspace.projectRootPath).catch(() => null) !== root) {
+    return "The team.message grant could not be verified for this session.";
   }
+}
+
+// Undefined denotes a missing binding in a scope that can still use label routing during recovery.
+function runtimeMemberMatch(runtime: Awaited<ReturnType<typeof readResearchRuntime>>, workspaceId: string,
+  memberId: string, agentId: string,
+): boolean | undefined {
+  if (runtime?.workspaceId !== workspaceId) return undefined;
+  const matches = runtime.members.filter(entry => entry.id === memberId);
+  if (!matches.length) return undefined;
+  return matches.length === 1 && matches[0].agentId === agentId;
 }
 
 export function createTeamSendMessageTool(params: MessengerScope) {
@@ -254,18 +263,13 @@ export function createTeamSendMessageTool(params: MessengerScope) {
 
         }
         catch (error) { return { isError: true, text: `Could not read the swarm feed. The message was not delivered. ${String(error)}` }; }
-        const existing = ledger.messages;
         let replyToSeq: number | undefined;
         if (input.replyTo) {
           const parsedSeq = Number(input.replyTo.slice(1));
-          const status = ledger.statuses.get(parsedSeq);
-          if (status === undefined || status === "failed" || status === "expired") {
-            const recent = existing.slice(-5).map(entry => `#${entry.seq}${entry.threadId ? ` (${entry.threadId})` : ""}`).join(", ");
-            const reason = status === "failed" ? `Referenced message ${input.replyTo} failed to deliver.` : `Referenced message ${input.replyTo} does not exist in this swarm feed.`;
-            return {
-              isError: true,
-              text: `${reason}${recent ? ` Recent IDs: ${recent}.` : " No delivered messages are available to list."}`,
-            };
+          const reference = ledger.references.get(parsedSeq);
+          if (!reference || reference.status === "failed" || reference.status === "expired" ||
+              (reference.message.fromMemberId !== params.senderMemberId && reference.message.toMemberId !== params.senderMemberId)) {
+            return { isError: true, text: "Referenced message is unavailable. Cite a message you sent or received." };
           }
           replyToSeq = parsedSeq;
         }
@@ -284,6 +288,18 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const provider = targetAgent.provider;
         const capped = hooksAvailable && Object.hasOwn(own.team.concurrency?.perProvider ?? {}, provider);
         if (capped && !outboxLocked) return acquireOutboxLock;
+        let bindingNotice = "";
+        if (!capped) {
+          const runtime = await readResearchRuntime(root, params.teamId).catch(() => null);
+          const senderBound = runtimeMemberMatch(runtime, params.workspaceId, params.senderMemberId, params.senderAgentId);
+          const recipientBound = runtimeMemberMatch(runtime, params.workspaceId, input.toMemberId, targetAgent.id);
+          if (senderBound === false || recipientBound === false) {
+            return { isError: true, text: "A Swarm session does not match its runtime binding. Ask the user to Apply to repair the bindings." };
+          }
+          if (senderBound === undefined || recipientBound === undefined) {
+            bindingNotice = "\nThe Swarm runtime bindings need repair. Ask the user to Apply.";
+          }
+        }
         const seq = ledger.maxSeq + 1;
         if (!Number.isSafeInteger(seq)) return { isError: true, text: "The swarm feed has run out of message numbers. The message was not delivered." };
         const recipientBusy = targetAgent.status === "running";
@@ -369,7 +385,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
 
         const notice = await takeExpiryNotices(root, rel, params.senderAgentId, undefined, ledger).catch(() => "");
         return {
-          text: acceptedText + warning + notice + busyHint,
+          text: acceptedText + warning + notice + busyHint + bindingNotice,
           structuredContent: {
             seq,
             messageId: `#${seq}`,
@@ -511,12 +527,8 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
       if (errors.length) throw new Error("The Swarm definition is changing.");
       if (!current || resolution.byWorkspaceId.get(scope.workspaceId)?.file !== current.file) return false;
       const runtime = await readResearchRuntime(scope.root, scope.teamId);
-      const bound = (memberId: string, agentId: string) => {
-        if (runtime?.workspaceId !== scope.workspaceId) return false;
-        const matches = runtime.members.filter(entry => entry.id === memberId);
-        return matches.length === 1 && matches[0].agentId === agentId;
-      };
-      if (!bound(fromMemberId, fromAgentId) || !bound(toMemberId, toAgentId)) return false;
+      if (runtimeMemberMatch(runtime, scope.workspaceId, fromMemberId, fromAgentId) !== true ||
+          runtimeMemberMatch(runtime, scope.workspaceId, toMemberId, toAgentId) !== true) return false;
       const live = effectiveGenerated(current.team, await activeGenerated(scope.root, scope.projectId, current.team, scope.workspaceId));
       const handle = paseo.agents.ref(toAgentId);
       const target = (await handle.refresh())?.agent;

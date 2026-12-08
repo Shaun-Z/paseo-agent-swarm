@@ -76,3 +76,28 @@ describe("#5 invalid thread ids", () => {
     expect(feed.threadById.has("inferred:abc")).toBe(false);
   });
 });
+
+describe("Native envelope display", () => {
+  it("renders text without giving native headers structured IDs or citations", () => {
+    const pages = [{
+      recipient: "prog-old",
+      entries: [
+        row(1, delivery("native-1", "anchor-agent", "[#1 | thread: thread-a] Summary: Native one\n\nShared message text")),
+        row(2, delivery("native-2", "anchor-agent", "[#2 | thread: thread-a | re: #1] Summary: Native two\n\nNative body two")),
+      ],
+    }];
+    const structured = [record({ seq: 1, body: "Shared message text", timestamp: Date.parse("2026-11-30T10:00:00Z") })];
+
+    const feed = buildTeamFeed({ pages, structured, identities, orchestratorMemberId: "anchor-main" });
+
+    expect(feed.allItems).toHaveLength(3);
+    expect(feed.allItems.find(item => item.structured)).toMatchObject({ shortId: "#1", body: "Shared message text" });
+    for (const [summary, body] of [["Native one", "Shared message text"], ["Native two", "Native body two"]]) {
+      const native = feed.allItems.find(item => item.summary === summary);
+      expect(native).toMatchObject({ body, structured: false });
+      expect(native?.shortId).toBeUndefined();
+      expect(native?.seqNumber).toBeUndefined();
+      expect(native?.replyToId).toBeUndefined();
+    }
+  });
+});

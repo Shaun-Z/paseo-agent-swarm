@@ -309,7 +309,7 @@ describe("TASK-017 4. Cold compact catalog waitForReady, legacy read filter, and
 
 describe("TASK-017 5. Server-side Role grants enforcement on every tool invocation", () => {
   it("enforces team.message recipient scope and live revocation without session reset, keeping omitted grants backward-compatible", async () => {
-    // 1) Omitted grants preserves defaults (even standalone createTeamSendMessageTool without session agent).
+    // 1) Omitted grants preserve the default recipient permissions for a verified session.
     const { f, team, lead, sendTool, toolCtx } = await setupTeam();
     const defaultSend = await sendTool.execute({
       toMemberId: "coder-a", threadId: "t1", summary: "Hello", body: "Default grants allow send.",
