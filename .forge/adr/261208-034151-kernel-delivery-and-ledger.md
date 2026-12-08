@@ -13,73 +13,97 @@ decided:
 
 ## 决定
 
+本节已按 P0-4r 的评审意见修订（kernel-dev #31 的 C1–C3、C7、C8，integration-dev #32 的第 2、3、5 条）。
+
 ### 1. 消息身份与幂等
 
-- 消息 ID 由“来源节点 + 来源序号”组成，即 `(origin_node, origin_seq)`。`origin_seq` 在每个节点上单调递增，用整数检查溢出。
-- 发送方可以带一个 `idempotency_key`，作用域是这个发送方。kernel 在去重窗口内对相同的 key 返回原来的结果（类似 NATS 的 `Msg-Id`）。
+- **消息 ID** 是三元组 `(swarm_id, origin_node, origin_seq)`。序号空间按 (swarm, 来源节点) 划分，用整数检查溢出。
+- **只在 admit 事务里分配序号**。被拒绝的请求不消耗序号，所以单节点上每个 Swarm 的序号是连续的，与今天每个 Team 的 `#N` 一致。
+- **切换衔接**：切换到 kernel-primary 时，序号从旧 `feed.jsonl` 里最大的 `seq` 加 1 开始，避免与历史上的 `#N` 冲突。
+- **提交幂等键**：发送方必须带一个 `idempotency_key`，作用域是 (swarm, 发送成员)，去重窗口的长度写在 SPEC 里。
+  - 窗口内用同一个键、同样的内容重试，返回原来的结果。
+  - 同一个键配上不同内容（按请求指纹判断）返回冲突错误。
+  - TypeScript 客户端在传输层重试时必须沿用同一个键。
 
 ### 2. 顺序（R2、R3）
 
-- 不设全局排序器。每个来源一个序号空间。
-- 同一对 (发送方, 接收方) 之间保证 FIFO。
-- `threadId` 只是一个属性，不作为排序范围。
-- `reply_to` 只能引用发送方有权看到的、更早的消息，不允许前向引用。允许跨 thread 引用，这与现有行为一致。
-- 策略、成员关系和 spawn 预算由唯一一个权威方用带 fencing epoch 的方式管理。多设备时这个权威方在哪里、预算如何分租给各设备，等多设备阶段排期再定。
+- 不设全局排序器，每个 (swarm, 来源) 有自己的序号空间。
+- **FIFO 的范围是 (发送成员, 接收成员)**，用成员而不是会话，所以会话重置后 FIFO 关系不变。FIFO 约束的是派发顺序：同一对成员之间，前一条消息 m1 还处于 `queued` 或 `dispatching` 时，后一条 m2 不会被派发；m1 进入终态或 `uncertain` 之后，m2 继续派发。这样不会永久阻塞后续消息，也不需要按 thread 设屏障。
+- `threadId` 只是一个属性。
+- `reply_to` 只能引用发送方有权看到的、更早的消息，不能前向引用。跨 thread 引用是允许的。
+- 策略、成员关系和 spawn 预算由唯一一个权威方管理，用 fencing epoch 防止旧权威继续生效。多设备时权威方放在哪里、预算如何分租给各设备，等多设备阶段排期再定。
 
 ### 3. 状态机
 
-| 状态 | 含义 |
-|------|------|
-| `admitted` | 已校验、已授权、已持久提交。kernel 只在写入成功之后才把这个状态回复给发送方，所以 admitted 一定已经落盘 |
-| `queued` | 在等待并发配额或接收方空闲 |
-| `dispatching` | 已把带 epoch 的租约（lease）交给驱动 |
-| `handed_off` | 驱动确认已经交给会话所在的 harness，例如 Paseo 已接收。**不代表**模型已经读到 |
-| `uncertain` | 驱动报告结果未知 |
-| `expired` | 在交出去之前就超时了，或者授权已经失效 |
-| `failed` | 驱动明确拒绝 |
-| `consumed` | 预留状态。v1 中不可达（R4） |
+| 状态 | 含义 | 可以迁移到 |
+|------|------|------------|
+| `admitted` | 已校验、已授权、已持久提交。只有写入成功后才回复发送方 | `queued` |
+| `queued` | 等待并发配额、接收方空闲或 FIFO 前序完成 | `dispatching`、`expired` |
+| `dispatching` | 已发出带 `lease_epoch` 的租约 | `handed_off`、`queued`（可重试的拒绝，或者驱动声明了幂等后重新租出）、`failed`、`uncertain` |
+| `handed_off` | 驱动确认已交给 harness（例如 Paseo 已接收）。**不代表**模型已经读到 | 终态（`consumed` 预留） |
+| `uncertain` | 不知道驱动那边发生了什么 | 只能通过驱动的对账报告，或 Operator 操作离开 |
+| `failed` | 驱动明确拒绝，且不可重试 | 终态 |
+| `expired` | 在 `queued` 阶段超时，或在派发前授权已失效 | 终态 |
+| `consumed` | 预留状态，v1 中不可达（R4） | — |
 
-被拒绝的请求不会成为消息，只写一条审计事件。
+- `dispatching` 永远不会变成 `expired`。处于派发中的消息超时会变成 `uncertain`，与今天插件里 `sending` 状态的处理一致。
+- `handed_off`、`failed` 和 `expired` 是终态。
+- 过期只是让 kernel 停止重试，不会撤回已经交出去的消息。
+- 被拒绝的请求不成为消息，只写一条审计事件。
 
-状态只能向前迁移，具体迁移表写在 `SPEC.md` 里。`handed_off` 永远不会变成 `expired`。过期只是让 kernel 停止重试，不会撤回已经交出去的消息。
+### 4. 过期、时钟、背压与并发
 
-### 4. 过期、背压与并发
+- **过期时间**：`expires_at` 以 UTC 墙上时钟存盘，默认 30 分钟，与现在一致。
+- **两种时钟**：单调时钟只用于进程内的计时器和租约，因为它的基准在进程重启后会重置，而且在 Linux 上机器休眠时它会停走。
+- **时钟跳变**：
+  - 时钟往回跳不会延长已经记录的截止时间。
+  - 时钟往前跳可能让消息提前过期，这种情况会写进日志。
+- **测试**：`Clock` 接口同时提供两种时钟，测试可以分别驱动它们。
+- **背压**：每个发送方、每个接收方以及全局的队列都有上限。超过上限时返回 `busy` 和 `retry_after`（ATK-010）。
+- **按 provider 的并发上限**：作为策略的一部分。驱动报告会话的占用情况，包括正在运行、等待权限、正在初始化。现在 `server/provider-queue.ts` 里的语义迁移到 kernel。
 
-- 默认过期时间 30 分钟，与现在一致。用单调时钟计时，墙上时钟只用于显示。
-- 每个发送方、每个接收方以及全局的队列都有上限。超过上限时返回 `busy` 和 `retry_after`，不会无限累积（ATK-010）。
-- 按 provider 的并发上限作为策略的一部分。驱动报告各会话的占用情况，由 kernel 决定何时调度。现在 `server/provider-queue.ts` 里的语义迁移到 kernel，包括：
-  - 已在运行的接收方可以继续接收；
-  - 正在初始化的会话也占用一个名额。
+### 5. 账本、租约与崩溃恢复
 
-### 5. 账本与存储
-
-- SQLite（ADR 261208-014704），开启 WAL 和 `synchronous=FULL`，macOS 上加 `fullfsync`。数据库放在 kernel 私有的数据目录里，不在 checkout 中。
-- `events` 表只追加不修改，`deliveries` 表由它派生。两者在同一个事务里更新，即 transactional outbox 模式。
-- 驱动通过带 epoch fencing 的租约领取投递任务。崩溃后，未完成的租约按 `uncertain` 或可重试的规则恢复，规则写在 `SPEC.md` 里。
-- 所有访问都经过 `LedgerStore` / `OutboxStore` 接口，以后可以换成其他存储。
-- 损坏时返回明确的错误，不会静默跳过坏行（ATK-008）。
+- **存储**：SQLite（ADR 261208-014704），开启 WAL 和 `synchronous=FULL`，macOS 上用 `fullfsync`。数据库放在 kernel home 里，不在 checkout 中。
+- **事务**：`events` 表只追加不修改；`deliveries` 表由它派生。两者在同一个事务里更新（transactional outbox）。
+- **接口**：所有访问都经过 `LedgerStore` / `OutboxStore`。
+- **损坏**：返回明确的错误，不会静默跳过（ATK-008）。
+- **租约**（P0-4r C1、integration-dev 第 5 条）：
+  1. 租约是二元组 `(delivery_id, lease_epoch)`。`lease_epoch` 持久保存，每次重新租出时加 1。
+  2. 驱动交给 harness 的投递键始终是同一个 `delivery_id`，在多次租约之间也不变。Paseo 已经按这个 ID 去重。
+  3. 驱动的回报只认当前的 `lease_epoch`。迟到的回报，只要属于当前 epoch 就接受，即使中间 kernel 重启过；属于更旧 epoch 的回报一律拒绝（fencing）。
+  4. kernel 重启后不会立刻重新租出 `dispatching` 的投递，先给驱动一个宽限期，让它重连并报告结果。宽限期过后：
+     - 驱动声明了 `idempotent_deliver` 的，回到 `queued`，沿用同一个 `delivery_id`；
+     - 否则进入 `uncertain`，不自动重试。
+  5. 结果不明的投递只能按 `delivery_id` 对账，或者保持 `uncertain`，绝不盲目重放。
 
 ### 6. feed 字段迁移
 
 | 现有字段 | kernel 中对应 |
 |----------|---------------|
-| `seq`（`#N`） | `origin_seq`。单节点时就是 `#N`，现有信封格式 `[#N \| thread: …]` 不变。多设备时 `#N` 改为按观察者生成的显示编号 |
-| `threadId`、`summary`、`tag`、`body` | 原样保留为字段 |
-| `replyTo` / `replyToSeq` | `reply_to`，即被引用消息的 ID |
-| `deliveryId` | 改由消息 ID 加投递记录表示 |
+| `seq`（`#N`） | 内部一律使用完整的消息 ID。单节点时，`origin_seq` 就是每个 Swarm 的 `#N`，信封格式 `[#N \| thread: …]` 不变 |
+| 历史 `#N` | 放在单独的“旧编号”命名空间里，标明来源 `legacy`；只能在对应 Swarm 内解析，旧引用仍可查到 |
+| `threadId`、`threadTitle`、`summary`、`tag`、`body` | 原样保留 |
+| 端点（发送方、接收方） | 逻辑成员地址；驱动侧的链接（如 Paseo agentId）作为可选的附加信息 |
+| 时间戳 | admit 时间（UTC） |
+| `replyTo` / `replyToSeq` | `reply_to`，即完整的消息 ID |
+| `deliveryId` | 投递记录里的 `delivery_id` |
 | `deliveryStatus` | 第 3 节的状态 |
 
-在 off 和 shadow 模式下，`feed.jsonl` 不变。到了 kernel-primary，插件的 feed RPC 改为读 kernel。需要时 kernel 可以导出一份 `feed.jsonl` 格式的投影，但它不再作为事实来源。
+UI 用完整 ID 做去重和引用解析。在 off 和 shadow 模式下，`feed.jsonl` 不变。到了 kernel-primary，插件的 feed RPC 改为读 kernel。kernel 可以导出 `feed.jsonl` 格式的投影，但它不再是事实来源。
 
 ### 7. 谁能读哪些记录（ATK-015）
 
 | 读者 | 可读范围 |
 |------|----------|
-| Operator | 全部 |
-| 成员 | 自己发出或收到的消息，以及引用链上它有权看到的消息。kernel 对其他消息返回不泄露信息的“不存在”，不提示其存在 |
-| Driver | 只能看到它被分配去投递的内容 |
+| Operator | 自己有权管理的 Swarm 的全部消息 |
+| 成员 | 自己发出或收到的消息，以及引用链上它有权看到的消息。kernel 对其他消息返回不泄露信息的“不存在” |
+| Driver | 只能看到它被分配去投递的内容。Driver 凭据不能代替查看者的身份 |
 
-Orchestrator 默认没有额外的读权限（见 Q3）。
+- Orchestrator 默认没有额外的读权限。
+- **在服务端执行**：插件 RPC 必须先在服务端认证查看者是谁（依赖 Operator 路径，见 ADR 261208-034149），再返回经过权限过滤的结果。只把 feed RPC 改成查询 kernel 是不够的。
+- **原生时间线**：Paseo 原生的会话历史单独标注为 legacy 来源，不能用来补全权威账本。对查看者无权看到的消息 ID，不给出引用提示。
+- **导出**：带正文的导出只能写到有访问控制的位置，绝不能把全部正文镜像到 checkout 里。
 
 ## 需要人类决定
 

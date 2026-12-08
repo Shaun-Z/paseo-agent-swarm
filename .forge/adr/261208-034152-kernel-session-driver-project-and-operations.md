@@ -20,10 +20,20 @@ decided:
   - `consumed`：能否报告消息已被模型读到；
   - `withdraw`：能否撤回；
   - `occupancy`：能否报告会话占用情况；
-  - `lifecycle`：能否报告会话生命周期事件。
-- `deliver(lease, envelope)`：返回 `handed_off`、`refused` 或 `uncertain` 之一。
-- `occupancy` 和生命周期事件上报：会话打开、轮次结束、归档、重置。
-- `create`、`terminate`：仅在 kernel-only 阶段使用。
+  - `lifecycle`：能否报告会话生命周期事件；
+  - `idempotent_deliver`：同一个 `delivery_id` 重复投递时，harness 能否保证只生效一次。
+- `deliver(lease, envelope)`：返回以下三种结果之一（规则见 ADR 261208-034151 §5）：
+  - `handed_off`；
+  - `refused{retryable}`：可重试的拒绝回到 `queued`，不可重试的拒绝进入 `failed`；
+  - `uncertain`。
+- `occupancy` 和生命周期事件上报：会话打开、轮次结束、归档、重置，以及正在运行、等待权限、正在初始化这几种占用状态。
+- **生命周期意图**：`create`、`archive`、`reset`（P0-4r integration-dev 第 4 条）。
+  - 从 kernel-primary 开始，Apply、reset、spawn 和 terminate 对真实会话的修改，都要先由 kernel 授权并生成一个带 fencing 的意图，再由驱动以幂等方式执行并回报结果。
+  - 做不到这一点的操作，必须在该 Swarm 上禁用。
+  - kernel-only 阶段由 kernel 自己的驱动执行这些意图。
+- **重连对账** `reconcile`：驱动重新连接时上报它看到的状态，包括已注册会话的 epoch、Paseo 原生队列里的证据，以及各会话的占用情况。
+  - kernel 据此结清 `dispatching` 和 `uncertain` 的投递。
+  - 仅凭会话重新打开或 hook 通知，不能注册新的 epoch，也不能证明消息已被读取。
 
 kernel 只依据驱动声明的能力来解释它的回报。比如驱动没有声明 `consumed`，kernel 就永远不会把消息标记为已读。
 
@@ -45,7 +55,11 @@ Project 是一条数据记录，包含 `project_id`、所在节点和一个 `loc
 ### 3. 运维
 
 - **形态：** 一个独立的每用户守护进程，暂定名 `swarm-kernel`。它不依赖 Paseo 也能运行，这是使命第 1 条的要求。
-- **单实例：** 用 kernel 私有目录里的锁文件保证同一用户只有一个实例。启动时发现残留的 socket 或发现文件，先确认锁已经释放，再清理。
+- **kernel home**（P0-4r C6）：一个实例对应一个 kernel home。
+  - 默认是每用户数据目录，可以用 `--home` 或环境变量覆盖，与 `paseo --home` 的做法相同。
+  - 锁文件、数据库、发现文件、节点密钥和 socket 都放在各自的 home 里。插件配置决定连接哪个 home。
+  - 开发守护进程（`~/.paseo-dev`）和生产守护进程（`~/.paseo`）因此使用不同的 kernel 实例，在开发环境测试新 kernel 不会碰到生产 Swarm。
+- **单实例：** 同一个 kernel home 只能有一个实例，由锁文件保证。启动时发现残留的 socket 或发现文件，先确认锁已经释放，再清理。
 - **发现：** 通过发现文件，见 ADR 261208-034150。客户端找不到 kernel 时得到明确的“不可达”错误。权威模式下这个错误会导致操作失败并拒绝执行。
 - **配置：** 放在每用户配置目录里。schema 带版本号，遇到未知字段时拒绝启动。
 - **日志：** 放在每用户状态目录里，按大小轮转。日志里绝不写 token、秘密或消息正文，只记录 ID 和长度。

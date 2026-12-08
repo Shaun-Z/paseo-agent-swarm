@@ -26,7 +26,7 @@ decided:
 
 | 标识 | 形式 | 来源与生命周期 |
 |------|------|----------------|
-| NodeId | 由节点 Ed25519 公钥派生 | kernel 首次启动时生成，私钥以 0600 权限存在 kernel 私有目录。单设备阶段只有一个节点 |
+| NodeId | 随机 128 位 ID | kernel 首次启动时生成，以后不变。另有一条可轮换的密钥记录，把当前的 Ed25519 公钥绑定到 NodeId（类似 NATS 的身份记录）。私钥以 owner-only 权限存在 kernel home 里。换密钥不会改变 NodeId，因此也不会改变已有的消息 ID。单设备阶段只有一个节点 |
 | ProjectId | kernel 分配的 UUID | 附带一条 Project 位置记录：所在节点和一个不透明的 locator（见 ADR 261208-034152） |
 | SwarmId | kernel 分配的 UUID | 映射到 `(ProjectId, teamId)`。团队定义里的 `id` 只是显示名 |
 | MemberId | Team definition 里的成员 id | 只在所属 Swarm 内唯一 |
@@ -66,10 +66,14 @@ v1 的凭据是 256 位随机 bearer token：
 | `paseo.read`（scope：工具名） | `driver.read` → 工具名 | 由驱动执行，属于尽力而为；原生工具目录不在 kernel 管辖范围内 |
 | `files.read/write`、`shell`、`web.search`、`web.fetch` | 原样作为 harness 能力传给驱动 | harness 负责，kernel 只记录不执行 |
 
-为了不改变现有行为，以下例外作为显式策略事实保留：
+为了不改变现有行为，以下规则作为显式策略事实保留，每条都要有测试（来源：`shared/swarm-grants.ts:47–66,88–101`、`server/team-environment.ts:109–118`、`server/swarm-spawn.ts:71–112,387–398`）：
 
-- 省略 `grants` 时的默认规则：可以给所有其他成员发消息，不能 spawn；
-- spawn 出来的成员可以联系直接父成员和 Orchestrator。
+1. “省略 `grants`”和“`grants` 为空列表”是两回事，必须区分。省略时：可以给所有其他成员发消息，不能 spawn；Orchestrator 默认还有 `guide.read` 和 `guide.propose`。空列表就是什么都没有。
+2. `paseo.read` 同时授予 `guide.read`。它的工具名 scope 只限制可以委托下去的范围。
+3. Orchestrator 不需要 `swarm.spawn` 也能终止任何生成的成员。任何人都不能终止 Team definition 里配置的成员。
+4. 生成的成员可以联系直接父成员和 Orchestrator，但前提是：它的祖先链当前存活且已绑定，并且它自己至少有一个显式的 `team.message` grant。祖先链被撤销后，这个例外随之失效。
+
+kernel 的判断如果有意比现有插件更严格（例如对 sender 做实时检查），在 shadow 比较里登记为“预期差异”，不算不一致。
 
 ### 4. 数据存放
 
@@ -91,9 +95,9 @@ kernel 的数据放在当前用户私有的 0700 目录，不在 Project checkou
 
 推荐 A：协议里从第一天起两种主体都有，B 在 kernel-only 阶段启用。
 
-**Operator 认证（不在本 ADR 决定，是第三阶段的准入条件）**
+**Operator 认证（不在本 ADR 决定，是第二阶段的准入条件）**
 
-Paseo 插件 RPC 不提供经过认证的人类身份。在同一 OS 用户下，有 shell 的成员可以冒充人类调用 Apply。第三阶段（kernel-primary）开始前必须决定以下几种做法中的一种：
+Paseo 插件 RPC 不提供经过认证的人类身份。在同一 OS 用户下，有 shell 的成员可以冒充人类调用 Apply。shadow 阶段已经需要 Operator 路径：启用 kernel、提交 Apply 基线、读取诊断都要用到它（P0-4r，integration-dev 第 3、7 条）。因此第二阶段开始前必须决定以下几种做法中的一种：
 
 - 接受“只防沙箱内成员和误操作”，并写入文档；
 - 让成员以不同的 OS 用户或在容器里运行；
