@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { chmod, open, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, rm, symlink, writeFile } from "node:fs/promises";
 import { inspect } from "node:util";
 import { expect, vi } from "vitest";
 import { readDiscovery } from "../../server/kernel-client/discovery";
@@ -14,15 +14,56 @@ async function setup(discovery: Record<string, unknown>, options?: Parameters<ty
   // Preserve the fixture endpoint through discovery. Route successful fixture connections to the test socket.
   const connect = vi.fn<typeof unixTransport.connect>((_endpoint, signal) =>
     unixTransport.connect({ transport: "unix", path: fake.path }, signal));
-  return { ...fake, client: fake.client({ transport: { connect } }), connect };
+  const makeClient = (overrides: Parameters<typeof fake.client>[0] = {}) =>
+    fake.client({ transport: { connect }, ...overrides });
+  return { ...fake, client: makeClient(), makeClient, connect };
 }
 
-async function rejectWithoutConnect(fixture: Awaited<ReturnType<typeof setup>>) {
-  const error = await fixture.client.connect().catch((error: unknown) => error);
+async function rejectWithoutConnect(
+  fixture: Awaited<ReturnType<typeof setup>>,
+  kernelHome = fixture.home,
+) {
+  const client = kernelHome === fixture.home ? fixture.client : fixture.makeClient({ kernelHome });
+  const error = await client.connect().catch((error: unknown) => error);
   expect(error).toMatchObject({ code: "kernel_unavailable" });
   expect(inspect(error)).not.toContain(fixture.discovery.discovery_secret);
   expect(fixture.connect).not.toHaveBeenCalled();
   expect(fixture.received).toHaveLength(0);
+}
+
+function resolveFixturePath(fixture: Awaited<ReturnType<typeof setup>>, path: string) {
+  return path.replaceAll("<kernel_home>", fixture.home);
+}
+
+async function applySetupOperations(
+  fixture: Awaited<ReturnType<typeof setup>>,
+  operations: Array<Record<string, string>>,
+  validFileContent: Record<string, unknown>,
+) {
+  for (const operation of operations) {
+    const path = operation.path ? resolveFixturePath(fixture, operation.path) : undefined;
+    const mode = operation.mode_octal ? parseInt(operation.mode_octal, 8) : 0o600;
+    switch (operation.op) {
+      case "chmod_dir":
+        await chmod(path!, mode);
+        break;
+      case "write_file":
+        await writeFile(path!, JSON.stringify(operation.content_ref === "valid_file_content" ? validFileContent : {}),
+          { mode });
+        break;
+      case "remove":
+        await rm(path!, { force: true });
+        break;
+      case "symlink":
+        await symlink(resolveFixturePath(fixture, operation.target!), path!);
+        break;
+      case "mkdir":
+        await mkdir(path!, { mode });
+        break;
+      default:
+        throw new Error(`Unknown discovery setup operation ${operation.op}`);
+    }
+  }
 }
 
 const discoveryCases: Record<string, (v: Vector) => Promise<void>> = {
@@ -74,6 +115,20 @@ const discoveryCases: Record<string, (v: Vector) => Promise<void>> = {
       }
       if (scenario.expected.accept) await expect(fixture.client.connect()).resolves.toBeDefined();
       else await rejectWithoutConnect(fixture);
+    }
+  },
+  "discovery-filesystem-safety": async v => {
+    for (const scenario of v.input.cases) {
+      const fixture = await setup(v.input.valid_file_content);
+      await applySetupOperations(fixture, scenario.setup_operations ?? [], v.input.valid_file_content);
+      const kernelHome = scenario.kernel_home
+        ? resolveFixturePath(fixture, scenario.kernel_home)
+        : fixture.home;
+      if (scenario.expected.accept) {
+        await expect(fixture.makeClient({ kernelHome }).connect()).resolves.toBeDefined();
+      } else {
+        await rejectWithoutConnect(fixture, kernelHome);
+      }
     }
   },
   "discovery-stale-instance-id-proof-fails": async v => {
