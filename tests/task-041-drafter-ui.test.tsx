@@ -334,8 +334,10 @@ describe("TASK-041 drafter UI integration", () => {
 
     expect(await screen.findByLabelText(translate("drafter.commonPath"))).toBeDefined();
     expect(inputValueOf(screen.getByLabelText(translate("research.goal")))).toBe("Reloaded finished swarm");
+    // The editor restores the fields before SwarmDrafter selects agent mode.
+    const draftHelp = await screen.findByRole("button", { name: translate("info.more", { label: translate("drafter.withAgent") }) });
     expect(screen.queryByText(translate("drafter.hint"))).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: translate("info.more", { label: translate("drafter.withAgent") }) }));
+    fireEvent.click(draftHelp);
     expect(screen.getByText(translate("drafter.hint"))).toBeDefined();
     expect(screen.getByRole("button", { name: translate("drafter.start") })).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
