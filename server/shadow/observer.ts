@@ -68,7 +68,7 @@ export class ObserverQueue {
   #backoff = 250;
   #health = "idle";
   #lastReceipt?: number;
-  #restored = false;
+  #restoration?: Promise<void>;
   #lastCheckpoint = 0;
   #dirty = false;
 
@@ -86,15 +86,22 @@ export class ObserverQueue {
   distrust(item: Enrolment) { this.#untrusted.set(item.key, item.baselineRevision); }
 
   async restore() {
-    if (this.#restored || this.#closed) return;
+    if (this.#closed) return;
+    if (this.#restoration) return this.#restoration;
     const snapshot = this.store.snapshot();
     if (snapshot.state !== "ready" || !snapshot.index.enrolments.some(item => item.mode === "shadow" && !item.retired)) return;
-    this.#restored = true;
+    this.#restoration = this.#readCheckpoint(snapshot.index.enrolments);
+    await this.#restoration;
+    // A flush before the first eligible restore may have left a dirty checkpoint pending.
+    await this.#checkpoint();
+  }
+
+  async #readCheckpoint(enrolments: readonly Enrolment[]) {
     try {
       const source = await privateRead(join(this.store.paths.control, "capture-checkpoint.json"), 256 * 1024);
       const prior: unknown = JSON.parse(source);
       if (!prior || typeof prior !== "object" || !("counters" in prior) || !Array.isArray(prior.counters)) throw new Error();
-      for (const item of snapshot.index.enrolments) {
+      for (const item of enrolments) {
         const row = prior.counters.find(record => Array.isArray(record) && record[0] === item.key);
         if (!row || !Array.isArray(row[1])) continue;
         const current = this.#counters.get(item.key) ?? new Map<string, number>();
@@ -105,15 +112,17 @@ export class ObserverQueue {
         this.#counters.set(item.key, current);
       }
       if (!("clean" in prior) || prior.clean !== true) {
-        for (const item of snapshot.index.enrolments) if (item.mode === "shadow" && !item.retired) this.#drop(item, item.window?.id, "restart_unknown_tail", this.now());
+        for (const item of enrolments) if (item.mode === "shadow" && !item.retired) this.#drop(item, item.window?.id, "restart_unknown_tail", this.now());
       }
     } catch (error) {
-      if (!missing(error)) for (const item of snapshot.index.enrolments) if (item.mode === "shadow" && !item.retired) this.#drop(item, item.window?.id, "checkpoint_unavailable", this.now());
+      if (!missing(error)) for (const item of enrolments) if (item.mode === "shadow" && !item.retired) this.#drop(item, item.window?.id, "checkpoint_unavailable", this.now());
     }
   }
 
   async #checkpoint(clean = false) {
-    if (!this.#dirty && !clean) return;
+    if (!this.#restoration) return;
+    await this.#restoration;
+    if (!clean && (this.#closed || !this.#dirty)) return;
     if (!clean && this.now() - this.#lastCheckpoint < 1_000) return;
     this.#lastCheckpoint = this.now();
     this.#dirty = false;
@@ -307,11 +316,10 @@ export class ObserverQueue {
   async close() {
     this.#closed = true;
     if (this.#timer) clearTimeout(this.#timer);
-    const checkpoint = this.#restored || this.#dirty;
     for (const item of this.#items) this.#drop(item.enrolment, undefined, "worker_closed", item.observation.observed_at);
     this.#items = [];
     this.#drops.clear();
     this.#retryGap = undefined;
-    if (checkpoint) await this.#checkpoint(true);
+    await this.#checkpoint(true);
   }
 }
