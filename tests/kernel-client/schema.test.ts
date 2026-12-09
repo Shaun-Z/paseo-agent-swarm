@@ -182,6 +182,9 @@ function checkExtraPayloads(v: Vector) {
       if (step && item.result) check(methodSchema(step.method + ".result"), item.result, item.name ?? `${id}/${index}`);
     }
     for (const item of input.cases ?? []) {
+      // A case that must be rejected as invalid_params carries deliberately malformed
+      // wire input; the runtime assertion is its check, not the schema.
+      if (item.expected?.error_code === "invalid_params") continue;
       if (item.auth_result) check({ name: "handshake", key: "auth.result" }, item.auth_result, `${id}/${item.name}`);
       if (item.observation) check({ name: "shadow", key: "observation" }, item.observation, `${id}/${item.name}`);
       for (const observation of item.observations ?? []) {
