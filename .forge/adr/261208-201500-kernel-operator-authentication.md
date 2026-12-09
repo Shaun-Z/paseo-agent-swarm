@@ -52,6 +52,18 @@ kernel 有四类主体：operator、driver、session、observer。`policy.commit
 | **A. 是：第三阶段之前，至少实现 B，或者部署 C（推荐）** | kernel-primary 下 Operator 能提交策略、放弃或重投消息，冒充的后果变成真实的越权 |
 | B. 否：沿用 A，接受并写明边界 | 不额外开发，风险由人类自己承担 |
 
+## 第二阶段的 Operator 证明（人类决定，2026-12-09）
+
+Paseo 的通用插件 RPC 也能被成员 agent 调用，插件无法从 RPC 本身判断请求来自人类。为了让 Q1-A 中“沙箱内成员不能冒充 Operator”成立，第二阶段每一个关键操作都需要在主机上做一次本地确认：
+
+- 关键操作包括：激活凭据、配置和启动 kernel、登记 Swarm、切换模式、提交 Apply 基线、查看比较报告。
+- 插件在 UI 中准备操作，给出一条主机终端命令；人类运行它，在插件私有控制目录中生成一次性批准文件。批准绑定 daemon、kernel home、操作、Project/Workspace/Swarm、相关版本号、候选配置摘要、操作 ID 和过期时间。
+- 插件验证后先原子地写入“已使用”记录，再执行操作，因此批准不能重放。
+- 查看比较报告的授权在一次确认后最多保持 15 分钟。
+- 同一 OS 用户、没有沙箱的成员仍可伪造批准文件，这一点在 README Limitations 写明（R1）。
+
+细节见 `kernel/docs/phase2-shadow-design.md` §2。
+
 ## 对协议的影响
 
 - 无论选哪一项，线协议不变：operator 仍然在握手时用 `auth{token}` 认证。B 只是在 kernel 里给“签发短期 operator 会话”加一个前置条件。
