@@ -25,6 +25,7 @@ ajv.addKeyword({ keyword: "x-since" });
 for (const { schema } of schemas) ajv.addSchema(schema);
 const methods = new Map(schemas.flatMap(({ name, schema }) =>
   Object.keys(schema.$defs ?? {}).filter(key => /\.(params|result)$/.test(key)).map(key => [key, name] as const)));
+const schemaIds = new Map(schemas.map(({ name, schema }) => [name, schema.$id] as const));
 
 const envelope = { name: "envelope" };
 const discovery = { name: "discovery" };
@@ -38,7 +39,7 @@ const methodSchema = (key: string) => {
 interface SchemaRef { name: string; key?: string }
 
 function check(ref: SchemaRef, value: unknown, path: string, valid = true) {
-  const id = `urn:swarm-kernel:0.1:${ref.name}` + (ref.key ? `#/$defs/${ref.key}` : "");
+  const id = schemaIds.get(ref.name) + (ref.key ? `#/$defs/${ref.key}` : "");
   const validate = ajv.getSchema(id);
   if (!validate) throw new Error(`No schema for ${id}`);
   const result = validate(value);
@@ -104,7 +105,7 @@ function checkPayload(v: Vector, object: JsonObject, path: string) {
       v.input.cases.find((entry: JsonObject) => entry.auth_frame === object);
     const invalid = v.id === "errors-unknown-params-member" ||
       v.id === "handshake-credential-in-hello-params" || v.id === "handshake-invalid-role-rejected" ||
-      invalidParamNames.has(String(object.name)) ||
+      object.schema_invalid === true || invalidParamNames.has(String(object.name)) ||
       (v.id === "driver-report-wrong-driver-and-outcome-validation" && object.expected_error === "invalid_params") ||
       delegatedCase?.expected?.error_code === "protocol_error";
     check(methodSchema(object.method + ".params"), params, label, !invalid);
@@ -172,6 +173,21 @@ function checkExtraPayloads(v: Vector) {
       format: 1, endpoint: { transport: "unix", path: "/run/user/1000/test.sock" }, pid: 42,
       ...input.context.discovery_file,
     }, id + "/input/context/discovery_file");
+  }
+  if (id.startsWith("shadow-")) {
+    // 0.2 shadow vectors: request shapes come from the step/case objects; results,
+    // observations and the observer auth result are checked here.
+    for (const [index, item] of (expected.step_expectations ?? []).entries()) {
+      const step = input.steps?.[index];
+      if (step && item.result) check(methodSchema(step.method + ".result"), item.result, item.name ?? `${id}/${index}`);
+    }
+    for (const item of input.cases ?? []) {
+      if (item.auth_result) check({ name: "handshake", key: "auth.result" }, item.auth_result, `${id}/${item.name}`);
+      if (item.observation) check({ name: "shadow", key: "observation" }, item.observation, `${id}/${item.name}`);
+      for (const observation of item.observations ?? []) {
+        check({ name: "shadow", key: "observation" }, observation, `${id}/${item.name}`);
+      }
+    }
   }
 
   switch (id) {
