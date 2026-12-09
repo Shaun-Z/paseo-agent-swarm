@@ -19,11 +19,12 @@ import { SpawnMemberInputSchema, generatedCodexPaseoTools } from "../shared/swar
 import { CodexObservationSchema } from "../server/codex-startup";
 import { en, ja, ko, zh } from "../shared/messages";
 import { SpawnPolicySchema, spawnPolicyReasons } from "../shared/spawn-policy";
-import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import { CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 import { flush, hold } from "./fixtures/async";
 import { shadowRuntime, startShadowRuntime } from "../server/shadow/runtime";
+import { digest, livePolicyProjection, policyProjection } from "../server/shadow/policy";
 import { nodeId, suffix, swarmId } from "./kernel-client/fake-kernel";
 
 const originalPaseoHome = process.env.PASEO_HOME;
@@ -200,7 +201,52 @@ describe("TASK-037 1b. policy RPC and empty stop-all", () => {
 });
 
 describe("TASK-037 2. auto spawn, parentage, feed and grant escalation", () => {
-  it.skipIf(process.platform !== "linux")("captures a pending spawn before the approval in the same window and run", async () => {
+  it("binds the approved Apply digest to live receipt-backed children and their verified ancestry", async () => {
+    const h = await setupTeam({ policy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] } });
+    const project = h.f.projects[0]!;
+    const workspaceId = "wks";
+    const grants = [{ capability: "swarm.spawn" }];
+    expect((await spawnFrom(h, { id: h.lead.id, memberId: "lead" }, "baseline-child", grants)).structuredContent)
+      .toMatchObject({ status: "spawned" });
+    const child = h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "baseline-child")!;
+    expect((await spawnFrom(h, { id: child.id, memberId: "baseline-child" }, "baseline-grandchild")).structuredContent)
+      .toMatchObject({ status: "spawned" });
+    const spoof = h.f.addAgent({ id: "unreserved-session", workspaceId, labels: child.labels });
+    spoof.provider = "claude";
+    const baseline = await livePolicyProjection(h.team, project, workspaceId, h.ctx.paseo);
+    const configured = policyProjection(h.team);
+    expect(baseline.policy.members.slice(configured.policy.members.length)).toEqual([
+      { member_id: "baseline-child", role_id: child.labels.role, provider: "claude", parent_member_id: "lead" },
+      { member_id: "baseline-grandchild", role_id: expect.any(String), provider: "claude", parent_member_id: "baseline-child" },
+    ]);
+    expect(baseline.policy.roles).toContainEqual({ role_id: child.labels.role, grants });
+    expect(baseline.policyDigest).not.toBe(configured.policyDigest);
+
+    h.f.agents.splice(h.f.agents.indexOf(spoof), 1);
+    const { file } = await readResearch({ workspaceId }, h.ctx);
+    if (!file) throw new Error("Missing saved Swarm definition");
+    const sourceDigest = digest(await readFile(join(project.root, file), "utf8"));
+    const fingerprint = child.labels[CONFIG_LABEL];
+    const createCount = h.f.creates.length;
+    await expect(applyResearch({ workspaceId, team: h.team, bindings: {} }, h.ctx, {
+      file, sourceDigest, projectId: project.id, policyDigest: baseline.policyDigest,
+    })).resolves.toMatchObject({ workspaceId });
+    expect(child.labels[CONFIG_LABEL]).toBe(fingerprint);
+    expect(child.archivedAt).toBeNull();
+    expect(h.f.creates).toHaveLength(createCount);
+
+    child.archivedAt = "now";
+    h.f.agents.push(spoof);
+    const badDepth = await writeLegacy(h, { memberId: "wrong-depth", parent: { memberId: "lead", agentId: h.lead.id, depth: 2 } });
+    const historical = await writeLegacy(h, { memberId: "parentless" });
+    for (const agent of h.f.agents) if (agent.id === badDepth.agentId || agent.id === historical.agentId) agent.provider = "claude";
+    expect(await livePolicyProjection(h.team, project, workspaceId, h.ctx.paseo)).toEqual(configured);
+    await expect(applyResearch({ workspaceId, team: h.team, bindings: {} }, h.ctx, {
+      file, sourceDigest, projectId: project.id, policyDigest: baseline.policyDigest,
+    })).rejects.toThrow("effective Policy changed");
+  });
+
+  it.skipIf(process.platform !== "linux")("captures a pending spawn, approval, binding, grandchild and cascade in order", async () => {
     const h = await setupTeam();
     const close = startShadowRuntime();
     try {
@@ -213,28 +259,52 @@ describe("TASK-037 2. auto spawn, parentage, feed and grant escalation", () => {
           placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId, kernelProjectId: `proj_${suffix}`, swarmId,
           baselineRevision: 1, baselineTrusted: true, window: { id: `win_${suffix}`, openedAt: Date.now(), controlRevision: 1 } });
       });
-      type Evidence = { observation_id: string; operation?: string; stage?: string; capture: { run_id: string; ordinal: number };
-        data: { proposal_ref?: string }; native?: { outcome: string } };
+      type Evidence = { observation_id: string; operation?: string; stage?: string; fact?: string;
+        capture: { run_id: string; ordinal: number }; data: Record<string, unknown>; native?: { outcome: string } };
       const wire: Evidence[] = [];
       vi.spyOn(runtime.kernel, "observer").mockResolvedValue({ request: async (method: string, params: { observations: Evidence[] }) => {
         if (method !== "shadow.submit") return {};
         wire.push(...params.observations);
         return { results: params.observations.map(row => ({ observation_id: row.observation_id, status: "recorded" })) };
       } } as Awaited<ReturnType<typeof runtime.kernel.observer>>);
-      const pending = await h.spawnTool!.execute(args(), { agent: { id: h.lead.id, workspaceId } } as never);
+      const pending = await spawnFrom(h, { id: h.lead.id, memberId: "lead" }, "shadow-child", [{ capability: "swarm.spawn" }]);
       expect(pending.structuredContent).toMatchObject({ status: "pending" });
       const view = (await readSwarmProposals({ workspaceId }, h.ctx)).proposals.find(p => p.kind === "spawn");
       if (!view || view.kind !== "spawn") throw new Error("Missing pending spawn");
       await expect(approveSpawnProposal({ workspaceId, proposalId: view.proposalId, proposalHash: view.proposalHash }, h.ctx))
         .resolves.toMatchObject({ status: "spawned" });
-      await vi.waitFor(() => expect(wire.some(row => row.operation === "spawn_approval" && row.stage === "outcome")).toBe(true), { timeout: 5000 });
+      const child = h.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "shadow-child")!;
+      await vi.waitFor(() => expect(wire.find(row => row.fact === "session_bound" && row.data.member_id === "shadow-child")?.data)
+        .toMatchObject({ agent_ref: child.id, provider: "claude" }), { timeout: 5000 });
+      expect((await spawnFrom(h, { id: child.id, memberId: "shadow-child" }, "shadow-grandchild")).structuredContent)
+        .toMatchObject({ status: "pending" });
+      const next = (await readSwarmProposals({ workspaceId }, h.ctx)).proposals.find(p => p.kind === "spawn" && p.request.memberId === "shadow-grandchild");
+      if (!next || next.kind !== "spawn") throw new Error("Missing grandchild proposal");
+      await approveSpawnProposal({ workspaceId, proposalId: next.proposalId, proposalHash: next.proposalHash }, h.ctx);
+      const terminated = await h.terminateTool!.execute({ memberId: "shadow-child" }, { agent: { id: h.lead.id, workspaceId } } as never);
+      expect(terminated.structuredContent).toMatchObject({ status: "terminated" });
+      await vi.waitFor(() => expect(wire.some(row => row.operation === "terminate" && row.stage === "outcome")).toBe(true), { timeout: 5000 });
       const spawn = wire.find(row => row.operation === "spawn" && row.stage === "submit")!;
       const approval = wire.find(row => row.operation === "spawn_approval" && row.stage === "submit")!;
       expect(spawn.native?.outcome).toBe("queued");
-      expect(spawn.data.proposal_ref).toBe(view.proposalId);
-      expect(approval.data.proposal_ref).toBe(view.proposalId);
+      expect(spawn.data).toMatchObject({ proposal_ref: view.proposalId, new_member_id: "shadow-child" });
+      expect(approval.data).toMatchObject({ proposal_ref: view.proposalId, new_member_id: "shadow-child" });
       expect(spawn.capture.run_id).toBe(approval.capture.run_id);
       expect(spawn.capture.ordinal).toBeLessThan(approval.capture.ordinal);
+      const outcome = wire.find(row => row.operation === "spawn_approval" && row.stage === "outcome")!;
+      const binding = wire.find(row => row.fact === "session_bound" && row.data.member_id === "shadow-child");
+      expect(binding!.capture.run_id).toBe(approval.capture.run_id);
+      expect(outcome.capture.ordinal).toBeLessThan(binding!.capture.ordinal);
+      const grandchild = wire.find(row => row.operation === "spawn" && row.data.new_member_id === "shadow-grandchild")!;
+      expect(grandchild.data).toMatchObject({ parent_member_id: "shadow-child", depth: 2 });
+      expect(grandchild.capture.run_id).toBe(approval.capture.run_id);
+      expect(binding!.capture.ordinal).toBeLessThan(grandchild.capture.ordinal);
+      const cascade = wire.find(row => row.operation === "terminate" && row.stage === "submit")!;
+      expect(cascade.data).toMatchObject({ actor_member_id: "lead", target_member_id: "shadow-child",
+        cascade: ["shadow-grandchild", "shadow-child"], total: 2 });
+      const archived = wire.find(row => row.operation === "terminate" && row.stage === "outcome")!;
+      expect(archived.data).toMatchObject({ actor_member_id: "lead", target_member_id: "shadow-child",
+        results: [{ member_id: "shadow-grandchild", result: "archived" }, { member_id: "shadow-child", result: "archived" }] });
     } finally { await close(); }
   });
 

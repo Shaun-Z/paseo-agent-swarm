@@ -23,7 +23,8 @@ import { researchContext, withProjectWriteLock } from "./research-team";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { serializeTeamConfig } from "./team-config";
 import { projectOf, teamFileErrors } from "./team-directory";
-import { observedDefinitionChange, observeNative, observedEffect } from "./shadow/runtime";
+import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
+import type { ObservationData } from "./shadow/observer";
 
 type Api = PluginHandlerContext["paseo"];
 type Proposal = z.infer<typeof SpawnProposalSchema>;
@@ -209,7 +210,23 @@ async function spawnPlacement(state: SwarmState, committed: SwarmState["receipts
     if (!agent) throw new Error("The generated member has no active session.");
   }
   await recordSpawnPlacement(root, committed.key, committed.intent, memberId, agent);
-  return { status: "spawned" as const, memberId, agentId: agent.id };
+  return { result: { status: "spawned" as const, memberId, agentId: agent.id }, provider: agent.provider };
+}
+
+function spawnObservation(state: SwarmState, operation: "spawn" | "spawn_approval") {
+  const scope = nativeScope(state);
+  const shadow = shadowRuntime(state.paseo);
+  const observe = shadow?.observer.attempt(scope, operation);
+  const placement = observe && shadow?.control.enrolled(scope);
+  const fact = observe && placement ? shadow?.observer.captureFact(placement, "session_bound") : undefined;
+  return { observe, fact, generation: placement?.placementRevision };
+}
+
+async function observeSpawnPlacement({ observe, fact, generation }: ReturnType<typeof spawnObservation>, data: ObservationData,
+  admitMember: () => ReturnType<typeof spawnPlacement>) {
+  const { result, provider } = await observedEffect(observe, data, admitMember);
+  fact?.({ member_id: result.memberId, agent_ref: result.agentId, provider, generation });
+  return result;
 }
 
 async function findPendingSpawns(state: SwarmState, directory: string, parent: Proposal["parent"], request: SpawnMemberInput) {
@@ -245,8 +262,11 @@ async function findPendingSpawns(state: SwarmState, directory: string, parent: P
 }
 
 async function spawn(state: SwarmState, request: SpawnMemberInput, scope: OrchestratorToolScope, clock: () => number) {
-  const observe = observeNative(state.paseo, nativeScope(state), "spawn");
-  const initial = { parent_member_id: scope.senderMemberId, new_member_id: request.memberId, provider: request.launchSnapshot.provider };
+  const capture = spawnObservation(state, "spawn");
+  const { observe } = capture;
+  const provider = request.launchSnapshot.provider;
+  const initial = { parent_member_id: scope.senderMemberId, new_member_id: request.memberId, provider,
+    requested_grants: request.role.grants, grants_count: request.role.grants.length };
   const matching = state.receipts.find(entry => entry.intent.parent?.agentId === scope.senderAgentId &&
     entry.intent.parent.memberId === scope.senderMemberId && entry.intent.members.some(member => member.id === request.memberId) &&
     !entry.removed.includes(request.memberId));
@@ -265,11 +285,12 @@ async function spawn(state: SwarmState, request: SpawnMemberInput, scope: Orches
     if (identical) {
       const auth = await swarmActor(state, scope.senderMemberId, scope.senderAgentId);
       if (auth.chain.some(({ role }) => !allowsSwarmTool(role, "swarm.spawn"))) throw new Error("The current Role requires a swarm.spawn grant.");
-      return observedEffect(observe, initial, async () => spawnPlacement(state, matching, request.memberId));
+      return observeSpawnPlacement(capture, { ...initial, depth: intent.parent?.depth, proposal_ref: intent.proposalId },
+        () => spawnPlacement(state, matching, request.memberId));
     }
   }
   const parent = await checkSpawn(state, request, scope.senderMemberId, scope.senderAgentId).catch(error => {
-    observe?.("submit", "deny", { ...initial, requested_grants: request.role.grants });
+    observe?.("submit", "deny", initial);
     throw error;
   });
   const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
@@ -288,8 +309,7 @@ async function spawn(state: SwarmState, request: SpawnMemberInput, scope: Orches
     reason: [...reasons.map(code => spawnPolicyReasonText[code]), ...(rateDetail ? [rateDetail.text] : [])].join(" "),
     ...(rateDetail ? { nextAvailableAt: rateDetail.nextAvailableAt } : {}),
   });
-  const data = observe && { ...initial, depth: parent.depth, spawned_in_window: rate?.used,
-    requested_grants: request.role.grants, grants_count: request.role.grants.length };
+  const data = observe && { ...initial, depth: parent.depth, spawned_in_window: rate?.used };
   if (reasons.length && pending.length) {
     observe?.("submit", "queued", { ...data, proposal_ref: pending[0]!.proposalId });
     return pendingResult(pending[0]!.proposalId);
@@ -299,7 +319,7 @@ async function spawn(state: SwarmState, request: SpawnMemberInput, scope: Orches
     kind: "spawn", proposalId: randomUUID(), workspaceId: state.workspaceId, createdAt: new Date(now).toISOString(),
     parent, request, reasons,
   };
-  if (!reasons.length) return observedEffect(observe, { ...data, proposal_ref: proposal.proposalId },
+  if (!reasons.length) return observeSpawnPlacement(capture, { ...data, proposal_ref: proposal.proposalId },
     () => admit(state, proposal, { automaticAt: proposal.createdAt, superseded: pending }));
   if (!await writeProjectFile(state.root, `${directory}/${proposal.proposalId}.json`, JSON.stringify(proposal) + "\n", false)) {
     observe?.("submit", "error", { ...data, proposal_ref: proposal.proposalId });
@@ -320,12 +340,15 @@ async function readSpawnProposal(root: string, directory: string, proposalId: st
 
 export async function approveSpawnProposal(input: RpcInput<typeof researchSpawnApprovalRpc>, { paseo }: PluginHandlerContext) {
   return inSwarm(input.workspaceId, paseo, async state => {
-    const observe = observeNative(paseo, nativeScope(state), "spawn_approval");
+    const capture = spawnObservation(state, "spawn_approval");
+    const { observe } = capture;
     const data = { proposal_ref: input.proposalId, proposal_digest: `sha256:${input.proposalHash}` };
     const directory = await proposalDirectory(state.root, state.own.team.id);
-    const proposal = await readSpawnProposal(state.root, directory, input.proposalId);
-    if (!proposal || proposal.workspaceId !== input.workspaceId || generatedHash(proposal) !== input.proposalHash) {
-      observe?.("submit", "deny", data);
+    const stored = await readSpawnProposal(state.root, directory, input.proposalId);
+    const proposal = stored?.workspaceId === input.workspaceId ? stored : undefined;
+    const endpoints = proposal ? { parent_member_id: proposal.parent.memberId, new_member_id: proposal.request.memberId } : undefined;
+    if (!proposal || generatedHash(proposal) !== input.proposalHash) {
+      observe?.("submit", "deny", endpoints ? { ...data, ...endpoints } : { ...data, unavailable: ["new_member_id"] });
       throw new Error("The spawn proposal changed. Review it again.");
     }
     if (state.receipts.some(entry => entry.intent.supersededSpawnProposals?.[input.proposalId] === input.proposalHash)) {
@@ -336,7 +359,7 @@ export async function approveSpawnProposal(input: RpcInput<typeof researchSpawnA
       const parent = await checkSpawn(state, proposal.request, proposal.parent.memberId, proposal.parent.agentId);
       if (canonical(parent) !== canonical(proposal.parent)) throw new Error("The spawning parent changed. Request a new proposal.");
     }
-    return observedEffect(observe, { ...data, parent_member_id: proposal.parent.memberId, new_member_id: proposal.request.memberId },
+    return observeSpawnPlacement(capture, { ...data, ...endpoints },
       () => admit(state, proposal, { acknowledgements: input.acknowledgements ?? {} }));
   });
 }

@@ -15,7 +15,7 @@ import { ApprovalStore } from "./approvals";
 import type { ControlIndex, Enrolment, NativeScope } from "./control-store";
 import { checkKernelBinary, startKernel } from "./kernel";
 import { validateHomes } from "./paths";
-import { digest, policyProjection } from "./policy";
+import { digest, livePolicyProjection, policyProjection } from "./policy";
 import { shadowRuntime, type ShadowRuntime } from "./runtime";
 
 type Api = PluginHandlerContext["paseo"];
@@ -24,7 +24,9 @@ type Bound = { request: ShadowAction; enrolment?: Enrolment; saved?: Saved; key?
 type OperatorOutcome = { outcome: "complete" | "starting" | "pending"; viewExpiresAt?: number };
 type OperatorAction = OperatorOutcome & { followThrough?: () => Promise<void> };
 
-async function resolveSaved(paseo: Api, workspaceId: string) {
+const usesLivePolicy = (request: ShadowAction) => request.action === "apply" || (request.action === "mode" && request.mode === "shadow");
+
+async function resolveSaved(paseo: Api, workspaceId: string, includeGenerated: boolean) {
   const { workspace, project, own, listing } = await researchContext({ workspaceId }, paseo);
   if (!workspace || !own || teamFileErrors(listing, own.file).length) throw new Error("The Workspace has no valid saved Swarm.");
   const source = await projectImportText(project.root, own.file);
@@ -32,7 +34,7 @@ async function resolveSaved(paseo: Api, workspaceId: string) {
   const team = (swarmPackageDirectory(own.file) ? PackageResearchTeamSchema : ResearchTeamSchema).parse(parseTeamConfig(own.file, source));
   if (canonical(team) !== canonical(own.team)) throw new Error("The saved Swarm changed while preparing the action.");
   return { projectId: project.id, workspaceId: workspace.id, teamId: team.id, file: own.file, team,
-    sourceDigest: digest(source), ...policyProjection(team) };
+    sourceDigest: digest(source), ...(includeGenerated ? await livePolicyProjection(team, project, workspace.id, paseo) : policyProjection(team)) };
 }
 
 function checkedEnrolment(runtime: ShadowRuntime, scope: NativeScope, file: string) {
@@ -60,7 +62,7 @@ class OperatorActions {
   async prepare({ action: request, commitment }: RpcInput<typeof shadowPrepareRpc>, paseo: Api) {
     // Control initialization protects private paths. Preparation never connects to the kernel.
     const index = await this.runtime.control.initialize(paseo);
-    const saved = "workspaceId" in request ? await resolveSaved(paseo, request.workspaceId) : undefined;
+    const saved = "workspaceId" in request ? await resolveSaved(paseo, request.workspaceId, usesLivePolicy(request)) : undefined;
     const enrolment = saved && checkedEnrolment(this.runtime, saved, saved.file);
     if (request.action === "enrol" && enrolment) throw new Error("The Swarm is already enrolled.");
     if (request.action === "mode" || request.action === "apply" || request.action === "diagnostics") requireEnrolment(enrolment);
@@ -97,10 +99,11 @@ class OperatorActions {
     const { payload, expiresAt } = await this.#approvals.consume(operationId, continuation, index.installation, index.revision);
     const { request, saved, enrolment } = payload;
     if (saved) {
-      const current = await resolveSaved(paseo, saved.workspaceId);
+      const current = await resolveSaved(paseo, saved.workspaceId, usesLivePolicy(request));
       if (current.projectId !== saved.projectId || current.teamId !== saved.teamId || current.file !== saved.file || current.sourceDigest !== saved.sourceDigest) {
         throw new Error("The saved Swarm changed after preparing the approval.");
       }
+      if (current.policyDigest !== saved.policyDigest) throw new Error("The effective Policy changed after preparing the approval.");
     }
     const current = await store.refresh(paseo);
     if (current.state !== "ready" || current.index.installation !== index.installation || current.index.revision !== index.revision) {
@@ -145,7 +148,7 @@ class OperatorActions {
           row.mode = request.mode;
           row.modeRevision++;
           row.trust = { host: request.host, membersSandboxed: request.membersSandboxed };
-          if (saved && row.baselineDigest !== saved.policyDigest) row.baselineTrusted = false;
+          if (request.mode === "shadow" && saved && row.baselineDigest !== saved.policyDigest) row.baselineTrusted = false;
           row.pendingWindow = request.mode === "shadow" ?
             (row.baselineTrusted ? { operationId, open: true, controlRevision: index.revision + 1,
               scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } } : undefined) :
@@ -338,7 +341,7 @@ class OperatorActions {
         const committed = await client.request("policy.get", { swarm_id: item.swarmId });
         if (committed.revision !== item.baselineRevision + 1 || committed.digest !== baseline.sourceDigest ||
             committed.policy_digest !== baseline.policyDigest) return;
-        const saved = await resolveSaved(paseo, item.workspaceId);
+        const saved = await resolveSaved(paseo, item.workspaceId, true);
         if (saved.projectId !== item.projectId || saved.teamId !== item.teamId || saved.policyDigest !== baseline.policyDigest) return;
         const updated = await this.runtime.control.update(paseo, index.revision, { id: baseline.operationId, action: "baseline_recovered", actor: credentials.operator }, next => {
           const row = next.enrolments.find(row => row.key === item.key)!;

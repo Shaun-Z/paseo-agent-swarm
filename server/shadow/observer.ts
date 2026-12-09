@@ -143,6 +143,10 @@ export class ObserverQueue {
     if (enrolled?.mode === "shadow") this.#offer(enrolled, { kind: "fact", fact, data });
   }
 
+  captureFact(enrolled: Enrolment, fact: Fact) {
+    return (data: ObservationData) => this.#offer(enrolled, { kind: "fact", fact, data });
+  }
+
   gap(scope: NativeScope, reason: string, count = 1) {
     const enrolled = this.store.enrolled(scope);
     if (enrolled?.mode === "shadow") this.#drop(enrolled, enrolled.window?.id, reason, this.now(), count);

@@ -75,7 +75,8 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const { file } = own;
     const entries = await activeGenerated(root, project.id, own.team, request.workspaceId);
     const key = labels?.[GENERATED_LABEL];
-    if (key && request.reason === "create" && (request.provider === "pi" || request.provider === "codex") && !entries.some(entry => entry.key === key)) {
+    const committedApproval = key && entries.some(entry => entry.key === key);
+    if (key && request.reason === "create" && (request.provider === "pi" || request.provider === "codex") && !committedApproval) {
       const pending = await pendingGeneratedOpen(root, project.id, own.team, request.workspaceId, key, request.agentId, memberId, request.provider);
       if (pending) entries.push(pending);
     }
@@ -136,7 +137,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const custody = { projectId: project.id, workspaceId: request.workspaceId, teamId: team.id };
     const shadow = shadowRuntime(paseo);
     const placement = shadow?.control.enrolled(custody);
-    if (placement && agent) shadow?.observer.fact(custody, "session_bound", { member_id: memberId, agent_ref: request.agentId,
+    if (placement && agent && (!key || committedApproval)) shadow?.observer.fact(custody, "session_bound", { member_id: memberId, agent_ref: request.agentId,
       provider: request.provider, generation: placement.placementRevision });
     nativeOutcome(paseo, custody, "agent_open", "allow", { member_id: memberId, agent_ref: request.agentId,
       provider: request.provider, wake_source: "open", placement_known: true });

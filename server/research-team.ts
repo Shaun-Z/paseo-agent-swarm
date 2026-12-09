@@ -35,7 +35,7 @@ import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName,
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
 import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
-import { digest, policyProjection } from "./shadow/policy";
+import { digest, livePolicyProjection } from "./shadow/policy";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -494,7 +494,9 @@ export async function applyResearch({ team: input, bindings, storageOriginId, pr
     }
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
     const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy, concurrency: existing.concurrency } : team;
-    if (approval && policyProjection(spec).policyDigest !== approval.policyDigest) throw new Error("The effective Policy changed after approval.");
+    if (approval && (!context.workspace || (await livePolicyProjection(spec, project, context.workspace.id, paseo)).policyDigest !== approval.policyDigest)) {
+      throw new Error("The effective Policy changed after approval.");
+    }
     const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true,
       archiveStaleSessions: true, observePlacement: approval?.observePlacement, observeDefinition: approval?.observeDefinition });
     if (!approval && context.workspace) {
