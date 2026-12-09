@@ -190,7 +190,13 @@ function checkExtraPayloads(v: Vector) {
       break;
     case "message-send-idempotency-retry-and-conflict":
       check(methodSchema("message.send.params"), input.base_params, id);
-      for (const step of input.steps) check(methodSchema("message.send.params"), { ...input.base_params, ...step.overrides }, step.name);
+      for (const step of input.steps) {
+        // A rebind step issues a new session id; the wire shape is validated with a placeholder.
+        const overrides = isObject(step.overrides) && isObject(step.overrides.from) && Object.hasOwn(step.overrides.from, "use_session_from")
+          ? { ...step.overrides, from: { session_id: "sess_0123456789ABCDEFGHJKMNPQRS", epoch: 2 } }
+          : step.overrides;
+        check(methodSchema("message.send.params"), { ...input.base_params, ...overrides }, step.name);
+      }
       break;
     case "message-send-valid-admit-and-seq":
       for (const { body_preserved_verbatim, ...result } of expected.results) {

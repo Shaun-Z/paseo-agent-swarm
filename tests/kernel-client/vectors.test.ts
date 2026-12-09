@@ -168,7 +168,8 @@ const operations: Record<string, (vector: Vector) => Promise<void> | void> = {
     await expect(fake.client().request(method, params)).resolves.toEqual(v.expected.result);
     expect(fake.received[0].frames.at(-1)).toMatchObject({ method, params });
     // Durable evidence and state transitions are obligations of the driver and kernel.
-    for (const delivery of v.input.initial_deliveries.filter((entry: { durable_nonretryable_refusal_record?: boolean }) =>
+    const initialDeliveries = v.input.fixture?.deliveries ?? v.input.initial_deliveries;
+    for (const delivery of initialDeliveries.filter((entry: { durable_nonretryable_refusal_record?: boolean }) =>
       entry.durable_nonretryable_refusal_record)) {
       expect(params.deliveries).toContainEqual({ delivery_id: delivery.delivery_id, lease_epoch: delivery.lease_epoch,
         evidence: "refused" });
