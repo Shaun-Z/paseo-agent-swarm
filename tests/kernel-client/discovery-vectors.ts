@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { chmod, mkdir, open, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { inspect } from "node:util";
 import { expect, vi } from "vitest";
 import { readDiscovery } from "../../server/kernel-client/discovery";
@@ -31,8 +32,28 @@ async function rejectWithoutConnect(
   expect(fixture.received).toHaveLength(0);
 }
 
-function resolveFixturePath(fixture: Awaited<ReturnType<typeof setup>>, path: string) {
-  return path.replaceAll("<kernel_home>", fixture.home);
+// Only the literal paths the discovery vectors use are mapped; anything else is a fixture bug.
+function fixturePath(fixture: Awaited<ReturnType<typeof setup>>, path: string) {
+  switch (path) {
+    case "<kernel_home>":
+      return fixture.home;
+    case "<kernel_home>/discovery.json":
+      return join(fixture.home, "discovery.json");
+    case "<kernel_home>/discovery.target.json":
+      return join(fixture.home, "discovery.target.json");
+    case "<kernel_home>/alias":
+      return join(fixture.home, "alias");
+    default:
+      throw new Error(`Unknown discovery fixture path ${path}`);
+  }
+}
+
+function fixtureKernelHome(fixture: Awaited<ReturnType<typeof setup>>, path: string) {
+  if (path === "<kernel_home>") return fixture.home;
+  if (path === "<kernel_home>/alias") return join(fixture.home, "alias");
+  // Keep the trailing separator: the client must normalise it before lstat.
+  if (path === "<kernel_home>/alias/") return join(fixture.home, "alias") + "/";
+  throw new Error(`Unknown discovery kernel home ${path}`);
 }
 
 async function applySetupOperations(
@@ -41,21 +62,24 @@ async function applySetupOperations(
   validFileContent: Record<string, unknown>,
 ) {
   for (const operation of operations) {
-    const path = operation.path ? resolveFixturePath(fixture, operation.path) : undefined;
+    const path = operation.path ? fixturePath(fixture, operation.path) : undefined;
     const mode = operation.mode_octal ? parseInt(operation.mode_octal, 8) : 0o600;
     switch (operation.op) {
       case "chmod_dir":
         await chmod(path!, mode);
         break;
-      case "write_file":
-        await writeFile(path!, JSON.stringify(operation.content_ref === "valid_file_content" ? validFileContent : {}),
-          { mode });
+      case "write_file": {
+        if (operation.content_ref !== "valid_file_content") {
+          throw new Error(`Unknown discovery content_ref ${operation.content_ref}`);
+        }
+        await writeFile(path!, JSON.stringify(validFileContent), { mode });
         break;
+      }
       case "remove":
         await rm(path!, { force: true });
         break;
       case "symlink":
-        await symlink(resolveFixturePath(fixture, operation.target!), path!);
+        await symlink(fixturePath(fixture, operation.target!), path!);
         break;
       case "mkdir":
         await mkdir(path!, { mode });
@@ -122,7 +146,7 @@ const discoveryCases: Record<string, (v: Vector) => Promise<void>> = {
       const fixture = await setup(v.input.valid_file_content);
       await applySetupOperations(fixture, scenario.setup_operations ?? [], v.input.valid_file_content);
       const kernelHome = scenario.kernel_home
-        ? resolveFixturePath(fixture, scenario.kernel_home)
+        ? fixtureKernelHome(fixture, scenario.kernel_home)
         : fixture.home;
       if (scenario.expected.accept) {
         await expect(fixture.makeClient({ kernelHome }).connect()).resolves.toBeDefined();
