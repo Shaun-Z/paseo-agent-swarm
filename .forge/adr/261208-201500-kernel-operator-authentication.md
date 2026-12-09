@@ -1,7 +1,7 @@
 ---
 author: Shaun-Z
-status: proposed
-decided:
+status: accepted
+decided: 2026-12-09
 ---
 # 通信 kernel：Operator 认证（第二阶段准入条件）
 
@@ -31,6 +31,8 @@ kernel 有四类主体：operator、driver、session、observer。`policy.commit
 任何方案都无法在同一 OS 用户内完全防住没有沙箱的成员，除非把成员移到另一个 OS 用户或容器里（R1）。各方案的差别在于把门槛抬到多高、付出多少成本。
 
 ## 需要人类决定
+
+**人类决定（2026-12-09）：** Q1 选 A（第二阶段用插件持有的 operator token，README Limitations 写明同用户成员可冒充 Operator 的边界）；Q2 选 A（进入第三阶段之前，至少实现口令方案 B 或部署 OS 隔离 C）。token 的签发、轮换和撤销按 SPEC §12 的 `swarm-kernel principal` 命令进行。
 
 **Q1. 第二阶段（shadow）用哪种 Operator 认证？**
 
