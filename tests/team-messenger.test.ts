@@ -1,12 +1,12 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { serializeTeamConfig } from "../server/team-config";
 import { ensureTeamStorage } from "../server/team-environment";
 import { createTeamSendMessageTool, readFeedLedger, readTeamFeed } from "../server/team-messenger";
-import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import { MEMBER_LABEL, runtimeFile, TEAM_LABEL } from "../shared/research-team";
 import { teamFeedFile } from "../shared/team-storage";
 import { teamFixture } from "./fixtures/research";
 
@@ -29,6 +29,19 @@ async function setupMessenger() {
     { id: "agent-coder-b", workspaceId: "w1", archivedAt: null, labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: "coder-b" } },
   ];
 
+  const runtime = join(root, runtimeFile(team.id));
+  const writeBindings = async (overrides: Record<string, string | null> = {}, workspaceId = "w1") => {
+    await mkdir(dirname(runtime), { recursive: true });
+    await writeFile(runtime, JSON.stringify({
+      workspaceId,
+      members: agents.flatMap(agent => {
+        const id = agent.labels[MEMBER_LABEL];
+        return overrides[id] === null ? [] : [{ id, agentId: overrides[id] ?? agent.id, fingerprint: "" }];
+      }),
+    }));
+  };
+  await writeBindings();
+
   const paseo = {
     projects: { list: async () => ({ projects: [{ projectId: "p1", projectCustomName: "Proj", projectDisplayName: "Proj", projectRootPath: root }] }) },
     workspaces: {
@@ -38,6 +51,7 @@ async function setupMessenger() {
     agents: {
       list: async () => ({ entries: agents.map(agent => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }),
       ref: (agentId: string) => ({
+        refresh: async () => ({ agent: agents.find(agent => agent.id === agentId) }),
         send: async (text: string, options: unknown) => {
           sendCalls.push({ agentId, text, options });
         },
@@ -63,10 +77,57 @@ async function setupMessenger() {
     signal: new AbortController().signal,
   };
 
-  return { root, team, paseo, tool, ctx, sendCalls };
+  return { root, team, paseo, tool, ctx, sendCalls, agents, runtime, writeBindings };
 }
 
 describe("team_send_message tool and feed ledger", () => {
+  const message = { toMemberId: "coder-a", threadId: "test-thread", summary: "Check results", body: "Check the fixture result." };
+
+  it("verifies the live sender for an uncapped message with default Role grants", async () => {
+    const { agents, ctx, sendCalls, tool } = await setupMessenger();
+    agents[0]!.labels[MEMBER_LABEL] = "former-lead";
+
+    const result = await tool.execute(message, ctx);
+
+    expect(result).toMatchObject({ isError: true, text: expect.stringMatching(/could not be verified/) });
+    expect(sendCalls).toHaveLength(0);
+  });
+
+  it.each(["lead", "coder-a"])("requires the current runtime session for %s on an uncapped send", async memberId => {
+    const { ctx, root, sendCalls, team, tool, writeBindings } = await setupMessenger();
+    await writeBindings({ [memberId]: "previous-session" });
+
+    const result = await tool.execute(message, ctx);
+
+    expect(result).toMatchObject({ isError: true });
+    expect(sendCalls).toHaveLength(0);
+    expect(await readFeedLedger(root, team.id)).toEqual([]);
+  });
+
+  it.each([
+    ["missing directory record", async ({ runtime }) => unlink(runtime)],
+    ["unreadable directory record", async ({ runtime }) => writeFile(runtime, "{")],
+    ["foreign Workspace", async ({ writeBindings }) => writeBindings({}, "previous-workspace")],
+    ["missing recipient row", async ({ writeBindings }) => writeBindings({ "coder-a": null })],
+  ] as [string, (fixture: Awaited<ReturnType<typeof setupMessenger>>) => Promise<void>][])(
+    "uses label routing and recommends Apply during runtime recovery with a %s",
+    async (_case, changeBindings) => {
+      const f = await setupMessenger();
+      await changeBindings(f);
+
+      const result = await f.tool.execute(message, f.ctx);
+
+      expect(result.isError).toBeUndefined();
+      expect(result.text).toMatch(/runtime bindings.*Apply/);
+      expect(f.sendCalls.map(call => call.agentId)).toEqual(["agent-coder-a"]);
+    },
+  );
+
+  it.each(["\n", "\r", "\r\n"])("requires a single-line summary with %j", async newline => {
+    const { tool } = await setupMessenger();
+    expect(() => tool.input.parse({ ...message, summary: `First${newline}Second` })).toThrow();
+  });
+
   it("enforces mandatory summary and threadId format in its Zod schema", async () => {
     const { tool } = await setupMessenger();
     expect(() => tool.input.parse({ toMemberId: "coder-a", threadId: "bad slug!", summary: "hi", body: "body" })).toThrow();
@@ -88,6 +149,7 @@ describe("team_send_message tool and feed ledger", () => {
 
     expect(first.isError).toBeUndefined();
     expect(first.text).toContain("#1");
+    expect(first.text).not.toContain("runtime bindings");
     expect(sendCalls).toHaveLength(1);
     expect(sendCalls[0]?.agentId).toBe("agent-coder-a");
     expect(sendCalls[0]?.options).toMatchObject({ sourceAgentId: "agent-lead", activeTurnBehavior: "queue" });
@@ -102,8 +164,8 @@ describe("team_send_message tool and feed ledger", () => {
       body: "Should reject",
     }, ctx);
     expect(missingRef.isError).toBe(true);
-    expect(missingRef.text).toContain("#99");
-    expect(missingRef.text).toContain("#1");
+    expect(missingRef.text).toBe("Referenced message is unavailable. Cite a message you sent or received.");
+    expect(sendCalls).toHaveLength(1);
 
     const selfMsg = await tool.execute({
       toMemberId: "lead",

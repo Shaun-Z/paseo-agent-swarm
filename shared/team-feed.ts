@@ -370,8 +370,6 @@ export function mergeTeamMessages(input: TeamMessageSources): MergedTeamMessages
           sequence,
           turnId: entry.turnId,
           status: kind === "event" ? message.event : undefined,
-          seqNumber: envelope.seq,
-          replyToSeq: envelope.replyToSeq,
           threadId: envelope.threadId,
           explicitTag: envelope.tag,
           explicitSummary: envelope.summary,
@@ -468,14 +466,14 @@ export function mergeTeamMessages(input: TeamMessageSources): MergedTeamMessages
     }
   }
 
-  // Fuse structured feed ledger records with matching inbound timeline rows.
+  // Join ledger records to timeline rows by delivery identity, never by prompt text.
   const inboundList = [...inboundMap.values()];
   const matchedInboundIds = new Set<string>();
   const fusedRecords: InternalInbound[] = [];
   const messagesByPair = new Map<string, InternalInbound[]>();
   for (const row of inboundList) {
     if (row.kind !== "message") continue;
-    const key = JSON.stringify([row.from, row.to]);
+    const key = JSON.stringify([row.fromAgentId, row.toAgentId]);
     const rows = messagesByPair.get(key) ?? [];
     rows.push(row);
     messagesByPair.set(key, rows);
@@ -485,13 +483,8 @@ export function mergeTeamMessages(input: TeamMessageSources): MergedTeamMessages
   for (const record of structured) {
     if (structuredSeqs.has(record.seq)) continue;
     structuredSeqs.add(record.seq);
-    const match = messagesByPair.get(JSON.stringify([record.fromMemberId, record.toMemberId]))?.find(row => {
-      if (matchedInboundIds.has(row.id)) return false;
-      if (row.rawMessageId === record.deliveryId || row.callId === record.deliveryId) return true;
-      if (row.seqNumber !== undefined && row.seqNumber === record.seq) return true;
-      const delta = forwardTimeDelta(record.timestamp, row.timestamp);
-      return delta !== null && delta <= 120_000 && textsMatch(row.rawText, record.body);
-    });
+    const match = messagesByPair.get(JSON.stringify([record.fromAgentId, record.toAgentId]))?.find(row =>
+      !matchedInboundIds.has(row.id) && (row.rawMessageId ?? row.callId) === record.deliveryId);
 
     if (match) matchedInboundIds.add(match.id);
     const mergedId = match?.id ?? `feed:${record.seq}`;

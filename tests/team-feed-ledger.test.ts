@@ -52,6 +52,7 @@ async function setup() {
     agents: {
       list: async () => ({ entries: agents.map(agent => ({ agent })) }),
       ref: (agentId: string) => ({
+        refresh: async () => ({ agent: agents.find(agent => agent.id === agentId) }),
         send: async (text: string, options?: unknown) => {
           if (sendError) throw sendError;
           sends.push({ agentId, text, options });
@@ -225,6 +226,27 @@ describe("#5 ledger duplicates, status and thread ids", () => {
     expect(structuredContent(result)?.seq).toBe(10);
   });
 
+  it("returns the same citation error for an absent message and another pair's records", async () => {
+    const f = await setup();
+    const unrelated = (seq: number) => ({
+      ...record(seq, "Peer discussion"),
+      fromMemberId: "coder-b", fromAgentId: "agent-coder-b", threadId: "peer-thread",
+    });
+    await f.writeLedger([
+      line(unrelated(1)),
+      line({ ...unrelated(2), status: "pending" }),
+      line(unrelated(3)), line(marker(3, "failed")),
+    ]);
+
+    const missing = await read(f, { replyTo: "#99" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).not.toContain("peer-thread");
+    for (const replyTo of ["#1", "#2", "#3"]) {
+      expect(await read(f, { replyTo })).toEqual(missing);
+    }
+    expect(f.sends).toEqual([]);
+  });
+
   it("accepts a delivered, legacy or pending reply target and rejects a failed one", async () => {
     const f = await setup();
     await f.writeLedger([
@@ -241,10 +263,7 @@ describe("#5 ledger duplicates, status and thread ids", () => {
 
     const rejected = await read(f, { replyTo: "#4" });
     expect(rejected.isError).toBe(true);
-    expect(rejected.text).toMatch(/#4/);
-    // The hint never advertises failed sequences.
-    expect(rejected.text).not.toMatch(/#4 \(/);
-    expect(rejected.text).toMatch(/Recent IDs:.*#2/);
+    expect(rejected.text).toBe("Referenced message is unavailable. Cite a message you sent or received.");
   });
 
   it("drops an invalid thread id from the ledger while keeping the message", async () => {
