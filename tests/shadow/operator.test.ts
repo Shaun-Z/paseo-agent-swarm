@@ -7,10 +7,18 @@ import { applyResearch, exportResearch, loadResearch } from "../../server/resear
 import { consumeShadow, prepareShadow, shadowDiagnostics, shadowState } from "../../server/shadow/operator";
 import { policyProjection } from "../../server/shadow/policy";
 import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
-import type { ShadowAction } from "../../shared/shadow-rpc";
+import { shadowReport, type ShadowAction } from "../../shared/shadow-rpc";
 import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 import { fakeKernel, signedHello, suffix, swarmId, token } from "../kernel-client/fake-kernel";
+
+it("accepts the kernel comparator version spelling and rejects control characters", () => {
+  const version = shadowReport.shape.window.shape.comparator_version;
+  expect(version.parse("kernel-0.2.0/1")).toBe("kernel-0.2.0/1");
+  expect(version.safeParse("kernel\u0000/1").success).toBe(false);
+  expect(version.safeParse("kernel-0.2.0/1\n").success).toBe(false);
+  expect(version.safeParse("x".repeat(65)).success).toBe(false);
+});
 
 describe.skipIf(process.platform !== "linux")("shadow Operator RPCs and fake protocol 0.2 kernel", () => {
   const cleanup: Array<() => void | Promise<void>> = [];
@@ -109,7 +117,7 @@ describe.skipIf(process.platform !== "linux")("shadow Operator RPCs and fake pro
         if (frame.method === "shadow.window.open") {
           result = { window_id: `win_${suffix}`, opened_at: Date.now() };
           window = { ...result, state: "open", policy_revision: 1, mode_revision: 1, control_revision: frame.params.control_revision,
-            baseline_trusted: true, control_rollback: false, comparator_version: "test-0.2", trust: frame.params.trust, captures: [] };
+            baseline_trusted: true, control_rollback: false, comparator_version: "kernel-0.2.0/1", trust: frame.params.trust, captures: [] };
         }
         if (frame.method === "shadow.windows") result = { windows: window ? [window] : [] };
         if (frame.method === "shadow.report") result = { window, rows: [] };

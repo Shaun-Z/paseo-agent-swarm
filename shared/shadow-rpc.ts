@@ -7,13 +7,14 @@ const host = z.enum(["isolated", "sandboxed", "mixed", "unknown"]);
 const mode = z.enum(["off", "shadow"]);
 const number = z.number().int().nonnegative();
 const identifier = z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/);
+const comparatorVersion = z.string().regex(/^[A-Za-z0-9._:/+-]{1,64}$/);
 export const shadowOperations = ["direct_send", "capped_send", "drain", "expiry", "agent_open", "agent_turn", "agent_archive",
   "spawn", "spawn_approval", "terminate", "model_guide", "apply", "reset", "reconnect", "restore", "feed", "status"] as const;
 const stages = ["submit", "enqueue", "drain", "handoff", "expiry", "outcome"] as const;
 
 const shadowWindow = z.object({ window_id: z.string().regex(/^win_[0-7][0-9A-HJKMNP-TV-Z]{25}$/), state: z.enum(["open", "closed", "discarded"]),
   opened_at: number, closed_at: number.optional(), policy_revision: number, mode_revision: number, control_revision: number,
-  baseline_trusted: z.boolean(), control_rollback: z.boolean(), comparator_version: identifier,
+  baseline_trusted: z.boolean(), control_rollback: z.boolean(), comparator_version: comparatorVersion,
   trust: z.object({ host, members_sandboxed: z.boolean(), operator_approved_baseline: z.boolean() }),
   captures: z.array(z.object({ run_id: identifier, count: number, min_ordinal: number, max_ordinal: number, ordinal_gaps: number,
     ordinal_duplicates: number.optional() })).max(16).optional(),
