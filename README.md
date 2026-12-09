@@ -220,11 +220,13 @@ Comparisons use the fetched commit even if the remote branch moves. If local con
 
 ## Observe a Swarm in shadow mode
 
-On a Linux Paseo host, open the **Shadow mode** Workspace panel. Configure the absolute path to a protocol 0.2 `swarm-kernel` executable outside the host's Project checkouts. Confirm the path using the panel's host-local approval command. Each privileged action has its own approval.
+On a Linux Paseo host, open the **Shadow mode** Workspace panel. Configure the absolute path to a protocol 0.2 `swarm-kernel` executable with scoped comparison windows and stage queries, outside the host's Project checkouts. Confirm the path using the panel's host-local approval command. Each privileged action has its own approval.
 
 On that host, use `<daemon home>/swarm-kernel` for every `swarm-kernel --home` command. Use `principal create --kind operator --token-file <file>` for the Operator, then `principal create --kind observer --operator <operator ID> --token-file <file>` for its Observer. Stage the files as `operator.staged` and `observer.staged` in `<daemon home>/plugin-data/paseo-agent-swarm/kernel-control/credentials/`. Use **Start kernel** and **Activate or rotate credentials** in the panel. For rotation, run `principal rotate --id <principal ID> --token-file <staging file>` and activate the staged credential. The CLI requires a new staging filename.
 
 Enrol the saved Swarm, enable Shadow, then choose **Apply saved Swarm as baseline**. Use **Open diagnostics** to view comparison windows, paired coverage and gaps. A diagnostics approval lasts up to 15 minutes.
+
+Choose **Stage details** on a report row to inspect the native and kernel decisions, filter by classification or comparison code, or open all recorded stages for one attempt. After Reconnect or Restore changes the Workspace, use **Apply saved Swarm as baseline** from the new Workspace to open a comparison window for that placement.
 
 ## Language
 
@@ -232,7 +234,7 @@ The UI follows Paseo's app language. English, Korean, Japanese and Simplified Ch
 
 ## Limitations
 
-- Shadow is opt-in per Swarm. The plugin and Paseo still authorize and deliver messages, even if the separately running kernel is stopped, slow or incompatible. A handoff means Paseo accepted the prompt into its queue. Comparisons cover instrumented plugin decisions. Native `send_agent_prompt` bypasses capture, so its total volume can remain unknown. Feed and status comparisons require kernel evaluators before any Swarm can switch to kernel delivery.
+- Shadow is opt-in per Swarm. The plugin and Paseo still authorize and deliver messages, even if the separately running kernel is stopped, slow or incompatible. A handoff means Paseo accepted the prompt into its queue. Comparisons cover instrumented plugin decisions. Native `send_agent_prompt` bypasses capture, so its total volume can remain unknown. After a Workspace move, Feed and status comparisons remain incomplete in the previous window until the Operator applies a new baseline. Stage details show decision metadata and comparison codes.
 - The Shadow panel uses an explicit host-local approval for every privileged action. The Operator and Observer tokens belong in owner-only files outside the checkout. An unsandboxed member running as the same OS user can impersonate the Operator, tamper with comparisons or replace a writable kernel binary. Shadow evidence defaults to 30 days of retention, configurable in the kernel home. Shadow provisioning currently requires Linux and procfs. Other hosts continue to use native delivery.
 
 - Older versions may have added a runtime rule to the Project’s root `.gitignore`. After Apply creates `.agents/.runtime/.gitignore`, you can remove the older rule manually. Existing Git-tracked runtime files stay tracked.

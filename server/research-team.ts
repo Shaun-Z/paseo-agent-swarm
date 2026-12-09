@@ -286,7 +286,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
 /** Apply using a context read under the caller's Project write lock. */
 export type AppliedPlacement = { member_id: string; agent_ref: string; provider: string; live: boolean };
 export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean;
-  archiveStaleSessions?: boolean; observePlacement?: (members: AppliedPlacement[]) => void; observeDefinition?: (digest: string) => void } = {}) {
+  archiveStaleSessions?: boolean; observePlacement?: (members: AppliedPlacement[]) => void; observeDefinition?: (digest: string, previousDigest?: string) => void } = {}) {
   const { project, workspaces, workspace, listing, own, resolution } = context;
   const { resetId, storageOriginId, approval } = options;
   const key = (value: string) => value.trim().toLowerCase();
@@ -414,7 +414,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
       text = serializeCommentedConfig(file, { ...raw, workspace: spec.workspace }, source, undefined, true);
     } else text = serializeTeamConfig(file, spec, source);
     await atomic(join(project.root, file), text);
-    options.observeDefinition?.(digest(text));
+    options.observeDefinition?.(digest(text), source === undefined ? undefined : digest(source));
   }
   const guideWarning = options.seedModelGuide ? await seedProjectModelGuide(root) : undefined;
   await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");

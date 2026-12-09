@@ -131,6 +131,8 @@ The plugin reads Project, Workspace, provider, Profile and agent metadata; local
 
 Kernel observation starts off for every Swarm. An Operator can enrol a Swarm, enable Shadow and apply a baseline through host-local approval. Shadow sends bounded decision metadata to a separately started local kernel. Prompt and message text stay on the native path. The kernel stores comparison evidence outside the Project. Paseo continues to deliver messages and the existing Feed continues to show them during kernel outages.
 
+An approved Diagnostics view can open a report row and inspect its stages, decisions and comparison codes. The Operator applies a new baseline after moving a Swarm to a different Workspace so the next window reflects that placement.
+
 ## Limitations
 
 - Shadow provisioning currently requires Linux and procfs. Other hosts continue to use native delivery. Shadow reports show which plugin operations were compared and which observations are missing, late or expired. Native sends and model consumption are outside that comparison. An unsandboxed member running as the daemon's OS user can access local Operator authority and tamper with evidence.

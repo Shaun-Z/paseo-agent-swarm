@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { shadowScope } from "../../shared/shadow-rpc";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { identifier } from "../kernel-client/handshake";
 import { createControlDirectories, validateHomes, type ShadowPaths } from "./paths";
@@ -24,7 +25,8 @@ const enrolmentSchema = z.strictObject({
   appliedSourceDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
   baselineIssue: z.literal("baseline_expired").optional(),
   window: z.strictObject({ id: kernelId("win"), openedAt: revision, controlRevision: revision }).optional(),
-  pendingWindow: z.strictObject({ operationId: z.uuid(), open: z.boolean(), controlRevision: revision, observedFrom: revision.optional() }).optional(),
+  pendingWindow: z.strictObject({ operationId: z.uuid(), open: z.boolean(), controlRevision: revision, observedFrom: revision.optional(),
+    scope: shadowScope.optional() }).optional(),
   pendingBaseline: z.strictObject({ operationId: z.uuid(), policyDigest: z.string(), sourceDigest: z.string(),
     appliedSourceDigest: z.string().optional(), observedFrom: revision }).optional(),
   retired: z.boolean().optional(),
@@ -66,6 +68,7 @@ function freeze(value: unknown) {
 
 export class ControlStore {
   #snapshot: ControlSnapshot = { state: "off" };
+  #workspaceMoves = new Map<string, { workspaceId: string; write: Promise<void> }>();
   #last?: Watermark;
   #pending: Promise<unknown> = Promise.resolve();
 
@@ -73,10 +76,26 @@ export class ControlStore {
 
   snapshot(): ControlSnapshot { return this.#snapshot; }
 
+  enrolment(key: string) {
+    return this.#snapshot.state === "ready" ? this.#snapshot.index.enrolments.find(row => row.key === key) : undefined;
+  }
+
   enrolled(scope: NativeScope): Enrolment | undefined {
     if (this.#snapshot.state !== "ready") return;
     return this.#snapshot.index.enrolments.find(item => !item.retired && item.projectId === scope.projectId &&
-      item.workspaceId === scope.workspaceId && (scope.teamId === undefined || item.teamId === scope.teamId));
+      (this.#workspaceMoves.get(item.key)?.workspaceId ?? item.workspaceId) === scope.workspaceId && (scope.teamId === undefined || item.teamId === scope.teamId));
+  }
+
+  nativePlacement(record: Enrolment) {
+    const workspaceId = this.#workspaceMoves.get(record.key)?.workspaceId;
+    return workspaceId ? { ...record, workspaceId } : record;
+  }
+
+  moving(key: string, workspaceId: string, write: Promise<void>) {
+    this.#workspaceMoves.set(key, { workspaceId, write });
+    void write.finally(() => {
+      if (this.#workspaceMoves.get(key)?.write === write) this.#workspaceMoves.delete(key);
+    }).catch(() => {});
   }
 
   refresh(paseo: Api) {

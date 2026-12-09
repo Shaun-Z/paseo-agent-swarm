@@ -491,13 +491,19 @@ function isSwarmSession(scope: QueueScope, effective: Effective, agent: Agent) {
     !!promotedSession(effective, scope.workspaceId, memberId, agent);
 }
 
-function sessionActivity(agent: Agent): QueueSession {
-  const running = agent.status === "running" || agent.attentionReason === "permission";
-  return { provider: agent.provider, running, occupied: running || agent.status === "initializing" };
+export function occupancyState(agent: Pick<Agent, "status" | "attentionReason">): NonNullable<QueueSession["state"]> {
+  return agent.attentionReason === "permission" ? "awaiting_permission" : agent.status === "running" ? "running" :
+    agent.status === "initializing" ? "initializing" : "idle";
 }
 
-function countableSessions(scope: QueueScope, effective: Effective, agents: readonly Agent[]) {
-  return new Map(agents.filter(agent => isSwarmSession(scope, effective, agent)).map(agent => [agent.id, sessionActivity(agent)]));
+function sessionActivity(agent: Agent, capture = false): QueueSession {
+  const running = agent.status === "running" || agent.attentionReason === "permission";
+  return { provider: agent.provider, running, occupied: running || agent.status === "initializing",
+    ...(capture && { memberId: agent.labels[MEMBER_LABEL], state: occupancyState(agent) }) };
+}
+
+function countableSessions(scope: QueueScope, effective: Effective, agents: readonly Agent[], capture = false) {
+  return new Map(agents.filter(agent => isSwarmSession(scope, effective, agent)).map(agent => [agent.id, sessionActivity(agent, capture)]));
 }
 
 function expiryNotice(item: QueueItem) {
@@ -572,11 +578,13 @@ async function projectOutboxStatus(scope: QueueScope, outbox: Awaited<ReturnType
 async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effective: Effective,
   outbox: Awaited<ReturnType<typeof openMessageOutbox>>, agents: readonly Agent[],
 ) {
-  const sessions = countableSessions(scope, effective, agents);
   const observer = shadowRuntime(paseo)?.observer;
+  const capture = observer?.active(scope) ?? false;
+  const sessions = countableSessions(scope, effective, agents, capture);
   await drainMessageOutbox(outbox, own.team.concurrency, {
     sessions,
-    capture: observer && (operation => observer.attempt(scope, operation)),
+    capture: capture && observer ? operation => observer.attempt(scope, operation) : undefined,
+    occupancy: capture && observer ? data => observer.fact(scope, "occupancy", data) : undefined,
     async authorized(item) {
       const { fromAgentId, fromMemberId, toAgentId, toMemberId } = item.message;
       await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
@@ -601,7 +609,7 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
       const ref = paseo.agents.ref(item.message.toAgentId);
       if ((await ref.queue.list()).items.some(entry => entry.id === item.message.deliveryId)) return;
       const agent = (await ref.refresh())?.agent;
-      if (agent && isSwarmSession(scope, effective, agent)) return sessionActivity(agent);
+      if (agent && isSwarmSession(scope, effective, agent)) return sessionActivity(agent, capture);
     },
   });
   await projectOutboxStatus(scope, outbox, paseo);
@@ -723,9 +731,21 @@ export async function resumeConcurrencyOnOpen(request: { workspaceId: string | n
 export async function teamConcurrencyStatus(scope: QueueScope, paseo: Api, effective: Effective, agents: readonly Agent[]) {
   const outbox = await openMessageOutbox(scope);
   if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, paseo);
-  const providers = providerCounts(outbox.items, countableSessions(scope, effective, agents), effective.team.concurrency);
-  nativeOutcome(paseo, scope, "status", "allow", { source: "available", providers: providers.length,
-    project_ref: scope.projectId, workspace_ref: scope.workspaceId, placement: "matched" });
+  const observer = shadowRuntime(paseo)?.observer;
+  const observe = observer?.attempt(scope, "status");
+  const sessions = countableSessions(scope, effective, agents, !!observe);
+  const providers = providerCounts(outbox.items, sessions, effective.team.concurrency);
+  if (observe && observer) {
+    const reserved = new Set(outbox.items.filter(item => item.reserved && sessions.get(item.message.toAgentId)?.provider === item.provider)
+      .map(item => item.message.toAgentId));
+    for (const [agentRef, session] of sessions) observer.fact(scope, "occupancy", { member_id: session.memberId,
+      agent_ref: agentRef, state: session.state, reserved: reserved.has(agentRef) });
+    const caps = effective.team.concurrency?.perProvider;
+    observe("outcome", "allow", { source: "available", providers: providers.length,
+      project_ref: scope.projectId, workspace_ref: scope.workspaceId, placement: "matched",
+      ...(providers.length <= 32 ? { provider_counts: providers.map(row => ({ ...row, ...(caps && Object.hasOwn(caps, row.provider) && { cap: caps[row.provider] }) })) }
+        : { unavailable: ["provider_counts"] }) });
+  }
   return { available: hooksAvailable, providers };
 }
 

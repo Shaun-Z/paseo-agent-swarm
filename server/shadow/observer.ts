@@ -73,7 +73,8 @@ export class ObserverQueue {
   #dirty = false;
 
   constructor(private readonly store: ControlStore, private readonly kernel: KernelAccess,
-    private readonly limits = local, private readonly now = Date.now, private readonly verifyBaseline?: (item: Enrolment) => Promise<boolean>) {}
+    private readonly limits = local, private readonly now = Date.now,
+    private readonly verifyBaseline?: (item: Enrolment) => Promise<boolean | "pending">) {}
 
   health() { return { connection: this.#health, lastReceipt: this.#lastReceipt }; }
   counters(key: string) { return Object.fromEntries(this.#counters.get(key) ?? []); }
@@ -149,7 +150,7 @@ export class ObserverQueue {
 
   #offer(enrolled: Enrolment, body: Body, at = this.now()) {
     if (this.#closed) return;
-    const current = this.store.enrolled(enrolled);
+    const current = this.store.enrolment(enrolled.key);
     const window = enrolled.window;
     if (!window || !enrolled.baselineTrusted || this.#untrusted.get(enrolled.key) === enrolled.baselineRevision || !current || current.mode !== "shadow" ||
         current.pendingBaseline || current.pendingWindow ||
@@ -240,28 +241,31 @@ export class ObserverQueue {
       if (item) {
         const stage = item.observation;
         const drift = stage.kind === "fact" && stage.fact === "definition_drift";
-        const current = this.store.enrolled(item.enrolment);
-        if (current?.mode !== "shadow" || current.pendingWindow || current.pendingBaseline || (!drift && this.#untrusted.get(current.key) === current.baselineRevision) ||
+        const current = this.store.enrolment(item.enrolment.key);
+        if (current?.mode !== "shadow" || current.retired || current.pendingWindow || current.pendingBaseline || (!drift && this.#untrusted.get(current.key) === current.baselineRevision) ||
             current.window?.id !== item.window.id ||
-            current.modeRevision !== item.enrolment.modeRevision || current.placementRevision !== item.enrolment.placementRevision) {
+            current.modeRevision !== item.enrolment.modeRevision) {
           this.#shift();
           this.#drop(item.enrolment, undefined, "revision_changed", stage.observed_at);
-        } else if (!drift && this.verifyBaseline && !await this.verifyBaseline(current)) {
-          this.#shift();
-          this.#drop(item.enrolment, item.window.id, "definition_unverified", stage.observed_at);
-        } else if (this.store.enrolled(item.enrolment) !== current) {
-          // The reader published a new index while the worker checked the baseline.
-          delay = 5;
-        } else if (Buffer.byteLength(JSON.stringify(stage)) > this.limits.observation) {
-          this.#shift();
-          this.#drop(item.enrolment, item.window.id, "plugin_stage_size", stage.observed_at);
         } else {
-          const result = await client.request("shadow.submit", { window_id: item.window.id, observations: [stage] });
-          this.#shift();
-          const row = Array.isArray(result.results) ? result.results[0] : undefined;
-          if (row?.observation_id !== stage.observation_id || (row.status !== "recorded" && row.status !== "duplicate")) {
-            const reason = typeof row?.reason === "string" && /^[a-z_]{1,32}$/.test(row.reason) ? row.reason : "response";
-            this.#drop(item.enrolment, undefined, `kernel_${reason}`, stage.observed_at);
+          const baseline = drift || !this.verifyBaseline || await this.verifyBaseline(current);
+          if (baseline === "pending" || this.store.enrolment(item.enrolment.key) !== current) {
+            // Retain capture order while the native placement changes or the control index refreshes.
+            delay = baseline === "pending" ? 250 : 5;
+          } else if (!baseline) {
+            this.#shift();
+            this.#drop(item.enrolment, item.window.id, "definition_unverified", stage.observed_at);
+          } else if (Buffer.byteLength(JSON.stringify(stage)) > this.limits.observation) {
+            this.#shift();
+            this.#drop(item.enrolment, item.window.id, "plugin_stage_size", stage.observed_at);
+          } else {
+            const result = await client.request("shadow.submit", { window_id: item.window.id, observations: [stage] });
+            this.#shift();
+            const row = Array.isArray(result.results) ? result.results[0] : undefined;
+            if (row?.observation_id !== stage.observation_id || (row.status !== "recorded" && row.status !== "duplicate")) {
+              const reason = typeof row?.reason === "string" && /^[a-z_]{1,32}$/.test(row.reason) ? row.reason : "response";
+              this.#drop(item.enrolment, undefined, `kernel_${reason}`, stage.observed_at);
+            }
           }
         }
       } else {

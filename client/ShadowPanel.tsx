@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { useRpc, useTranslation, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import type { RpcOutput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useQuery } from "@tanstack/react-query";
-import { shadowConsumeRpc, shadowDiagnosticsRpc, shadowOperations, shadowPrepareRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
+import { shadowClassifications, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowOperations, shadowPrepareRpc,
+  shadowStagesRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
 import { messages } from "./i18n";
 import { Button, styles } from "./ui";
 
@@ -16,7 +17,11 @@ async function approvalProof() {
   return { continuation, commitment: digest(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(continuation)))) };
 }
 
-export function ShadowPanel({ workspaceId, theme }: PluginWorkspacePanelProps) {
+export function ShadowPanel(props: PluginWorkspacePanelProps) {
+  return <ShadowWorkspacePanel key={props.workspaceId} {...props} />;
+}
+
+function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps) {
   const { t } = useTranslation(messages);
   const s = styles(theme.colors, true);
   const read = useRpc(shadowStateRpc), prepare = useRpc(shadowPrepareRpc), consume = useRpc(shadowConsumeRpc), diagnostics = useRpc(shadowDiagnosticsRpc);
@@ -31,10 +36,11 @@ export function ShadowPanel({ workspaceId, theme }: PluginWorkspacePanelProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [notice, setNotice] = useState<"starting" | "pending">();
+  const [inspectRow, setInspectRow] = useState<StageRow>();
 
   useEffect(() => {
     if (!view) return;
-    const timer = setTimeout(() => { setView(undefined); setPage(undefined); }, Math.max(0, view.until - Date.now()));
+    const timer = setTimeout(() => { setView(undefined); setPage(undefined); setInspectRow(undefined); }, Math.max(0, view.until - Date.now()));
     return () => clearTimeout(timer);
   }, [view]);
 
@@ -58,12 +64,14 @@ export function ShadowPanel({ workspaceId, theme }: PluginWorkspacePanelProps) {
     setPending(undefined);
     if (result.outcome !== "complete") setNotice(result.outcome);
     if (result.viewExpiresAt !== undefined) {
+      setInspectRow(undefined);
       setView({ until: result.viewExpiresAt, continuation: pending.continuation });
       setPage(await diagnostics({ workspaceId, continuation: pending.continuation }));
     }
     void state.refetch();
   });
   const inspect = (windowId?: string, cursor?: string) => void run(async () => {
+    setInspectRow(undefined);
     if (view) setPage(await diagnostics({ workspaceId, continuation: view.continuation, windowId, cursor }));
   });
 
@@ -155,13 +163,70 @@ export function ShadowPanel({ workspaceId, theme }: PluginWorkspacePanelProps) {
           <Text style={s.muted}>{t("shadow.counts", { ...counts, recorded_only: counts.recorded_only ?? 0,
             paired: counts.match + counts.expected_difference + counts.mismatch })}</Text>
           {Object.entries(counts.by_code ?? {}).slice(0, 20).map(([code, count]) => <Text key={code} style={s.muted}>{code} · {count}</Text>)}
+          <Button s={s} label={t("shadow.stageDetails")} disabled={busy} onPress={() => setInspectRow({ operation, stage })} secondary />
+          {inspectRow?.operation === operation && inspectRow.stage === stage && <StageDetails workspaceId={workspaceId}
+            windowId={report.window.window_id} continuation={view.continuation} until={view.until} row={inspectRow} theme={theme} />}
         </View>)}
         {shadowOperations.filter(operation => !operationsWithPairs.has(operation)).map(operation => <Text key={operation} style={s.muted}>
           {t("shadow.noEvidence", { operation })}
         </Text>)}
       </>}
       {Object.entries(page?.localDrops ?? {}).map(([reason, count]) => <Text key={reason} style={s.muted}>{t("shadow.localDrop", { reason, count })}</Text>)}
-      <Button s={s} label={t("shadow.closeView")} onPress={() => { setView(undefined); setPage(undefined); }} secondary />
+      <Button s={s} label={t("shadow.closeView")} onPress={() => { setView(undefined); setPage(undefined); setInspectRow(undefined); }} secondary />
     </View>}
   </ScrollView>;
+}
+
+type StageInput = RpcInput<typeof shadowStagesRpc>;
+type StageRow = Pick<Required<StageInput>, "operation" | "stage">;
+type StageFilters = Pick<StageInput, "operation" | "stage" | "classification" | "attempt_id" | "code">;
+
+function StageDetails({ workspaceId, windowId, continuation, until, row, theme }:
+  Pick<StageInput, "workspaceId" | "windowId" | "continuation"> & { until: number; row: StageRow; theme: PluginWorkspacePanelProps["theme"] }) {
+  const { t } = useTranslation(messages);
+  const s = styles(theme.colors, true);
+  const read = useRpc(shadowStagesRpc);
+  const [classification, setClassification] = useState<StageInput["classification"]>();
+  const [attempt, setAttempt] = useState("");
+  const [code, setCode] = useState("");
+  const [result, setResult] = useState<{ filters: StageFilters; page: RpcOutput<typeof shadowStagesRpc> }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const load = async (filters: StageFilters, cursor?: string) => {
+    if (Date.now() >= until) return;
+    setBusy(true);
+    setError(false);
+    try { setResult({ filters, page: await read({ workspaceId, windowId, continuation, ...filters, cursor }) }); }
+    catch { setResult(undefined); setError(true); }
+    finally { setBusy(false); }
+  };
+  const search = () => void load(attempt ? { attempt_id: attempt, code: code || undefined } : { ...row, classification, code: code || undefined });
+  return <View style={s.card}>
+    <Text style={s.muted}>{t("shadow.stageFilters")}</Text>
+    <View style={s.row}>
+      {([undefined, ...shadowClassifications] as const).map(value => <Button key={value ?? "all"} s={s}
+        label={value ? t(`shadow.classificationLabel.${value}`) : t("shadow.allClassifications")}
+        onPress={() => setClassification(value)} secondary={value !== classification} disabled={busy || !!attempt} />)}
+    </View>
+    <TextInput accessibilityLabel={t("shadow.attemptFilter")} placeholder={t("shadow.attemptFilter")} value={attempt}
+      onChangeText={setAttempt} autoCapitalize="none" style={s.input} placeholderTextColor={theme.colors.foregroundMuted} />
+    <TextInput accessibilityLabel={t("shadow.codeFilter")} placeholder={t("shadow.codeFilter")} value={code}
+      onChangeText={setCode} autoCapitalize="none" style={s.input} placeholderTextColor={theme.colors.foregroundMuted} />
+    <Button s={s} label={t("shadow.loadStages")} onPress={search}
+      disabled={busy || (!!attempt && !shadowKey.safeParse(attempt).success) || (!!code && !shadowCode.safeParse(code).success)} />
+    {error && <Text style={s.danger}>{t("shadow.error")}</Text>}
+    {result?.page.stages.length === 0 && <Text style={s.muted}>{t("shadow.noStages")}</Text>}
+    {result?.page.stages.map(stage => <View key={stage.observation_id} style={s.card}>
+      <Text style={s.text}>{stage.operation} · {stage.stage} · {t(`shadow.classificationLabel.${stage.classification.kind}`)}</Text>
+      <Text style={s.muted}>{t("shadow.stageDecisions", { native: stage.native.outcome, kernel: stage.kernel.outcome })}</Text>
+      <Text style={s.muted}>{new Date(stage.observed_at).toLocaleString()}</Text>
+      {"code" in stage.classification && <Text style={s.muted}>{stage.classification.code}</Text>}
+      {"missing" in stage.classification && <Text style={s.muted}>{stage.classification.missing.join(", ")}</Text>}
+      <Button s={s} label={t("shadow.openAttempt")} disabled={busy} onPress={() => {
+        setAttempt(stage.attempt_id); setCode(""); void load({ attempt_id: stage.attempt_id });
+      }} secondary />
+    </View>)}
+    {!!result?.page.next_cursor && <Button s={s} label={t("shadow.more")} disabled={busy}
+      onPress={() => void load(result.filters, result.page.next_cursor)} secondary />}
+  </View>;
 }

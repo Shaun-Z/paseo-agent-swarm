@@ -25,7 +25,8 @@ const ItemSchema = z.object({
 });
 const QueueSchema = z.array(ItemSchema);
 export type QueueItem = z.infer<typeof ItemSchema>;
-export type QueueSession = { provider: string; running: boolean; occupied: boolean };
+export type QueueSession = { provider: string; running: boolean; occupied: boolean; memberId?: string;
+  state?: "running" | "awaiting_permission" | "initializing" | "idle" };
 
 export async function openMessageOutbox(scope: QueueScope, required = false) {
   const store = await messageOutboxStore(scope.root, scope.projectId, scope.teamId, scope.workspaceId, required);
@@ -91,6 +92,7 @@ export function providerCounts(items: readonly QueueItem[], sessions: ReadonlyMa
 type Delivery = {
   sessions: Map<string, QueueSession>;
   capture?: QueueObservation;
+  occupancy?(data: ObservationData): void;
   authorized(item: QueueItem): Promise<boolean>;
   send(item: QueueItem): Promise<void>;
   // Ask the daemon about its inbox before taking a fresh session snapshot.
@@ -112,34 +114,64 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
   }
 
   const reserved = new Map<string, Set<string>>();
-  const reserve = (provider: string, id: string) => {
-    const occupied = reserved.get(provider) ?? new Set<string>();
+  const claims = delivery.occupancy && new Map<string, Set<string>>();
+  const publishedOccupancy = delivery.occupancy && new Map<string, { state: QueueSession["state"]; reserved: boolean }>();
+  const occupy = (byProvider: Map<string, Set<string>>, provider: string, id: string) => {
+    const occupied = byProvider.get(provider) ?? new Set<string>();
     occupied.add(id);
-    reserved.set(provider, occupied);
+    byProvider.set(provider, occupied);
   };
-  for (const [id, session] of sessions) if (session.occupied) reserve(session.provider, id);
-  for (const item of items) if (item.reserved) reserve(item.provider, item.message.toAgentId);
+  for (const [id, session] of sessions) if (session.occupied) occupy(reserved, session.provider, id);
+  for (const item of items) if (item.reserved) {
+    occupy(reserved, item.provider, item.message.toAgentId);
+    if (claims) occupy(claims, item.provider, item.message.toAgentId);
+  }
 
-  const blocked = new Set<string>();
+  const blocked = new Map<string, number>();
+  const blockProvider = (provider: string) => blocked.set(provider, (blocked.get(provider) ?? 0) + 1);
   for (const item of items.filter(isWaiting).sort((a, b) => a.message.seq - b.message.seq)) {
     const id = item.message.toAgentId;
     const target = sessions.get(id);
+    const priorState = item.status === "sending" ? "sending" : "queued";
     const checkedAt = now();
     const timedOut = checkedAt >= item.expiresAt;
     const observe = delivery.capture?.("drain");
     const lineage = observe && { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
-    const decision = lineage && { ...lineage, from_member_id: item.message.fromMemberId, to_member_id: item.message.toMemberId,
-      provider: item.provider, deadline_ms: item.expiresAt, cap: policy?.perProvider[item.provider], reserved: reserved.get(item.provider)?.size ?? 0 };
+    const decision = observe && ((outcome: Outcome, claimed: boolean, block: string, unavailable: string[] = []) => {
+      const occupied = reserved.get(item.provider);
+      let running = 0;
+      for (const agentId of occupied ?? []) if (sessions.get(agentId)?.occupied && sessions.get(agentId)?.provider === item.provider) running++;
+      const participants = new Set(occupied);
+      participants.add(id);
+      for (const agentId of participants) {
+        const session = sessions.get(agentId);
+        if (!session?.memberId || !session.state || session.provider !== item.provider) {
+          if (!unavailable.includes("occupancy")) unavailable.push("occupancy");
+          continue;
+        }
+        const hasReservation = claims?.get(item.provider)?.has(agentId) ?? false;
+        const previous = publishedOccupancy?.get(agentId);
+        if (previous?.state === session.state && previous.reserved === hasReservation) continue;
+        delivery.occupancy?.({ member_id: session.memberId, agent_ref: agentId, state: session.state, reserved: hasReservation });
+        publishedOccupancy?.set(agentId, { state: session.state, reserved: hasReservation });
+      }
+      observe("drain", outcome, { ...lineage, from_member_id: item.message.fromMemberId, to_member_id: item.message.toMemberId,
+        provider: item.provider, deadline_ms: item.expiresAt, cap: policy?.perProvider[item.provider], running,
+        reserved: (occupied?.size ?? 0) - running, prior_state: priorState, claimed, block,
+        position: blocked.get(item.provider) ?? 0,
+        ...(authorized && { sender_binding: "matched", recipient_binding: "matched" }),
+        ...(unavailable.length && { unavailable }) });
+    });
     const authorized = !timedOut && target?.provider === item.provider
       ? await delivery.authorized(item).catch(() => undefined) : false;
     if (authorized === undefined) {
-      observe?.("drain", "queued", { ...decision, claimed: false, block: "unknown", unavailable: ["authorization"] });
+      decision?.("queued", false, "unknown", ["authorization"]);
       // A transient read failure is not a revocation. Keep FIFO and retry that provider.
-      blocked.add(item.provider);
+      blockProvider(item.provider);
       continue;
     }
     if (!authorized) {
-      observe?.("drain", "deny", { ...decision, claimed: false, block: target ? "authorization" : "placement_missing" });
+      decision?.("deny", false, target ? "authorization" : "placement_missing");
       const expire = expiryObservation(item, checkedAt, delivery.capture);
       item.status = item.status === "sending" ? "uncertain" : "expired";
       item.expiryReason = timedOut ? "timeout" : "inactive";
@@ -151,16 +183,17 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
     const cap = policy?.perProvider[item.provider];
     if (item.status === "queued" && !target?.running &&
         (blocked.has(item.provider) || (cap !== undefined && (reserved.get(item.provider)?.size ?? 0) >= cap))) {
-      observe?.("drain", "queued", { ...decision, claimed: false, block: blocked.has(item.provider) ? "fifo" : "cap" });
-      blocked.add(item.provider);
+      decision?.("queued", false, blocked.has(item.provider) ? "fifo" : "cap");
+      blockProvider(item.provider);
       continue;
     }
     item.status = "sending";
     item.reserved = true;
-    reserve(item.provider, id);
     try { await save(); }
-    catch (error) { observe?.("drain", "error", { ...decision, claimed: false, block: "unknown" }); throw error; }
-    observe?.("drain", "allow", { ...decision, claimed: true, block: "none" });
+    catch (error) { decision?.("error", false, "unknown"); throw error; }
+    decision?.("allow", true, "none");
+    occupy(reserved, item.provider, id);
+    if (claims) occupy(claims, item.provider, id);
     try { await delivery.send(item); }
     catch (error) {
       const uncertain = /agent_request_(?:outcome_unknown|key_conflict)/i.test(String(error));
@@ -172,7 +205,7 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
       }
       observe?.("outcome", uncertain ? "uncertain" : "error", { ...lineage, outbox_state: item.status,
         persisted: uncertain ? "written" : "not_applicable" });
-      blocked.add(item.provider);
+      blockProvider(item.provider);
       continue;
     }
     observe?.("handoff", "handed_off", { ...lineage, paseo_attempted: true, paseo_accepted: true });

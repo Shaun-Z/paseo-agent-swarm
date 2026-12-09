@@ -15,8 +15,9 @@ it.skipIf(process.platform !== "linux")("keeps ordinal streams independent for t
     definition: `${id}.yaml`, placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId: "node", kernelProjectId: "project",
     swarmId: id, baselineTrusted: true, baselineRevision: 1, window: { id, controlRevision: 1, openedAt: Date.now() } });
   let alpha = row("alpha");
-  const beta = row("beta");
+  let beta = row("beta");
   const store = { paths, snapshot: () => ({ state: "ready", index: { credentials: { generation: "test" } } }),
+    enrolment: (key: string) => key === alpha.key ? alpha : beta,
     enrolled: ({ workspaceId }: { workspaceId: string }) => workspaceId === alpha.workspaceId ? alpha : beta } as unknown as ControlStore;
   const wire: { window: string; run: string; ordinal: number }[] = [];
   const kernel = { observer: async () => ({ request: async (method: string, input: { window_id: string; observations: {
@@ -44,5 +45,11 @@ it.skipIf(process.platform !== "linux")("keeps ordinal streams independent for t
     expect(wire[4]).toMatchObject({ window: "alpha-next", ordinal: 0 });
     expect(wire[4].run).not.toBe(a[0].run);
     expect(wire[5]).toEqual({ window: "beta", run: b[0].run, ordinal: 2 });
+
+    queue.attempt(beta, "reconnect")?.("outcome", "allow", { scope: "workspace", changes: [] });
+    beta = { ...beta, workspaceId: "new-workspace", placementRevision: beta.placementRevision + 1 };
+    read(beta);
+    await vi.waitFor(() => expect(wire).toHaveLength(8));
+    expect(wire.slice(6)).toEqual([3, 4].map(ordinal => ({ window: "beta", run: b[0].run, ordinal })));
   } finally { await queue.close(); await rm(paths.home, { recursive: true, force: true }); }
 });

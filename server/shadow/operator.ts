@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
-import { shadowReport, shadowWindowPage, type ShadowAction, type shadowConsumeRpc, type shadowDiagnosticsRpc, type shadowPrepareRpc, type shadowStateRpc } from "../../shared/shadow-rpc";
+import { shadowReport, shadowScope, shadowStagesRpc, shadowWindowPage, shadowWindowReceipt, type ShadowAction, type shadowConsumeRpc, type shadowDiagnosticsRpc, type shadowPrepareRpc, type shadowStateRpc } from "../../shared/shadow-rpc";
 import { UnsupportedShadowPlatform } from "../guarded-files";
 import { applyResearch, researchContext, type AppliedPlacement } from "../research-team";
 import { teamFileErrors } from "../team-directory";
@@ -147,7 +147,8 @@ class OperatorActions {
           row.trust = { host: request.host, membersSandboxed: request.membersSandboxed };
           if (saved && row.baselineDigest !== saved.policyDigest) row.baselineTrusted = false;
           row.pendingWindow = request.mode === "shadow" ?
-            (row.baselineTrusted ? { operationId, open: true, controlRevision: index.revision + 1 } : undefined) :
+            (row.baselineTrusted ? { operationId, open: true, controlRevision: index.revision + 1,
+              scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } } : undefined) :
             (row.window ? { operationId, open: false, controlRevision: index.revision + 1 } : undefined);
         });
         await this.#publishWindow(paseo, client, updated, item.key).catch(() => {});
@@ -183,21 +184,49 @@ class OperatorActions {
     let window: Enrolment["window"];
     if (pending.open) {
       const credentials = requireCredentials(index);
-      const result = await client.request("shadow.window.open", { swarm_id: item.swarmId, observer: credentials.observer,
+      const scope = pending.scope && shadowScope.parse(pending.scope);
+      const { window_id, opened_at } = shadowWindowReceipt.parse(await client.request("shadow.window.open", { swarm_id: item.swarmId, observer: credentials.observer,
         operation_id: pending.operationId, policy_revision: item.baselineRevision, control_revision: pending.controlRevision, mode_revision: item.modeRevision,
         trust: { host: item.trust?.host ?? "unknown", members_sandboxed: item.trust?.membersSandboxed ?? false, operator_approved_baseline: item.baselineTrusted },
         ...(pending.observedFrom !== undefined && { observed_from: pending.observedFrom }),
-      });
-      if (!identifier(result.window_id, "win") || typeof result.opened_at !== "number") throw new Error("The kernel returned an invalid window receipt.");
-      window = { id: result.window_id, openedAt: result.opened_at, controlRevision: pending.controlRevision };
+        ...(scope && { scope }),
+      }));
+      window = { id: window_id, openedAt: opened_at, controlRevision: pending.controlRevision };
     } else if (item.window) {
       await client.request("shadow.window.close", { window_id: item.window.id, operation_id: pending.operationId, reason: "shadow_disabled" });
     }
-    await this.runtime.control.update(paseo, index.revision, { id: randomUUID(), action: "window_receipt", actor: index.credentials?.operator }, next => {
+    await this.#settleWindow(paseo, index, key, window);
+  }
+
+  async #settleWindow(paseo: Api, index: ControlIndex, key: string, window: Enrolment["window"]) {
+    return this.runtime.control.update(paseo, index.revision, { id: randomUUID(), action: "window_receipt", actor: index.credentials?.operator }, next => {
       const row = next.enrolments.find(row => row.key === key)!;
       row.pendingWindow = undefined;
       row.window = window;
     });
+  }
+
+  async #recoverWindow(paseo: Api, client: KernelClient, index: ControlIndex, item: Enrolment) {
+    const pending = item.pendingWindow!;
+    const receipt = pending.open ? "open_operation_id" : "close_operation_id";
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = shadowWindowPage.parse(await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 50,
+        ...(cursor && { cursor }) }));
+      const found = page.windows.find(row => row[receipt] === pending.operationId);
+      if (found) {
+        const window = pending.open && found.state === "open"
+          ? { id: found.window_id, openedAt: found.opened_at, controlRevision: found.control_revision } : undefined;
+        return this.#settleWindow(paseo, index, item.key, window);
+      }
+      cursor = page.next_cursor;
+      if (cursor) {
+        if (cursors.has(cursor) || cursors.size >= 64) throw new Error("The kernel window receipt search is incomplete.");
+        cursors.add(cursor);
+      }
+    } while (cursor);
+    return this.#settleWindow(paseo, index, item.key, pending.open ? undefined : item.window);
   }
 
   async #commit(paseo: Api, index: ControlIndex, item: Enrolment, credentials: NonNullable<ControlIndex["credentials"]>, saved: Saved,
@@ -239,7 +268,8 @@ class OperatorActions {
         row.appliedSourceDigest = appliedSourceDigest;
         row.baselineTrusted = true;
         row.pendingBaseline = undefined;
-        row.pendingWindow = { operationId, open: true, observedFrom, controlRevision: pending.revision + 1 };
+        row.pendingWindow = { operationId, open: true, observedFrom, controlRevision: pending.revision + 1,
+          scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } };
       });
       await this.#publishWindow(paseo, client, updated, item.key);
       const observe = this.runtime.observer.attempt(item, "apply");
@@ -255,32 +285,40 @@ class OperatorActions {
     return this.#serialize(() => this.#diagnostics(input, paseo));
   }
 
-  async #diagnostics(input: RpcInput<typeof shadowDiagnosticsRpc>, paseo: Api) {
+  async #diagnosticsContext(input: { workspaceId: string; continuation: string }, paseo: Api) {
     const snapshot = await this.runtime.control.refresh(paseo);
     if (snapshot.state !== "ready") throw new Error("The kernel control state is unavailable.");
     const credentials = requireCredentials(snapshot.index);
     const item = snapshot.index.enrolments.find(row => row.workspaceId === input.workspaceId && !row.retired);
     if (!item) throw new Error("A current host approval is required for this view.");
     this.#approvals.requireView(input.continuation, item.key, credentials.generation);
+    return { snapshot, credentials, item };
+  }
+
+  async #diagnostics(input: RpcInput<typeof shadowDiagnosticsRpc>, paseo: Api) {
+    const { snapshot, credentials, item } = await this.#diagnosticsContext(input, paseo);
     return this.runtime.kernel.operator(credentials, async client => {
       await this.#scope(client, item);
-      const windows = await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 10, ...(input.cursor && { cursor: input.cursor }) });
-      if (item.pendingWindow) {
-        const found = Array.isArray(windows.windows) && windows.windows.find(value =>
-          value?.[item.pendingWindow!.open ? "open_operation_id" : "close_operation_id"] === item.pendingWindow!.operationId);
-        if (found && identifier(found.window_id, "win") && typeof found.opened_at === "number") {
-          await this.runtime.control.update(paseo, snapshot.index.revision, { id: randomUUID(), action: "window_reconciled", actor: credentials.operator }, next => {
-            const row = next.enrolments.find(value => value.key === item.key)!;
-            row.window = item.pendingWindow!.open && found.state === "open" ?
-              { id: found.window_id, openedAt: found.opened_at, controlRevision: item.pendingWindow!.controlRevision } : undefined;
-            row.pendingWindow = undefined;
-          });
-        }
-      }
-      const windowId = input.windowId ?? item.window?.id;
+      const current = item.pendingWindow ? await this.#recoverWindow(paseo, client, snapshot.index, item) : snapshot.index;
+      const windows = shadowWindowPage.parse(await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 10,
+        ...(input.cursor && { cursor: input.cursor }) }));
+      const windowId = input.windowId ?? current.enrolments.find(row => row.key === item.key)?.window?.id;
       const report = windowId ? shadowReport.parse(await client.request("shadow.report", { swarm_id: item.swarmId, window_id: windowId })) : undefined;
-      return { windows: shadowWindowPage.parse(windows), report, localDrops: this.runtime.observer.counters(item.key),
+      return { windows, report, localDrops: this.runtime.observer.counters(item.key),
         instrumented: windowId ? this.runtime.observer.instrumented(item, windowId) : undefined };
+    });
+  }
+
+  stages(input: RpcInput<typeof shadowStagesRpc>, paseo: Api) {
+    return this.#serialize(async () => {
+      const { credentials, item } = await this.#diagnosticsContext(input, paseo);
+      const { workspaceId, continuation, windowId, ...filters } = input;
+      return this.runtime.kernel.operator(credentials, async client => {
+        await this.#scope(client, item);
+        return shadowStagesRpc.output.parse(await client.request("shadow.stages", {
+          ...filters, swarm_id: item.swarmId, window_id: windowId, limit: 25,
+        }));
+      });
     });
   }
 
@@ -294,7 +332,7 @@ class OperatorActions {
       const credentials = requireCredentials(index);
       await this.runtime.kernel.operator(credentials, async client => {
         await this.#scope(client, item);
-        if (item.pendingWindow) { await this.#publishWindow(paseo, client, index, item.key); return; }
+        if (item.pendingWindow) { await this.#recoverWindow(paseo, client, index, item); return; }
         const baseline = item.pendingBaseline;
         if (!baseline || item.mode !== "shadow") return;
         const committed = await client.request("policy.get", { swarm_id: item.swarmId });
@@ -311,7 +349,8 @@ class OperatorActions {
           row.baselineIssue = undefined;
           row.pendingBaseline = undefined;
           row.pendingWindow = { operationId: baseline.operationId, open: true, controlRevision: index.revision + 1,
-            observedFrom: Date.now() - baseline.observedFrom < 600_000 ? baseline.observedFrom : undefined };
+            observedFrom: Date.now() - baseline.observedFrom < 600_000 ? baseline.observedFrom : undefined,
+            scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } };
         });
         await this.#publishWindow(paseo, client, updated, item.key);
         this.runtime.observer.gap(item, "restart_unknown_tail");
@@ -359,3 +398,4 @@ export async function shadowState({ workspaceId }: RpcInput<typeof shadowStateRp
 export const prepareShadow = (input: RpcInput<typeof shadowPrepareRpc>, { paseo }: PluginHandlerContext) => actions(paseo).prepare(input, paseo);
 export const consumeShadow = (input: RpcInput<typeof shadowConsumeRpc>, context: PluginHandlerContext) => actions(context.paseo).consume(input, context);
 export const shadowDiagnostics = (input: RpcInput<typeof shadowDiagnosticsRpc>, { paseo }: PluginHandlerContext) => actions(paseo).diagnostics(input, paseo);
+export const shadowStages = (input: RpcInput<typeof shadowStagesRpc>, { paseo }: PluginHandlerContext) => actions(paseo).stages(input, paseo);

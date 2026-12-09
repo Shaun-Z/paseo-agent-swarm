@@ -22,8 +22,8 @@ import { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "./shar
 import { removeGeneratedMember } from "./server/swarm-spawn";
 import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTeamConcurrency } from "./server/team-messenger";
 import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
-import { consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowState } from "./server/shadow/operator";
-import { shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStateRpc } from "./shared/shadow-rpc";
+import { consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
+import { shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
@@ -33,6 +33,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(shadowPrepareRpc, prepareShadow);
   server.handle(shadowConsumeRpc, consumeShadow);
   server.handle(shadowDiagnosticsRpc, shadowDiagnostics);
+  server.handle(shadowStagesRpc, shadowStages);
   server.handle(researchCreateDraftReadRpc, readCreateDraft);
   server.handle(researchCreateDraftWriteRpc, writeCreateDraft);
   server.handle(researchCreateDraftClearRpc, clearCreateDraft);

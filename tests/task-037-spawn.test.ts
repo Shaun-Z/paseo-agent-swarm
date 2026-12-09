@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GENERATED_LABEL, GENERATED_POLICY, effectiveGenerated, generatedEntries, generatedHash, generatedKey, generatedPromptFile, generatedStore, finishGeneratedApproval, reserveGeneratedSession, writeGeneratedIntent, writeGeneratedMirror } from "../server/generated-layer";
 import { generatedMemberProfile } from "../server/generated-members";
 import { readGeneratedEvents } from "../server/generated-events";
@@ -23,6 +23,8 @@ import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 import { flush, hold } from "./fixtures/async";
+import { shadowRuntime, startShadowRuntime } from "../server/shadow/runtime";
+import { nodeId, suffix, swarmId } from "./kernel-client/fake-kernel";
 
 const originalPaseoHome = process.env.PASEO_HOME;
 const cleanups: Array<() => Promise<void>> = [];
@@ -198,6 +200,44 @@ describe("TASK-037 1b. policy RPC and empty stop-all", () => {
 });
 
 describe("TASK-037 2. auto spawn, parentage, feed and grant escalation", () => {
+  it.skipIf(process.platform !== "linux")("captures a pending spawn before the approval in the same window and run", async () => {
+    const h = await setupTeam();
+    const close = startShadowRuntime();
+    try {
+      const runtime = shadowRuntime(h.ctx.paseo)!;
+      const initial = await runtime.control.initialize(h.ctx.paseo);
+      const projectId = h.f.projects[0]!.id, workspaceId = "wks";
+      await runtime.control.update(h.ctx.paseo, initial.revision, { id: randomUUID(), action: "test" }, index => {
+        index.credentials = { generation: randomUUID(), nodeId, operator: `op_${suffix}`, observer: `obs_${suffix}` };
+        index.enrolments.push({ key: randomUUID(), projectId, workspaceId, teamId: h.team.id, definition: ".agents/swarm.yaml",
+          placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId, kernelProjectId: `proj_${suffix}`, swarmId,
+          baselineRevision: 1, baselineTrusted: true, window: { id: `win_${suffix}`, openedAt: Date.now(), controlRevision: 1 } });
+      });
+      type Evidence = { observation_id: string; operation?: string; stage?: string; capture: { run_id: string; ordinal: number };
+        data: { proposal_ref?: string }; native?: { outcome: string } };
+      const wire: Evidence[] = [];
+      vi.spyOn(runtime.kernel, "observer").mockResolvedValue({ request: async (method: string, params: { observations: Evidence[] }) => {
+        if (method !== "shadow.submit") return {};
+        wire.push(...params.observations);
+        return { results: params.observations.map(row => ({ observation_id: row.observation_id, status: "recorded" })) };
+      } } as Awaited<ReturnType<typeof runtime.kernel.observer>>);
+      const pending = await h.spawnTool!.execute(args(), { agent: { id: h.lead.id, workspaceId } } as never);
+      expect(pending.structuredContent).toMatchObject({ status: "pending" });
+      const view = (await readSwarmProposals({ workspaceId }, h.ctx)).proposals.find(p => p.kind === "spawn");
+      if (!view || view.kind !== "spawn") throw new Error("Missing pending spawn");
+      await expect(approveSpawnProposal({ workspaceId, proposalId: view.proposalId, proposalHash: view.proposalHash }, h.ctx))
+        .resolves.toMatchObject({ status: "spawned" });
+      await vi.waitFor(() => expect(wire.some(row => row.operation === "spawn_approval" && row.stage === "outcome")).toBe(true), { timeout: 5000 });
+      const spawn = wire.find(row => row.operation === "spawn" && row.stage === "submit")!;
+      const approval = wire.find(row => row.operation === "spawn_approval" && row.stage === "submit")!;
+      expect(spawn.native?.outcome).toBe("queued");
+      expect(spawn.data.proposal_ref).toBe(view.proposalId);
+      expect(approval.data.proposal_ref).toBe(view.proposalId);
+      expect(spawn.capture.run_id).toBe(approval.capture.run_id);
+      expect(spawn.capture.ordinal).toBeLessThan(approval.capture.ordinal);
+    } finally { await close(); }
+  });
+
   it("auto-spawns a Claude child with parent/depth provenance and a typed spawned event", async () => {
     const h = await setupTeam({ policy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] } });
     expect(h.spawnTool).toBeDefined();
