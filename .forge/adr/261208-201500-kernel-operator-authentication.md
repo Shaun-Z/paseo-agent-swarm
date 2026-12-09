@@ -64,6 +64,17 @@ Paseo 的通用插件 RPC 也能被成员 agent 调用，插件无法从 RPC 本
 
 细节见 `kernel/docs/phase2-shadow-design.md` §2。
 
+## 第三阶段的口令方案（人类决定，2026-12-09）
+
+人类在 Q2-A 的两种做法中选择**终端口令**（方案 B 的变体），作为进入第三阶段的门槛：
+
+- 口令不经过 Paseo UI 或插件 RPC。人类在主机终端运行现有的本地确认命令（`swarm-kernel` CLI）时，CLI 不回显地读取口令。
+- kernel home 里只保存口令的 Argon2id 慢哈希（RustCrypto `argon2` crate，MIT/Apache-2.0，纯 Rust，无原生构建步骤；Lead 批准该依赖）。
+- 验证通过后，kernel 签发一个短期 operator 会话，只绑定这一次被批准的操作（操作、Swarm、版本号、候选摘要、操作 ID、过期时间），不能用于其他操作。
+- 审计事件记录认证方式 `token+passphrase`。只有这种方式提交的基线和切换操作，才能算作第三阶段证据。
+- 剩余风险：没有沙箱的同用户成员如果能改写 kernel 二进制或读取终端输入，仍可绕过（R1）。OS 隔离（方案 C）可作为可选的部署加固，不是门槛。
+- 口令的设置、更换和找回，以及会话的有效期，在第三阶段设计中写入 SPEC §12。
+
 ## 对协议的影响
 
 - 无论选哪一项，线协议不变：operator 仍然在握手时用 `auth{token}` 认证。B 只是在 kernel 里给“签发短期 operator 会话”加一个前置条件。
