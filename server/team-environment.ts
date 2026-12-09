@@ -3,7 +3,7 @@ import { createSpawnMemberTool, createTerminateMemberTool } from "./swarm-spawn"
 import { allowsSwarmTool, canProposeModelGuide, canReadModelGuide, memberRole } from "../shared/swarm-grants";
 import { generatedCodexPaseoTools, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL } from "../shared/swarm-spawn";
 import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, realpath } from "./guarded-files";
 import { join, resolve } from "node:path";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { PROJECT_STATE_TEMPLATE, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, teamProjectState, teamPromptsDirectory, teamStateDirectory, type TeamStorageRoot } from "../shared/team-storage";
@@ -19,6 +19,7 @@ import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexSta
 
 import { SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
+import { nativeOutcome, shadowRuntime } from "./shadow/runtime";
 
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
 export function teamEnvironment(root: string, teamId: string, store: TeamStorageRoot) {
@@ -132,6 +133,13 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       wrap = codexLaunchWrap(codexSandbox(providerProfile.options.sandbox_mode), observation, enabled.length ? request.agentId : undefined,
         enabled.length ? enabled : undefined);
     }
+    const custody = { projectId: project.id, workspaceId: request.workspaceId, teamId: team.id };
+    const shadow = shadowRuntime(paseo);
+    const placement = shadow?.control.enrolled(custody);
+    if (placement && agent) shadow?.observer.fact(custody, "session_bound", { member_id: memberId, agent_ref: request.agentId,
+      provider: request.provider, generation: placement.placementRevision });
+    nativeOutcome(paseo, custody, "agent_open", "allow", { member_id: memberId, agent_ref: request.agentId,
+      provider: request.provider, wake_source: "open", placement_known: true });
     return {
       ...request,
       ...(wrap ? { wrap } : {}),

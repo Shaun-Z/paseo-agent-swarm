@@ -5,6 +5,7 @@ import { AgentDashboard } from "./client/AgentDashboard";
 import { messages } from "./client/i18n";
 import { TeamHeaderIcon, TeamHeaderPopover } from "./client/TeamHeaderButton";
 import { TeamPanel } from "./client/TeamPanel";
+import { ShadowPanel } from "./client/ShadowPanel";
 import { subscribeTeamChanges } from "./client/team-cache";
 import { SCREEN_ID, TeamScreen, TeamSidebarItem } from "./client/TeamScreen";
 import { teamProjectsRpc } from "./shared/research-rpc";
@@ -25,6 +26,7 @@ export default function contribute(client: PluginClientContext) {
     ),
   });
   client.addWorkspacePanel({ id: "team", title: messages.message("panelTitle"), icon: "Users", locations: ["workspace"], Component: props => <TeamPanel {...props} openDashboard={() => client.openPanel("agent-dashboard", { workspaceId: props.workspaceId })} /> });
+  client.addWorkspacePanel({ id: "swarm-shadow", title: messages.message("shadow.title"), icon: "Activity", locations: ["workspace"], Component: ShadowPanel });
   client.addScreen({ id: SCREEN_ID, title: messages.message("commandTitle"), Component: (props) => <TeamScreen {...props} openTeamPanel={(workspaceId) => client.openPanel("team", { workspaceId })} /> });
   client.addSidebarHeaderItem({ id: "team", title: messages.message("commandTitle"), Component: TeamSidebarItem });
   client.addCommandCenterItem({

@@ -1,19 +1,20 @@
 import { resolveTeamWorkspaces, type TeamWorkspace } from "./team-workspaces";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "./guarded-files";
 import { join } from "node:path";
 import { workspaceLabel } from "../shared/apply-plan";
 import { PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { DEFINITION_DIRECTORIES, PACKAGE_DEFINITIONS, SINGLE_DEFINITIONS, SWARMS_DIR, swarmPackageDirectory } from "../shared/swarm-paths";
 import type { teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
 import { allPages } from "./pagination";
-import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock } from "./research-team";
+import { applyResearchUnlocked, atomic, researchContext, withProjectWriteLock, type AppliedPlacement } from "./research-team";
 import { isTeamConfigFile, parseTeamConfig, serializeTeamConfig } from "./team-config";
 import { projectImportText } from "./project-files";
 import { activeGenerated, effectiveGenerated } from "./generated-layer";
 import { existingRuntimeFile } from "./swarm-paths";
 import { readResearchRuntimeFile } from "./team-runtime";
+import { knownPlacement, observeNative, observedEffect, updateObservedPlacement } from "./shadow/runtime";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -149,10 +150,19 @@ export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<t
     const source = await readFile(join(project.root, file), "utf8");
     const runtime = await existingRuntimeFile(project.root, own.team.id).catch(() => null);
     const saved = runtime ? await readResearchRuntimeFile(project.root, runtime).catch(() => null) : null;
-    await atomic(join(project.root, file), serializeTeamConfig(file, { ...own.team, workspace: title }, source));
-    // Explicit Reconnect moves the binding; implicit title resolution must never do so.
-    if (runtime && saved && saved.workspaceId !== workspaceId) await atomic(join(project.root, runtime), JSON.stringify({ ...saved, workspaceId }, null, 2) + "\n");
-    return { ok: true, files: [file] };
+    const placement = knownPlacement(paseo, projectId, file);
+    const observe = placement?.teamId === own.team.id ? observeNative(paseo, placement, "reconnect") : undefined;
+    return observedEffect(observe, { scope: "workspace", changes: [] }, async () => {
+      await atomic(join(project.root, file), serializeTeamConfig(file, { ...own.team, workspace: title }, source));
+      // Explicit Reconnect moves the binding; implicit title resolution must never do so.
+      if (runtime && saved && saved.workspaceId !== workspaceId) {
+        await atomic(join(project.root, runtime), JSON.stringify({ ...saved, workspaceId }, null, 2) + "\n");
+        if (placement?.workspaceId === saved.workspaceId) updateObservedPlacement(paseo, projectId, file, own.team.id, workspaceId);
+      }
+      return { ok: true as const, files: [file] };
+    }, () => ({ scope: "workspace", changes: (saved?.members ?? []).slice(0, 64).map(member => ({ member_id: member.id,
+      old_agent_ref: member.agentId, new_agent_ref: member.agentId, result: "unchanged" })),
+      total: saved?.members.length ?? 0, truncated: (saved?.members.length ?? 0) > 64 }));
   });
 }
 export async function restoreTeam({ projectId, file }: RpcInput<typeof teamRestoreRpc>, ctx: PluginHandlerContext): Promise<RpcOutput<typeof teamRestoreRpc>> {
@@ -163,6 +173,16 @@ export async function restoreTeam({ projectId, file }: RpcInput<typeof teamResto
     if (errors.length) throw new Error(errors.join("\n"));
     const own = context.listing.teams.find(entry => entry.file === file);
     if (!own) throw new Error(`${file} is not a swarm file of ${project.name}.`);
-    return applyResearchUnlocked(context, own.team, {}, ctx.paseo);
+    const placement = knownPlacement(ctx.paseo, projectId, file);
+    const observe = placement?.teamId === own.team.id ? observeNative(ctx.paseo, placement, "restore") : undefined;
+    let members: AppliedPlacement[] = [];
+    return observedEffect(observe, { scope: "workspace", changes: [] }, async () => {
+      const result = await applyResearchUnlocked(context, own.team, {}, ctx.paseo, {
+        observePlacement: observe && (placements => { members = placements; }),
+      });
+      if (placement?.teamId === own.team.id) updateObservedPlacement(ctx.paseo, projectId, file, own.team.id, result.workspaceId);
+      return result;
+    }, () => ({ scope: "workspace", changes: members.slice(0, 64).map(member => ({ member_id: member.member_id,
+      new_agent_ref: member.agent_ref, result: "changed" })), total: members.length, truncated: members.length > 64 }));
   });
 }

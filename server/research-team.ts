@@ -6,7 +6,7 @@ import { writeDraftPrompts } from "./draft-prompt-writes";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, realpath, rename, unlink, writeFile } from "./guarded-files";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { z } from "zod";
@@ -34,6 +34,8 @@ import { teamConcurrencyStatus } from "./team-messenger";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
+import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
+import { digest, policyProjection } from "./shadow/policy";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -282,7 +284,9 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     ...(concurrencyStatus ? { concurrencyStatus } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */
-export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
+export type AppliedPlacement = { member_id: string; agent_ref: string; provider: string; live: boolean };
+export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean;
+  archiveStaleSessions?: boolean; observePlacement?: (members: AppliedPlacement[]) => void; observeDefinition?: (digest: string) => void } = {}) {
   const { project, workspaces, workspace, listing, own, resolution } = context;
   const { resetId, storageOriginId, approval } = options;
   const key = (value: string) => value.trim().toLowerCase();
@@ -403,11 +407,14 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
     const source = sameWorkspace ? await readFile(join(project.root, file), "utf8") : undefined;
     const workspaceOnly = source !== undefined && sameWorkspace && spec.workspace !== sameWorkspace.team.workspace &&
       canonical({ ...spec, workspace: sameWorkspace.team.workspace }) === canonical(sameWorkspace.team);
+    let text: string;
     if (workspaceOnly) {
       const raw = parseTeamConfig(file, source);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("The swarm definition changed while applying. Reload and try again.");
-      await atomic(join(project.root, file), serializeCommentedConfig(file, { ...raw, workspace: spec.workspace }, source, undefined, true));
-    } else await atomic(join(project.root, file), serializeTeamConfig(file, spec, source));
+      text = serializeCommentedConfig(file, { ...raw, workspace: spec.workspace }, source, undefined, true);
+    } else text = serializeTeamConfig(file, spec, source);
+    await atomic(join(project.root, file), text);
+    options.observeDefinition?.(digest(text));
   }
   const guideWarning = options.seedModelGuide ? await seedProjectModelGuide(root) : undefined;
   await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
@@ -456,17 +463,29 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
     }
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
+  if (options.observePlacement) options.observePlacement(directory.members.map(member => ({ member_id: member.id,
+    agent_ref: member.agentId, provider: team.members.find(candidate => candidate.id === member.id)!.launchSnapshot.provider, live: true })));
   return { workspaceId, workspace: workspaceLabel(leadWorkspace), orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
     emptyPromptRoles: team.roles.filter(role => !role.promptFiles.length).map(role => role.name),
     ...(guideWarning ? { warnings: [guideWarning] } : {}), ...(staleSessions.size ? { staleSessionsArchived: [...staleSessions] } : {}) };
 }
-export async function applyResearch({ team: input, bindings, storageOriginId, promptWrites, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
+type ApplyApproval = { sourceDigest: string; policyDigest: string; file: string; projectId: string;
+  observePlacement?: (members: AppliedPlacement[]) => void; observeDefinition?: (digest: string) => void };
+export async function applyResearch({ team: input, bindings, storageOriginId, promptWrites, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext,
+  approval?: ApplyApproval): Promise<RpcOutput<typeof researchApplyRpc>> {
   const team = PackageResearchTeamSchema.parse(input);
   const origin = ResearchIdSchema.optional().parse(storageOriginId);
   const project = await projectOf(paseo, target);
   return withProjectWriteLock(project.root, async () => {
     const context = await researchContext(target, paseo, project);
     const existing = context.own?.team;
+    if (approval) {
+      const source = existing && context.own?.file === approval.file && context.project.id === approval.projectId &&
+        await projectImportText(project.root, context.own.file);
+      if (typeof source !== "string" || digest(source) !== approval.sourceDigest) {
+        throw new Error("The saved Swarm changed after the host approved Apply.");
+      }
+    }
     if (promptWrites?.length) {
       if (existing || (!context.workspace && teamForWorkspaceTitle(context.resolution, team.workspace))) throw new Error("Prompt text can be applied only when creating a new swarm.");
       const validated = ResearchTeamSchema.parse(team);
@@ -475,7 +494,14 @@ export async function applyResearch({ team: input, bindings, storageOriginId, pr
     }
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
     const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy, concurrency: existing.concurrency } : team;
-    const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true, archiveStaleSessions: true });
+    if (approval && policyProjection(spec).policyDigest !== approval.policyDigest) throw new Error("The effective Policy changed after approval.");
+    const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true,
+      archiveStaleSessions: true, observePlacement: approval?.observePlacement, observeDefinition: approval?.observeDefinition });
+    if (!approval && context.workspace) {
+      const scope = { projectId: project.id, workspaceId: context.workspace.id, teamId: spec.id };
+      shadowRuntime(paseo)?.observer.gap(scope, "apply_without_approval");
+      observedDefinitionChange(paseo, scope, "other");
+    }
     try {
       await clearStoredCreateDraft(project.root, target);
       await clearStoredCreateDraft(project.root, { workspaceId: result.workspaceId });
@@ -544,6 +570,7 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
     }
     const comments = directory ? await readFile(join(project.root, file), "utf8") : /\.ya?ml$/i.test(sourceFile) ? source : undefined;
     for (const write of await researchDefinitionWrites(project.root, project.id, target.workspaceId, file, own?.team ?? null, team, comments)) await atomic(join(project.root, write.file), write.text);
+    observedDefinitionChange(paseo, { projectId: project.id, workspaceId: target.workspaceId, teamId: team.id }, "load");
     return { file: join(project.root, file), team };
   });
 }
@@ -578,9 +605,22 @@ export async function resetResearchMember({ workspaceId, memberId }: RpcInput<ty
     const { own } = context;
     if (!own) throw new Error("Unknown swarm member");
     const generated = await activeGenerated(await realpath(project.root), project.id, own.team, workspaceId);
-    if (!effectiveGenerated(own.team, generated).team.members.some(member => member.id === memberId)) throw new Error("Unknown swarm member");
-    await applyResearchUnlocked(context, own.team, {}, paseo, { resetId: memberId });
-    const directory = await readResearchRuntime(project.root, own.team.id);
-    return { agentId: directory!.members.find(member => member.id === memberId)!.agentId };
+    const scope = { projectId: project.id, workspaceId, teamId: own.team.id };
+    const observe = observeNative(paseo, scope, "reset");
+    if (!effectiveGenerated(own.team, generated).team.members.some(member => member.id === memberId)) {
+      observe?.("submit", "deny", { member_id: memberId, result: "refused" });
+      throw new Error("Unknown swarm member");
+    }
+    return observedEffect(observe, { member_id: memberId, result: "unchanged" }, async () => {
+      await applyResearchUnlocked(context, own.team, {}, paseo, { resetId: memberId });
+      const directory = await readResearchRuntime(project.root, own.team.id);
+      return { agentId: directory!.members.find(member => member.id === memberId)!.agentId };
+    }, value => {
+      const shadow = shadowRuntime(paseo), placement = shadow?.control.enrolled(scope);
+      const provider = effectiveGenerated(own.team, generated).team.members.find(member => member.id === memberId)?.launchSnapshot.provider;
+      if (placement && provider) shadow?.observer.fact(scope, "session_bound", { member_id: memberId, agent_ref: value.agentId,
+        provider, generation: placement.placementRevision });
+      return { member_id: memberId, result: "changed", new_agent_ref: value.agentId };
+    });
   });
 }

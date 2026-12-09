@@ -23,10 +23,9 @@ export interface HelloResult extends HelloSelection, Record<string, unknown> {
   readonly proof: string;
 }
 
-export interface KernelPrincipal {
-  readonly kind: "operator" | "driver";
-  readonly id: string;
-}
+export type KernelPrincipal =
+  | { readonly kind: "operator" | "driver"; readonly id: string }
+  | { readonly kind: "observer"; readonly id: string; readonly operator: string };
 
 const crockford = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 export function identifier(value: unknown, prefix: string): value is string {
@@ -103,8 +102,14 @@ export function verifyHello(hello: Hello, result: Record<string, unknown>, insta
   return reply;
 }
 
-export function readAuth(result: Record<string, unknown>, role: KernelRole) {
+export function readAuth(result: Record<string, unknown>, role: KernelRole, version = "0.1"): { principal: KernelPrincipal; scopes: string[] } {
   const { principal, scopes } = result;
+  if (role === "observer" && version === "0.2" && fields(result, ["principal", "scopes"]) &&
+      isObject(principal) && fields(principal, ["kind", "id", "operator"]) && principal.kind === "observer" &&
+      identifier(principal.id, "obs") && identifier(principal.operator, "op") &&
+      uniqueStrings(scopes, 256, entry => identifier(entry, "swarm"))) {
+    return { principal: { kind: role, id: principal.id, operator: principal.operator }, scopes };
+  }
   if (!fields(result, ["principal", "scopes"]) || (role !== "driver" && role !== "operator") ||
       !isObject(principal) || !fields(principal, ["kind", "id"]) || principal.kind !== role ||
       !identifier(principal.id, role === "driver" ? "drv" : "op") ||

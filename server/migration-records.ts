@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import { MigrationConfirmSchema, MigrationPreviewSchema } from "../shared/member-migration";

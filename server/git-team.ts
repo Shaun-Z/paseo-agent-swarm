@@ -2,7 +2,8 @@ import { teamForWorkspaceTitle } from "./team-workspaces";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
-import { link, mkdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, realpath, rename, rm, unlink, writeFile } from "./guarded-files";
+import { observedDefinitionChange } from "./shadow/runtime";
 import { dirname, join, relative } from "node:path";
 import type { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc } from "../shared/research-rpc";
 import { gitChange, gitTeamChanges, mergeGitTeam, type GitChange } from "../shared/git-team";
@@ -184,6 +185,7 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     const ignore = await teamIgnoreWrite(source.root, plan.store);
     if (ignore) writes.unshift(ignore);
     await writeTransaction(source.root, writes);
+    if (workspaceId) observedDefinitionChange(paseo, { projectId: project.id, workspaceId, teamId: team.id }, "git_import");
     plans.delete(input.planId);
     return { file: join(source.root, plan.file), team, changedFiles: writes.map(write => relative(source.root, join(source.root, write.file)).replace(/\\/g, "/")) };
   }));

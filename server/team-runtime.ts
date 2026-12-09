@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import { existingRuntimeFile } from "./swarm-paths";

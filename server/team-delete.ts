@@ -1,6 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { lstat, readdir, realpath, rm, unlink } from "node:fs/promises";
+import { lstat, readdir, realpath, rm, unlink } from "./guarded-files";
+import { knownPlacement, shadowRuntime, updateObservedPlacement } from "./shadow/runtime";
 import { join } from "node:path";
 import type { teamDeletePreviewRpc, teamDeleteRpc } from "../shared/research-rpc";
 import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
@@ -159,7 +160,16 @@ export async function deleteTeam({ projectId, file, keepRecords = true, archiveW
             await rm(absolute, { recursive: true, force: true });
           } else await unlink(absolute);
           result.deletedPaths.push(path);
-          if (path === file) result.files.push(file);
+          if (path === file) {
+            result.files.push(file);
+            const placement = knownPlacement(paseo, projectId, file);
+            if (placement?.teamId === plan.teamId) {
+              const observer = shadowRuntime(paseo)?.observer;
+              observer?.fact(placement, "definition_drift", { source: "destroy", provenance: "observed" });
+              observer?.distrust(placement);
+              updateObservedPlacement(paseo, projectId, file, plan.teamId);
+            }
+          }
         }
         if (plan.storagePaths.includes(path)) {
           result.keptRecordPaths = result.keptRecordPaths.filter(record => !record.startsWith(`${path}/`));

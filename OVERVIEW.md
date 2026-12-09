@@ -129,7 +129,11 @@ English, Korean, Japanese and Simplified Chinese UI text are included. Daemon-si
 
 The plugin reads Project, Workspace, provider, Profile and agent metadata; local prompt files; and member conversation histories. It writes swarm definitions and a local member directory. Member prompts and task content are processed by the selected model providers under their normal behavior. Model turns consume provider usage. The plugin runs no separate external service.
 
+Kernel observation starts off for every Swarm. An Operator can enrol a Swarm, enable Shadow and apply a baseline through host-local approval. Shadow sends bounded decision metadata to a separately started local kernel. Prompt and message text stay on the native path. The kernel stores comparison evidence outside the Project. Paseo continues to deliver messages and the existing Feed continues to show them during kernel outages.
+
 ## Limitations
+
+- Shadow provisioning currently requires Linux and procfs. Other hosts continue to use native delivery. Shadow reports show which plugin operations were compared and which observations are missing, late or expired. Native sends and model consumption are outside that comparison. An unsandboxed member running as the daemon's OS user can access local Operator authority and tamper with evidence.
 
 - External file writes can race prompt creation: an interrupted Apply may leave newly created prompt files while the definition and sessions stay unchanged; retrying the same draft reuses identical content.
 

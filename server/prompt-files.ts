@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { readdir, realpath } from "node:fs/promises";
+import { readdir, realpath } from "./guarded-files";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { researchPromptFilesRpc } from "../shared/research-rpc";
 import { projectOf } from "./team-directory";

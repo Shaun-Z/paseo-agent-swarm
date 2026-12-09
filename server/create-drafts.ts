@@ -1,7 +1,7 @@
 import { teamForWorkspaceTitle, type TeamWorkspace, type TeamWorkspaceResolution } from "./team-workspaces";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { readdir } from "node:fs/promises";
+import { readdir } from "./guarded-files";
 import { join } from "node:path";
 import { CreateDraftRecordSchema, CreateDraftStateSchema, type CreateTarget, researchCreateDraftReadRpc, researchCreateDraftWriteRpc, researchCreateDraftClearRpc, researchCreateDraftDiscardRpc, researchCreateDraftListRpc } from "../shared/create-draft";
 import { workspaceLabel } from "../shared/apply-plan";

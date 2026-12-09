@@ -21,9 +21,18 @@ import { confirmMemberPromotion, previewMemberPromotion } from "./server/member-
 import { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "./shared/research-rpc";
 import { removeGeneratedMember } from "./server/swarm-spawn";
 import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTeamConcurrency } from "./server/team-messenger";
+import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
+import { consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowState } from "./server/shadow/operator";
+import { shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
+  const stopShadow = startShadowRuntime(recoverShadow);
+  server.handle(shadowStateRpc, shadowState);
+  // These RPCs enforce host approval themselves. Agent tools receive only the observation sink.
+  server.handle(shadowPrepareRpc, prepareShadow);
+  server.handle(shadowConsumeRpc, consumeShadow);
+  server.handle(shadowDiagnosticsRpc, shadowDiagnostics);
   server.handle(researchCreateDraftReadRpc, readCreateDraft);
   server.handle(researchCreateDraftWriteRpc, writeCreateDraft);
   server.handle(researchCreateDraftClearRpc, clearCreateDraft);
@@ -36,6 +45,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
   const stopConcurrency = registerConcurrencyHooks(server);
   server.addHook("agent.open.before", (input, context) => {
+    shadowRuntime(context.paseo);
     void resumeConcurrencyOnOpen(input.request, context.paseo).catch(() => {});
     return teamSessionEnvironment(input, context);
   });
@@ -69,5 +79,5 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamDeleteRpc, deleteTeam);
   server.handle(teamReconnectRpc, reconnectTeam);
   server.handle(teamRestoreRpc, restoreTeam);
-  return async () => { stopConcurrency(); await cleanupGitImports(); };
+  return async () => { stopConcurrency(); await stopShadow(); await cleanupGitImports(); };
 }

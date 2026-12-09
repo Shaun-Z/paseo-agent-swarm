@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readdir } from "./guarded-files";
 import { join } from "node:path";
 import { GeneratedFeedEventSchema, type GeneratedFeedEvent } from "../shared/swarm-spawn";
 import { generatedHash, type GeneratedIntent } from "./generated-layer";

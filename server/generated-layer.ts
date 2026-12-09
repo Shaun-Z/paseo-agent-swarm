@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath } from "./guarded-files";
 import { isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 import { MemberSelectionSchema } from "../shared/generated-receipt";

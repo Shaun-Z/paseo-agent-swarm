@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { realpath } from "./guarded-files";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamStateDirectory } from "../shared/team-storage";

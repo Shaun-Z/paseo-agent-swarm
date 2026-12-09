@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { realpath } from "./guarded-files";
+import { observedDefinitionChange } from "./shadow/runtime";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { CONFIG_LABEL, PackageResearchTeamSchema, ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
@@ -169,6 +170,7 @@ export async function confirmMemberPromotion(input: RpcInput<typeof researchProm
       }
       if (await projectImportText(root, own.file) !== source) throw new Error("The Swarm definition changed. Preview the promotion again.");
       await writeProjectFile(root, own.file, plan.definition);
+      observedDefinitionChange(paseo, { projectId: project.id, workspaceId, teamId: own.team.id }, "promotion");
     }
     await commitPromotion(store, promotionId);
     const runtimePath = await existingRuntimeFile(root, own.team.id);

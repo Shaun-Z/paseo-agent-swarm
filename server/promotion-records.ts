@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readdir } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import { ResearchIdSchema } from "../shared/research-team";

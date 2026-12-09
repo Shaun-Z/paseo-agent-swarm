@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, unlink } from "./guarded-files";
 import { join } from "node:path";
 import { CreateDraftRecordSchema, type CreateTarget } from "../shared/create-draft";
 import { SWARM_RUNTIME_ROOT } from "../shared/swarm-paths";

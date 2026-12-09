@@ -18,6 +18,8 @@ export type { KernelPrincipal, KernelRole } from "./handshake";
 const methods = [
   "policy.commit", "policy.get", "swarm.register", "session.bind", "message.send", "message.get", "message.list",
   "driver.lease", "driver.report", "driver.reconcile", "driver.occupancy", "delivery.resolve",
+  "shadow.window.open", "shadow.window.close", "shadow.window.discard", "shadow.windows", "shadow.submit",
+  "shadow.gap", "shadow.report", "shadow.stages",
 ] as const;
 // Keep automatic retries close to the original attempt and within the kernel's retention window.
 const SEND_RETRY_WINDOW_MS = 60_000;
@@ -48,6 +50,7 @@ export interface KernelClientOptions {
   readonly kernelHome: string;
   readonly role: KernelRole;
   readonly token: string;
+  readonly expectedNodeId?: string;
   readonly versions?: readonly string[];
   readonly capabilities?: readonly string[];
   readonly transport?: KernelTransport;
@@ -153,6 +156,9 @@ export class KernelClient {
     const send = (connection: KernelConnection) => connection.exchange(method, snapshot, this.#requestMs,
       method === "message.send" ? readSendResult : undefined);
     const { connection, session } = await this.#connection();
+    if (method.startsWith("shadow.") && session.version !== "0.2") {
+      throw new KernelClientError("unsupported_version", "The kernel does not support shadow mode on this connection.");
+    }
     const started = Date.now();
     try {
       return await send(connection);
@@ -234,9 +240,10 @@ export class KernelClient {
     signal.addEventListener("abort", abort, { once: true });
     try {
       const reply = verifyHello(hello, await connection.exchange("hello", hello), discovery.instanceId, discovery.secret);
+      if (settings.expectedNodeId && settings.expectedNodeId !== reply.node_id) throw unavailable();
       let auth: ReturnType<typeof readAuth> | undefined;
       await connection.exchange("auth", { token: settings.token }, undefined, result => {
-        auth = readAuth(result, settings.role);
+        auth = readAuth(result, settings.role, reply.version);
         connection.activate(reply.max_frame);
       });
       signal.throwIfAborted();

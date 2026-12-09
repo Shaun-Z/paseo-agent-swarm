@@ -1,4 +1,4 @@
-import { lstat } from "node:fs/promises";
+import { lstat } from "./guarded-files";
 import { join } from "node:path";
 import { RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
 import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory, type TeamStorageRoot } from "../shared/team-storage";

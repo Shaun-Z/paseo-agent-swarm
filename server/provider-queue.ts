@@ -1,10 +1,14 @@
-import { readFile } from "node:fs/promises";
+import { readFile } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import type { ConcurrencyPolicy } from "../shared/concurrency-policy";
 import { StructuredFeedMessageSchema } from "../shared/team-feed";
 import { messageOutboxStore } from "./generated-layer";
 import { projectFileInfo, writeProjectFile } from "./project-files";
+import type { ObservationData, Outcome, Stage } from "./shadow/observer";
+
+type QueueObservation = (operation: "drain" | "expiry") => ((stage: Stage, outcome: Outcome, data: ObservationData) => void) | undefined;
+const EXPIRY_CAPTURE_BATCH = 128;
 
 export type QueueScope = { root: string; projectId: string; teamId: string; workspaceId: string };
 const ItemSchema = z.object({
@@ -41,13 +45,31 @@ export type MessageOutbox = Awaited<ReturnType<typeof openMessageOutbox>>;
 export const isWaiting = (item: QueueItem) => item.status === "queued" || item.status === "sending";
 export const deliveryStatusOf = (item: QueueItem) => item.status === "sending" ? "queued" : item.status;
 
-export async function expireOverdueMessages(outbox: MessageOutbox, now: number) {
+export async function expireOverdueMessages(outbox: MessageOutbox, now: number, capture?: QueueObservation, dropped?: (count: number) => void) {
   const overdue = outbox.items.filter(item => isWaiting(item) && now >= item.expiresAt);
+  const observations = capture && overdue.slice(0, EXPIRY_CAPTURE_BATCH).map(item => expiryObservation(item, now, capture));
+  if (capture && overdue.length > EXPIRY_CAPTURE_BATCH) dropped?.(overdue.length - EXPIRY_CAPTURE_BATCH);
   for (const item of overdue) {
     item.status = item.status === "sending" ? "uncertain" : "expired";
     item.expiryReason = "timeout";
   }
-  if (overdue.length) await outbox.save();
+  if (overdue.length) {
+    try { await outbox.save(); }
+    catch (error) {
+      observations?.forEach(finish => finish?.("failed"));
+      throw error;
+    }
+    observations?.forEach(finish => finish?.("written"));
+  }
+}
+
+export function expiryObservation(item: QueueItem, now: number, capture?: QueueObservation) {
+  const observe = capture?.("expiry");
+  if (!observe) return;
+  const outcome = item.status === "sending" ? "uncertain" : "expired";
+  const lineage = { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
+  observe("expiry", outcome, { ...lineage, deadline_ms: item.expiresAt, now_ms: now, was_handed_off: outcome === "expired" ? "failed" : "unavailable" });
+  return (persisted: "written" | "failed") => observe("outcome", persisted === "written" ? outcome : "error", { ...lineage, terminal_state: outcome, persisted });
 }
 
 export function providerCounts(items: readonly QueueItem[], sessions: ReadonlyMap<string, QueueSession>, policy?: ConcurrencyPolicy) {
@@ -68,6 +90,7 @@ export function providerCounts(items: readonly QueueItem[], sessions: ReadonlyMa
 
 type Delivery = {
   sessions: Map<string, QueueSession>;
+  capture?: QueueObservation;
   authorized(item: QueueItem): Promise<boolean>;
   send(item: QueueItem): Promise<void>;
   // Ask the daemon about its inbox before taking a fresh session snapshot.
@@ -101,40 +124,61 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
   for (const item of items.filter(isWaiting).sort((a, b) => a.message.seq - b.message.seq)) {
     const id = item.message.toAgentId;
     const target = sessions.get(id);
-    const timedOut = now() >= item.expiresAt;
+    const checkedAt = now();
+    const timedOut = checkedAt >= item.expiresAt;
+    const observe = delivery.capture?.("drain");
+    const lineage = observe && { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
+    const decision = lineage && { ...lineage, from_member_id: item.message.fromMemberId, to_member_id: item.message.toMemberId,
+      provider: item.provider, deadline_ms: item.expiresAt, cap: policy?.perProvider[item.provider], reserved: reserved.get(item.provider)?.size ?? 0 };
     const authorized = !timedOut && target?.provider === item.provider
       ? await delivery.authorized(item).catch(() => undefined) : false;
     if (authorized === undefined) {
+      observe?.("drain", "queued", { ...decision, claimed: false, block: "unknown", unavailable: ["authorization"] });
       // A transient read failure is not a revocation. Keep FIFO and retry that provider.
       blocked.add(item.provider);
       continue;
     }
     if (!authorized) {
+      observe?.("drain", "deny", { ...decision, claimed: false, block: target ? "authorization" : "placement_missing" });
+      const expire = expiryObservation(item, checkedAt, delivery.capture);
       item.status = item.status === "sending" ? "uncertain" : "expired";
       item.expiryReason = timedOut ? "timeout" : "inactive";
-      await save();
+      try { await save(); }
+      catch (error) { expire?.("failed"); throw error; }
+      expire?.("written");
       continue;
     }
     const cap = policy?.perProvider[item.provider];
     if (item.status === "queued" && !target?.running &&
         (blocked.has(item.provider) || (cap !== undefined && (reserved.get(item.provider)?.size ?? 0) >= cap))) {
+      observe?.("drain", "queued", { ...decision, claimed: false, block: blocked.has(item.provider) ? "fifo" : "cap" });
       blocked.add(item.provider);
       continue;
     }
     item.status = "sending";
     item.reserved = true;
     reserve(item.provider, id);
-    await save();
+    try { await save(); }
+    catch (error) { observe?.("drain", "error", { ...decision, claimed: false, block: "unknown" }); throw error; }
+    observe?.("drain", "allow", { ...decision, claimed: true, block: "none" });
     try { await delivery.send(item); }
     catch (error) {
-      if (/agent_request_(?:outcome_unknown|key_conflict)/i.test(String(error))) {
+      const uncertain = /agent_request_(?:outcome_unknown|key_conflict)/i.test(String(error));
+      observe?.("handoff", uncertain ? "uncertain" : "error", { ...lineage, paseo_attempted: true, unavailable: ["paseo_accepted"] });
+      if (uncertain) {
         item.status = "uncertain";
-        await save();
+        try { await save(); }
+        catch (saveError) { observe?.("outcome", "error", { ...lineage, outbox_state: item.status, persisted: "failed" }); throw saveError; }
       }
+      observe?.("outcome", uncertain ? "uncertain" : "error", { ...lineage, outbox_state: item.status,
+        persisted: uncertain ? "written" : "not_applicable" });
       blocked.add(item.provider);
       continue;
     }
+    observe?.("handoff", "handed_off", { ...lineage, paseo_attempted: true, paseo_accepted: true });
     item.status = "delivered";
-    await save();
+    try { await save(); }
+    catch (error) { observe?.("outcome", "error", { ...lineage, outbox_state: item.status, persisted: "failed" }); throw error; }
+    observe?.("outcome", "handed_off", { ...lineage, outbox_state: item.status, persisted: "written" });
   }
 }

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { realpath } from "./guarded-files";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -23,6 +23,7 @@ import { researchContext, withProjectWriteLock } from "./research-team";
 import { parseTeamConfig, serializeCommentedConfig } from "./team-config";
 import { projectOf, teamFileErrors, type Project } from "./team-directory";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
+import { observeNative, observedEffect } from "./shadow/runtime";
 
 export { MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL };
 const denied = { isError: true, text: "The current Role requires swarm.propose or paseo.read to read the model guide." };
@@ -162,11 +163,17 @@ export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
         const project = await toolProject(scope, context);
         if (!project) return denied;
         const actor = await guideActor(scope, project);
-        if (!actor || !actor.chain.every(({ memberId, role }) =>
-          canReadModelGuide(role, actor.team.orchestratorMemberId === memberId))) return denied;
-        const guide = await readProjectModelGuide(project.root);
-        const catalog = await launchCatalog(scope.paseo.providers, project.root);
-        return modelGuideToolView(guide, catalog, input ?? {}, new Date(), project.root);
+        const observe = observeNative(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, "model_guide");
+        const data = { actor_member_id: scope.senderMemberId, action: "read" };
+        if (!actor || !actor.chain.every(({ memberId, role }) => canReadModelGuide(role, actor.team.orchestratorMemberId === memberId))) {
+          observe?.("submit", "deny", data);
+          return denied;
+        }
+        return await observedEffect(observe, data, async () => {
+          const guide = await readProjectModelGuide(project.root);
+          const catalog = await launchCatalog(scope.paseo.providers, project.root);
+          return modelGuideToolView(guide, catalog, input ?? {}, new Date(), project.root);
+        });
       } catch {
         return { isError: true, text: "Could not read the model guide. Check models.yaml and the host provider catalog." };
       }
@@ -185,9 +192,14 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
         const project = await toolProject(scope, context);
         if (!project) return proposalDenied;
         return await withProjectWriteLock(project.root, async () => {
+          const observe = observeNative(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, "model_guide");
+          const data = { actor_member_id: scope.senderMemberId, action: "propose" };
           const actor = await guideActor(scope, project);
           if (!actor || !actor.chain.every(({ memberId, role }) =>
-            canProposeModelGuide(role, actor.team.orchestratorMemberId === memberId))) return proposalDenied;
+            canProposeModelGuide(role, actor.team.orchestratorMemberId === memberId))) {
+            observe?.("submit", "deny", data);
+            return proposalDenied;
+          }
           const { team } = actor;
           const { proposal, issues } = validateModelGuideUpdate(input);
           if (!proposal) return { isError: true, text: issues.map(issue => `${issue.path}: ${issue.message}`).join("\n"), structuredContent: { issues } };
@@ -204,10 +216,16 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
           const text = JSON.stringify(record) + "\n";
           if (utf8Bytes(text) > SIZE_LIMIT) return { isError: true, text: "The proposal diff exceeds 512 KiB. Split it into smaller updates." };
           const directory = await proposalDirectory(project.root, scope.teamId);
-          if (!await writeProjectFile(project.root, `${directory}/${id}.json`, text, false)) {
-            return { isError: true, text: "Could not allocate a proposal ID. Try submitting again." };
-          }
-          return { text: `Proposal ${id} saved for review.`, structuredContent: { proposalId: id } };
+          const evidence = { ...data, proposal_ref: id, baseline_digest: `sha256:${record.baseline}` };
+          observe?.("submit", "allow", evidence);
+          try {
+            if (!await writeProjectFile(project.root, `${directory}/${id}.json`, text, false)) {
+              observe?.("outcome", "error", evidence);
+              return { isError: true, text: "Could not allocate a proposal ID. Try submitting again." };
+            }
+            observe?.("outcome", "allow", evidence);
+            return { text: `Proposal ${id} saved for review.`, structuredContent: { proposalId: id } };
+          } catch (error) { observe?.("outcome", "error", evidence); throw error; }
         });
       } catch {
         return { isError: true, text: "Could not store the model guide proposal. Check models.yaml and the swarm proposal directory." };
@@ -284,52 +302,57 @@ export async function reviewModelGuideProposal(
   return withProjectWriteLock(root, async () => {
     const { listing, own } = await researchContext({ workspaceId }, paseo, { ...project, root });
     if (!own || teamFileErrors(listing, own.file).length) throw new Error("The Workspace has no valid Swarm definition.");
+    const observe = observeNative(paseo, { projectId: project.id, workspaceId, teamId: own.team.id }, "model_guide");
+    const evidence = { action: "review", proposal_ref: id };
     const dir = await proposalDirectory(root, own.team.id);
     const record = await readRecord(root, `${dir}/${id}.json`, ModelGuideRecordSchema).catch(() => null);
     if (!record || record.id !== id || proposalSecretIssues(record.schemaVersion === 3 ?
       [record.proposal, record.changes, record.resolvedConflicts, record.settingsChange] : [record.proposal, record.changes]).length) {
+      observe?.("submit", "deny", evidence);
       throw new Error("Model guide proposal not found.");
     }
-    const status = decision === "approve" ? "approved" : "rejected";
-    const previous = await readRecord(root, reviewPath(dir, id), ReviewSchema).catch(() => { throw new Error("The proposal review record is invalid."); });
-    if (previous) {
-      if (previous.status !== status) throw new Error("The proposal was already reviewed.");
-      return { status };
-    }
-    const approval = await readRecord(root, approvalPath(dir, id), ApprovalSchema).catch(() => { throw new Error("The proposal approval record is invalid."); });
-    if (decision === "reject" && approval) throw new Error("Approval has already started. Retry approval.");
-    if (decision === "approve") {
-      if (record.schemaVersion !== 3) throw new Error("This model guide proposal uses a legacy format. Ask the Orchestrator to re-propose (v3).");
-      const source = await projectImportText(root, MODEL_GUIDE_FILE);
-      const before = parseGuide(source), hash = guideHash(source);
-      if (!approval || !approvalApplied(record, approval, before, hash)) {
-        if (!baselineMatches(record, before, hash)) throw new Error(stale);
-        const { guide, changes, resolvedConflicts, settingsChange } = applyModelGuideUpdate(before, record.proposal);
-        if (!guide) throw new Error(conflictingRoutes);
-        if (canonical(guide) === canonical(before) || canonical([changes, resolvedConflicts, settingsChange]) !==
-          canonical([record.changes, record.resolvedConflicts, record.settingsChange])) {
-          throw new Error("The stored proposal diff is invalid.");
-        }
-        const text = serializeCommentedConfig(MODEL_GUIDE_FILE, preserveConflictRows(source, guide), migrationCommentSource(source), yamlEntryIdentity, true);
-        if (utf8Bytes(text) > SIZE_LIMIT) throw new Error("The updated model guide exceeds 512 KiB.");
-        const intent = {
-          result: guideHash(text), recordHash: guideHash(canonical(record)), entryResults: entryHashes(guide, record.proposal),
-        };
-        if (approval && (canonical(approval.entryResults) !== canonical(intent.entryResults) ||
-          (touchesGlobals(record.proposal) && approval.result !== intent.result))) {
-          throw new Error("The proposal approval record does not match the update.");
-        }
-        // Record intent before replacement. Entry-scoped retries can complete after unrelated edits.
-        if (!approval && !await writeProjectFile(root, approvalPath(dir, id), JSON.stringify(intent) + "\n", false)) {
-          throw new Error("Approval has already started. Retry approval.");
-        }
-        if (await projectImportText(root, MODEL_GUIDE_FILE) !== source) throw new Error(stale);
-        if (!await writeProjectFile(root, MODEL_GUIDE_FILE, text, source !== null)) throw new Error(stale);
+    return observedEffect(observe, { ...evidence, baseline_digest: `sha256:${record.baseline}` }, async () => {
+      const status = decision === "approve" ? "approved" : "rejected";
+      const previous = await readRecord(root, reviewPath(dir, id), ReviewSchema).catch(() => { throw new Error("The proposal review record is invalid."); });
+      if (previous) {
+        if (previous.status !== status) throw new Error("The proposal was already reviewed.");
+        return { status };
       }
-    }
-    if (!await writeProjectFile(root, reviewPath(dir, id), JSON.stringify({ status, decidedAt: new Date().toISOString() }) + "\n", false)) {
-      throw new Error("The proposal was already reviewed.");
-    }
-    return { status };
+      const approval = await readRecord(root, approvalPath(dir, id), ApprovalSchema).catch(() => { throw new Error("The proposal approval record is invalid."); });
+      if (decision === "reject" && approval) throw new Error("Approval has already started. Retry approval.");
+      if (decision === "approve") {
+        if (record.schemaVersion !== 3) throw new Error("This model guide proposal uses a legacy format. Ask the Orchestrator to re-propose (v3).");
+        const source = await projectImportText(root, MODEL_GUIDE_FILE);
+        const before = parseGuide(source), hash = guideHash(source);
+        if (!approval || !approvalApplied(record, approval, before, hash)) {
+          if (!baselineMatches(record, before, hash)) throw new Error(stale);
+          const { guide, changes, resolvedConflicts, settingsChange } = applyModelGuideUpdate(before, record.proposal);
+          if (!guide) throw new Error(conflictingRoutes);
+          if (canonical(guide) === canonical(before) || canonical([changes, resolvedConflicts, settingsChange]) !==
+            canonical([record.changes, record.resolvedConflicts, record.settingsChange])) {
+            throw new Error("The stored proposal diff is invalid.");
+          }
+          const text = serializeCommentedConfig(MODEL_GUIDE_FILE, preserveConflictRows(source, guide), migrationCommentSource(source), yamlEntryIdentity, true);
+          if (utf8Bytes(text) > SIZE_LIMIT) throw new Error("The updated model guide exceeds 512 KiB.");
+          const intent = {
+            result: guideHash(text), recordHash: guideHash(canonical(record)), entryResults: entryHashes(guide, record.proposal),
+          };
+          if (approval && (canonical(approval.entryResults) !== canonical(intent.entryResults) ||
+            (touchesGlobals(record.proposal) && approval.result !== intent.result))) {
+            throw new Error("The proposal approval record does not match the update.");
+          }
+          // Record intent before replacement. Entry-scoped retries can complete after unrelated edits.
+          if (!approval && !await writeProjectFile(root, approvalPath(dir, id), JSON.stringify(intent) + "\n", false)) {
+            throw new Error("Approval has already started. Retry approval.");
+          }
+          if (await projectImportText(root, MODEL_GUIDE_FILE) !== source) throw new Error(stale);
+          if (!await writeProjectFile(root, MODEL_GUIDE_FILE, text, source !== null)) throw new Error(stale);
+        }
+      }
+      if (!await writeProjectFile(root, reviewPath(dir, id), JSON.stringify({ status, decidedAt: new Date().toISOString() }) + "\n", false)) {
+        throw new Error("The proposal was already reviewed.");
+      }
+      return { status };
+    });
   });
 }

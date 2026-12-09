@@ -1,4 +1,4 @@
-import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from "./guarded-files";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 

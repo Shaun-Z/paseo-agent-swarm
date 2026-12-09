@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { promisify } from "node:util";
@@ -7,6 +7,7 @@ import { ResearchTeamSchema } from "../shared/research-team";
 import { isTeamConfigFile, parseTeamConfig } from "./team-config";
 import { PROJECT_STATE_TEMPLATE, teamProjectState, teamPromptsDirectory, type TeamStorageRoot } from "../shared/team-storage";
 import { isManagedDefinition, swarmPackageDirectory } from "../shared/swarm-paths";
+import { assertPublicPath, rm } from "./guarded-files";
 
 const exec = promisify(execFile);
 export type GitSnapshot = { directory: string; commit: string; files: Map<string, { mode: string; oid: string }> };
@@ -31,6 +32,7 @@ export function repositoryRef(input: string): string {
 /** Fetch objects only: no checkout, repository scripts, hooks, filters or submodules are run. */
 export async function fetchGitSnapshot(repository: string, ref: string): Promise<GitSnapshot> {
   const url = repositoryUrl(repository), revision = repositoryRef(ref);
+  await assertPublicPath(tmpdir());
   const directory = await mkdtemp(join(tmpdir(), "paseo-swarm-git-"));
   try {
     await git(["init", "--bare", "--template=", directory]);
@@ -43,6 +45,7 @@ export async function fetchGitSnapshot(repository: string, ref: string): Promise
 }
 /** Also used with local test repositories; all blob access remains pinned to this resolved commit. */
 export async function readGitSnapshot(directory: string, revision: string): Promise<GitSnapshot> {
+  await assertPublicPath(directory);
   const commit = (await git(["--git-dir", directory, "rev-parse", "--verify", `${revision}^{commit}`])).trim();
   const tree = await git(["--git-dir", directory, "ls-tree", "-rz", "--full-tree", commit]);
   const files = new Map<string, { mode: string; oid: string }>();
@@ -70,6 +73,7 @@ export function storedRecordPath(teamId: string, sourcePath: string, store?: Tea
   return teamProjectState(teamId, store);
 }
 export async function gitBlob(snapshot: GitSnapshot, path: string): Promise<string> {
+  await assertPublicPath(snapshot.directory);
   const entry = snapshot.files.get(path);
   if (!entry || !/^100(644|755)$/.test(entry.mode)) throw new Error(`Repository file is missing or not a regular file: ${path}`);
   const size = Number((await git(["--git-dir", snapshot.directory, "cat-file", "-s", entry.oid])).trim());

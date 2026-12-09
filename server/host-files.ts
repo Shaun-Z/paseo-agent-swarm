@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { assertPublicPath, readdir, realpath, stat } from "./guarded-files";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { researchBrowseHostRpc } from "../shared/research-rpc";
@@ -16,6 +16,7 @@ export async function browseHost({ directory, ...target }: RpcInput<typeof resea
   const path = await realpath(requested);
   const entries = await Promise.all((await readdir(path, { withFileTypes: true })).map(async entry => {
     const full = join(path, entry.name);
+    if (!await assertPublicPath(full).then(() => true, () => false)) return null;
     const type = entry.isSymbolicLink() ? await stat(full).catch(() => null) : entry;
     if (!type || !(type.isDirectory() || type.isFile() && isTeamConfigFile(entry.name))) return null;
     return { name: entry.name, path: portable(full), kind: type.isDirectory() ? "directory" as const : "file" as const };

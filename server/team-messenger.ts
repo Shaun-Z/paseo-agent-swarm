@@ -4,7 +4,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { randomUUID } from "node:crypto";
-import { appendFile, readFile, realpath } from "node:fs/promises";
+import { appendFile, readFile, realpath } from "./guarded-files";
 import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
 import { z } from "zod";
@@ -22,9 +22,10 @@ import { resolveTeamStorageRoot } from "./swarm-paths";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "./generated-layer";
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
-import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
+import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { assertNoPendingMigration } from "./migration-guard";
 import { serializeTeamConfig } from "./team-config";
+import { nativeOutcome, observedDefinitionChange, shadowRuntime } from "./shadow/runtime";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -122,6 +123,8 @@ export async function readTeamFeed(
     messages.push(...outbox.items.map(item => ({ ...item.message, deliveryStatus: deliveryStatusOf(item) })));
     messages.sort((a, b) => a.seq - b.seq);
     if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, paseo);
+    nativeOutcome(paseo, scope, "feed", "allow", { source: "available", rows: messages.length,
+      project_ref: project.id, workspace_ref: workspace.id, placement: "matched" });
   }
   return { teamId: own.team.id, messages, ...(events.length ? { events } : {}) };
 }
@@ -223,9 +226,14 @@ export function createTeamSendMessageTool(params: MessengerScope) {
     description: "Send a tracked swarm message with a threadId and summary. Accepted means Paseo queued the message for the recipient, who may still be mid-turn. Queued means the message is waiting for a Swarm provider slot.",
     input: ToolInputSchema,
     async execute(input, context) {
+      const observer = shadowRuntime(params.paseo)?.observer;
+      let attributed = false;
       let root: string;
       try { root = await realpath(params.projectRoot); }
-      catch (error) { return { isError: true, text: `Could not read the Project checkout: ${String(error)}` }; }
+      catch (error) {
+        observer?.gap(params, "send_route_unavailable");
+        return { isError: true, text: `Could not read the Project checkout: ${String(error)}` };
+      }
       const acquireOutboxLock = Symbol("Provider queue requires outbox lock");
       const prepare = (outboxLocked: boolean) => exclusive(`${root}:${params.teamId}:feed`, async () => {
         const resolution = await projectTeamWorkspaces({ id: params.projectId, name: params.projectName, root }, params.paseo);
@@ -288,12 +296,30 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const provider = targetAgent.provider;
         const capped = hooksAvailable && Object.hasOwn(own.team.concurrency?.perProvider ?? {}, provider);
         if (capped && !outboxLocked) return acquireOutboxLock;
+        attributed = true;
+        const observe = observer?.attempt(params, capped ? "capped_send" : "direct_send");
+        const reference = replyToSeq === undefined ? undefined : ledger.references.get(replyToSeq);
+        const submitData = observe && {
+          from_member_id: params.senderMemberId, to_member_id: input.toMemberId, thread_id: input.threadId, target_count: "one",
+          reply_to: reference && { native_alias: replyToSeq, visible: "passed", cross_thread: reference.message.threadId !== input.threadId },
+          body_bytes: Buffer.byteLength(input.body), summary_bytes: Buffer.byteLength(input.summary),
+          checks: { live_sender: "passed", grants: "passed", ancestry: senderAncestry(generated, params.senderMemberId), project: "passed", workspace: "passed" },
+          recipient_occupancy: targetAgent.attentionReason === "permission" ? "awaiting_permission" :
+            targetAgent.status === "running" ? "running" : targetAgent.status === "initializing" ? "initializing" : "idle",
+          sender_binding: "unchecked", recipient_binding: "unchecked", label_routing: false,
+        };
         let bindingNotice = "";
         if (!capped) {
           const runtime = await readResearchRuntime(root, params.teamId).catch(() => null);
           const senderBound = runtimeMemberMatch(runtime, params.workspaceId, params.senderMemberId, params.senderAgentId);
           const recipientBound = runtimeMemberMatch(runtime, params.workspaceId, input.toMemberId, targetAgent.id);
+          if (submitData) {
+            submitData.sender_binding = bindingState(senderBound, runtime?.workspaceId, params.workspaceId);
+            submitData.recipient_binding = bindingState(recipientBound, runtime?.workspaceId, params.workspaceId);
+            submitData.label_routing = senderBound === undefined || recipientBound === undefined;
+          }
           if (senderBound === false || recipientBound === false) {
+            observe?.("submit", "deny", submitData);
             return { isError: true, text: "A Swarm session does not match its runtime binding. Ask the user to Apply to repair the bindings." };
           }
           if (senderBound === undefined || recipientBound === undefined) {
@@ -301,7 +327,11 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           }
         }
         const seq = ledger.maxSeq + 1;
-        if (!Number.isSafeInteger(seq)) return { isError: true, text: "The swarm feed has run out of message numbers. The message was not delivered." };
+        if (!Number.isSafeInteger(seq)) {
+          observe?.("submit", "error", submitData);
+          return { isError: true, text: "The swarm feed has run out of message numbers. The message was not delivered." };
+        }
+        observe?.("submit", "allow", submitData);
         const recipientBusy = targetAgent.status === "running";
         const acceptedText = `Paseo accepted #${seq} for ${input.toMemberId} in thread "${input.threadId}".`;
         const busyHint = recipientBusy ? "\nThe recipient is mid-turn; it will see this when its current turn ends." : "";
@@ -321,6 +351,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           ...(input.tag ? { tag: input.tag } : {}),
           timestamp: Date.now(),
         };
+        const lineage = observe && { delivery_ref: deliveryId, native_alias: seq };
 
         const append = (entry: object, leadingNewline = false) => appendLedger(root, rel, entry, leadingNewline);
         if (capped) {
@@ -334,6 +365,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
             await append({ ...record, status: "pending" }, ledger.needsNewline);
             outbox.items.push(item);
             await outbox.save();
+            observe?.("enqueue", "queued", { ...lineage, provider, cap: own.team.concurrency?.perProvider[provider], deadline_ms: item.expiresAt });
             return { async drain() {
               await drainForSwarm(scope, params.paseo, own, generated, outbox, entries.map(entry => entry.agent)).catch(logQueueError);
               if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, params.paseo);
@@ -341,6 +373,8 @@ export function createTeamSendMessageTool(params: MessengerScope) {
               const deliveryStatus = state === "delivered" ? "accepted" : state;
               const notice = await exclusive(`${root}:${params.teamId}:feed`,
                 () => takeExpiryNotices(root, rel, params.senderAgentId, item.message.seq)).catch(() => "");
+              observe?.("outcome", state === "delivered" ? "handed_off" : state,
+                { ...lineage, ledger_marker: "not_applicable" });
               return {
                 text: (deliveryStatus === "accepted" ? acceptedText
                   : deliveryStatus === "expired" ? expiryNotice(item)
@@ -352,7 +386,11 @@ export function createTeamSendMessageTool(params: MessengerScope) {
                   ...(deliveryStatus === "accepted" && recipientBusy ? { recipientBusy: true } : {}) },
               };
             } };
-          } catch { return { isError: true, text: "The message could not be recorded in the outbox. It was not sent." }; }
+          } catch {
+            observe?.("enqueue", "error", { ...lineage, provider,
+              deadline_ms: record.timestamp + (own.team.concurrency?.expiryMinutes ?? DEFAULT_EXPIRY_MINUTES) * 60_000 });
+            return { isError: true, text: "The message could not be recorded in the outbox. It was not sent." };
+          }
         }
         wakeTeamQueue(scope, params.paseo);
 
@@ -361,6 +399,8 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           await projectFileInfo(root, rel);
           await append({ ...record, status: "pending" }, ledger.needsNewline);
         } catch (error) {
+          observe?.("handoff", "error", { ...lineage, paseo_attempted: false });
+          observe?.("outcome", "error", { ...lineage, ledger_marker: "failed" });
           return { isError: true, text: `Could not write to the swarm feed. The message was not delivered. ${String(error)}` };
         }
 
@@ -372,10 +412,16 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           });
         } catch (error) {
           const detail = String(error);
+          const unknown = /agent_request_(?:outcome_unknown|key_conflict)/i.test(detail);
+          observe?.("handoff", unknown ? "uncertain" : "error", { ...lineage, paseo_attempted: true,
+            ...(unknown && { unavailable: ["paseo_accepted"] }) });
+          let recorded = true;
           try { await append({ seq, deliveryId, status: "failed", error: detail }); }
-          catch (ledgerError) { console.warn(`Could not record failure for swarm ${params.teamId} message #${seq}: ${String(ledgerError)}`); }
+          catch (ledgerError) { recorded = false; console.warn(`Could not record failure for swarm ${params.teamId} message #${seq}: ${String(ledgerError)}`); }
+          observe?.("outcome", "error", { ...lineage, ledger_marker: recorded ? "written" : "failed" });
           return { isError: true, text: `Message #${seq} was not delivered. ${detail}` };
         }
+        observe?.("handoff", "handed_off", { ...lineage, paseo_attempted: true, paseo_accepted: true });
         let warning = "";
         try { await append({ seq, deliveryId, status: "delivered" }); }
         catch (error) {
@@ -384,6 +430,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         }
 
         const notice = await takeExpiryNotices(root, rel, params.senderAgentId, undefined, ledger).catch(() => "");
+        observe?.("outcome", "handed_off", { ...lineage, ledger_marker: warning ? "failed" : "written" });
         return {
           text: acceptedText + warning + notice + busyHint + bindingNotice,
           structuredContent: {
@@ -401,6 +448,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
       const submit = async (outboxLocked: boolean) => {
         const result = await prepare(outboxLocked);
         if (typeof result === "symbol") return result;
+        if (!attributed) observer?.gap(params, "send_route_unavailable");
         if ("drain" in result && typeof result.drain === "function") return result.drain();
         return result;
       };
@@ -413,6 +461,14 @@ export function createTeamSendMessageTool(params: MessengerScope) {
       });
     },
   });
+}
+
+function senderAncestry(effective: ReturnType<typeof effectiveGenerated>, memberId: string) {
+  return effective.launch.get(memberId)?.parent ? "passed" : "not_applicable";
+}
+
+function bindingState(match: boolean | undefined, runtimeWorkspace: string | undefined, workspace: string) {
+  return match === true ? "matched" : match === false ? "mismatch" : runtimeWorkspace && runtimeWorkspace !== workspace ? "foreign" : "missing";
 }
 
 type Agent = Awaited<ReturnType<Api["agents"]["list"]>>["entries"][number]["agent"];
@@ -517,8 +573,10 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
   outbox: Awaited<ReturnType<typeof openMessageOutbox>>, agents: readonly Agent[],
 ) {
   const sessions = countableSessions(scope, effective, agents);
+  const observer = shadowRuntime(paseo)?.observer;
   await drainMessageOutbox(outbox, own.team.concurrency, {
     sessions,
+    capture: observer && (operation => observer.attempt(scope, operation)),
     async authorized(item) {
       const { fromAgentId, fromMemberId, toAgentId, toMemberId } = item.message;
       await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
@@ -554,7 +612,9 @@ export async function drainTeamQueue(scope: QueueScope, paseo: Api) {
   return exclusive(outboxLock(scope), async () => {
     const outbox = await openMessageOutbox(scope);
     if (!outbox.items.some(needsOutboxWork)) return false;
-    await expireOverdueMessages(outbox, Date.now());
+    const observer = shadowRuntime(paseo)?.observer;
+    const capture = observer?.active(scope) ? ((operation: "drain" | "expiry") => observer.attempt(scope, operation)) : undefined;
+    await expireOverdueMessages(outbox, Date.now(), capture, count => observer?.gap(scope, "plugin_expiry_batch_limit", count));
     const workspace = await paseo.workspaces.ref(scope.workspaceId).refresh();
     const project = { id: scope.projectId, root: scope.root, name: scope.projectId };
     const resolution = await projectTeamWorkspaces(project, paseo);
@@ -565,14 +625,21 @@ export async function drainTeamQueue(scope: QueueScope, paseo: Api) {
     }
     if (!workspace || workspace.archivingAt || workspace.projectId !== scope.projectId ||
         await realpath(workspace.workspaceDirectory).catch(() => null) !== scope.root || !own || resolution.byWorkspaceId.get(scope.workspaceId)?.file !== own.file) {
+      const expiry: ReturnType<typeof expiryObservation>[] = [];
+      let dropped = 0;
       for (const item of outbox.items) {
         if (isWaiting(item)) {
+          if (capture && expiry.length < 128) expiry.push(expiryObservation(item, Date.now(), capture));
+          else if (capture) dropped++;
           item.status = item.status === "sending" ? "uncertain" : "expired";
           item.expiryReason = "inactive";
         }
         item.reserved = false;
       }
-      await outbox.save();
+      if (dropped) observer?.gap(scope, "plugin_expiry_batch_limit", dropped);
+      try { await outbox.save(); }
+      catch (error) { expiry.forEach(finish => finish?.("failed")); throw error; }
+      expiry.forEach(finish => finish?.("written"));
       await projectOutboxStatus(scope, outbox, paseo);
       return false;
     }
@@ -608,17 +675,30 @@ function wakeTeamQueue(scope: QueueScope, paseo: Api) {
 }
 
 export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addHook" | "notifications">) {
-  const wake = async (agent: { id: string; workspaceId: string | null }, paseo: Api) => {
+  const wake = async (agent: { id: string; workspaceId: string | null }, paseo: Api, source: "turn" | "archive",
+    turn?: { event: "finished" | "failed"; id: string | null }) => {
     const workspaceId = agent.workspaceId;
     if (!workspaceId) return;
-    const teamId = (await paseo.agents.ref(agent.id).refresh())?.agent.labels[TEAM_LABEL];
+    const current = (await paseo.agents.ref(agent.id).refresh())?.agent;
+    const teamId = current?.labels[TEAM_LABEL];
     if (!workspaceId || !teamId) return;
     const project = await projectOf(paseo, { workspaceId }).catch(() => null);
-    if (project) wakeTeamQueue({ root: await realpath(project.root), projectId: project.id, workspaceId, teamId }, paseo);
+    if (project) {
+      const scope = { root: await realpath(project.root), projectId: project.id, workspaceId, teamId };
+      wakeTeamQueue(scope, paseo);
+      const member = current?.workspaceId === workspaceId ? current.labels[MEMBER_LABEL] : undefined;
+      if (member) shadowRuntime(paseo)?.observer.fact(scope, source, { agent_ref: agent.id, member_id: member,
+        event: turn?.event, event_id: turn?.id ?? undefined });
+      nativeOutcome(paseo, scope, source === "turn" ? "agent_turn" : "agent_archive", turn?.event === "failed" ? "error" : "allow", {
+        agent_ref: agent.id, member_id: member, event_id: turn?.id ?? undefined, provider: current?.provider, wake_source: source, placement_known: !!member,
+      });
+    }
   };
   try {
-    server.addHook("agent.turn.after", async ({ agent }, { paseo }) => { void wake(agent, paseo).catch(logQueueError); });
-    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void wake(agent, paseo).catch(logQueueError); });
+    server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
+      void wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId }).catch(logQueueError);
+    });
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void wake(agent, paseo, "archive").catch(logQueueError); });
     hooksAvailable = true;
     notify = server.notifications;
   } catch {
@@ -643,7 +723,10 @@ export async function resumeConcurrencyOnOpen(request: { workspaceId: string | n
 export async function teamConcurrencyStatus(scope: QueueScope, paseo: Api, effective: Effective, agents: readonly Agent[]) {
   const outbox = await openMessageOutbox(scope);
   if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, paseo);
-  return { available: hooksAvailable, providers: providerCounts(outbox.items, countableSessions(scope, effective, agents), effective.team.concurrency) };
+  const providers = providerCounts(outbox.items, countableSessions(scope, effective, agents), effective.team.concurrency);
+  nativeOutcome(paseo, scope, "status", "allow", { source: "available", providers: providers.length,
+    project_ref: scope.projectId, workspace_ref: scope.workspaceId, placement: "matched" });
+  return { available: hooksAvailable, providers };
 }
 
 export async function setTeamConcurrency({ workspaceId, policy }: RpcInput<typeof researchConcurrencySetRpc>, { paseo }: PluginHandlerContext) {
@@ -658,6 +741,7 @@ export async function setTeamConcurrency({ workspaceId, policy }: RpcInput<typeo
     const source = await projectImportText(root, own.file);
     if (source === null) throw new Error("The Swarm definition disappeared.");
     await writeProjectFile(root, own.file, serializeTeamConfig(own.file, { ...own.team, concurrency: policy ?? undefined }, source));
+    observedDefinitionChange(paseo, { projectId: project.id, workspaceId, teamId: own.team.id }, "other");
     wakeTeamQueue({ root, projectId: project.id, workspaceId, teamId: own.team.id }, paseo);
     return policy;
   });

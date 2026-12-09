@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { realpath } from "./guarded-files";
+import { knownPlacement, observedDefinitionChange } from "./shadow/runtime";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { workspaceLabel } from "../shared/apply-plan";
@@ -190,9 +191,13 @@ async function completeMigration(root: string, paseo: Api, store: MigrationStore
     await publishPrompts(root, record.prompts, !!await migrationStep(store, migrationId, "prompts"));
     await markMigration(store, migrationId, "prompts");
     await publishDefinition(root, record.target);
+    const targetPlacement = knownPlacement(paseo, record.projectId, record.target.file);
+    if (targetPlacement) observedDefinitionChange(paseo, targetPlacement, "migration");
     await markMigration(store, migrationId, "target");
     if (!await migrationStep(store, migrationId, "source")) {
       await publishDefinition(root, record.source);
+      const sourcePlacement = knownPlacement(paseo, record.projectId, record.source.file);
+      if (sourcePlacement) observedDefinitionChange(paseo, sourcePlacement, "migration");
       await removeGeneratedPlacements(root, record);
       await markMigration(store, migrationId, "source");
     }
