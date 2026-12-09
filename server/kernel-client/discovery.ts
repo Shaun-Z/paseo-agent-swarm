@@ -27,22 +27,21 @@ function readEndpoint(value: unknown): KernelEndpoint | undefined {
 }
 
 export async function readDiscovery(kernelHome: string): Promise<Discovery> {
+  // Reading the secret on Windows requires owner SID and ACL checks first.
+  if (process.platform === "win32") throw unavailable();
   try {
     // Normalize trailing separators so lstat cannot follow a final symlink.
     const home = resolve(kernelHome);
-    const unix = process.platform !== "win32";
-    const uid = unix ? process.geteuid?.() : undefined;
+    const uid = process.geteuid?.();
     const ownerOnly = (stat: Stats) => stat.uid === uid && (stat.mode & 0o077) === 0;
-    if (unix) {
-      const stat = await lstat(home);
-      if (!stat.isDirectory() || !ownerOnly(stat)) throw unavailable();
-    }
+    const homeStat = await lstat(home);
+    if (!homeStat.isDirectory() || !ownerOnly(homeStat)) throw unavailable();
     // Nonblocking open lets fstat reject a FIFO without waiting on a writer.
-    const flags = constants.O_RDONLY | (unix ? constants.O_NOFOLLOW | constants.O_NONBLOCK : 0);
+    const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
     const handle = await open(join(home, "discovery.json"), flags);
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > DISCOVERY_MAX || (unix && !ownerOnly(stat))) throw unavailable();
+      if (!stat.isFile() || stat.size > DISCOVERY_MAX || !ownerOnly(stat)) throw unavailable();
       const bytes = Buffer.alloc(DISCOVERY_MAX + 1);
       let size = 0;
       while (size < bytes.length) {
