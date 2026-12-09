@@ -22,7 +22,7 @@ Transport (listen/dial) → Connection + PeerInfo → Framing（有长度上限�
 ### 2. 第一阶段：本地 IPC
 
 - **实例按 kernel home 区分**（见 ADR 261208-034152）。开发守护进程和生产守护进程各用各的 kernel home，互不影响。
-- **Unix（Linux / macOS）：** Unix domain socket 放在运行目录里。Linux 优先用 `$XDG_RUNTIME_DIR`，未设置时退回 kernel home 下 0700 的 `run/` 目录；macOS 用用户自己的 `$TMPDIR`。socket 文件名里带 kernel home 的短哈希，保证路径不超过 104 字节。目录权限 0700，socket 权限 0600。启动时检查目录的属主和权限，被其他组或其他用户可写时拒绝启动。用对端 uid 做“同一用户”这一硬性检查；PID 只写进审计记录。
+- **Unix（Linux / macOS）：** Unix domain socket 放在运行目录里。Linux 优先用 `$XDG_RUNTIME_DIR`，未设置时退回 kernel home 下 0700 的 `run/` 目录；macOS 用用户自己的 `$TMPDIR`。socket 文件名里带 kernel home 的哈希，保证路径不超过 103 字节（macOS 的 `sun_path` 是 104 字节，含结尾的 NUL；文字修订于 2026-12-08，待人类确认，细则见 SPEC §12.1）。目录权限 0700，socket 权限 0600。启动时检查目录的属主和权限，被其他组或其他用户可写时拒绝启动。用对端 uid 做“同一用户”这一硬性检查；PID 只写进审计记录。
 - **Windows：** named pipe 设置 `FIRST_PIPE_INSTANCE` 和 `REJECT_REMOTE_CLIENTS`，DACL 只授权当前用户的 SID。需要 FFI 的代码全部放在唯一一个平台 crate 里。
 - **发现文件：** 仅属主可读写（Unix 上是 0600，Windows 上是只授权属主的 ACL），内容包括：
   - 协议版本列表；
