@@ -1,0 +1,251 @@
+import { readFileSync, readdirSync } from "node:fs";
+import Ajv2020 from "ajv/dist/2020.js";
+import { describe, expect, it } from "vitest";
+import { isObject } from "../../server/kernel-client/errors";
+import { deliveryId } from "./fake-kernel";
+import { fieldValue, vector, vectors, type Vector } from "./fixtures";
+
+const root = new URL("../../kernel/protocol/schema/", import.meta.url);
+const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
+  .map(name => ({
+    name: name.replace(/\.json$/, ""),
+    schema: JSON.parse(readFileSync(new URL(name, root), "utf8")) as {
+      $id: string; $defs?: Record<string, unknown>;
+    },
+  }));
+const ajv = new Ajv2020({ allErrors: true, strictTypes: false });
+ajv.addKeyword({
+  keyword: "x-maxUtf8Bytes", type: "string", schemaType: "number",
+  validate: (limit: number, value: string) => Buffer.byteLength(value) <= limit,
+});
+for (const { schema } of schemas) ajv.addSchema(schema);
+const methods = new Map(schemas.flatMap(({ name, schema }) =>
+  Object.keys(schema.$defs ?? {}).filter(key => /\.(params|result)$/.test(key)).map(key => [key, name] as const)));
+
+const envelope = { name: "envelope" };
+const discovery = { name: "discovery" };
+const common = (key: string) => ({ name: "common", key });
+const methodSchema = (key: string) => {
+  const name = methods.get(key);
+  if (!name) throw new Error(`No schema for ${key}`);
+  return { name, key };
+};
+
+interface SchemaRef { name: string; key?: string }
+
+function check(ref: SchemaRef, value: unknown, path: string, valid = true) {
+  const id = `urn:swarm-kernel:0.1:${ref.name}` + (ref.key ? `#/$defs/${ref.key}` : "");
+  const validate = ajv.getSchema(id);
+  if (!validate) throw new Error(`No schema for ${id}`);
+  const result = validate(value);
+  expect(result, `${path} (${ref.key ?? ref.name}): ${ajv.errorsText(validate.errors)}`).toBe(valid);
+}
+
+const shape = ajv.compile({
+  type: "object",
+  required: ["id", "spec_section", "applies_to", "description", "input", "expected"],
+  properties: {
+    id: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)+$" },
+    spec_section: { type: "string", minLength: 1 },
+    applies_to: { enum: ["client", "kernel", "both"] },
+    description: { type: "string", minLength: 1 },
+    input: { type: "object" },
+    expected: { type: "object" },
+  },
+  additionalProperties: false,
+});
+
+type JsonObject = Record<string, unknown>;
+
+function walk(value: unknown, visit: (object: JsonObject, path: string) => void, path = "") {
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => walk(item, visit, `${path}/${index}`));
+  } else if (isObject(value)) {
+    visit(value, path);
+    for (const [key, item] of Object.entries(value)) walk(item, visit, `${path}/${key}`);
+  }
+}
+
+const invalidEnvelopes = new Set([
+  "errors-invalid-envelope-id-and-params", "errors-response-both-result-and-error",
+  "errors-response-missing-result-and-error", "errors-busy-missing-retry-after",
+  "errors-unexpected-data-field-rejected", "errors-unknown-error-code-rejected",
+  "errors-unsupported-version-missing-supported",
+]);
+const invalidParamNames = new Set([
+  "max_65_invalid", "limit_0_rejected", "limit_201_rejected",
+  "legacy_absent_evidence_rejected_by_schema", "abandon_with_accept_duplicate"
+]);
+
+function checkPayload(v: Vector, object: JsonObject, path: string) {
+  const label = v.id + path;
+  if (Object.hasOwn(object, "id") && (Object.hasOwn(object, "params") || Object.hasOwn(object, "result") ||
+      Object.hasOwn(object, "error") || invalidEnvelopes.has(v.id))) {
+    const valid = !invalidEnvelopes.has(v.id);
+    check(envelope, object, label, valid);
+    if (!valid) return;
+  }
+  if (typeof object.method === "string" && Object.hasOwn(object, "params")) {
+    let params = object.params;
+    if (v.id === "message-list-ordering-filter-and-pagination" && isObject(params) && Object.hasOwn(params, "use_cursor_from")) {
+      // Resolve the vector's prior-page reference to an opaque cursor before checking the wire shape.
+      const { use_cursor_from, ...wireParams } = params;
+      const source = v.input.steps.findIndex((step: JsonObject) => step.name === use_cursor_from);
+      expect(source).toBeGreaterThanOrEqual(0);
+      expect(source).toBeLessThan(Number(path.split("/").at(-1)));
+      expect(v.expected.step_expectations[source].next_cursor_present).toBe(true);
+      params = { ...wireParams, cursor: "opaque_cursor" };
+    }
+    const delegatedCase = v.id === "handshake-delegated-credential-unsupported" &&
+      v.input.cases.find((entry: JsonObject) => entry.auth_frame === object);
+    const invalid = v.id === "errors-unknown-params-member" ||
+      v.id === "handshake-credential-in-hello-params" || v.id === "handshake-invalid-role-rejected" ||
+      invalidParamNames.has(String(object.name)) ||
+      (v.id === "driver-report-wrong-driver-and-outcome-validation" && object.expected_error === "invalid_params") ||
+      delegatedCase?.expected?.error_code === "protocol_error";
+    check(methodSchema(object.method + ".params"), params, label, !invalid);
+  }
+  if (typeof object.event === "string" && Object.hasOwn(object, "params")) {
+    // Direction and recipient authorization are semantic checks; the payload is valid in either direction.
+    check(envelope, object, label);
+    check(methodSchema(object.event + ".params"), object.params, label);
+  }
+  if (isObject(object.policy) && object.policy.format === 1) {
+    check({ name: "policy", key: "policy" }, object.policy, label + "/policy");
+  }
+  if (isObject(object.result) && v.id.startsWith("driver-report-")) {
+    check(methodSchema("driver.report.result"), object.result, label);
+  }
+  if (isObject(object.result) && v.id.startsWith("driver-reconcile-")) {
+    check(methodSchema("driver.reconcile.result"), object.result, label);
+  }
+  if ((v.id.startsWith("handshake-") || v.id === "discovery-stale-instance-id-proof-fails") &&
+      Object.hasOwn(object, "id") && isObject(object.result)) {
+    const method = Object.hasOwn(object.result, "principal") ? "auth" : "hello";
+    const invalid = ["handshake-missing-proof-client-aborts", "handshake-max-frame-out-of-bounds-client-aborts"].includes(v.id);
+    check(methodSchema(method + ".result"), object.result, label, !invalid);
+  }
+}
+
+function checkRawFrame(v: Vector) {
+  const raw = Buffer.from(v.input.frame_hex, "hex");
+  expect(raw.toString("hex")).toBe(v.input.frame_hex);
+  if (v.expected.accept) {
+    expect(raw.readUInt32BE()).toBe(raw.length - 4);
+    const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(4))) as JsonObject;
+    check(envelope, payload, v.id);
+    // The framing-only boundary and depth fixtures use arbitrary nested or padding params.
+    if (v.expected.decoded) {
+      if (v.id !== "framing-valid-surrogate-pair-escaped") checkPayload(v, payload, "/input/frame_hex");
+      expect(payload).toEqual(v.expected.decoded);
+    }
+  } else if (raw.length >= 4 && raw.readUInt32BE() === raw.length - 4 && raw.length > 4) {
+    // Validate any JSON recoverable from a schema-negative frame. Lossy JSON parse can erase
+    // duplicate keys or expose escaped lone surrogates; those are separate framing rules.
+    let payload: unknown;
+    try {
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(4)));
+    } catch {
+      return;
+    }
+    check(envelope, payload, v.id, !v.id.startsWith("framing-non-object-"));
+  }
+}
+
+function checkExtraPayloads(v: Vector) {
+  const { input, expected, id } = v;
+  if (id.startsWith("discovery-")) {
+    for (const field of ["file_content", "base_valid_file", "valid_file_content", "discovery_file"]) {
+      if (input[field]) check(discovery, input[field], id + "/input/" + field);
+    }
+    for (const entry of input.cases ?? []) {
+      if (entry.file_content) check(discovery, entry.file_content, id + "/" + entry.name, false);
+    }
+  }
+  if (input.context?.discovery_file) {
+    // The handshake fixtures specify only discovery values relevant to the handshake.
+    check(discovery, {
+      format: 1, endpoint: { transport: "unix", path: "/run/user/1000/test.sock" }, pid: 42,
+      ...input.context.discovery_file,
+    }, id + "/input/context/discovery_file");
+  }
+
+  switch (id) {
+    case "handshake-non-canonical-base64url-rejected":
+      check(common("base64url32"), input.valid_canonical_example, id);
+      for (const entry of input.invalid_values) check(common("base64url32"), entry.value, entry.reason, false);
+      break;
+    case "handshake-delegated-credential-unsupported":
+      for (const entry of input.cases) {
+        if (!entry.delegated_generator) continue;
+        const params = { delegated: fieldValue({ generator: entry.delegated_generator }) };
+        check(envelope, { id: entry.id, method: entry.method, params }, entry.name);
+        check(methodSchema("auth.params"), params, entry.name, entry.expected.error_code === "unsupported_credential");
+      }
+      break;
+    case "message-send-field-utf8-byte-and-control-limits":
+      for (const entry of input.accepted) check(common(entry.field), fieldValue(entry), id);
+      for (const entry of input.rejected_invalid_params) check(common(entry.field), fieldValue(entry), entry.reason, false);
+      check(common("body"), input.client_local_pre_send_reject.body_char.repeat(input.client_local_pre_send_reject.body_decoded_bytes), id);
+      break;
+    case "message-send-idempotency-retry-and-conflict":
+      check(methodSchema("message.send.params"), input.base_params, id);
+      for (const step of input.steps) check(methodSchema("message.send.params"), { ...input.base_params, ...step.overrides }, step.name);
+      break;
+    case "message-send-valid-admit-and-seq":
+      for (const { body_preserved_verbatim, ...result } of expected.results) {
+        check(methodSchema("message.send.result"), { delivery_id: deliveryId, ...result }, id);
+        if (body_preserved_verbatim !== undefined) check(common("body"), body_preserved_verbatim, id);
+      }
+      break;
+    case "driver-delivery-resolve-operator-guards":
+      for (const item of input.cases) {
+        check(methodSchema("delivery.resolve.params"), item.params, item.name, item.expected_error !== "invalid_params");
+      }
+      break;
+    case "policy-identifier-validation-and-no-trim":
+      for (const value of input.invalid_member_ids) check(common("member_id"), value, id, false);
+      for (const value of input.invalid_swarm_ids) check(common("swarm_id"), value, id, false);
+      for (const value of input.case_sensitive_distinct_member_ids) check(common("member_id"), value, id);
+      break;
+    case "policy-policy-commit-valid-and-jcs-digest":
+    case "policy-policy-commit-revision-conflict-and-op-idempotency":
+    case "driver-lease-concurrency-cap-and-occupancy":
+      for (const [index, item] of expected.step_expectations.entries()) {
+        const method = input.steps[index].method;
+        if (item.result) check(methodSchema(method + ".result"), item.result, item.name);
+        if (item.result_fields) {
+          // This is a projection, so it does not specify the server-assigned commit time.
+          check(methodSchema(method + ".result"), { committed_at_ms: 0, ...item.result_fields }, item.name);
+        }
+      }
+      break;
+  }
+}
+
+describe("kernel protocol JSON Schema 2020-12", () => {
+  it.each(schemas)("validates and compiles $name.json and its definitions", ({ schema }) => {
+    expect(ajv.validateSchema(schema), ajv.errorsText(ajv.errors)).toBe(true);
+    expect(ajv.getSchema(schema.$id)).toBeTypeOf("function");
+    for (const definition of Object.keys(schema.$defs ?? {})) {
+      expect(ajv.getSchema(`${schema.$id}#/$defs/${definition}`)).toBeTypeOf("function");
+    }
+  });
+
+  it("rejects C0 and C1 controls in both discovery endpoint variants", () => {
+    const { file_content } = vector("discovery-valid-file").input;
+    const pipe = vector("discovery-named-pipe-unsupported-on-unix").input.file_content.endpoint;
+    for (const control of ["\u0000", "\n", "\u001f", "\u007f", "\u009f"]) {
+      const label = `U+${control.charCodeAt(0).toString(16).padStart(4, "0")}`;
+      check(discovery, { ...file_content, endpoint: { ...file_content.endpoint, path: file_content.endpoint.path + control } }, label, false);
+      check(discovery, { ...file_content, endpoint: { ...pipe, name: pipe.name + control } }, label, false);
+    }
+  });
+
+  it.each(vectors)("$id", v => {
+    expect(shape(v), ajv.errorsText(shape.errors)).toBe(true);
+    if (v.input.frame_hex) checkRawFrame(v);
+    walk(v, (object, path) => checkPayload(v, object, path));
+    checkExtraPayloads(v);
+  });
+});

@@ -1,0 +1,258 @@
+import { isAbsolute } from "node:path";
+import { KernelConnection, MAX_PENDING_REQUESTS, isMessageId } from "./connection";
+import type { KernelEvent, MessageId } from "./connection";
+import { readDiscovery } from "./discovery";
+import { fields, KernelClientError, protocolError, unavailable } from "./errors";
+import { decodeObject, FRAME_MAX, serializeObject } from "./framing";
+import { canonicalBytes, identifier, newHello, readAuth, verifyHello } from "./handshake";
+import type { KernelPrincipal, KernelRole } from "./handshake";
+import { unixTransport } from "./transport";
+import type { KernelPeer, KernelTransport } from "./transport";
+
+export { KernelClientError } from "./errors";
+export type { KernelWireErrorCode } from "./errors";
+export type { KernelEvent, DeliveryState, MessageId } from "./connection";
+export type { KernelEndpoint, KernelPeer, KernelTransport } from "./transport";
+export type { KernelPrincipal, KernelRole } from "./handshake";
+
+const methods = [
+  "policy.commit", "policy.get", "swarm.register", "session.bind", "message.send", "message.get", "message.list",
+  "driver.lease", "driver.report", "driver.reconcile", "driver.occupancy", "delivery.resolve",
+] as const;
+// Keep automatic retries close to the original attempt and within the kernel's retention window.
+const SEND_RETRY_WINDOW_MS = 60_000;
+export type KernelMethod = typeof methods[number];
+type RpcParams = Record<string, unknown>;
+
+export interface MessageSendParams extends RpcParams {
+  swarm_id: string;
+  from: { session_id: string; epoch: number };
+  to: string;
+  thread_id: string;
+  thread_title?: string;
+  reply_to?: MessageId;
+  summary: string;
+  tag?: "task" | "question" | "update" | "report" | "blocker" | "decision";
+  body: string;
+  idempotency_key: string;
+}
+
+export interface MessageSendResult extends Record<string, unknown> {
+  message_id: MessageId;
+  delivery_id: string;
+  state: "admitted";
+  duplicate: boolean;
+}
+
+export interface KernelClientOptions {
+  readonly kernelHome: string;
+  readonly role: KernelRole;
+  readonly token: string;
+  readonly versions?: readonly string[];
+  readonly capabilities?: readonly string[];
+  readonly transport?: KernelTransport;
+  readonly handshakeTimeoutMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly onEvent?: (event: KernelEvent) => void;
+}
+
+export interface KernelSession {
+  readonly instanceId: string;
+  readonly nodeId: string;
+  readonly version: string;
+  readonly maxFrame: number;
+  readonly capabilities: readonly string[];
+  readonly principal: KernelPrincipal;
+  readonly scopes: readonly string[];
+  readonly peer: KernelPeer;
+}
+
+function invalidParams() {
+  return new KernelClientError("invalid_params", "The kernel request has invalid parameters.");
+}
+
+function validateMessage(params: RpcParams) {
+  function textFits(text: unknown, limit: number, forbidden: RegExp) {
+    return typeof text === "string" && text.length > 0 && text.length <= limit &&
+      Buffer.byteLength(text) <= limit && !forbidden.test(text);
+  }
+  const controls = /[\u0000-\u001f\u007f-\u009f]/;
+  if (typeof params.idempotency_key !== "string" || !/^[\x20-\x7e]{1,128}$/.test(params.idempotency_key) ||
+      /[^\x20-\x7e]/.test(params.idempotency_key) || !textFits(params.summary, 480, controls) ||
+      !textFits(params.body, 196608, /\u0000/) ||
+      (Object.hasOwn(params, "thread_title") && !textFits(params.thread_title, 240, controls))) throw invalidParams();
+}
+
+function readSendResult(result: Record<string, unknown>): MessageSendResult {
+  if (!fields(result, ["message_id", "delivery_id", "state", "duplicate"]) ||
+      !isMessageId(result.message_id) || !identifier(result.delivery_id, "dlv") ||
+      result.state !== "admitted" || typeof result.duplicate !== "boolean") {
+    throw protocolError("The kernel returned an invalid message admission result.");
+  }
+  return result as MessageSendResult;
+}
+
+function timeout(value: number | undefined) {
+  if (value === undefined) return 5000;
+  if (!Number.isInteger(value) || value < 1 || value > 0x7fffffff) throw invalidParams();
+  return value;
+}
+
+/** One authenticated principal. Each reconnect rereads discovery and performs a fresh handshake. */
+export class KernelClient {
+  // Private fields keep the bearer token and discovery/connection internals out of inspect output.
+  readonly #options: KernelClientOptions;
+  readonly #handshakeMs: number;
+  readonly #requestMs: number;
+  #opening?: Promise<{ connection: KernelConnection; session: KernelSession }>;
+  #entry?: { connection: KernelConnection; session: KernelSession };
+  #abortOpen?: AbortController;
+  #closed = false;
+  #activeRequests = 0;
+
+  constructor(options: KernelClientOptions) {
+    if (typeof options.kernelHome !== "string" || !isAbsolute(options.kernelHome) ||
+        options.kernelHome.includes("\0") || !canonicalBytes(options.token) ||
+        (options.versions?.length ?? 0) > 16 || (options.capabilities?.length ?? 0) > 32) throw invalidParams();
+    this.#options = { ...options, versions: [...(options.versions ?? ["0.1"])], capabilities: [...(options.capabilities ?? [])] };
+    this.#handshakeMs = timeout(options.handshakeTimeoutMs);
+    this.#requestMs = timeout(options.requestTimeoutMs);
+  }
+
+  async connect(): Promise<KernelSession> {
+    return (await this.#connection()).session;
+  }
+
+  request(method: "message.send", params: MessageSendParams): Promise<MessageSendResult>;
+  request(method: Exclude<KernelMethod, "message.send">, params: RpcParams): Promise<Record<string, unknown>>;
+  request(method: KernelMethod, params: RpcParams): Promise<Record<string, unknown>>;
+  async request(method: KernelMethod, params: RpcParams): Promise<Record<string, unknown>> {
+    if (!methods.includes(method)) throw invalidParams();
+    if (this.#closed) throw new KernelClientError("client_closed", "The kernel client was closed.");
+    if (this.#activeRequests >= MAX_PENDING_REQUESTS) {
+      throw new KernelClientError("client_busy", "Too many kernel requests are in flight.");
+    }
+    this.#activeRequests++;
+    try {
+      return await this.#request(method, params);
+    } finally {
+      this.#activeRequests--;
+    }
+  }
+
+  async #request(method: KernelMethod, params: RpcParams) {
+    // Keep the original values for the whole operation, even if the caller mutates its object.
+    let snapshot: RpcParams;
+    try {
+      snapshot = decodeObject(Buffer.from(serializeObject(params, FRAME_MAX)));
+    } catch {
+      throw invalidParams();
+    }
+    if (method === "message.send") validateMessage(snapshot);
+
+    const send = (connection: KernelConnection) => connection.exchange(method, snapshot, this.#requestMs,
+      method === "message.send" ? readSendResult : undefined);
+    const { connection, session } = await this.#connection();
+    const started = Date.now();
+    try {
+      return await send(connection);
+    } catch (err) {
+      if (method !== "message.send" || !(err instanceof KernelClientError) ||
+          (err.code !== "kernel_unavailable" && err.code !== "request_timeout")) throw err;
+      const inRetryWindow = () => {
+        const elapsed = Date.now() - started;
+        return elapsed >= 0 && elapsed <= SEND_RETRY_WINDOW_MS;
+      };
+      if (!inRetryWindow()) throw err;
+      // At most one transport retry. The same fingerprint and idempotency key cover a lost reply.
+      const retry = await this.#connection();
+      if (!inRetryWindow()) throw err;
+      if (retry.session.nodeId !== session.nodeId || retry.session.principal.id !== session.principal.id) throw unavailable();
+      return send(retry.connection);
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    const error = new KernelClientError("client_closed", "The kernel client was closed.");
+    this.#abortOpen?.abort(error);
+    this.#entry?.connection.close(error);
+    this.#entry = undefined;
+  }
+
+  async #connection() {
+    if (this.#closed) throw new KernelClientError("client_closed", "The kernel client was closed.");
+    if (this.#entry && !this.#entry.connection.closed) return this.#entry;
+    if (this.#opening) return this.#opening;
+    const controller = new AbortController();
+    this.#abortOpen = controller;
+    const { signal } = controller;
+    const deadline = setTimeout(() => controller.abort(
+      new KernelClientError("handshake_timeout", "The kernel handshake timed out.")), this.#handshakeMs);
+    let onAbort: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    this.#opening = Promise.race([this.#open(signal), aborted])
+      .then(entry => {
+        if (signal.aborted) {
+          entry.connection.close(signal.reason);
+          signal.throwIfAborted();
+        }
+        return this.#entry = entry;
+      })
+      .finally(() => {
+        clearTimeout(deadline);
+        signal.removeEventListener("abort", onAbort);
+        this.#opening = undefined;
+        this.#abortOpen = undefined;
+      });
+    return this.#opening;
+  }
+
+  async #open(signal: AbortSignal) {
+    const settings = this.#options;
+    const hello = newHello(settings.role, settings.versions!, settings.capabilities!);
+    const discovery = await readDiscovery(settings.kernelHome);
+    signal.throwIfAborted();
+    let connected: Awaited<ReturnType<KernelTransport["connect"]>>;
+    try {
+      connected = await (settings.transport ?? unixTransport).connect(discovery.endpoint, signal);
+    } catch {
+      signal.throwIfAborted();
+      throw unavailable();
+    }
+    const { stream, peer } = connected;
+    if (signal.aborted) {
+      stream.destroy();
+      signal.throwIfAborted();
+    }
+    const connection = new KernelConnection(stream, settings.onEvent);
+    const abort = () => connection.close(signal.reason as KernelClientError);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const reply = verifyHello(hello, await connection.exchange("hello", hello), discovery.instanceId, discovery.secret);
+      let auth: ReturnType<typeof readAuth> | undefined;
+      await connection.exchange("auth", { token: settings.token }, undefined, result => {
+        auth = readAuth(result, settings.role);
+        connection.activate(reply.max_frame);
+      });
+      signal.throwIfAborted();
+      connection.assertOpen();
+      if (!auth) throw protocolError("The kernel did not authenticate the client.");
+      const session: KernelSession = {
+        instanceId: reply.kernel_instance_id, nodeId: reply.node_id, version: reply.version, maxFrame: reply.max_frame,
+        capabilities: reply.capabilities, ...auth, peer,
+      };
+      return { connection, session };
+    } catch (err) {
+      const error = err instanceof KernelClientError ? err : unavailable();
+      connection.close(error);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+}
