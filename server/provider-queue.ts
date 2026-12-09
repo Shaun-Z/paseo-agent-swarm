@@ -48,7 +48,7 @@ export const deliveryStatusOf = (item: QueueItem) => item.status === "sending" ?
 
 export async function expireOverdueMessages(outbox: MessageOutbox, now: number, capture?: QueueObservation, dropped?: (count: number) => void) {
   const overdue = outbox.items.filter(item => isWaiting(item) && now >= item.expiresAt);
-  const observations = capture && overdue.slice(0, EXPIRY_CAPTURE_BATCH).map(item => expiryObservation(item, now, capture));
+  const observations = capture && overdue.slice(0, EXPIRY_CAPTURE_BATCH).map(item => expiryObservation(item, now, "deadline", capture));
   if (capture && overdue.length > EXPIRY_CAPTURE_BATCH) dropped?.(overdue.length - EXPIRY_CAPTURE_BATCH);
   for (const item of overdue) {
     item.status = item.status === "sending" ? "uncertain" : "expired";
@@ -64,12 +64,12 @@ export async function expireOverdueMessages(outbox: MessageOutbox, now: number, 
   }
 }
 
-export function expiryObservation(item: QueueItem, now: number, capture?: QueueObservation) {
+export function expiryObservation(item: QueueItem, now: number, trigger: "deadline" | "authorization", capture?: QueueObservation) {
   const observe = capture?.("expiry");
   if (!observe) return;
   const outcome = item.status === "sending" ? "uncertain" : "expired";
   const lineage = { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
-  observe("expiry", outcome, { ...lineage, deadline_ms: item.expiresAt, now_ms: now, was_handed_off: outcome === "expired" ? "failed" : "unavailable" });
+  observe("expiry", outcome, { ...lineage, trigger, deadline_ms: item.expiresAt, now_ms: now, was_handed_off: outcome === "expired" ? "failed" : "unavailable" });
   return (persisted: "written" | "failed") => observe("outcome", persisted === "written" ? outcome : "error", { ...lineage, terminal_state: outcome, persisted });
 }
 
@@ -172,7 +172,7 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
     }
     if (!authorized) {
       decision?.("deny", false, target ? "authorization" : "placement_missing");
-      const expire = expiryObservation(item, checkedAt, delivery.capture);
+      const expire = expiryObservation(item, checkedAt, timedOut ? "deadline" : "authorization", delivery.capture);
       item.status = item.status === "sending" ? "uncertain" : "expired";
       item.expiryReason = timedOut ? "timeout" : "inactive";
       try { await save(); }

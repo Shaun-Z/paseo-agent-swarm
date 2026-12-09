@@ -637,7 +637,7 @@ export async function drainTeamQueue(scope: QueueScope, paseo: Api) {
       let dropped = 0;
       for (const item of outbox.items) {
         if (isWaiting(item)) {
-          if (capture && expiry.length < 128) expiry.push(expiryObservation(item, Date.now(), capture));
+          if (capture && expiry.length < 128) expiry.push(expiryObservation(item, Date.now(), "authorization", capture));
           else if (capture) dropped++;
           item.status = item.status === "sending" ? "uncertain" : "expired";
           item.expiryReason = "inactive";

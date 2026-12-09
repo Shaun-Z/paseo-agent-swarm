@@ -441,7 +441,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
           ...(extra ? { options: extra.member.options, mcpServers: {} } : {}) },
         env: extra ? { ...env, ...extra.member.env } : env,
         ...(agentId ? { agentId } : {}),
-        idempotencyKey: agentId ?? (resetId === member.id ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`),
+        idempotencyKey: agentId ?? (resetId === member.id ? randomUUID() : `${project.id}:${workspaceId}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`),
         title: member.name ?? member.id,
         labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: member.id, [CONFIG_LABEL]: prompt.fingerprint, role: member.roleId,
           ...(extra ? { [GENERATED_LABEL]: extra.key } : {}),

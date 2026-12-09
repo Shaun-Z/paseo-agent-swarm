@@ -5,7 +5,7 @@ import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTeamEditorDraft } from "../client/team-editor-draft";
 import { listCreateDrafts, readCreateDraft, writeCreateDraft } from "../server/create-drafts";
-import { applyResearch, loadResearch, readResearch } from "../server/research-team";
+import { applyResearch, loadResearch, readResearch, resetResearchMember } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { setSpawnPolicy } from "../server/swarm-spawn";
 import { serializeTeamConfig, parseTeamConfig } from "../server/team-config";
@@ -29,6 +29,85 @@ function makeTeam(id: string, workspace: string) {
     goal: `${workspace} goal`,
   });
 }
+
+function withCreateReceipts(f: Awaited<ReturnType<typeof createServerFixture>>, loseFirstReply = false) {
+  const api = f.ctx.paseo;
+  type Create = ReturnType<typeof api.workspaces.ref>["agents"]["create"];
+  const receipts = new Map<string, { workspaceId: string; handle: Awaited<ReturnType<Create>> }>();
+  const keys: string[] = [];
+  let hiddenAgent: (typeof f.agents)[number] | undefined;
+  const paseo: typeof api = {
+    ...api,
+    workspaces: {
+      ...api.workspaces,
+      ref(target) {
+        const workspace = api.workspaces.ref(target);
+        const workspaceId = typeof target === "string" ? target : target.id;
+        const create: Create = async options => {
+          const key = options.idempotencyKey;
+          if (!key) throw new Error("Missing create key");
+          keys.push(key);
+          const existing = receipts.get(key);
+          if (existing) {
+            if (existing.workspaceId !== workspaceId) throw new Error("agent_request_key_conflict");
+            if (hiddenAgent?.id === existing.handle.id) {
+              f.agents.push(hiddenAgent);
+              hiddenAgent = undefined;
+            }
+            return existing.handle;
+          }
+          const handle = await workspace.agents.create(options);
+          receipts.set(key, { workspaceId, handle });
+          if (loseFirstReply && keys.length === 1) {
+            // The first list after a lost create response can still be stale.
+            const index = f.agents.findIndex(agent => agent.id === handle.id);
+            expect(index).toBeGreaterThanOrEqual(0);
+            [hiddenAgent] = f.agents.splice(index, 1);
+            throw new Error("agent_request_outcome_unknown");
+          }
+          return handle;
+        };
+        return { ...workspace, agents: { ...workspace.agents, create } };
+      },
+    },
+  };
+  return { ctx: { ...f.ctx, paseo }, keys };
+}
+
+describe("P2-11 configured-member create keys", () => {
+  it("applies in the reconnected Workspace with the original sessions still live", async () => {
+    const f = await createServerFixture();
+    cleanups.push(f.cleanup);
+    f.addWorkspace({ id: "wks-a", title: "Alpha" });
+    f.addWorkspace({ id: "wks-b", title: "Beta" });
+    const { ctx } = withCreateReceipts(f);
+    const team = makeTeam("alpha-swarm", "Alpha");
+    await applyResearch({ workspaceId: "wks-a", team, bindings: {} }, ctx);
+    const moved = await reconnectTeam({ projectId: f.projects[0]!.id, file: ".agents/swarms/alpha.yaml", workspaceId: "wks-b" }, ctx);
+    expect(moved.ok).toBe(true);
+    await expect(applyResearch({ workspaceId: "wks-b", team: { ...team, workspace: "Beta" }, bindings: {} }, ctx))
+      .resolves.toMatchObject({ workspaceId: "wks-b" });
+    expect(f.agents.filter(agent => agent.workspaceId === "wks-a" && !agent.archivedAt)).toHaveLength(team.members.length);
+    expect(f.agents.filter(agent => agent.workspaceId === "wks-b" && !agent.archivedAt)).toHaveLength(team.members.length);
+  });
+
+  it("reuses a same-Workspace create key after losing the reply and uses fresh UUIDs for resets", async () => {
+    const f = await createServerFixture();
+    cleanups.push(f.cleanup);
+    const { ctx, keys } = withCreateReceipts(f, true);
+    const team = makeTeam("research-swarm", "research");
+    const input = { workspaceId: "wks", team, bindings: {} };
+    await expect(applyResearch(input, ctx)).rejects.toThrow("agent_request_outcome_unknown");
+    await applyResearch(input, ctx);
+    expect(keys[1]).toBe(keys[0]);
+    expect(f.agents).toHaveLength(team.members.length);
+    await resetResearchMember({ workspaceId: "wks", memberId: team.orchestratorMemberId }, ctx);
+    await resetResearchMember({ workspaceId: "wks", memberId: team.orchestratorMemberId }, ctx);
+    const resets = keys.slice(-2);
+    expect(new Set(resets).size).toBe(2);
+    for (const key of resets) expect(key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+});
 
 describe("TASK-046 Workspace rename preserves bound swarms and Apply stays responsive", () => {
   it("resolves active runtime workspaceId across rename, twice-rename, and rename-back, and Apply rewrites only workspace without duplicating files, recreating sessions, or sending tasks", async () => {

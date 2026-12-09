@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { drainMessageOutbox, providerCounts, type MessageOutbox, type QueueItem } from "../server/provider-queue";
+import { describe, expect, it, vi } from "vitest";
+import { drainMessageOutbox, expireOverdueMessages, providerCounts, type MessageOutbox, type QueueItem } from "../server/provider-queue";
 import type { ConcurrencyPolicy } from "../shared/concurrency-policy";
 
 const now = 1_000_000;
@@ -70,14 +70,29 @@ describe("TASK-051 provider queue", () => {
     const timedOut = item(1, "test", now - 1);
     const inactive = item(2);
     const sent: number[] = [];
+    const observeExpiry = vi.fn();
     await drainMessageOutbox(outbox([timedOut, inactive]), { perProvider: { test: 1 } }, {
       sessions: new Map([["agent-1", { provider: "test", running: false, occupied: false }], ["agent-2", { provider: "test", running: false, occupied: false }]]),
+      capture: operation => operation === "expiry" ? observeExpiry : undefined,
       authorized: async value => value.message.seq !== 2,
       send: async value => { sent.push(value.message.seq); }, settled: async () => undefined,
     }, () => now);
     expect(sent).toEqual([]);
     expect(timedOut).toMatchObject({ status: "expired", expiryReason: "timeout" });
     expect(inactive).toMatchObject({ status: "expired", expiryReason: "inactive" });
+    expect(observeExpiry.mock.calls.filter(([stage]) => stage === "expiry")).toEqual([
+      ["expiry", "expired", expect.objectContaining({ native_alias: 1, trigger: "deadline" })],
+      ["expiry", "expired", expect.objectContaining({ native_alias: 2, trigger: "authorization" })],
+    ]);
+  });
+
+  it("captures deadline expiry when the outbox sweep finds a due item", async () => {
+    const due = item(1, "test", now);
+    const observe = vi.fn();
+    await expireOverdueMessages(outbox([due]), now, () => observe);
+    expect(observe).toHaveBeenNthCalledWith(1, "expiry", "expired",
+      expect.objectContaining({ trigger: "deadline", now_ms: now, deadline_ms: now }));
+    expect(observe).toHaveBeenNthCalledWith(2, "outcome", "expired", expect.objectContaining({ persisted: "written" }));
   });
 
   it("counts running sessions plus queued items and allows over-counting reservations", () => {
