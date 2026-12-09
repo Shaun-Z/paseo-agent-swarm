@@ -18,6 +18,10 @@ ajv.addKeyword({
   keyword: "x-maxUtf8Bytes", type: "string", schemaType: "number",
   validate: (limit: number, value: string) => Buffer.byteLength(value) <= limit,
 });
+// 0.2 shadow method/version registry and version annotations (SPEC §13); the
+// server does not validate them.
+ajv.addKeyword({ keyword: "x-methods" });
+ajv.addKeyword({ keyword: "x-since" });
 for (const { schema } of schemas) ajv.addSchema(schema);
 const methods = new Map(schemas.flatMap(({ name, schema }) =>
   Object.keys(schema.$defs ?? {}).filter(key => /\.(params|result)$/.test(key)).map(key => [key, name] as const)));
