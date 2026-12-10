@@ -14,13 +14,14 @@ const registration = { ...placement, team_title: "Example" };
 export const digest = "sha256:" + "a".repeat(64);
 export const session = { session_id: "sess_" + suffix, epoch: 1 };
 const binding = { kind: "paseo", agent_id: "agent-1" } as const;
+const driverId = "drv_" + suffix;
 const intentId = "int_" + suffix;
 const proposalId = "prop_" + suffix;
 const handbackId = "hbk_" + suffix;
 const transition = { transition_id: "trn_" + suffix, operation_id: operated.operation_id };
 const launch = { launch_digest: digest, prompt_digest: digest, replay_key: "create-child" };
 const member = {
-  member_id: "child", parent_member_id: "lead", generation: 1, provider: "codex", grants: [],
+  member_id: "child", parent_member_id: "lead", generation: 1, provider: "codex",
   depth: 1, state: "active", origin_node: nodeId, admitted_at_ms: 100,
 } as const;
 const proposal = {
@@ -42,7 +43,7 @@ export const begin = {
 export const kernelBegin = {
   ...begin, to: "kernel", manifest_digest: digest, manifest_count: 1, placement, import: ["lead"],
   parentless_generated: ["old-child"], resulting_policy_digest: digest,
-  confirmed_differences: ["round_robin_order"],
+  confirmed_differences: ["round_robin_order"], drivers: [driverId],
 } satisfies KernelV03Params<"swarm.mode.begin">;
 export const admission = { ...admitted(), state: "admitted" } as const;
 const message = {
@@ -71,7 +72,8 @@ export const wireFixtures = {
   }],
   "swarm.mode.settle": [{ ...transition, items: [{ item_ref: "outbox-1", kind: "message", disposition: "abandoned" }] },
     { recorded: 1, duplicates: 0, total: 1 }],
-  "swarm.mode.commit": [{ ...transition, bindings: [{ member_id: "lead", binding }] }, { ...revisions, sessions: [], settled: [] }],
+  "swarm.mode.commit": [{ ...transition, bindings: [{ member_id: "lead", driver_id: driverId, binding }] },
+    { ...revisions, sessions: [], settled: [] }],
   "swarm.mode.abort": [{ ...transition, reason: "Cancel" }, { mode_revision: 1 }],
   "swarm.handback.get": [{ ...scoped, handback_id: handbackId, part: "intents", cursor: "page-2" },
     { handback_digest: digest, intents: [], next_cursor: "page-3" }],
@@ -91,7 +93,7 @@ export const wireFixtures = {
   "member.reject": [{ ...operated, proposal_id: proposalId }, { proposal: { ...proposal, grants: [], reasons: ["disabled"], state: "rejected" } }],
   "member.terminate": [{ ...operated, scope: "one", actor: session, target_member_id: "child" },
     { terminated: [], intents: [], lineage_revision: 5, policy_revision: 2 }],
-  "lineage.get": [scoped, { policy_revision: 2, lineage_revision: 3, members: [], as_of: asOf }],
+  "lineage.get": [scoped, { policy_revision: 2, lineage_revision: 3, members: [member], as_of: asOf }],
   "member.proposals": [{ ...scoped, state: "pending" }, { proposals: [] }],
   "member.reset": [{ ...operated, member_id: "lead", expected_session: session, replay_key: "reset-lead" }, { intent_id: intentId }],
   "placement.change": [{ ...operated, expected_placement_revision: 1, placement,

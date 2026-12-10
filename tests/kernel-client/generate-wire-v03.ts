@@ -78,18 +78,23 @@ export function generateWireV03() {
     return name;
   }
 
-  // Conditions in these wire schemas test property presence and discriminants.
+  // Conditions in these wire schemas test property presence, value, and array length.
   function condition(schema: Schema): string {
     const terms: string[] = [];
     for (const [keyword, value] of Object.entries(schema)) {
       if (keyword === "required") {
         terms.push(`hasFields(value, ${literal(value)})`);
       } else if (keyword === "properties") {
-        for (const [key, discriminator] of Object.entries(schema.properties!)) {
+        for (const [key, property] of Object.entries(schema.properties!)) {
           const access = `value[${literal(key)}]`;
-          const check = discriminator.const !== undefined ? `${access} === ${literal(discriminator.const)}`
-            : discriminator.enum ? `${literal(discriminator.enum)}.some(option => option === ${access})` : undefined;
-          if (!check || Object.keys(discriminator).length !== 1) throw new Error("Unsupported discriminator");
+          // JSON Schema's minItems applies only when the property's value is an array.
+          const check = property.const !== undefined ? `${access} === ${literal(property.const)}`
+            : property.enum ? `${literal(property.enum)}.some(option => option === ${access})`
+            : property.minItems !== undefined ? `!Array.isArray(${access}) || ${access}.length >= ${literal(property.minItems)}`
+            : undefined;
+          if (!check || Object.keys(property).length !== 1) {
+            throw new Error(`Unsupported conditional property constraint for ${key}`);
+          }
           terms.push(`(!Object.hasOwn(value, ${literal(key)}) || ${check})`);
         }
       } else if (keyword === "not") {

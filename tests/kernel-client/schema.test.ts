@@ -5,7 +5,7 @@ import { isObject } from "../../server/kernel-client/errors";
 import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
-import { wireFixtures } from "./wire-v03-fixtures";
+import { begin, kernelBegin, wireFixtures } from "./wire-v03-fixtures";
 
 const root = new URL("../../kernel/protocol/schema/", import.meta.url);
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
@@ -83,10 +83,13 @@ const invalidParamNames = new Set([
   "max_65_invalid", "limit_0_rejected", "limit_201_rejected",
   "legacy_absent_evidence_rejected_by_schema", "abandon_with_accept_duplicate"
 ]);
+// The switch digest vector also repeats malformed requests in its grant fixtures.
+const invalidSwitchBeginOperations = new Set(["op-dup", "op-drv-none", "op-drv-dup"]);
 const resultParamPlaceholders = new Map<string, string | number>([
   ["cursor", "opaque_cursor"],
   ["intent_id", `int_${suffix}`],
   ["lease_epoch", 1],
+  ["transition_id", `trn_${suffix}`],
 ]);
 
 function checkPayload(v: Vector, object: JsonObject, path: string) {
@@ -132,6 +135,8 @@ function checkPayload(v: Vector, object: JsonObject, path: string) {
     const invalid = v.id === "errors-unknown-params-member" ||
       v.id === "handshake-credential-in-hello-params" || v.id === "handshake-invalid-role-rejected" ||
       object.schema_invalid === true || invalidParamNames.has(String(object.name)) ||
+      (v.id === "switch-begin-digest" && object.method === "swarm.mode.begin" && isObject(params) &&
+        typeof params.operation_id === "string" && invalidSwitchBeginOperations.has(params.operation_id)) ||
       (v.id === "driver-report-wrong-driver-and-outcome-validation" && object.expected_error === "invalid_params") ||
       delegatedCase?.expected?.error_code === "protocol_error";
     check(methodSchema(object.method + ".params"), params, label, !invalid);
@@ -344,6 +349,60 @@ describe("kernel protocol JSON Schema 2020-12", () => {
       }
     });
   }
+
+  it("matches the driver requirements for beginning a mode switch", () => {
+    const { drivers, ...withoutDrivers } = kernelBegin;
+    const nativeBegin = { ...begin, to: "native", native_mode: "off" };
+    for (const [label, params, valid] of [
+      ["kernel import with driver", kernelBegin, true],
+      ["kernel import with no drivers", withoutDrivers, false],
+      ["kernel import with empty drivers", { ...kernelBegin, drivers: [] }, false],
+      ["kernel without import or drivers", { ...withoutDrivers, import: [] }, false],
+      ["kernel without import and with empty drivers", { ...kernelBegin, import: [], drivers: [] }, true],
+      ["kernel import with duplicate drivers", { ...kernelBegin, drivers: [...drivers, ...drivers] }, false],
+      ["native without drivers", nativeBegin, true],
+      ["native with empty drivers", { ...nativeBegin, drivers: [] }, false],
+    ] as const) {
+      check(methodSchema("swarm.mode.begin.params"), params, label, valid);
+      expect(wireV03["swarm.mode.begin"].params.safeParse(params).success, label).toBe(valid);
+    }
+  });
+
+  it("matches the required driver identity of each commit binding", () => {
+    const [commit] = wireFixtures["swarm.mode.commit"];
+    const { driver_id, ...withoutDriver } = commit.bindings[0];
+    for (const [label, binding, valid] of [
+      ["binding with driver", { ...withoutDriver, driver_id }, true],
+      ["binding with no driver", withoutDriver, false],
+      ["binding with invalid driver", { ...withoutDriver, driver_id: "agent-1" }, false],
+    ] as const) {
+      const params = { ...commit, bindings: [binding] };
+      check(methodSchema("swarm.mode.commit.params"), params, label, valid);
+      expect(wireV03["swarm.mode.commit"].params.safeParse(params).success, label).toBe(valid);
+    }
+  });
+
+  it("matches omitted default lineage grants and explicit grant arrays", () => {
+    const [, lineage] = wireFixtures["lineage.get"];
+    const [member] = lineage.members;
+    for (const [label, row, valid] of [
+      ["default grants", member, true],
+      ["empty grants", { ...member, grants: [] }, true],
+      ["explicit grants", { ...member, grants: [{ capability: "swarm.spawn" }] }, true],
+      ["null grants", { ...member, grants: null }, false],
+      ["non-array grants", { ...member, grants: "swarm.spawn" }, false],
+    ] as const) {
+      const result = { ...lineage, members: [row] };
+      check(methodSchema("lineage.get.result"), result, label, valid);
+      expect(wireV03["lineage.get"].result.safeParse(result).success, label).toBe(valid);
+      const handback = {
+        handback_digest: wireFixtures["swarm.handback.get"][1].handback_digest,
+        lineage: [{ ...row, state: "terminated", terminated_at_ms: 101, terminated_reason: "switch_retired" }],
+      };
+      check(methodSchema("swarm.handback.get.result"), handback, label, valid);
+      expect(wireV03["swarm.handback.get"].result.safeParse(handback).success, label).toBe(valid);
+    }
+  });
 
   it("matches the 0.3 error reason sets without extending the 0.1 envelope", () => {
     for (const [code, codec] of Object.entries(wireReasonsV03)) {

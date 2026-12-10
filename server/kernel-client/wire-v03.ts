@@ -154,6 +154,8 @@ const authority_swarm_reconcile_result = z.strictObject({
 
 const common_member_id = z.string().regex(new RegExp("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "u"));
 
+const common_driver_id = z.string().regex(new RegExp("^drv_[0-7][0-9A-HJKMNP-TV-Z]{25}$", "u"));
+
 const authority_swarm_mode_begin_params = z.strictObject({
   swarm_id: common_swarm_id,
   operation_id: common_operation_id,
@@ -181,7 +183,8 @@ const authority_swarm_mode_begin_params = z.strictObject({
   parentless_generated: z.array(common_member_id).max(256).refine(values => new Set(values).size === values.length).optional(),
   resulting_policy_digest: common_digest.optional(),
   confirmed_differences: z.array(z.enum(["member_level_lease_authorization","label_routing_recovery","manual_approval_pending","round_robin_order","native_provider_block"])).max(5).refine(values => new Set(values).size === values.length).optional(),
-}).refine(value => ((!Object.hasOwn(value, "to") || value["to"] === "kernel") ? hasFields(value, ["manifest_digest","manifest_count","placement","import","parentless_generated","resulting_policy_digest","confirmed_differences"]) && !(hasFields(value, ["native_mode"])) : hasFields(value, ["native_mode"]) && !((hasFields(value, ["manifest_digest"]) || hasFields(value, ["manifest_count"]) || hasFields(value, ["placement"]) || hasFields(value, ["import"]) || hasFields(value, ["parentless_generated"]) || hasFields(value, ["resulting_policy_digest"]) || hasFields(value, ["confirmed_differences"])))));
+  drivers: z.array(common_driver_id).max(16).refine(values => new Set(values).size === values.length).optional(),
+}).refine(value => ((!Object.hasOwn(value, "to") || value["to"] === "kernel") ? hasFields(value, ["manifest_digest","manifest_count","placement","import","parentless_generated","resulting_policy_digest","confirmed_differences","drivers"]) && !(hasFields(value, ["native_mode"])) : hasFields(value, ["native_mode"]) && !((hasFields(value, ["manifest_digest"]) || hasFields(value, ["manifest_count"]) || hasFields(value, ["placement"]) || hasFields(value, ["import"]) || hasFields(value, ["parentless_generated"]) || hasFields(value, ["resulting_policy_digest"]) || hasFields(value, ["confirmed_differences"]) || hasFields(value, ["drivers"]))))).refine(value => ((!Object.hasOwn(value, "import") || !Array.isArray(value["import"]) || value["import"].length >= 1) && hasFields(value, ["import"]) ? (!Object.hasOwn(value, "drivers") || !Array.isArray(value["drivers"]) || value["drivers"].length >= 1) && hasFields(value, ["drivers"]) : true));
 
 const authority_swarm_mode_begin_result = z.strictObject({
   transition_id: common_transition_id,
@@ -220,6 +223,7 @@ const authority_swarm_mode_commit_params = z.strictObject({
   operation_id: common_operation_id,
   bindings: z.array(z.strictObject({
     member_id: common_member_id,
+    driver_id: common_driver_id,
     binding: common_driver_binding,
   })).max(512).optional(),
 });
@@ -381,14 +385,14 @@ const lifecycle_lineage_record = z.strictObject({
   generation: z.int().min(1).max(9007199254740991),
   parent_member_id: common_member_id,
   provider: common_provider,
-  grants: z.array(policy_grant).max(32),
+  grants: z.array(policy_grant).max(32).optional(),
   depth: z.int().min(1).max(16),
   state: common_lineage_state,
   origin_node: common_node_id,
   admitted_at_ms: common_timestamp_ms,
   activated_at_ms: common_timestamp_ms.optional(),
   terminated_at_ms: common_timestamp_ms.optional(),
-  terminated_reason: z.enum(["terminated","removed","stop_all","ancestor_terminated","parent_removed","never_bound"]).optional(),
+  terminated_reason: z.enum(["terminated","removed","stop_all","ancestor_terminated","parent_removed","never_bound","switch_retired"]).optional(),
 });
 
 const common_intent_id = z.string().regex(new RegExp("^int_[0-7][0-9A-HJKMNP-TV-Z]{25}$", "u"));
@@ -570,7 +574,7 @@ const lifecycle_lineage_member = z.strictObject({
   generation: z.int().min(1).max(9007199254740991),
   parent_member_id: common_member_id,
   provider: common_provider,
-  grants: z.array(policy_grant).max(32),
+  grants: z.array(policy_grant).max(32).optional(),
   depth: z.int().min(1).max(16),
   state: common_lineage_state,
   origin_node: common_node_id,
