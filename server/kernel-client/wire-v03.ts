@@ -197,7 +197,7 @@ const authority_swarm_mode_begin_result = z.strictObject({
 
 const authority_settlement_item = z.strictObject({
   item_ref: common_opaque_ref,
-  kind: z.enum(["message","spawn_proposal","spawn_reservation","archive_batch","session_reservation","other"]),
+  kind: z.enum(["message","spawn_proposal","spawn_reservation","archive_batch","session_reservation","other","intent"]),
   disposition: z.enum(["delivered","abandoned","left_native","uncertain","superseded","cleaned"]),
 });
 
@@ -460,7 +460,7 @@ const authority_swarm_handback_get_result = z.xor([
   }),
   z.strictObject({
     handback_digest: common_digest,
-    intents: z.array(authority_handback_intent).max(1024),
+    intents: z.array(authority_handback_intent).max(1536),
     next_cursor: common_cursor.optional(),
   }),
   z.strictObject({

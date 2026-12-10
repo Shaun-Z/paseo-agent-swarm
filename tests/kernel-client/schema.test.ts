@@ -87,6 +87,8 @@ const invalidParamNames = new Set([
 const invalidSwitchBeginOperations = new Set(["op-dup", "op-drv-none", "op-drv-dup"]);
 const resultParamPlaceholders = new Map<string, string | number>([
   ["cursor", "opaque_cursor"],
+  ["handback_id", `hbk_${suffix}`],
+  ["handback_digest", `sha256:${"00".repeat(32)}`],
   ["intent_id", `int_${suffix}`],
   ["lease_epoch", 1],
   ["transition_id", `trn_${suffix}`],
@@ -402,6 +404,72 @@ describe("kernel protocol JSON Schema 2020-12", () => {
       check(methodSchema("swarm.handback.get.result"), handback, label, valid);
       expect(wireV03["swarm.handback.get"].result.safeParse(handback).success, label).toBe(valid);
     }
+  });
+
+  it("matches intent settlement and a switch-back commit receipt", () => {
+    const [settle] = wireFixtures["swarm.mode.settle"];
+    const wrongKind = { ...settle, items: [{ ...settle.items[1], kind: "lifecycle" }] };
+    for (const [params, valid] of [[settle, true], [wrongKind, false]] as const) {
+      check(methodSchema("swarm.mode.settle.params"), params, "intent settlement", valid);
+      expect(wireV03["swarm.mode.settle"].params.safeParse(params).success).toBe(valid);
+    }
+    const [, commit] = wireFixtures["swarm.mode.commit"];
+    const [consume] = wireFixtures["swarm.handback.consume"];
+    const receipt = { ...commit, handback_id: consume.handback_id, handback_digest: consume.handback_digest };
+    for (const [result, valid] of [[receipt, true], [{ ...receipt, handback_id: "unknown" }, false]] as const) {
+      check(methodSchema("swarm.mode.commit.result"), result, "switch-back receipt", valid);
+      expect(wireV03["swarm.mode.commit"].result.safeParse(result).success).toBe(valid);
+    }
+  });
+
+  it("matches hand-back page kinds, cursor placement and the 1536-intent bound", () => {
+    const [, page] = wireFixtures["swarm.handback.get"];
+    const { handback_digest } = page;
+    const [request] = wireFixtures["swarm.handback.get"];
+    const revision = { before: 1, after: 2 };
+    const headerPage = { handback_digest, header: {
+      handback_id: request.handback_id, swarm_id: request.swarm_id, node_id: `node_${suffix}`,
+      kernel_version: "0.1.0", offline: false, committed_at_ms: 100,
+      revisions: {
+        mode_revision: revision, policy_revision: revision, lineage_revision: revision,
+        placement_revision: revision, driver_epoch: revision,
+      },
+      settled: [], policy_digest: handback_digest, handback_digest,
+    } };
+    const policyPage = { handback_digest, policy: wireFixtures["policy.get"][1].policy };
+    const maxIntents = Array.from({ length: 1536 }, () => page.intents[0]);
+    for (const [label, result, valid] of [
+      ["intents at limit", { ...page, intents: maxIntents }, true],
+      ["intents over limit", { ...page, intents: [...maxIntents, page.intents[0]] }, false],
+      ["empty paginated deliveries", { handback_digest, deliveries: [], next_cursor: "page-3" }, true],
+      ["empty paginated lineage", { handback_digest, lineage: [], next_cursor: "page-3" }, true],
+      ["policy part", policyPage, true],
+      ["policy part with a cursor", { ...policyPage, next_cursor: "page-3" }, false],
+      ["header part", headerPage, true],
+      ["header part with a cursor", { ...headerPage, next_cursor: "page-3" }, false],
+      ["two parts", { ...page, lineage: [] }, false],
+      ["no part", { handback_digest }, false],
+      ["no digest", { intents: [] }, false],
+    ] as const) {
+      check(methodSchema("swarm.handback.get.result"), result, label, valid);
+      expect(wireV03["swarm.handback.get"].result.safeParse(result).success, label).toBe(valid);
+    }
+  });
+
+  it("matches required identity, digest and operation key on hand-back consumption", () => {
+    const [params, result] = wireFixtures["swarm.handback.consume"];
+    const { consumer_operation_id, ...withoutOperation } = params;
+    for (const [label, input, valid] of [
+      ["consume", { ...withoutOperation, consumer_operation_id }, true],
+      ["consume with no operation key", withoutOperation, false],
+      ["consume with bad digest", { ...params, handback_digest: "unknown" }, false],
+    ] as const) {
+      check(methodSchema("swarm.handback.consume.params"), input, label, valid);
+      expect(wireV03["swarm.handback.consume"].params.safeParse(input).success, label).toBe(valid);
+    }
+    const { handback_id, ...withoutId } = result;
+    check(methodSchema("swarm.handback.consume.result"), withoutId, handback_id, false);
+    expect(wireV03["swarm.handback.consume"].result.safeParse(withoutId).success).toBe(false);
   });
 
   it("matches the 0.3 error reason sets without extending the 0.1 envelope", () => {
