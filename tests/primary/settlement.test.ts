@@ -1,16 +1,19 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, readlink, rm, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, readlink, rm, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { KernelV03Connection, KernelV03Params } from "../../server/kernel-client";
+import { KernelClient, type KernelV03Connection, type KernelV03Params } from "../../server/kernel-client";
 import { AttachmentManager, sessionBindingKey } from "../../server/primary/attachment";
 import { finishEffectRelease } from "../../server/primary/effect-release";
 import { EffectGate, type NativeClaim } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import type { Intent } from "../../server/primary/intent-executor";
-import { JournalRetention } from "../../server/primary/journal-retention";
+import { hasCompactedOperation, JournalRetention } from "../../server/primary/journal-retention";
 import {
   PendingMarkerSettlement, SettlementLane, settlementManifestDigest,
   type ExclusiveReleaseHost, type MarkerApproval, type NativeSettlementAdapter, type SettlementClock, type SettlementItem,
@@ -19,7 +22,7 @@ import { ApprovalStore } from "../../server/shadow/approvals";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { privateWrite, syncDirectory } from "../../server/shadow/private-files";
 import { shadowPaths } from "../../server/shadow/paths";
-import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
+import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId, token } from "../kernel-client/fake-kernel";
 
 vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
@@ -759,4 +762,217 @@ describe("pending marker repair and journal retention", { timeout: 15_000 }, () 
     expect(await x.gate.pending(x.fence)).toMatchObject({ operationId: "still-pending" });
     expect(await readdir(x.fence.directory)).toContain(`effect-${hash("still-pending")}.json`);
   });
+
+  it.each([
+    "before tombstone", "before outcome unlink", "after outcome unlink",
+    "after owner unlink", "after receipt unlink", "before closing sync",
+  ] as const)("retains replay evidence after a compaction interruption %s", async point => {
+    const x = await effectFixture();
+    const id = "settled-before-interruption";
+    await x.effect(id, "accepted", { kernelOperation: compactionProof });
+    x.operationProof.set(id, digest);
+    const key = hash(id);
+    const outcome = join(x.fence.directory, `effect-${key}.json`);
+    const journal = (await x.gate.readOutcome(x.fence, basename(outcome))).marker.journalId;
+    const tombstone = join(compactionIndex(x.fence), key);
+    const owner = join(x.fence.directory, `release-owner-${journal}-1.json`);
+    const receipt = join(x.fence.directory, `released-${journal}.json`);
+    const { unlink: remove } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const { privateWrite: write, syncDirectory: sync } =
+      await vi.importActual<typeof import("../../server/shadow/private-files")>("../../server/shadow/private-files");
+    let interrupted = false;
+    const crash = () => {
+      interrupted = true;
+      throw new Error(`injected interruption ${point}`);
+    };
+    vi.mocked(privateWrite).mockImplementation(async (path, bytes, overwrite) => {
+      if (path === tombstone && point === "before tombstone") crash();
+      return write(path, bytes, overwrite);
+    });
+    vi.mocked(unlink).mockImplementation(async path => {
+      if (path === outcome && point === "before outcome unlink") crash();
+      await remove(path);
+      if ((path === outcome && point === "after outcome unlink") ||
+          (path === owner && point === "after owner unlink") ||
+          (path === receipt && point === "after receipt unlink")) crash();
+    });
+    let syncs = 0;
+    vi.mocked(syncDirectory).mockImplementation(async path => {
+      if (path === x.fence.directory && ++syncs === 2 && point === "before closing sync") crash();
+      return sync(path);
+    });
+    const driver = await x.driver.openV03();
+    await expect(new JournalRetention(x.gate, 0).compact(x.fence, driver)).rejects.toThrow();
+    expect(interrupted).toBe(true);
+    vi.mocked(privateWrite).mockReset();
+    vi.mocked(unlink).mockReset();
+    vi.mocked(syncDirectory).mockReset();
+
+    const freshGate = new EffectGate();
+    const tombstoned = await hasCompactedOperation(x.fence, id);
+    expect(tombstoned).toBe(point !== "before tombstone");
+    if (point === "before tombstone" || point === "before outcome unlink") {
+      await expect(freshGate.readOutcome(x.fence, basename(outcome))).resolves.toMatchObject({ marker: { operationId: id } });
+    } else {
+      await expect(access(outcome)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    if (point === "after owner unlink") {
+      await expect(access(owner)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(receipt)).resolves.toBeUndefined();
+    }
+    await expect(x.effect(id, "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
+
+    const restarted = new JournalRetention(freshGate, 0);
+    await restarted.compact(x.fence, driver);
+    await expect(hasCompactedOperation(x.fence, id)).resolves.toBe(true);
+    expect(await readFile(tombstone, "utf8")).toBe(key);
+    for (const path of [outcome, receipt, owner]) await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(restarted.compact(x.fence, driver)).resolves.toEqual({ removedOutcomes: 0, removedReleases: 0 });
+  });
+
+  it("compacts concurrently in two Node processes while one releases the pending marker", { timeout: 45_000 }, async () => {
+    const x = await effectFixture();
+    await x.effect(compactedOperation, "accepted", { kernelOperation: compactionProof });
+    await x.effect(pendingOperation, "unknown", { kernelOperation: compactionProof });
+    for (const id of [compactedOperation, pendingOperation]) x.operationProof.set(id, digest);
+    const pending = (await x.gate.pending(x.fence))!;
+    const releaser = startCompactionWorker({ root: x.root, kernelHome: x.fence.scope.kernelHome, role: "releaser" });
+    const compactor = startCompactionWorker({ root: x.root, kernelHome: x.fence.scope.kernelHome, role: "compactor" });
+    const workerRuns = [releaser, compactor];
+    const wait = (event: string) => Promise.race([
+      waitForCompaction(x.root, event),
+      ...workerRuns.map(({ done }) => done.then(({ code, output }) => {
+        if (code !== 0) throw new Error(`Compaction worker exited while waiting for ${event}:\n${output}`);
+        // Successful exits are expected after a worker signals its last event.
+        return new Promise<never>(() => {});
+      })),
+    ]);
+    let replacement;
+    try {
+      const [firstPid, secondPid] = await Promise.all([wait("releaser-at-key"), wait("compactor-at-key")]);
+      expect(Number(firstPid)).toBe(releaser.child.pid);
+      expect(Number(secondPid)).toBe(compactor.child.pid);
+      expect(new Set([Number(firstPid), Number(secondPid), process.pid]).size).toBe(3);
+      await signalCompaction(x.root, "publish-releaser");
+      await wait("releaser-at-unlink");
+      expect(await x.gate.pending(x.fence)).toEqual(pending);
+
+      await signalCompaction(x.root, "publish-compactor");
+      await wait("compactor-compacted");
+      expect(await x.gate.pending(x.fence)).toEqual(pending);
+      await expect(hasCompactedOperation(x.fence, compactedOperation)).resolves.toBe(true);
+      await expect(hasCompactedOperation(x.fence, pendingOperation)).resolves.toBe(false);
+
+      await signalCompaction(x.root, "release-old-marker");
+      await wait("old-marker-unlinked");
+      await x.effect("replacement-after-compaction", "unknown");
+      replacement = await x.gate.pending(x.fence);
+      expect(replacement).toMatchObject({ operationId: "replacement-after-compaction" });
+      await signalCompaction(x.root, "replacement-reserved");
+      for (const run of workerRuns) {
+        const result = await run.done;
+        expect(result.code, result.output).toBe(0);
+      }
+    } finally {
+      for (const { child } of workerRuns) if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await Promise.all(workerRuns.map(({ done }) => done));
+    }
+    expect(await x.gate.pending(x.fence)).toEqual(replacement);
+    await expect(access(join(x.root, "compactor-at-unlink"))).rejects.toMatchObject({ code: "ENOENT" });
+    const restarted = new JournalRetention(new EffectGate(), 0);
+    const driver = await x.driver.openV03();
+    await restarted.compact(x.fence, driver);
+    for (const id of [compactedOperation, pendingOperation]) {
+      await expect(hasCompactedOperation(x.fence, id)).resolves.toBe(true);
+      await expect(readFile(join(compactionIndex(x.fence), hash(id)), "utf8")).resolves.toBe(hash(id));
+    }
+    expect((await readdir(compactionIndex(x.fence))).sort()).toEqual([hash(compactedOperation), hash(pendingOperation)].sort());
+    expect(await x.gate.pending(x.fence)).toEqual(replacement);
+    await expect(restarted.compact(x.fence, driver)).resolves.toEqual({ removedOutcomes: 0, removedReleases: 0 });
+  });
 });
+
+const compactionWorkerEnv = "P315C_COMPACTION_WORKER";
+const compactedOperation = "compaction-contended";
+const pendingOperation = "compaction-pending";
+const compactionProof = { method: "delivery.resolve", paramsDigest: digest };
+
+function compactionIndex(fence: FenceStore) {
+  return join(dirname(fence.directory), `settled-effects-${basename(fence.directory)}`);
+}
+
+async function signalCompaction(root: string, event: string, value = "") {
+  await privateWrite(join(root, event), value, false);
+}
+
+async function waitForCompaction(root: string, event: string) {
+  const path = join(root, event);
+  const deadline = performance.now() + 15_000;
+  for (;;) {
+    try { return await readFile(path, "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (performance.now() >= deadline) throw new Error(`Timed out waiting for compaction event ${event}.`);
+      await delay(15);
+    }
+  }
+}
+
+type CompactionWorker = { root: string; kernelHome: string; role: "releaser" | "compactor" };
+
+function startCompactionWorker(input: CompactionWorker): {
+  child: ChildProcess; done: Promise<{ code: number | null; output: string }>;
+} {
+  const vitest = join(dirname(createRequire(import.meta.url).resolve("vitest/package.json")), "vitest.mjs");
+  const child = spawn(process.execPath, [vitest, "run", "tests/primary/settlement.test.ts", "--pool=threads",
+    "--maxWorkers=1", "-t", "runs the isolated compaction worker"], {
+    env: { ...process.env, [compactionWorkerEnv]: JSON.stringify(input) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", chunk => { output += chunk.toString(); });
+  child.stderr.on("data", chunk => { output += chunk.toString(); });
+  child.on("error", error => { output += String(error); });
+  return { child, done: new Promise(resolve => child.once("close", code => resolve({ code, output }))) };
+}
+
+const workerInput = process.env[compactionWorkerEnv];
+if (workerInput) {
+  it("runs the isolated compaction worker", { timeout: 35_000 }, async () => {
+    const { root, kernelHome, role } = JSON.parse(workerInput) as CompactionWorker;
+    const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome }, control);
+    const worker = role === "releaser" ? await WorkerGeneration.start(root, control()) : undefined;
+    const gate = new EffectGate(() => 1000, worker);
+    const kernel = new KernelClient({ kernelHome, role: "driver", token, versions: ["0.3"] });
+    const tombstone = join(compactionIndex(fence), hash(compactedOperation));
+    const { privateWrite: write } = await vi.importActual<typeof import("../../server/shadow/private-files")>("../../server/shadow/private-files");
+    const { unlink: remove } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(privateWrite).mockImplementation(async (path, bytes, overwrite) => {
+      if (path === tombstone) {
+        await signalCompaction(root, `${role}-at-key`, String(process.pid));
+        await waitForCompaction(root, `publish-${role}`);
+      }
+      return write(path, bytes, overwrite);
+    });
+    vi.mocked(unlink).mockImplementation(async path => {
+      if (path !== join(fence.directory, "pending-effect.json")) return remove(path);
+      await signalCompaction(root, `${role}-at-unlink`);
+      if (role !== "releaser") throw new Error("Compaction attempted to unlink the live marker.");
+      await waitForCompaction(root, "release-old-marker");
+      await remove(path);
+      await signalCompaction(root, "old-marker-unlinked");
+      await waitForCompaction(root, "replacement-reserved");
+    });
+    try {
+      await new JournalRetention(gate, 0).compact(fence, await kernel.openV03());
+      await signalCompaction(root, `${role}-compacted`);
+      if (role === "releaser") {
+        const pending = await gate.pending(fence);
+        expect(pending?.operationId).toBe(pendingOperation);
+        expect(await gate.resolvePending(fence, pending!.journalId, async () => ({
+          source: "native", disposition: "accepted", evidence: "verified-original-request",
+        }))).toBe(true);
+      }
+    } finally { await kernel.close(); }
+  });
+}

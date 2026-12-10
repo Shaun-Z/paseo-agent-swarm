@@ -1,3 +1,8 @@
+// Fence directories are host-local and must never be shared between devices,
+// including through a Project checkout hosted on a different device. A change
+// in boot ID proves the previous finalizer stopped only under this invariant.
+// Release fails closed without Linux procfs. Wiring on other platforms requires
+// an equivalent host identity and quiescence mechanism.
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, readlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
