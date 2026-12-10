@@ -12,10 +12,9 @@ decided: —
 - 第二阶段收尾报告 `kernel/docs/verification/phase2-closing.md`（人类于 2026-12-09 接受）；
 - 口令设计 `kernel/docs/phase3-operator-passphrase.md`（16c3ef1、16fa6b7）；
 - 成员生命周期草案 `kernel/docs/phase3-member-lifecycle.md`（a0a7113）；
-- 威胁模型 ATK-019 至 ATK-036（26adfc9、493e0cb）；
+- 威胁模型 ATK-019 至 ATK-041（26adfc9、493e0cb、e087e37）；
 - ACP 驱动试验 `kernel/docs/spikes/acp-driver.md`（ab35995）；
-- kernel-dev 的 CHALLENGE #900 和 #902。
-
+- kernel-dev 的 CHALLENGE #900 和 #902；
 - 插件切换点清单 `kernel/docs/phase3-switch-inventory.md`（P3-2）。
 
 SPEC 正文在人类决定 §10 之后编写。
@@ -195,7 +194,7 @@ Paseo 注入的原生 `send_agent_prompt`，以及原生生命周期工具，在
 **本 ADR 新增的部分：**
 - §4 的分离测试和信息不全即拒绝的测试；
 - `member.*` 的一致性向量；
-- ATK-020 至 ATK-036 中标为"可测"的条目，各有测试或实测证据；
+- ATK-020 至 ATK-041 中标为"可测"的条目，各有测试或实测证据；
 - 在开发环境用一个一次性 Swarm 完成一轮完整的切换、运行、回退演练。
 
 ## 10. 需要人类决定
