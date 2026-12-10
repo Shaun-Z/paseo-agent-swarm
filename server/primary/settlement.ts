@@ -1,0 +1,467 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
+import type { KernelV03Connection, KernelV03Params, KernelV03Result } from "../kernel-client";
+import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
+import { wireV03 } from "../kernel-client/wire-v03";
+import type { ApprovalStore } from "../shadow/approvals";
+import { missing, privateDirectory, privateRead, privateWrite, syncDirectory } from "../shadow/private-files";
+import type { EffectGate, EffectMarker, EffectResolution } from "./effect-gate";
+import type { FenceScope, FenceStore } from "./fence-store";
+
+const budgetMs = 60_000;
+const pageSize = 256;
+const maximumItems = 16_384;
+const manifestLimit = 32 * 1024 * 1024;
+const number = z.int().min(0);
+const ref = z.string().min(1).max(256);
+const opaque = ref.regex(/^[A-Za-z0-9._:-]+$/);
+const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const scopeSchema = z.strictObject({
+  installation: z.string(), projectRef: z.string(), nodeId: z.string(), swarmId: z.string(), kernelHome: z.string(),
+});
+const timing = z.strictObject({ boot: opaque, wallMs: number, monotonicMs: number });
+const wireItem = wireV03["swarm.mode.settle"].params.shape.items.element;
+const frozenItem = z.strictObject({
+  item_ref: wireItem.shape.item_ref, kind: wireItem.shape.kind,
+  state: z.enum(["queued", "direct_pending", "sending", "accepted", "uncertain", "pending_proposal", "reserved"]),
+  originalId: ref, requestKey: ref, workspaceRef: opaque, sourceRevision: number,
+  deadlineMs: number.optional(), evidence: ref.optional(),
+});
+const manifest = z.strictObject({
+  scope: scopeSchema, operatorId: ref, transitionId: ref, operationId: ref, fenceRevision: number, controlRevision: number,
+  manifestDigest: digest, sample: timing, cutoffMs: number, cutoffMonotonicMs: number,
+  items: z.array(frozenItem).max(maximumItems),
+});
+const record = wireItem.extend({
+  at: number, reason: z.enum(["native_handoff", "accepted_before_barrier", "deadline", "native_unattempted",
+    "native_outcome_unknown", "prior_uncertainty", "proposal_retired", "reservation_verified", "reservation_cleaned",
+    "reservation_unverified"]),
+  evidence: ref.optional(), blocksCutover: z.boolean(),
+});
+const observation = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("accepted"), evidence: ref }),
+  z.strictObject({ state: z.literal("not_attempted"), evidence: ref }),
+  z.strictObject({ state: z.literal("prepared"), evidence: ref }),
+  z.strictObject({ state: z.literal("ready"), evidence: ref }),
+  z.strictObject({ state: z.literal("cleaned"), evidence: ref }),
+  z.strictObject({ state: z.literal("unknown"), evidence: ref.optional() }),
+]);
+export type SettlementItem = z.infer<typeof frozenItem>;
+type Manifest = z.infer<typeof manifest>;
+type Record = z.infer<typeof record>;
+export type SettlementObservation = z.infer<typeof observation>;
+export type SettlementTime = z.infer<typeof timing>;
+type SettleParams = KernelV03Params<"swarm.mode.settle">;
+type SettleResult = KernelV03Result<"swarm.mode.settle">;
+
+export interface SettlementClock {
+  sample(): SettlementTime;
+  wait(ms: number, signal: AbortSignal): Promise<void>;
+}
+
+function hostClock(): SettlementClock {
+  let boot: string | undefined;
+  return {
+    sample() {
+      boot ??= readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      return { boot, wallMs: Date.now(), monotonicMs: Number(process.hrtime.bigint() / 1_000_000n) };
+    },
+    wait: (ms, signal) => sleep(ms, undefined, { signal }),
+  };
+}
+
+function sameScope(left: FenceScope, right: FenceScope) {
+  return left.installation === right.installation && left.swarmId === right.swarmId && left.projectRef === right.projectRef &&
+    left.nodeId === right.nodeId && left.kernelHome === right.kernelHome;
+}
+
+function pinnedOperator(fence: FenceStore, connection: KernelV03Connection) {
+  if (connection.signal.aborted || connection.session.version !== "0.3" || connection.session.principal.kind !== "operator" ||
+      connection.session.nodeId !== fence.scope.nodeId || connection.kernelHome !== fence.scope.kernelHome) {
+    throw new Error("Settlement requires a pinned Operator connection.");
+  }
+  return connection.session.principal.id;
+}
+
+export function settlementManifestDigest(items: readonly Pick<SettlementItem, "item_ref" | "kind">[]) {
+  const identities = items.map(({ item_ref, kind }) => ({ item_ref, kind })).sort((left, right) =>
+    left.item_ref < right.item_ref ? -1 : left.item_ref > right.item_ref ? 1 : 0);
+  // Opaque refs are ASCII, so this is both byte order and code-unit order.
+  return "sha256:" + hash(JSON.stringify(identities));
+}
+
+async function optionalRead(path: string, limit: number) {
+  return privateRead(path, limit).catch(error => { if (missing(error)) return undefined; throw error; });
+}
+
+async function publishOnce(path: string, value: object) {
+  const bytes = JSON.stringify(value);
+  await privateWrite(path, bytes, false).catch(async error => {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+    if (await privateRead(path, Math.max(16 * 1024, Buffer.byteLength(bytes))) !== bytes) {
+      throw new Error("The durable settlement record conflicts with another result.", { cause: error });
+    }
+  });
+}
+
+export interface NativeSettlementAdapter {
+  /** Check the original delivery or reservation. An empty inbox is not evidence of no attempt. */
+  lookup(item: Readonly<SettlementItem>, signal: AbortSignal): Promise<SettlementObservation>;
+  /** Apply the existing native checks, then use the original key and approved reservation. */
+  execute(item: Readonly<SettlementItem>, signal: AbortSignal): Promise<SettlementObservation>;
+}
+
+/** The legacy-side settlement ledger for one already-open kernel transition. */
+export class SettlementLane {
+  readonly directory: string;
+
+  constructor(readonly fence: FenceStore, transitionId: string, private readonly gate: EffectGate,
+    private readonly clock = hostClock()) {
+    if (!/^trn_[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(transitionId)) throw new Error("Invalid settlement transition.");
+    this.directory = join(fence.directory, `settlement-${transitionId}`);
+    this.transitionId = transitionId;
+  }
+
+  readonly transitionId: string;
+
+  async freeze(connection: KernelV03Connection, begin: KernelV03Result<"swarm.mode.begin">,
+    effectiveBarrier: SettlementTime, input: readonly SettlementItem[]) {
+    return this.gate.withSwarms([this.fence.scope.swarmId], async () => {
+      const operatorId = pinnedOperator(this.fence, connection);
+      const local = await this.fence.read();
+      const sample = timing.parse(effectiveBarrier);
+      if (local.phase !== "blocking" || local.mode === "kernel_primary" || local.plan.target !== "kernel_primary" ||
+          local.barrier.closedAt !== sample.wallMs || begin.phase !== "fencing_in" || begin.transition_id !== this.transitionId) {
+        throw new Error("The native fence does not match the settlement barrier.");
+      }
+      const items = z.array(frozenItem).max(maximumItems).parse(input).sort((left, right) =>
+        left.item_ref < right.item_ref ? -1 : left.item_ref > right.item_ref ? 1 : 0);
+      const expectedKind = (item: SettlementItem) => item.state === "pending_proposal" ? item.kind === "spawn_proposal"
+        : item.state === "reserved" ? item.kind === "spawn_reservation" || item.kind === "session_reservation"
+        : item.kind === "message" || (item.state === "uncertain" && (item.kind === "archive_batch" || item.kind === "other"));
+      if (items.some((item, index) => !expectedKind(item) || items[index - 1]?.item_ref === item.item_ref ||
+          ((item.state === "accepted" || item.state === "queued") && !item.evidence)) ||
+          begin.manifest_count !== items.length || begin.manifest_digest !== settlementManifestDigest(items)) {
+        throw new Error("The frozen settlement items do not match the approved manifest.");
+      }
+      const cutoffMs = Math.min(sample.wallMs + budgetMs, local.barrier.deadline, local.plan.approvalExpiresAt, begin.drain_deadline_ms);
+      if (cutoffMs < sample.wallMs) throw new Error("The settlement cutoff predates the barrier.");
+      const value = manifest.parse({
+        scope: this.fence.scope, operatorId, transitionId: this.transitionId, operationId: local.plan.operationId,
+        fenceRevision: local.revision, controlRevision: this.fence.controlRevision(), manifestDigest: begin.manifest_digest,
+        sample, cutoffMs, cutoffMonotonicMs: sample.monotonicMs + cutoffMs - sample.wallMs, items,
+      });
+      if (Buffer.byteLength(JSON.stringify(value)) > manifestLimit) throw new Error("The settlement manifest is too large.");
+      await privateDirectory(this.fence.directory);
+      await mkdir(this.directory, { mode: 0o700 }).catch(error => {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      });
+      await privateDirectory(this.directory);
+      await syncDirectory(this.fence.directory);
+      await publishOnce(join(this.directory, "manifest.json"), value);
+      return { cutoffMs, manifestDigest: value.manifestDigest, count: items.length };
+    });
+  }
+
+  async #load(connection: KernelV03Connection) {
+    const principal = pinnedOperator(this.fence, connection);
+    await privateDirectory(this.directory);
+    const value = manifest.parse(JSON.parse(await privateRead(join(this.directory, "manifest.json"), manifestLimit)));
+    if (!sameScope(value.scope, this.fence.scope) || value.operatorId !== principal ||
+        value.transitionId !== this.transitionId || value.manifestDigest !== settlementManifestDigest(value.items) ||
+        value.cutoffMs - value.sample.wallMs !== value.cutoffMonotonicMs - value.sample.monotonicMs ||
+        value.cutoffMs < value.sample.wallMs || value.cutoffMs - value.sample.wallMs > budgetMs ||
+        value.items.some((item, index) => index > 0 && value.items[index - 1].item_ref >= item.item_ref)) {
+      throw new Error("The frozen settlement manifest is invalid or belongs to another scope.");
+    }
+    return value;
+  }
+
+  async #checkFence(value: Manifest, connection: KernelV03Connection) {
+    const local = await this.fence.read();
+    if ((local.phase !== "blocking" && local.phase !== "settling") || local.plan.operationId !== value.operationId ||
+        local.revision < value.fenceRevision || this.fence.controlRevision() !== value.controlRevision ||
+        local.barrier.closedAt !== value.sample.wallMs || local.barrier.deadline < value.cutoffMs ||
+        local.plan.approvalExpiresAt < value.cutoffMs) throw new Error("The settlement fence changed.");
+    const { record: kernel } = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
+    if (kernel.authority !== "native" || kernel.transition?.phase !== "fencing_in" ||
+        kernel.transition.transition_id !== value.transitionId || kernel.mode_revision !== local.plan.expected.mode ||
+        kernel.transition.drain_deadline_ms < value.cutoffMs) throw new Error("The kernel settlement fence changed.");
+  }
+
+  async #remaining(value: Manifest, deadlineMs?: number) {
+    const elapsedMarker = join(this.directory, "cutoff.json");
+    if (await optionalRead(elapsedMarker, 1024) !== undefined) return 0;
+    const current = this.clock.sample();
+    if (current.boot !== value.sample.boot || current.monotonicMs < value.sample.monotonicMs ||
+        current.monotonicMs >= value.cutoffMonotonicMs || current.wallMs >= value.cutoffMs) {
+      // A wall jump past cutoff or a new boot closes this budget permanently.
+      await publishOnce(elapsedMarker, { closed: true });
+      return 0;
+    }
+    const itemCutoff = deadlineMs ?? value.cutoffMs;
+    const itemMonotonic = value.sample.monotonicMs + itemCutoff - value.sample.wallMs;
+    return Math.max(0, Math.min(value.cutoffMonotonicMs - current.monotonicMs,
+      itemMonotonic - current.monotonicMs, itemCutoff - current.wallMs));
+  }
+
+  #withinDeadline(value: Manifest, deadlineMs = value.cutoffMs) {
+    const current = this.clock.sample();
+    const wallLimit = Math.min(deadlineMs, value.cutoffMs);
+    return current.boot === value.sample.boot && current.monotonicMs >= value.sample.monotonicMs &&
+      current.wallMs < wallLimit && current.monotonicMs < value.sample.monotonicMs + wallLimit - value.sample.wallMs;
+  }
+
+  #at(value: Manifest) {
+    const current = this.clock.sample();
+    return Math.max(current.wallMs, value.sample.wallMs + (current.boot === value.sample.boot
+      ? Math.max(0, current.monotonicMs - value.sample.monotonicMs) : value.cutoffMs - value.sample.wallMs));
+  }
+
+  async #within(value: Manifest, item: SettlementItem, work: (signal: AbortSignal) => Promise<SettlementObservation>) {
+    const left = await this.#remaining(value, item.deadlineMs);
+    if (!left) return;
+    const controller = new AbortController();
+    try {
+      return await Promise.race([
+        this.clock.wait(left, controller.signal).then(() => undefined),
+        work(controller.signal).then(result => observation.parse(result)),
+      ]);
+    } finally { controller.abort(); }
+  }
+
+  async #settleItem(value: Manifest, item: SettlementItem, attempted: boolean, connection: KernelV03Connection,
+    adapter: NativeSettlementAdapter, stillFenced: () => boolean) {
+    const outcome = (disposition: Record["disposition"], reason: Record["reason"], evidence?: string, blocksCutover = false) =>
+      record.parse({ item_ref: item.item_ref, kind: item.kind, disposition, reason, at: this.#at(value),
+        ...(evidence !== undefined && { evidence }), blocksCutover });
+
+    if (item.state === "accepted") return outcome("left_native", "accepted_before_barrier", item.evidence);
+    if (item.state === "uncertain") return outcome("uncertain", "prior_uncertainty", item.evidence, item.kind !== "message");
+    if (item.state === "pending_proposal") return outcome("superseded", "proposal_retired", item.evidence);
+    const reservation = item.state === "reserved";
+    const canExecute = item.state === "queued" || reservation;
+    const attemptPath = join(this.directory, `attempt-${hash(item.item_ref)}.json`);
+    let evidence: SettlementObservation | undefined;
+    if (attempted || item.state !== "queued") {
+      evidence = await this.#within(value, item, signal => adapter.lookup(structuredClone(item), signal))
+        .catch(() => ({ state: "unknown" } as const));
+    }
+    if (canExecute && !attempted && (item.state === "queued" || evidence?.state === "prepared") &&
+        stillFenced() && await this.#remaining(value, item.deadlineMs)) {
+      await this.#checkFence(value, connection);
+      let acquired = false;
+      try {
+        await privateWrite(attemptPath, JSON.stringify({ at: this.#at(value), originalId: item.originalId, requestKey: item.requestKey }), false);
+        acquired = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+        attempted = true;
+        evidence = { state: "unknown" };
+      }
+      if (acquired) {
+        let invoked = false;
+        const result = await this.#within(value, item, async signal => {
+          if (!stillFenced() || !this.#withinDeadline(value, item.deadlineMs)) {
+            return { state: "not_attempted", evidence: "local_fence_closed" };
+          }
+          invoked = true;
+          return adapter.execute(structuredClone(item), signal);
+        }).catch(() => ({ state: "unknown" } as const));
+        if (!result && !invoked) evidence = { state: "not_attempted", evidence: "local_cutoff" };
+        else if (!result) evidence = { state: "unknown" };
+        else evidence = result;
+        attempted = true;
+      }
+    }
+    if (reservation) {
+      if (evidence?.state === "ready") return outcome("left_native", "reservation_verified", evidence.evidence);
+      if (evidence?.state === "cleaned") return outcome("cleaned", "reservation_cleaned", evidence.evidence);
+      return outcome("uncertain", "reservation_unverified", evidence?.evidence, true);
+    }
+    if (evidence?.state === "accepted") return outcome("delivered", "native_handoff", evidence.evidence);
+    if (evidence?.state === "not_attempted") return outcome("abandoned", "native_unattempted", evidence.evidence);
+    if (!attempted && item.state === "queued") return outcome("abandoned", "deadline", item.evidence);
+    return outcome("uncertain", "native_outcome_unknown", evidence?.evidence);
+  }
+
+  async #outcome(item: SettlementItem) {
+    const bytes = await optionalRead(this.#recordPath(item), 16 * 1024);
+    if (!bytes) return;
+    const saved = record.parse(JSON.parse(bytes));
+    if (saved.item_ref !== item.item_ref || saved.kind !== item.kind) throw new Error("A settlement disposition does not match its manifest entry.");
+    return saved;
+  }
+
+  #recordPath(item: SettlementItem) { return join(this.directory, `item-${hash(item.item_ref)}.json`); }
+
+  async drain(connection: KernelV03Connection, adapter: NativeSettlementAdapter, stillFenced: () => boolean) {
+    return this.gate.withSwarms([this.fence.scope.swarmId], async () => {
+      const value = await this.#load(connection);
+      await this.#checkFence(value, connection);
+      if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+      const records = [];
+      for (const item of value.items) {
+        let entry = await this.#outcome(item);
+        if (!entry) {
+          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+          const attempt = await optionalRead(join(this.directory, `attempt-${hash(item.item_ref)}.json`), 16 * 1024);
+          entry = await this.#settleItem(value, item, attempt !== undefined, connection, adapter, stillFenced);
+          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+          await publishOnce(this.#recordPath(item), entry);
+        }
+        records.push(entry);
+      }
+      return { complete: records.every(row => !row.blocksCutover) && stillFenced(), count: records.length };
+    });
+  }
+
+  async submit(connection: KernelV03Connection, stillFenced: () => boolean) {
+    return this.gate.withSwarms([this.fence.scope.swarmId], async () => {
+      const value = await this.#load(connection);
+      await this.#checkFence(value, connection);
+      const items: SettleParams["items"] = [];
+      for (const frozen of value.items) {
+        const entry = await this.#outcome(frozen);
+        if (!entry || entry.blocksCutover || !stillFenced()) throw new Error("Settlement is incomplete.");
+        const { item_ref, kind, disposition } = entry;
+        items.push({ item_ref, kind, disposition });
+      }
+      let total = 0;
+      for (let offset = 0; offset < items.length; offset += pageSize) {
+        const params = {
+          transition_id: this.transitionId, operation_id: `settle:${this.transitionId}:${offset}`,
+          items: items.slice(offset, offset + pageSize),
+        };
+        const paramsDigest = "sha256:" + hash(serializeObject({ method: "swarm.mode.settle", params }, FRAME_MAX, true));
+        const path = join(this.directory, `page-${offset}.json`);
+        const bytes = await optionalRead(path, 16 * 1024);
+        let result: SettleResult;
+        if (bytes) {
+          const saved = z.strictObject({ paramsDigest: digest, result: wireV03["swarm.mode.settle"].result }).parse(JSON.parse(bytes));
+          if (saved.paramsDigest !== paramsDigest) throw new Error("The submitted settlement page changed.");
+          result = saved.result;
+        } else {
+          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+          result = await connection.request("swarm.mode.settle", params);
+          validatePage(result, params.items.length, items.length);
+          await publishOnce(path, { paramsDigest, result });
+        }
+        validatePage(result, params.items.length, items.length);
+        total = Math.max(total, result.total);
+      }
+      if (total !== items.length) throw new Error("The kernel settlement count does not match the manifest.");
+      return { manifestDigest: value.manifestDigest, count: total, dispositions: items };
+    });
+  }
+
+  async list(connection: KernelV03Connection, kind: "abandoned" | "uncertain", limit = 50, cursor?: string) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > pageSize) throw new Error("Invalid settlement page size.");
+    const value = await this.#load(connection);
+    const rows: Record[] = [];
+    let resolved = 0;
+    let abandoned = 0;
+    let uncertain = 0;
+    let blocked = 0;
+    for (const item of value.items) {
+      const entry = await this.#outcome(item);
+      if (!entry) continue;
+      resolved++;
+      if (entry.blocksCutover) blocked++;
+      if (entry.disposition === "abandoned") abandoned++;
+      if (entry.disposition === "uncertain") uncertain++;
+      if (entry.disposition === kind) rows.push(entry);
+    }
+    const prefix = `${this.transitionId}:${kind}:${resolved}:`;
+    const suffix = cursor?.startsWith(prefix) ? cursor.slice(prefix.length) : undefined;
+    const offset = suffix && /^[0-9]+$/.test(suffix) ? Number(suffix) : cursor === undefined ? 0 : NaN;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > rows.length) throw new Error("The settlement list cursor is stale.");
+    return { rows: rows.slice(offset, offset + limit), abandoned, uncertain, unresolved: value.items.length - resolved, blocked,
+      ...(offset + limit < rows.length && { nextCursor: prefix + (offset + limit) }) };
+  }
+}
+
+function validatePage(result: SettleResult, size: number, maximum: number) {
+  if (result.recorded + result.duplicates !== size || result.total < size || result.total > maximum) {
+    throw new Error("The kernel did not confirm the settlement page.");
+  }
+}
+
+export type MarkerApproval = {
+  scope: FenceScope; journalId: string; actor: string; disposition: "uncertain" | "abandoned"; reason: string;
+};
+
+export type MarkerEvidence = { state: "accepted" | "not_attempted"; operationId: string; requestKey: string; evidence: string } |
+  { state: "unknown" };
+
+/** Host approval receipts are single-use and bound to the exact unresolved marker. */
+export class PendingMarkerSettlement {
+  constructor(private readonly fence: FenceStore, private readonly gate: EffectGate,
+    private readonly approvals: ApprovalStore<MarkerApproval>,
+    private readonly quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>) {}
+
+  async resolveNative(journalId: string, lookup: (original: Readonly<EffectMarker>) => Promise<MarkerEvidence>) {
+    return this.gate.resolvePending(this.fence, journalId, async pending => {
+      if (!await this.quiesced(pending)) return;
+      const proof = await lookup(pending);
+      if (proof.state === "unknown" || proof.operationId !== pending.operationId || proof.requestKey !== pending.requestKey) return;
+      return { source: "native", disposition: proof.state === "accepted" ? "accepted" : "abandoned", evidence: proof.evidence };
+    });
+  }
+
+  resume(journalId: string) {
+    return this.gate.resumeResolution(this.fence, journalId, this.quiesced);
+  }
+
+  /** Startup repair resumes an existing decision before asking for another one. */
+  async repair() {
+    this.fence.controlRevision();
+    const pending = await this.gate.pending(this.fence);
+    if (!pending) return { state: "clear" } as const;
+    if (!await this.gate.hasPendingResolution(this.fence, pending)) {
+      return { state: "decision_needed", journalId: pending.journalId } as const;
+    }
+    if (await this.resume(pending.journalId)) return { state: "resumed" } as const;
+    return { state: "blocked", journalId: pending.journalId } as const;
+  }
+
+  async #pendingForDecision() {
+    this.fence.controlRevision();
+    const pending = await this.gate.pending(this.fence);
+    if (pending && await this.gate.hasPendingResolution(this.fence, pending)) {
+      throw new Error("Resume the durable pending effect decision before starting another approval.");
+    }
+    return pending;
+  }
+
+  async prepare(connection: KernelV03Connection, disposition: MarkerApproval["disposition"], reason: string, commitment: string) {
+    const actor = pinnedOperator(this.fence, connection);
+    const current = await this.#pendingForDecision();
+    if (!current || !["uncertain", "abandoned"].includes(disposition) || !ref.safeParse(reason).success) {
+      throw new Error("The pending effect decision is invalid.");
+    }
+    return this.approvals.prepare({ scope: this.fence.scope, journalId: current.journalId, actor, disposition, reason },
+      commitment, this.fence.scope.installation, this.fence.controlRevision());
+  }
+
+  async resolveApproved(connection: KernelV03Connection, approvalId: string, continuation: string) {
+    const actor = pinnedOperator(this.fence, connection);
+    const revision = this.fence.controlRevision();
+    const pending = await this.#pendingForDecision();
+    if (!pending) throw new Error("There is no pending effect for this approval.");
+    const { payload } = await this.approvals.consume(approvalId, continuation, this.fence.scope.installation, revision);
+    if (actor !== payload.actor || !sameScope(payload.scope, this.fence.scope) || payload.journalId !== pending.journalId) {
+      throw new Error("The approval belongs to another scope or pending effect.");
+    }
+    return this.gate.resolvePending(this.fence, payload.journalId, async pending => {
+      if (!await this.quiesced(pending) || this.fence.controlRevision() !== revision ||
+          pinnedOperator(this.fence, connection) !== actor) return;
+      return { source: "operator", disposition: payload.disposition, actor, approvalId, reason: payload.reason } satisfies EffectResolution;
+    });
+  }
+}

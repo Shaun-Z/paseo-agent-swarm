@@ -5,6 +5,7 @@ import { z } from "zod";
 import { missing, privateDirectory, privateRead, privateWrite, syncDirectory } from "../shadow/private-files";
 import { EffectsBlocked, type DriverAttachment, type DriverLease } from "./attachment";
 import type { FenceStore } from "./fence-store";
+import { hasCompactedOperation } from "./journal-retention";
 
 const ref = z.string().min(1).max(512);
 const number = z.int().min(0);
@@ -12,17 +13,21 @@ const claimRecord = z.strictObject({
   kind: z.enum(["delivery", "intent"]), claimId: ref, leaseEpoch: number.min(1), operationId: ref, requestKey: ref,
   nativeHandle: ref, expectedBinding: ref, expiresAt: number, fenceRevision: number,
   controlRevision: number, placementRevision: number,
+  kernelOperation: z.strictObject({
+    method: z.string().regex(/^[a-z][a-z0-9_.]{0,63}$/),
+    paramsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  }).optional(),
 });
 const marker = claimRecord.extend({
   status: z.literal("may_have_run"), journalId: z.uuid(), swarmId: ref, workerGeneration: number.min(1),
-  driverEpoch: number, modeRevision: number, startedAt: number,
+  driverEpoch: number, modeRevision: number, startedAt: number, principalId: ref.optional(),
 });
 const resultRecord = z.strictObject({
   outcome: z.enum(["accepted", "refused", "not_attempted", "unknown"]), evidence: ref.optional(),
 });
 
 export type NativeClaim = Readonly<z.infer<typeof claimRecord>>;
-type Marker = z.infer<typeof marker>;
+export type EffectMarker = z.infer<typeof marker>;
 type ResultRecord = z.infer<typeof resultRecord>;
 
 export type NativeResult<T> =
@@ -31,6 +36,17 @@ export type NativeResult<T> =
 
 const journalName = (operationId: string) => `effect-${createHash("sha256").update(operationId).digest("hex")}.json`;
 const savedOutcome = z.strictObject({ marker, result: resultRecord });
+const resolution = z.discriminatedUnion("source", [
+  z.strictObject({
+    source: z.literal("native"), disposition: z.enum(["accepted", "abandoned"]), evidence: ref,
+  }),
+  z.strictObject({
+    source: z.literal("operator"), disposition: z.enum(["uncertain", "abandoned"]), actor: ref,
+    approvalId: z.uuid(), reason: ref,
+  }),
+]);
+export type EffectResolution = z.input<typeof resolution>;
+const resolutionRecord = z.strictObject({ marker, decision: resolution, at: number });
 
 export class EffectGate {
   #tails = new Map<string, Promise<void>>();
@@ -59,7 +75,7 @@ export class EffectGate {
   }
 
   /** Reentrant hooks may inspect the published reservation without acquiring the gate. */
-  async pending(fence: FenceStore): Promise<Marker | undefined> {
+  async pending(fence: FenceStore): Promise<EffectMarker | undefined> {
     await privateDirectory(fence.directory);
     try {
       const value = marker.parse(JSON.parse(await privateRead(join(fence.directory, "pending-effect.json"), 8192)));
@@ -71,8 +87,76 @@ export class EffectGate {
     }
   }
 
+  async readOutcome(fence: FenceStore, name: string) {
+    if (!/^effect-[0-9a-f]{64}\.json$/.test(name)) throw new Error("Invalid effect journal name.");
+    const saved = savedOutcome.parse(JSON.parse(await privateRead(join(fence.directory, name), 16 * 1024)));
+    if (journalName(saved.marker.operationId) !== name || saved.marker.swarmId !== fence.scope.swarmId) {
+      throw new EffectsBlocked("foreign_effect");
+    }
+    return saved;
+  }
+
+  async hasPendingResolution(fence: FenceStore, pending: Readonly<EffectMarker>) {
+    return (await this.#savedResolution(fence, pending)) !== undefined;
+  }
+
+  async #savedResolution(fence: FenceStore, pending: Readonly<EffectMarker>) {
+    const bytes = await privateRead(join(fence.directory, `resolution-${pending.journalId}.json`), 16 * 1024)
+      .catch(error => { if (missing(error)) return undefined; throw error; });
+    if (bytes === undefined) return;
+    const saved = resolutionRecord.parse(JSON.parse(bytes));
+    if (JSON.stringify(saved.marker) !== JSON.stringify(pending)) throw new EffectsBlocked("journal_changed");
+    return saved;
+  }
+
+  /** Settlement can retire a pending effect without replaying its native call. */
+  async resolvePending(fence: FenceStore, expectedId: string,
+    decide: (pending: Readonly<EffectMarker>) => Promise<EffectResolution | undefined>) {
+    return this.withSwarms([fence.scope.swarmId], async () => {
+      fence.controlRevision();
+      const pending = await this.pending(fence);
+      if (!pending || pending.journalId !== expectedId) return false;
+      if (await this.#savedResolution(fence, pending)) throw new EffectsBlocked("resume_required");
+      const proposed = await decide(structuredClone(pending));
+      if (!proposed) return false;
+      const decision = resolution.parse(proposed);
+      fence.controlRevision();
+      const name = `resolution-${pending.journalId}.json`;
+      await privateWrite(join(fence.directory, name), JSON.stringify({ marker: pending, decision, at: this.now() }), false);
+      return this.#finishResolution(fence, pending, decision);
+    });
+  }
+
+  /** Resume a spend whose decision reached disk before the journal was released. */
+  async resumeResolution(fence: FenceStore, expectedId: string, quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>) {
+    return this.withSwarms([fence.scope.swarmId], async () => {
+      fence.controlRevision();
+      const pending = await this.pending(fence);
+      if (!pending || pending.journalId !== expectedId || !await quiesced(structuredClone(pending))) return false;
+      const saved = await this.#savedResolution(fence, pending);
+      if (!saved) return false;
+      return this.#finishResolution(fence, pending, saved.decision);
+    });
+  }
+
+  async #finishResolution(fence: FenceStore, pending: EffectMarker, decision: EffectResolution) {
+    fence.controlRevision();
+    const outcome: ResultRecord = decision.source === "native"
+      ? { outcome: decision.disposition === "accepted" ? "accepted" : "not_attempted", evidence: decision.evidence }
+      : { outcome: "unknown" };
+    try {
+      await privateWrite(join(fence.directory, journalName(pending.operationId)), JSON.stringify({ marker: pending, result: outcome }), false);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      const saved = await this.readOutcome(fence, journalName(pending.operationId));
+      if (saved.marker.journalId !== pending.journalId) return false;
+    }
+    await this.#release(fence, pending);
+    return true;
+  }
+
   /** Clear a journal only when the exact saved effect has a verified kernel completion. */
-  async recoverCompletion(fence: FenceStore, verify: (marker: Readonly<Marker>, result: Readonly<ResultRecord>) => Promise<boolean>) {
+  async recoverCompletion(fence: FenceStore, verify: (marker: Readonly<EffectMarker>, result: Readonly<ResultRecord>) => Promise<boolean>) {
     return this.withSwarms([fence.scope.swarmId], async () => {
       fence.controlRevision();
       const pending = await this.pending(fence);
@@ -91,7 +175,7 @@ export class EffectGate {
     });
   }
 
-  async #release(fence: FenceStore, expected: Marker) {
+  async #release(fence: FenceStore, expected: EffectMarker) {
     // Only one worker may unlink this marker. The exclusive receipt is unique
     // even if another worker later reserves the same operation.
     const path = join(fence.directory, `released-${expected.journalId}.json`);
@@ -129,6 +213,8 @@ export class EffectGate {
       const check = async () => {
         attachment.assertLive();
         const record = await fence.read();
+        // The durable fence is a floor. checkAuthority also checks the exact
+        // current placement so a valid post-Restore claim can use a newer revision.
         if (record.phase !== "stable" || record.mode !== "kernel_primary" || record.revision !== claim.fenceRevision ||
             record.revisions.placement > claim.placementRevision || record.revisions.mode !== attachment.modeRevision ||
             record.revisions.driver > attachment.driverEpoch || record.revisions.worker > attachment.worker.number ||
@@ -146,7 +232,7 @@ export class EffectGate {
       const outcomePath = join(fence.directory, journalName(claim.operationId));
       const reserved = marker.parse({
         ...claim, status: "may_have_run", journalId: randomUUID(), swarmId: attachment.swarmId, workerGeneration: attachment.worker.number,
-        driverEpoch: attachment.driverEpoch, modeRevision: attachment.modeRevision, startedAt: this.now(),
+        driverEpoch: attachment.driverEpoch, modeRevision: attachment.modeRevision, startedAt: this.now(), principalId: attachment.principalId,
       });
       const pendingPath = join(fence.directory, "pending-effect.json");
       await privateWrite(pendingPath, JSON.stringify(reserved), false);
@@ -162,7 +248,7 @@ export class EffectGate {
           if (missing(error)) return false;
           throw error;
         });
-        if (recorded) throw new EffectsBlocked("operation_already_recorded");
+        if (recorded || await hasCompactedOperation(fence, claim.operationId)) throw new EffectsBlocked("operation_already_recorded");
       } catch (error) {
         await release();
         throw error;
@@ -172,6 +258,7 @@ export class EffectGate {
         await attachment.checkAuthority(claim.placementRevision);
         await options.revalidate?.();
         await check();
+        if ((await this.pending(fence))?.journalId !== reserved.journalId) throw new EffectsBlocked("journal_changed");
         finalCheck(true);
       } catch (error) {
         await save({ outcome: "not_attempted" });

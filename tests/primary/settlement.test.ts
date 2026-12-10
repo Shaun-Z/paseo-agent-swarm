@@ -1,0 +1,483 @@
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { KernelV03Params } from "../../server/kernel-client";
+import { AttachmentManager, sessionBindingKey } from "../../server/primary/attachment";
+import { EffectGate, type NativeClaim } from "../../server/primary/effect-gate";
+import { FenceStore } from "../../server/primary/fence-store";
+import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
+import type { Intent } from "../../server/primary/intent-executor";
+import { JournalRetention } from "../../server/primary/journal-retention";
+import {
+  PendingMarkerSettlement, SettlementLane, settlementManifestDigest,
+  type MarkerApproval, type NativeSettlementAdapter, type SettlementClock, type SettlementItem,
+} from "../../server/primary/settlement";
+import { ApprovalStore } from "../../server/shadow/approvals";
+import type { ControlSnapshot } from "../../server/shadow/control-store";
+import { shadowPaths } from "../../server/shadow/paths";
+import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
+
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const digest = "sha256:" + "a".repeat(64);
+const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
+const transitionId = "trn_" + suffix;
+const intentId = "int_" + suffix;
+const rootPaths: string[] = [];
+const control = (): ControlSnapshot => ({
+  state: "ready", index: { format: 1, revision: 1, installation, changedAt: 0, operationId: installation, action: "fixture", enrolments: [] },
+});
+const barrier = { closedAt: 1000, deadline: 120_000 };
+const revisions = { control: 1, mode: 1, driver: 0, worker: 0, placement: 2, policy: 1, lineage: 0 };
+const expectedSession = { session_id: "sess_" + suffix, epoch: 1 };
+afterEach(async () => {
+  for (const path of rootPaths.splice(0)) await rm(path, { recursive: true, force: true });
+});
+
+function clockFixture() {
+  let sample = { boot: "boot-1", wallMs: barrier.closedAt, monotonicMs: 100 };
+  const sleepers = new Set<{ end: number; wake(): void }>();
+  const clock: SettlementClock = {
+    sample: () => ({ ...sample }),
+    wait(ms, signal) {
+      return new Promise(resolve => {
+        const watcher = { end: sample.monotonicMs + ms, wake: () => {
+          sleepers.delete(watcher);
+          signal.removeEventListener("abort", watcher.wake);
+          resolve();
+        } };
+        sleepers.add(watcher);
+        signal.addEventListener("abort", watcher.wake, { once: true });
+      });
+    },
+  };
+  return {
+    clock,
+    set(next: Partial<typeof sample>) {
+      sample = { ...sample, ...next };
+      for (const watcher of sleepers) if (watcher.end <= sample.monotonicMs) watcher.wake();
+    },
+  };
+}
+
+function item(item_ref: string, state: SettlementItem["state"], details: Partial<SettlementItem> = {}): SettlementItem {
+  return {
+    item_ref, state, originalId: `original-${item_ref}`, requestKey: `key-${item_ref}`, workspaceRef: "workspace-a", sourceRevision: 1,
+    kind: state === "pending_proposal" ? "spawn_proposal" : state === "reserved" ? "session_reservation" : "message",
+    ...(state === "queued" && { evidence: "frozen-unattempted" }),
+    ...details,
+  };
+}
+
+async function fixture(primary = false) {
+  const root = await mkdtemp(join(tmpdir(), "primary-settlement-"));
+  rootPaths.push(root);
+  const clock = clockFixture();
+  const submitted = new Map<string, SettleItem>();
+  const settleRequests: KernelV03Params<"swarm.mode.settle">[] = [];
+  const lookupRequests: KernelV03Params<"operation.lookup">[] = [];
+  const operationProof = new Map<string, string>();
+  type SettleItem = KernelV03Params<"swarm.mode.settle">["items"][number];
+  let loseSettle = false;
+  let generation = 0, driverEpoch = 0, leaseEpoch = 0;
+  const lifecycle: Intent = {
+    intent_id: intentId, swarm_id: swarmId, kind: "archive", origin: "terminate", state: "dispatching", replay_key: "original-intent",
+    lease_epoch: 1, outcome_unknown: false, issued_at_ms: 1, expires_at_ms: 120_000,
+  };
+  const peer = await fakeKernel({
+    discovery: { versions: ["0.3"] },
+    hello(request, connection) {
+      const hello = request.params as Parameters<typeof signedHello>[0];
+      connection.reply({ id: request.id, result: signedHello(hello, { version: "0.3", capabilities: [...hello.capabilities] }) });
+    },
+    request(request, connection) {
+      const respond = (result: object) => connection.reply({ id: request.id, result });
+      if (request.method === "swarm.mode.get") return respond({ record: {
+        authority: primary ? "kernel" : "native", native_mode: "shadow", mode_revision: 1, driver_epoch: driverEpoch,
+        worker_generation: generation, placement_revision: 2,
+        ...(!primary && { transition: { transition_id: transitionId, operation_id: "switch-operation",
+          from: "native", to: "kernel", phase: "fencing_in", started_at_ms: 1000, drain_deadline_ms: 90_000 } }),
+      }, policy_revision: 1, lineage_revision: 0 });
+      if (request.method === "swarm.mode.settle") {
+        const params = request.params as KernelV03Params<"swarm.mode.settle">;
+        settleRequests.push(params);
+        let recorded = 0, duplicates = 0;
+        for (const incoming of params.items) {
+          const previous = submitted.get(incoming.item_ref);
+          if (previous) {
+            if (previous.kind !== incoming.kind || previous.disposition !== incoming.disposition) {
+              return connection.reply({ id: request.id, error: {
+                code: "conflict", message: "Conflict", data: { reason: "operation_conflict" },
+              } });
+            }
+            duplicates++;
+          } else {
+            submitted.set(incoming.item_ref, incoming);
+            recorded++;
+          }
+        }
+        if (loseSettle) { loseSettle = false; connection.socket.destroy(); return; }
+        return respond({ recorded, duplicates, total: submitted.size });
+      }
+      if (request.method === "driver.attach") {
+        generation = Number(request.params.worker_generation);
+        return respond({ driver_epoch: ++driverEpoch, mode_revision: 1 });
+      }
+      if (request.method === "driver.lease") return respond({ leases: [{
+        delivery_id: deliveryId, lease_epoch: ++leaseEpoch, lease_ttl_ms: 10_000,
+        message: { message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: 1 }, summary: "fixture",
+          body: "fixture", from_member_id: "sender", to_member_id: "recipient", thread_id: "thread", admitted_at_ms: 1,
+          delivery: { delivery_id: deliveryId, outcome_unknown: false, state: "dispatching", expires_at_ms: 9000 } },
+        recipient: { member_id: "recipient", session: expectedSession, binding: { kind: "paseo", agent_id: "native-target" } },
+      }] });
+      if (request.method === "driver.intents") return respond({ intents: [lifecycle] });
+      if (request.method === "intent.list") return respond({ intents: [lifecycle], as_of: {
+        mode_revision: 1, policy_revision: 1, lineage_revision: 0, placement_revision: 2, driver_epoch: driverEpoch, read_at_ms: 1,
+      } });
+      if (request.method === "operation.lookup") {
+        const params = request.params as KernelV03Params<"operation.lookup">;
+        lookupRequests.push(params);
+        const params_digest = operationProof.get(params.operation_id);
+        return respond(params_digest ? { status: "committed", params_digest, result: {} } : { status: "absent" });
+      }
+      throw new Error(`Unexpected request ${request.method}`);
+    },
+  });
+  const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home }, control, () => 1000);
+  await fence.initialize(primary ? "kernel_primary" : "shadow", revisions);
+  if (!primary) {
+    await fence.advance(1, { phase: "requested", plan: {
+      target: "kernel_primary", operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
+      expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+    } });
+    await fence.advance(2, { phase: "blocking", barrier });
+  }
+  const gate = new EffectGate(() => clock.clock.sample().wallMs);
+  const lane = () => new SettlementLane(fence, transitionId, gate, clock.clock);
+  const operator = peer.client({ versions: ["0.3"], role: "operator" });
+  const driver = peer.client({ versions: ["0.3"] });
+  const connection = await operator.openV03();
+
+  async function freeze(items: SettlementItem[], settlementLane = lane()) {
+    await settlementLane.freeze(connection, {
+      transition_id: transitionId, phase: "fencing_in", drain_deadline_ms: 90_000, manifest_digest: settlementManifestDigest(items),
+      manifest_count: items.length, driver_epoch: 0,
+    }, clock.clock.sample(), items);
+    return settlementLane;
+  }
+
+  async function attach() {
+    await initializeWorkerGenerations(root, installation);
+    const worker = (await WorkerGeneration.start(root, control()))!;
+    return new AttachmentManager(worker, nodeId, () => driver.openV03(), undefined, () => 1000).attach(swarmId, 1);
+  }
+
+  return { root, connection, operator, driver, fence, gate, lane, freeze, attach, submitted, settleRequests, lookupRequests, operationProof, lifecycle,
+    clock, loseReply() { loseSettle = true; } };
+}
+
+function adapter() {
+  return {
+    lookup: vi.fn<NativeSettlementAdapter["lookup"]>(async () => ({ state: "unknown" })),
+    execute: vi.fn<NativeSettlementAdapter["execute"]>(async () => ({ state: "accepted", evidence: "received-native" })),
+  };
+}
+
+const fenced = () => true;
+const unattempted = { state: "not_attempted", evidence: "durable-native-no-attempt" } as const;
+
+// Private records really fsync; the clock budget is fully controlled by the tests.
+describe("frozen settlement lane", { timeout: 15_000 }, () => {
+  it("settles each old admission class and pages abandoned and uncertain separately", async () => {
+    const x = await fixture();
+    const items = [
+      item("queued-1", "queued"), item("direct-1", "direct_pending"), item("sending-1", "sending"),
+      item("accepted-1", "accepted", { evidence: "accepted-old-turn" }), item("old-uncertain", "uncertain"),
+      item("proposal-1", "pending_proposal"), item("reserved-1", "reserved"),
+      item("expired-1", "queued", { deadlineMs: 1000 }),
+    ];
+    const lane = await x.freeze(items);
+    const native = adapter();
+    native.lookup.mockImplementation(async row => row.state === "reserved"
+      ? { state: "prepared", evidence: "verified-original-reservation" }
+      : row.state === "sending" ? unattempted : { state: "unknown", evidence: "native-reply-absent" });
+    native.execute.mockImplementation(async row => row.state === "reserved"
+      ? { state: "cleaned", evidence: "archived-original-only" } : { state: "accepted", evidence: "received-native" });
+
+    await expect(lane.drain(x.connection, native, fenced)).resolves.toEqual({ complete: true, count: items.length });
+    expect(native.execute.mock.calls.map(([row]) => [row.originalId, row.requestKey])).toEqual([
+      ["original-queued-1", "key-queued-1"], ["original-reserved-1", "key-reserved-1"],
+    ]);
+    await expect(lane.submit(x.connection, fenced)).resolves.toMatchObject({ count: items.length });
+    expect(Object.fromEntries([...x.submitted].map(([key, row]) => [key, row.disposition]))).toEqual({
+      "accepted-1": "left_native", "direct-1": "uncertain", "expired-1": "abandoned", "old-uncertain": "uncertain",
+      "proposal-1": "superseded", "queued-1": "delivered", "reserved-1": "cleaned", "sending-1": "abandoned",
+    });
+    const first = await lane.list(x.connection, "uncertain", 1);
+    expect(first).toMatchObject({ abandoned: 2, uncertain: 2, unresolved: 0,
+      rows: [{ item_ref: "direct-1", kind: "message", at: 1000, reason: "native_outcome_unknown" }] });
+    expect((await lane.list(x.connection, "uncertain", 1, first.nextCursor)).rows).toMatchObject([
+      { item_ref: "old-uncertain", reason: "prior_uncertainty" },
+    ]);
+    const abandoned = await lane.list(x.connection, "abandoned", 1);
+    expect(abandoned.rows).toMatchObject([{ item_ref: "expired-1", reason: "deadline" }]);
+    expect((await lane.list(x.connection, "abandoned", 1, abandoned.nextCursor)).rows).toMatchObject([
+      { item_ref: "sending-1", reason: "native_unattempted" },
+    ]);
+    expect(JSON.parse(await readFile(join(lane.directory, `item-${hash("accepted-1")}.json`), "utf8")))
+      .toMatchObject({ evidence: "accepted-old-turn", reason: "accepted_before_barrier" });
+    await expect(x.freeze([...items, item("late-proposal", "pending_proposal")])).rejects.toThrow("conflicts");
+    await expect(lane.list(x.connection, "abandoned", 1, first.nextCursor)).rejects.toThrow("stale");
+  });
+
+  it.each(["rollback", "reboot", "forward_then_back"] as const)("never extends the cutoff after %s", async change => {
+    const x = await fixture();
+    const lane = await x.freeze([item("waiting", "queued")]);
+    const native = adapter();
+    if (change === "rollback") {
+      x.clock.set({ wallMs: 400, monotonicMs: 60_100 });
+    } else if (change === "reboot") {
+      x.clock.set({ wallMs: 1100, monotonicMs: 2, boot: "boot-2" });
+    } else {
+      x.clock.set({ wallMs: 70_000, monotonicMs: 120 });
+      // Observation of the forward jump permanently closes this budget.
+      await lane.drain(x.connection, native, fenced);
+      x.clock.set({ wallMs: 1200, monotonicMs: 130 });
+    }
+    const restarted = x.lane();
+    await expect(restarted.drain(x.connection, native, fenced)).resolves.toMatchObject({ complete: true });
+    expect(native.execute).not.toHaveBeenCalled();
+    expect((await restarted.list(x.connection, "abandoned")).rows).toMatchObject([{ item_ref: "waiting", reason: "deadline" }]);
+    expect(JSON.parse(await readFile(join(lane.directory, "manifest.json"), "utf8"))).toMatchObject({ cutoffMs: 61_000 });
+  });
+
+  it("keeps a hung in-flight action uncertain at cutoff and never starts the next queued item", async () => {
+    const x = await fixture();
+    const lane = await x.freeze([item("first", "queued"), item("second", "queued")]);
+    const native = adapter();
+    let started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    native.execute.mockImplementationOnce(async () => {
+      started();
+      return new Promise(() => {});
+    });
+    const draining = lane.drain(x.connection, native, fenced);
+    await Promise.race([entered, draining]);
+    x.clock.set({ monotonicMs: 60_100, wallMs: 900 });
+    await draining;
+    expect(native.execute).toHaveBeenCalledTimes(1);
+    expect((await lane.list(x.connection, "uncertain")).rows).toMatchObject([{ item_ref: "first" }]);
+    expect((await lane.list(x.connection, "abandoned")).rows).toMatchObject([{ item_ref: "second" }]);
+  });
+
+  it("reconciles a persisted attempt from its original ID after restart and blocks unverified placement", async () => {
+    const x = await fixture();
+    const queued = item("interrupted", "queued");
+    const lane = await x.freeze([queued, item("parentless", "reserved")]);
+    await writeFile(join(lane.directory, `attempt-${hash(queued.item_ref)}.json`),
+      JSON.stringify({ originalId: queued.originalId, requestKey: queued.requestKey, at: 1100 }), { mode: 0o600 });
+    x.clock.set({ wallMs: 1200, monotonicMs: 300 });
+    const native = adapter();
+    native.lookup.mockImplementation(async entry => entry.originalId === queued.originalId
+      ? { state: "accepted", evidence: "original-receipt" } : { state: "unknown" });
+    const restarted = x.lane();
+    await expect(restarted.drain(x.connection, native, fenced)).resolves.toEqual({ complete: false, count: 2 });
+    expect(native.execute).not.toHaveBeenCalled();
+    expect((await restarted.list(x.connection, "uncertain")).rows).toMatchObject([
+      { item_ref: "parentless", reason: "reservation_unverified", blocksCutover: true },
+    ]);
+    await expect(restarted.submit(x.connection, fenced)).rejects.toThrow("incomplete");
+  });
+
+  it("restarts with the remaining budget and refuses an unfenced worker", async () => {
+    const x = await fixture();
+    await x.freeze([item("done-before-cutoff", "queued")]);
+    x.clock.set({ wallMs: 600, monotonicMs: 60_099 });
+    const native = adapter();
+    const resumed = x.lane();
+    await expect(resumed.drain(x.connection, native, () => false)).rejects.toThrow("not been fenced");
+    expect(native.execute).not.toHaveBeenCalled();
+    await expect(resumed.drain(x.connection, native, fenced)).resolves.toMatchObject({ complete: true });
+    expect(native.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not admit a queued item without a frozen not-attempted proof", async () => {
+    const x = await fixture();
+    await expect(x.freeze([item("unproven", "queued", { evidence: undefined })])).rejects.toThrow("manifest");
+  });
+
+  it("submits at most 256 per page and safely retries a lost page response", async () => {
+    const x = await fixture();
+    const items = Array.from({ length: 257 }, (_, index) => item(`accepted-${String(index).padStart(3, "0")}`,
+      "accepted", { evidence: "accepted-native" }));
+    const lane = await x.freeze(items);
+    // Seed already durable dispositions so this pagination test does not spend
+    // 257 fsyncs exercising the separate drain test above.
+    for (const row of items) {
+      await writeFile(join(lane.directory, `item-${hash(row.item_ref)}.json`), JSON.stringify({
+        item_ref: row.item_ref, kind: "message", at: 1000, disposition: "left_native",
+        reason: "accepted_before_barrier", evidence: row.evidence, blocksCutover: false,
+      }), { mode: 0o600 });
+    }
+    x.loseReply();
+    await expect(lane.submit(x.connection, fenced)).rejects.toBeDefined();
+    const connection = await x.operator.openV03();
+    await expect(x.lane().submit(connection, fenced)).resolves.toMatchObject({ count: 257 });
+    expect(x.settleRequests.map(page => page.items.length)).toEqual([256, 256, 1]);
+    expect(x.settleRequests[1]).toEqual(x.settleRequests[0]);
+    await expect(lane.submit(connection, fenced)).resolves.toMatchObject({ count: 257 });
+    expect(x.settleRequests).toHaveLength(3);
+  });
+
+  it("surfaces a conflicting disposition already recorded in the kernel", async () => {
+    const x = await fixture();
+    const lane = await x.freeze([item("already-accepted", "accepted", { evidence: "native" })]);
+    await lane.drain(x.connection, adapter(), fenced);
+    x.submitted.set("already-accepted", { item_ref: "already-accepted", kind: "message", disposition: "uncertain" });
+    await expect(lane.submit(x.connection, fenced)).rejects.toMatchObject({ code: "conflict", reason: "operation_conflict" });
+  });
+});
+
+describe("pending marker repair and journal retention", { timeout: 15_000 }, () => {
+  async function effectFixture() {
+    const x = await fixture(true);
+    const attachment = await x.attach();
+    const paths = shadowPaths(x.root)!;
+    await mkdir(paths.approvals, { recursive: true, mode: 0o700 });
+    await mkdir(paths.spent, { mode: 0o700 });
+    const approval = new ApprovalStore<MarkerApproval>(paths, () => 1000);
+    let stopped = true;
+    const resolver = new PendingMarkerSettlement(x.fence, x.gate, approval, async () => stopped);
+    async function effect(operationId: string, outcome: "accepted" | "unknown", revisionsOverride?: Partial<NativeClaim>,
+      kind: NativeClaim["kind"] = "delivery") {
+      const lease = kind === "delivery" ? (await attachment.request("driver.lease", {})).leases[0]
+        : (await attachment.request("driver.intents", { swarm_id: swarmId })).intents[0];
+      const claim: NativeClaim = {
+        kind, claimId: "intent_id" in lease ? lease.intent_id : lease.delivery_id, leaseEpoch: lease.lease_epoch,
+        operationId, requestKey: "replay_key" in lease ? lease.replay_key : `request-${operationId}`,
+        expiresAt: 8000, nativeHandle: "native-target", expectedBinding: sessionBindingKey(expectedSession),
+        controlRevision: 1, fenceRevision: 1, placementRevision: 2, ...revisionsOverride,
+      };
+      return x.gate.run({
+        fence: x.fence, attachment, lease, claim, isCurrent: fenced,
+        invoke: async () => outcome === "accepted"
+          ? { outcome, value: "native-ran", evidence: "native-receipt" }
+          : { outcome, value: "ambiguous" },
+        report: async () => {},
+      });
+    }
+    return { ...x, paths, resolver, effect, activeWorker() { stopped = false; } };
+  }
+
+  it("requires the exact original native evidence and then reopens the gate without replay", async () => {
+    const x = await effectFixture();
+    await x.effect("native-unknown", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    await expect(x.resolver.resolveNative(pending.journalId, async () => ({
+      state: "accepted", operationId: "some-other-operation", requestKey: pending.requestKey, evidence: "not-ours",
+    }))).resolves.toBe(false);
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+    await expect(x.resolver.resolveNative(pending.journalId, async original => ({
+      state: "accepted", operationId: original.operationId, requestKey: original.requestKey, evidence: "exact-receipt",
+    }))).resolves.toBe(true);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    await expect(x.effect("native-unknown", "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
+    await expect(x.effect("different-operation", "accepted")).resolves.toBe("native-ran");
+  });
+
+  it.each(["uncertain", "abandoned"] as const)("audits an approved %s decision and reopens the gate", async disposition => {
+    const x = await effectFixture();
+    await x.effect("operator-unknown", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    const continuation = "a".repeat(64);
+    const approval = await x.resolver.prepare(x.connection, disposition, "human-reviewed-native-outcome", hash(continuation));
+    const payload = approval.command.match(/\{"operationId":"[^"]+","digest":"[^"]+"\}/)?.[0];
+    expect(payload).toBeDefined();
+    await writeFile(join(x.paths.approvals, `${approval.operationId}.json`), payload + "\n", { mode: 0o600, flag: "wx" });
+    await expect(x.resolver.resolveApproved(x.connection, approval.operationId, "b".repeat(64))).rejects.toThrow("invalid");
+    await expect(x.resolver.resolveApproved(x.connection, approval.operationId, continuation)).resolves.toBe(true);
+    const audit = JSON.parse(await readFile(join(x.fence.directory, `resolution-${pending.journalId}.json`), "utf8"));
+    expect(audit).toMatchObject({
+      at: 1000, marker: { operationId: "operator-unknown", status: "may_have_run" },
+      decision: { source: "operator", disposition, actor: x.connection.session.principal.id, approvalId: approval.operationId },
+    });
+    await expect(x.resolver.resolveApproved(x.connection, approval.operationId, continuation)).rejects.toThrow();
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    const outcome = JSON.parse(await readFile(join(x.fence.directory, `effect-${hash(pending.operationId)}.json`), "utf8"));
+    expect(outcome.result).toEqual({ outcome: "unknown" });
+    await expect(x.effect(pending.operationId, "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
+    await expect(x.effect("after-operator", "accepted")).resolves.toBe("native-ran");
+  });
+
+  it("keeps the journal when the old worker cannot be quiesced", async () => {
+    const x = await effectFixture();
+    await x.effect("worker-still-active", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    const lookup = vi.fn(async () => ({ state: "unknown" } as const));
+    x.activeWorker();
+    await expect(x.resolver.resolveNative(pending.journalId, lookup)).resolves.toBe(false);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+  });
+
+  it("resumes a durable audited decision after a crash before release", async () => {
+    const x = await effectFixture();
+    await x.effect("before-release", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    await expect(x.resolver.repair()).resolves.toEqual({ state: "decision_needed", journalId: pending.journalId });
+    const path = join(x.fence.directory, `resolution-${pending.journalId}.json`);
+    const saved = JSON.stringify({
+      marker: pending, at: 1000, decision: { source: "native", disposition: "accepted", evidence: "exact-receipt" },
+    });
+    await expect(x.resolver.resolveNative(pending.journalId, async original => {
+      // Simulate a different recovery process publishing its durable decision
+      // after our preflight and before our exclusive write.
+      await writeFile(path, saved, { mode: 0o600, flag: "wx" });
+      return { state: "not_attempted", operationId: original.operationId, requestKey: original.requestKey, evidence: "different-decision" };
+    })).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(path, "utf8")).toBe(saved);
+    await expect(x.resolver.prepare(x.connection, "abandoned", "different", hash("a".repeat(64)))).rejects.toThrow("Resume");
+    await expect(x.resolver.repair()).resolves.toEqual({ state: "resumed" });
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    await expect(x.effect(pending.operationId, "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
+    await expect(x.effect("after-resume", "accepted")).resolves.toBe("native-ran");
+  });
+
+  it("refuses a claim older than the placement stored in the local fence", async () => {
+    const x = await effectFixture();
+    await expect(x.effect("old-placement", "accepted", { placementRevision: 1 })).rejects.toMatchObject({ reason: "fence_changed" });
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+  });
+
+  it("compacts only proof-backed results, keeps a tail and preserves exact replay evidence", async () => {
+    const x = await effectFixture();
+    const kernelOperation = { method: "delivery.resolve", paramsDigest: digest };
+    await x.effect("older-settled", "accepted", { kernelOperation });
+    x.operationProof.set("older-settled", digest);
+    await x.effect("unverified-operation", "accepted", { kernelOperation });
+    x.operationProof.set("unverified-operation", "sha256:" + "b".repeat(64));
+    await x.effect("intent-settled", "accepted", {}, "intent");
+    x.lifecycle.state = "done";
+    x.clock.set({ wallMs: 1100 });
+    await x.effect("keep-one", "accepted", { kernelOperation });
+    x.operationProof.set("keep-one", digest);
+
+    const pruner = new JournalRetention(x.gate, 1);
+    const driver = await x.driver.openV03();
+    await expect(pruner.compact(x.fence, x.connection)).resolves.toEqual({ removedOutcomes: 1, removedReleases: 1 });
+    expect(x.lookupRequests).toEqual([]);
+    await expect(pruner.compact(x.fence, driver)).resolves.toEqual({ removedOutcomes: 1, removedReleases: 1 });
+    const names = await readdir(x.fence.directory);
+    expect(names.filter(name => /^effect-/.test(name)).sort()).toEqual(
+      [`effect-${hash("keep-one")}.json`, `effect-${hash("unverified-operation")}.json`].sort());
+    expect(names.some(name => name.startsWith("settled-effects-"))).toBe(true);
+    expect(x.lookupRequests).toContainEqual({ method: "delivery.resolve", operation_id: "older-settled" });
+    await expect(x.effect("older-settled", "accepted", { kernelOperation })).rejects.toMatchObject({ reason: "operation_already_recorded" });
+    await x.effect("still-pending", "unknown", { kernelOperation });
+    x.operationProof.set("still-pending", digest);
+    await pruner.compact(x.fence, driver);
+    expect(await x.gate.pending(x.fence)).toMatchObject({ operationId: "still-pending" });
+    expect(await readdir(x.fence.directory)).toContain(`effect-${hash("still-pending")}.json`);
+  });
+});
