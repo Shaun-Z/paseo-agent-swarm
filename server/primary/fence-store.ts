@@ -7,6 +7,7 @@ import { identifier } from "../kernel-client/handshake";
 import { wireV03 } from "../kernel-client/wire-v03";
 import type { ControlSnapshot } from "../shadow/control-store";
 import { privateDirectory, privateRead, privateWrite, syncDirectory } from "../shadow/private-files";
+import { initializeCompactedIndex } from "./journal-retention";
 
 const limit = 2 * 1024 * 1024;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -117,6 +118,7 @@ export class FenceStore {
     await privateDirectory(this.root);
     await mkdir(this.directory, { mode: 0o700 });
     await syncDirectory(this.root);
+    await initializeCompactedIndex(this.directory);
     return this.#publish({ ...this.scopeRecord(1, initialMode, baseline), phase: "stable" }, null);
   }
 

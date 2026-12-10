@@ -193,7 +193,7 @@ async function fixture(options: FixtureOptions = {}) {
     policyRevision: 1, placementRevision: 1, projectRef: placement.project_ref, workspaceRef: placement.workspace_ref,
     ...(memberKind && { member: { id: "lead", generation: 3, ...(needsSession && { session: approvedSession, binding: oldBinding }) } }),
   };
-  const gate = new EffectGate(() => time);
+  const gate = new EffectGate(() => time, worker);
   const executor = (freshGate = gate) => new IntentExecutor(fence, freshGate, bundles, adapter, () => target);
   return {
     attachment, operator, client, requests, adapter, rows, fence, gate, bundles, holder, executor, row,
@@ -345,7 +345,7 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
     const x = await fixture({ kind: lose === "bind" ? "create" : "workspace", lose });
     await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused" });
     expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: intentId });
-    const executor = x.executor(new EffectGate(() => 100));
+    const executor = x.executor(new EffectGate(() => 100, x.attachment.worker));
     const reconnected = await x.client.openV03();
     await expect(executor.recover(reconnected)).resolves.toBe(true);
     expect(await x.gate.pending(x.fence)).toBeUndefined();
@@ -359,7 +359,7 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
   it("preserves the marker when a report never committed", async () => {
     const x = await fixture({ kind: "archive", lose: "before_report" });
     await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused" });
-    await expect(x.executor(new EffectGate()).recover(await x.client.openV03())).resolves.toBe(false);
+    await expect(x.executor(new EffectGate(undefined, x.attachment.worker)).recover(await x.client.openV03())).resolves.toBe(false);
     expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: intentId });
     expect(x.adapter.execute).toHaveBeenCalledTimes(1);
   });

@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { unlink } from "node:fs/promises";
 import { z } from "zod";
-import { missing, privateDirectory, privateRead, privateWrite, syncDirectory } from "../shadow/private-files";
+import { missing, privateDirectory, privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked, type DriverAttachment, type DriverLease } from "./attachment";
 import type { FenceStore } from "./fence-store";
+import { assertReleaseQuiesced, finishEffectRelease, hasReleaseReceipt, releaseRecoveryTarget, type ApprovedRelease } from "./effect-release";
+import type { WorkerGeneration } from "./generation";
 import { hasCompactedOperation } from "./journal-retention";
 
 const ref = z.string().min(1).max(512);
@@ -51,7 +52,7 @@ const resolutionRecord = z.strictObject({ marker, decision: resolution, at: numb
 export class EffectGate {
   #tails = new Map<string, Promise<void>>();
 
-  constructor(private readonly now = Date.now) {}
+  constructor(private readonly now = Date.now, private readonly recoveryWorker?: WorkerGeneration) {}
 
   /** Take these gates before any control-index update lock. No control store lock is used here. */
   async withSwarms<T>(swarmIds: readonly string[], work: () => Promise<T>): Promise<T> {
@@ -97,7 +98,16 @@ export class EffectGate {
   }
 
   async hasPendingResolution(fence: FenceStore, pending: Readonly<EffectMarker>) {
-    return (await this.#savedResolution(fence, pending)) !== undefined;
+    return await hasReleaseReceipt(fence.directory, pending) ||
+      (await this.#savedResolution(fence, pending)) !== undefined;
+  }
+
+  releaseTarget(fence: FenceStore, pending: Readonly<EffectMarker>) {
+    return releaseRecoveryTarget(fence.directory, pending);
+  }
+
+  checkReleaseQuiescence(fence: FenceStore, pending: Readonly<EffectMarker>) {
+    return assertReleaseQuiesced(fence.directory, pending);
   }
 
   async #savedResolution(fence: FenceStore, pending: Readonly<EffectMarker>) {
@@ -116,7 +126,8 @@ export class EffectGate {
       fence.controlRevision();
       const pending = await this.pending(fence);
       if (!pending || pending.journalId !== expectedId) return false;
-      if (await this.#savedResolution(fence, pending)) throw new EffectsBlocked("resume_required");
+      if (await this.hasPendingResolution(fence, pending)) throw new EffectsBlocked("resume_required");
+      await this.checkReleaseQuiescence(fence, pending);
       const proposed = await decide(structuredClone(pending));
       if (!proposed) return false;
       const decision = resolution.parse(proposed);
@@ -128,18 +139,21 @@ export class EffectGate {
   }
 
   /** Resume a spend whose decision reached disk before the journal was released. */
-  async resumeResolution(fence: FenceStore, expectedId: string, quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>) {
+  async resumeResolution(fence: FenceStore, expectedId: string,
+    quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>, approval?: ApprovedRelease) {
     return this.withSwarms([fence.scope.swarmId], async () => {
       fence.controlRevision();
       const pending = await this.pending(fence);
-      if (!pending || pending.journalId !== expectedId || !await quiesced(structuredClone(pending))) return false;
+      if (!pending || pending.journalId !== expectedId) return false;
+      if (await hasReleaseReceipt(fence.directory, pending)) return this.#release(fence, pending, this.recoveryWorker, approval);
+      if (!await quiesced(structuredClone(pending))) return false;
       const saved = await this.#savedResolution(fence, pending);
       if (!saved) return false;
-      return this.#finishResolution(fence, pending, saved.decision);
+      return this.#finishResolution(fence, pending, saved.decision, approval);
     });
   }
 
-  async #finishResolution(fence: FenceStore, pending: EffectMarker, decision: EffectResolution) {
+  async #finishResolution(fence: FenceStore, pending: EffectMarker, decision: EffectResolution, approval?: ApprovedRelease) {
     fence.controlRevision();
     const outcome: ResultRecord = decision.source === "native"
       ? { outcome: decision.disposition === "accepted" ? "accepted" : "not_attempted", evidence: decision.evidence }
@@ -151,8 +165,7 @@ export class EffectGate {
       const saved = await this.readOutcome(fence, journalName(pending.operationId));
       if (saved.marker.journalId !== pending.journalId) return false;
     }
-    await this.#release(fence, pending);
-    return true;
+    return this.#release(fence, pending, this.recoveryWorker, approval);
   }
 
   /** Clear a journal only when the exact saved effect has a verified kernel completion. */
@@ -170,25 +183,13 @@ export class EffectGate {
           (saved.result.outcome !== "accepted" && saved.result.outcome !== "refused") ||
           !await verify(pending, saved.result)) return false;
       fence.controlRevision();
-      await this.#release(fence, pending);
-      return true;
+      return this.#release(fence, pending, this.recoveryWorker);
     });
   }
 
-  async #release(fence: FenceStore, expected: EffectMarker) {
-    // Only one worker may unlink this marker. The exclusive receipt is unique
-    // even if another worker later reserves the same operation.
-    const path = join(fence.directory, `released-${expected.journalId}.json`);
-    try {
-      await privateWrite(path, JSON.stringify({ operationId: expected.operationId }), false);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
-      if ((await this.pending(fence))?.journalId !== expected.journalId) return;
-      throw new EffectsBlocked("release_pending");
-    }
-    if ((await this.pending(fence))?.journalId !== expected.journalId) throw new EffectsBlocked("journal_changed");
-    await unlink(join(fence.directory, "pending-effect.json"));
-    await syncDirectory(fence.directory);
+  #release(fence: FenceStore, expected: EffectMarker, worker?: WorkerGeneration, approval?: ApprovedRelease) {
+    if (!worker || worker.installation !== fence.scope.installation) throw new EffectsBlocked("release_worker_unknown");
+    return finishEffectRelease(fence.directory, expected, worker.number, () => this.pending(fence), approval);
   }
 
   async run<T>(options: {
@@ -240,7 +241,7 @@ export class EffectGate {
       const save = (result: ResultRecord) => privateWrite(
         outcomePath, JSON.stringify({ marker: reserved, result: resultRecord.parse(result) }), false,
       );
-      const release = () => this.#release(fence, reserved);
+      const release = () => this.#release(fence, reserved, attachment.worker);
       // Check for a completed operation under the exclusive journal marker.
       // Another worker may have finished between the earlier read and this reservation.
       try {

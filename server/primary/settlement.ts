@@ -9,6 +9,8 @@ import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { wireV03 } from "../kernel-client/wire-v03";
 import type { ApprovalStore } from "../shadow/approvals";
 import { missing, privateDirectory, privateRead, privateWrite, syncDirectory } from "../shadow/private-files";
+import { EffectsBlocked } from "./attachment";
+import { ReleaseBlocked, type ReleaseTarget } from "./effect-release";
 import type { EffectGate, EffectMarker, EffectResolution } from "./effect-gate";
 import type { FenceScope, FenceStore } from "./fence-store";
 
@@ -392,8 +394,15 @@ function validatePage(result: SettleResult, size: number, maximum: number) {
   }
 }
 
-export type MarkerApproval = {
-  scope: FenceScope; journalId: string; actor: string; disposition: "uncertain" | "abandoned"; reason: string;
+type MarkerDecision = "uncertain" | "abandoned";
+export type MarkerApproval = { scope: FenceScope; journalId: string; actor: string; reason: string } &
+  ({ disposition: MarkerDecision; releaseOwner?: never } | { disposition: "resume_release"; releaseOwner: ReleaseTarget });
+
+/** Trusted host adapter: hold host exclusion through work and prove this exact
+ *  finalizer cannot resume file I/O. If its identity is missing, prove all
+ *  possible finalizers for this marker stopped. A stopped kernel or socket is insufficient. */
+export type ExclusiveReleaseHost = {
+  withStoppedFinalizer: (owner: Readonly<ReleaseTarget>, work: (evidence: string) => Promise<boolean>) => Promise<boolean>;
 };
 
 export type MarkerEvidence = { state: "accepted" | "not_attempted"; operationId: string; requestKey: string; evidence: string } |
@@ -403,7 +412,8 @@ export type MarkerEvidence = { state: "accepted" | "not_attempted"; operationId:
 export class PendingMarkerSettlement {
   constructor(private readonly fence: FenceStore, private readonly gate: EffectGate,
     private readonly approvals: ApprovalStore<MarkerApproval>,
-    private readonly quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>) {}
+    private readonly quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>,
+    private readonly exclusiveHost?: ExclusiveReleaseHost) {}
 
   async resolveNative(journalId: string, lookup: (original: Readonly<EffectMarker>) => Promise<MarkerEvidence>) {
     return this.gate.resolvePending(this.fence, journalId, async pending => {
@@ -420,26 +430,41 @@ export class PendingMarkerSettlement {
 
   /** Startup repair resumes an existing decision before asking for another one. */
   async repair() {
-    this.fence.controlRevision();
-    const pending = await this.gate.pending(this.fence);
-    if (!pending) return { state: "clear" } as const;
-    if (!await this.gate.hasPendingResolution(this.fence, pending)) {
-      return { state: "decision_needed", journalId: pending.journalId } as const;
+    let journalId: string | undefined;
+    try {
+      this.fence.controlRevision();
+      const pending = await this.gate.pending(this.fence);
+      if (!pending) {
+        await syncDirectory(this.fence.directory);
+        return { state: "clear" } as const;
+      }
+      journalId = pending.journalId;
+      if (!await this.gate.hasPendingResolution(this.fence, pending)) {
+        await this.gate.checkReleaseQuiescence(this.fence, pending);
+        return { state: "decision_needed", journalId } as const;
+      }
+      if (await this.resume(journalId)) return { state: "resumed" } as const;
+      return { state: "blocked", journalId } as const;
+    } catch (error) {
+      const reason = error instanceof EffectsBlocked ? error.reason : error instanceof Error ? error.message : String(error);
+      return { state: "blocked", ...(journalId && { journalId }), reason,
+        ...(error instanceof ReleaseBlocked && error.owner) } as const;
     }
-    if (await this.resume(pending.journalId)) return { state: "resumed" } as const;
-    return { state: "blocked", journalId: pending.journalId } as const;
   }
 
   async #pendingForDecision() {
     this.fence.controlRevision();
     const pending = await this.gate.pending(this.fence);
-    if (pending && await this.gate.hasPendingResolution(this.fence, pending)) {
-      throw new Error("Resume the durable pending effect decision before starting another approval.");
+    if (pending) {
+      if (await this.gate.hasPendingResolution(this.fence, pending)) {
+        throw new Error("Resume the durable pending effect decision before starting another approval.");
+      }
+      await this.gate.checkReleaseQuiescence(this.fence, pending);
     }
     return pending;
   }
 
-  async prepare(connection: KernelV03Connection, disposition: MarkerApproval["disposition"], reason: string, commitment: string) {
+  async prepare(connection: KernelV03Connection, disposition: MarkerDecision, reason: string, commitment: string) {
     const actor = pinnedOperator(this.fence, connection);
     const current = await this.#pendingForDecision();
     if (!current || !["uncertain", "abandoned"].includes(disposition) || !ref.safeParse(reason).success) {
@@ -455,13 +480,56 @@ export class PendingMarkerSettlement {
     const pending = await this.#pendingForDecision();
     if (!pending) throw new Error("There is no pending effect for this approval.");
     const { payload } = await this.approvals.consume(approvalId, continuation, this.fence.scope.installation, revision);
-    if (actor !== payload.actor || !sameScope(payload.scope, this.fence.scope) || payload.journalId !== pending.journalId) {
+    if (payload.disposition === "resume_release" || actor !== payload.actor ||
+        !sameScope(payload.scope, this.fence.scope) || payload.journalId !== pending.journalId) {
       throw new Error("The approval belongs to another scope or pending effect.");
     }
     return this.gate.resolvePending(this.fence, payload.journalId, async pending => {
       if (!await this.quiesced(pending) || this.fence.controlRevision() !== revision ||
           pinnedOperator(this.fence, connection) !== actor) return;
       return { source: "operator", disposition: payload.disposition, actor, approvalId, reason: payload.reason } satisfies EffectResolution;
+    });
+  }
+
+  async prepareReleaseRecovery(connection: KernelV03Connection, reason: string, commitment: string) {
+    const actor = pinnedOperator(this.fence, connection);
+    const revision = this.fence.controlRevision();
+    const pending = await this.gate.pending(this.fence);
+    if (!this.exclusiveHost || !pending || !ref.safeParse(reason).success ||
+        !await this.gate.hasPendingResolution(this.fence, pending)) {
+      throw new Error("There is no pending release eligible for host-exclusive recovery.");
+    }
+    const releaseOwner = await this.gate.releaseTarget(this.fence, pending);
+    if (!releaseOwner || this.fence.controlRevision() !== revision) {
+      throw new Error("The pending release changed.");
+    }
+    return this.approvals.prepare({ scope: this.fence.scope, journalId: pending.journalId, actor, reason,
+      disposition: "resume_release", releaseOwner }, commitment, this.fence.scope.installation, revision);
+  }
+
+  async resolveReleaseRecovery(connection: KernelV03Connection, approvalId: string, continuation: string) {
+    const actor = pinnedOperator(this.fence, connection);
+    const revision = this.fence.controlRevision();
+    const host = this.exclusiveHost;
+    if (!host) return false;
+    const { payload } = await this.approvals.consume(approvalId, continuation, this.fence.scope.installation, revision);
+    if (payload.disposition !== "resume_release" || payload.actor !== actor || !sameScope(payload.scope, this.fence.scope)) {
+      throw new Error("The approval does not authorize this host-exclusive release.");
+    }
+    return this.gate.resumeResolution(this.fence, payload.journalId, this.quiesced, {
+      expected: payload.releaseOwner,
+      underHostExclusion: async (owner, finish) => {
+        let finished = false;
+        await host.withStoppedFinalizer(structuredClone(owner), async evidence => {
+          if (!ref.safeParse(evidence).success || this.fence.controlRevision() !== revision ||
+              pinnedOperator(this.fence, connection) !== actor) return false;
+          await privateWrite(join(this.fence.directory, `release-recovery-${approvalId}.json`),
+            JSON.stringify({ ...payload, approvalId, evidence, controlRevision: revision, at: Date.now() }), false);
+          finished = await finish();
+          return finished;
+        });
+        return finished;
+      },
     });
   }
 }

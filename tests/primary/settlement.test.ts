@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, readlink, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { KernelV03Params } from "../../server/kernel-client";
+import type { KernelV03Connection, KernelV03Params } from "../../server/kernel-client";
 import { AttachmentManager, sessionBindingKey } from "../../server/primary/attachment";
+import { finishEffectRelease } from "../../server/primary/effect-release";
 import { EffectGate, type NativeClaim } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
@@ -12,12 +13,22 @@ import type { Intent } from "../../server/primary/intent-executor";
 import { JournalRetention } from "../../server/primary/journal-retention";
 import {
   PendingMarkerSettlement, SettlementLane, settlementManifestDigest,
-  type MarkerApproval, type NativeSettlementAdapter, type SettlementClock, type SettlementItem,
+  type ExclusiveReleaseHost, type MarkerApproval, type NativeSettlementAdapter, type SettlementClock, type SettlementItem,
 } from "../../server/primary/settlement";
 import { ApprovalStore } from "../../server/shadow/approvals";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
+import { privateWrite, syncDirectory } from "../../server/shadow/private-files";
 import { shadowPaths } from "../../server/shadow/paths";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
+
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, unlink: vi.fn(fs.unlink) };
+});
+vi.mock("../../server/shadow/private-files", async importOriginal => {
+  const fs = await importOriginal<typeof import("../../server/shadow/private-files")>();
+  return { ...fs, privateWrite: vi.fn(fs.privateWrite), syncDirectory: vi.fn(fs.syncDirectory) };
+});
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const digest = "sha256:" + "a".repeat(64);
@@ -32,6 +43,9 @@ const barrier = { closedAt: 1000, deadline: 120_000 };
 const revisions = { control: 1, mode: 1, driver: 0, worker: 0, placement: 2, policy: 1, lineage: 0 };
 const expectedSession = { session_id: "sess_" + suffix, epoch: 1 };
 afterEach(async () => {
+  vi.mocked(unlink).mockReset();
+  vi.mocked(syncDirectory).mockReset();
+  vi.mocked(privateWrite).mockReset();
   for (const path of rootPaths.splice(0)) await rm(path, { recursive: true, force: true });
 });
 
@@ -153,7 +167,12 @@ async function fixture(primary = false) {
     } });
     await fence.advance(2, { phase: "blocking", barrier });
   }
-  const gate = new EffectGate(() => clock.clock.sample().wallMs);
+  let worker: WorkerGeneration | undefined;
+  if (primary) {
+    await initializeWorkerGenerations(root, installation);
+    worker = await WorkerGeneration.start(root, control());
+  }
+  const gate = new EffectGate(() => clock.clock.sample().wallMs, worker);
   const lane = () => new SettlementLane(fence, transitionId, gate, clock.clock);
   const operator = peer.client({ versions: ["0.3"], role: "operator" });
   const driver = peer.client({ versions: ["0.3"] });
@@ -168,8 +187,7 @@ async function fixture(primary = false) {
   }
 
   async function attach() {
-    await initializeWorkerGenerations(root, installation);
-    const worker = (await WorkerGeneration.start(root, control()))!;
+    if (!worker) throw new Error("Fixture has no primary worker.");
     return new AttachmentManager(worker, nodeId, () => driver.openV03(), undefined, () => 1000).attach(swarmId, 1);
   }
 
@@ -340,7 +358,7 @@ describe("frozen settlement lane", { timeout: 15_000 }, () => {
 });
 
 describe("pending marker repair and journal retention", { timeout: 15_000 }, () => {
-  async function effectFixture() {
+  async function effectFixture(exclusiveHost?: ExclusiveReleaseHost) {
     const x = await fixture(true);
     const attachment = await x.attach();
     const paths = shadowPaths(x.root)!;
@@ -348,7 +366,7 @@ describe("pending marker repair and journal retention", { timeout: 15_000 }, () 
     await mkdir(paths.spent, { mode: 0o700 });
     const approval = new ApprovalStore<MarkerApproval>(paths, () => 1000);
     let stopped = true;
-    const resolver = new PendingMarkerSettlement(x.fence, x.gate, approval, async () => stopped);
+    const resolver = new PendingMarkerSettlement(x.fence, x.gate, approval, async () => stopped, exclusiveHost);
     async function effect(operationId: string, outcome: "accepted" | "unknown", revisionsOverride?: Partial<NativeClaim>,
       kind: NativeClaim["kind"] = "delivery") {
       const lease = kind === "delivery" ? (await attachment.request("driver.lease", {})).leases[0]
@@ -367,7 +385,7 @@ describe("pending marker repair and journal retention", { timeout: 15_000 }, () 
         report: async () => {},
       });
     }
-    return { ...x, paths, resolver, effect, activeWorker() { stopped = false; } };
+    return { ...x, paths, approval, attachment, resolver, effect, activeWorker() { stopped = false; } };
   }
 
   it("requires the exact original native evidence and then reopens the gate without replay", async () => {
@@ -442,6 +460,267 @@ describe("pending marker repair and journal retention", { timeout: 15_000 }, () 
     expect(await x.gate.pending(x.fence)).toBeUndefined();
     await expect(x.effect(pending.operationId, "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
     await expect(x.effect("after-resume", "accepted")).resolves.toBe("native-ran");
+  });
+
+  async function approveRelease(x: Awaited<ReturnType<typeof effectFixture>>, continuation: string) {
+    const approval = await x.resolver.prepareReleaseRecovery(x.connection, "reviewed-finalizer", hash(continuation));
+    const receipt = approval.command.match(/\{"operationId":"[^"]+","digest":"[^"]+"\}/)?.[0];
+    expect(receipt).toBeDefined();
+    await writeFile(join(x.paths.approvals, `${approval.operationId}.json`), receipt + "\n", { mode: 0o600, flag: "wx" });
+    return approval.operationId;
+  }
+
+  it("requires audited host-wide exclusion when a matching receipt has no finalizer claim", async () => {
+    const host: ExclusiveReleaseHost = {
+      withStoppedFinalizer: vi.fn(async (_target, work) => work("all-possible-finalizers-stopped")),
+    };
+    const x = await effectFixture(host);
+    await x.effect("crashed-release", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    const differentId = "37eb2620-54f1-4a9b-b3a4-354ee7f97c70";
+    const receipt = JSON.stringify({ operationId: pending.operationId });
+    await writeFile(join(x.fence.directory, `released-${differentId}.json`), receipt, { mode: 0o600 });
+    await expect(x.resolver.repair()).resolves.toEqual({ state: "decision_needed", journalId: pending.journalId });
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+    const exactPath = join(x.fence.directory, `released-${pending.journalId}.json`);
+    await writeFile(exactPath, JSON.stringify({ operationId: "foreign" }), { mode: 0o600 });
+    await expect(x.resolver.repair()).resolves.toMatchObject({ state: "blocked", journalId: pending.journalId, reason: expect.stringContaining(exactPath) });
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+    await writeFile(exactPath, receipt);
+    await expect(x.resolver.repair()).resolves.toEqual({
+      state: "blocked", journalId: pending.journalId, reason: "release_owner_unknown", path: exactPath,
+    });
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+    expect(host.withStoppedFinalizer).not.toHaveBeenCalled();
+    const continuation = "a".repeat(64);
+    const approvalId = await approveRelease(x, continuation);
+    await expect(x.resolver.resolveReleaseRecovery(x.connection, approvalId, continuation)).resolves.toBe(true);
+    expect(host.withStoppedFinalizer).toHaveBeenCalledWith(
+      { journalId: pending.journalId, path: exactPath }, expect.any(Function));
+    const audit = JSON.parse(await readFile(join(x.fence.directory, `release-recovery-${approvalId}.json`), "utf8"));
+    expect(audit).toMatchObject({ approvalId, evidence: "all-possible-finalizers-stopped", releaseOwner: { path: exactPath } });
+    await expect(x.resolver.repair()).resolves.toEqual({ state: "clear" });
+    await expect(x.effect(pending.operationId, "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
+    await expect(x.effect("after-crashed-release", "accepted")).resolves.toBe("native-ran");
+  });
+
+  it.each(["before receipt", "before unlink", "after unlink"])("recovers from a release interruption %s", async interruption => {
+    const x = await effectFixture();
+    await x.effect("interrupted", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    const pendingPath = join(x.fence.directory, "pending-effect.json");
+    const receiptPath = join(x.fence.directory, `released-${pending.journalId}.json`);
+    const fail = new Error("injected release I/O failure");
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const privateFs = await vi.importActual<typeof import("../../server/shadow/private-files")>("../../server/shadow/private-files");
+
+    if (interruption === "before receipt") {
+      // The owner was published, but no release decision has reached disk.
+      await expect(finishEffectRelease(x.fence.directory, pending, pending.workerGeneration, async () => { throw fail; })).rejects.toThrow(fail);
+      await expect(readFile(receiptPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(x.resolver.repair()).resolves.toMatchObject({ state: "decision_needed" });
+    } else {
+      vi.mocked(unlink).mockImplementation(async path => {
+        if (path === pendingPath && interruption === "before unlink") throw fail;
+        await fs.unlink(path);
+        if (path === pendingPath) vi.mocked(syncDirectory).mockRejectedValueOnce(fail);
+      });
+    }
+
+    const resolve = () => x.resolver.resolveNative(pending.journalId, async original => ({
+      state: "accepted", operationId: original.operationId, requestKey: original.requestKey, evidence: "exact-receipt",
+    }));
+    if (interruption === "before receipt") {
+      await expect(resolve()).resolves.toBe(true);
+    } else {
+      await expect(resolve()).rejects.toThrow(fail);
+      expect(JSON.parse(await readFile(receiptPath, "utf8"))).toEqual({ operationId: pending.operationId });
+      vi.mocked(unlink).mockImplementation(fs.unlink);
+      vi.mocked(syncDirectory).mockImplementation(privateFs.syncDirectory);
+      await expect(x.resolver.repair()).resolves.toEqual({ state: interruption === "before unlink" ? "resumed" : "clear" });
+    }
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    await expect(x.effect("after-interruption", "accepted")).resolves.toBe("native-ran");
+  });
+
+  it("keeps a second finalizer blocked while the current one can still unlink", async () => {
+    const x = await effectFixture();
+    await x.effect("concurrent-release", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    let entered!: () => void;
+    let resume!: () => void;
+    const holding = new Promise<void>(resolve => { entered = resolve; });
+    const released = new Promise<void>(resolve => { resume = resolve; });
+    const first = finishEffectRelease(x.fence.directory, pending, pending.workerGeneration, async () => {
+      entered();
+      await released;
+      return x.gate.pending(x.fence);
+    });
+    await holding;
+    try {
+      await expect(x.resolver.repair()).resolves.toMatchObject({
+        state: "blocked", journalId: pending.journalId, reason: "release_pending",
+        path: join(x.fence.directory, `release-owner-${pending.journalId}-1.json`),
+        finalizer: { journalId: pending.journalId, workerGeneration: pending.workerGeneration, pid: process.pid },
+      });
+      expect(await x.gate.pending(x.fence)).toEqual(pending);
+    } finally { resume(); }
+    await expect(first).resolves.toBe(true);
+    await x.effect("new-marker", "unknown");
+    const next = await x.gate.pending(x.fence);
+    await expect(finishEffectRelease(x.fence.directory, pending, pending.workerGeneration, () => x.gate.pending(x.fence))).resolves.toBe(false);
+    expect(await x.gate.pending(x.fence)).toEqual(next);
+  });
+
+  it("allows one of two recovery workers to claim the same exclusive slot", async () => {
+    const x = await effectFixture();
+    await x.effect("race-for-release-slot", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    const path = join(x.fence.directory, `release-owner-${pending.journalId}-1.json`);
+    const pendingPath = join(x.fence.directory, "pending-effect.json");
+    const { privateWrite: write } = await vi.importActual<typeof import("../../server/shadow/private-files")>("../../server/shadow/private-files");
+    let arrive!: () => void;
+    const bothEntered = new Promise<void>(resolve => { arrive = resolve; });
+    let entrants = 0;
+    vi.mocked(privateWrite).mockImplementation(async (name, bytes, overwrite) => {
+      if (name === path) {
+        if (++entrants === 2) arrive();
+        await bothEntered;
+      }
+      await write(name, bytes, overwrite);
+    });
+    vi.mocked(unlink).mockClear();
+    const release = () => finishEffectRelease(x.fence.directory, pending, pending.workerGeneration, () => x.gate.pending(x.fence));
+    const results = await Promise.allSettled([release(), release()]);
+    expect(entrants).toBe(2);
+    expect(results.filter(result => result.status === "fulfilled")).toEqual([{ status: "fulfilled", value: true }]);
+    expect(results.filter(result => result.status === "rejected")).toEqual([{
+      status: "rejected", reason: expect.objectContaining({ reason: "release_pending",
+        owner: expect.objectContaining({ path, finalizer: expect.objectContaining({ journalId: pending.journalId }) }),
+      }),
+    }]);
+    expect(vi.mocked(unlink).mock.calls.filter(([name]) => name === pendingPath)).toHaveLength(1);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+  });
+
+  async function processOwner(pending: NonNullable<Awaited<ReturnType<EffectGate["pending"]>>>) {
+    const stat = await readFile("/proc/self/stat", "utf8");
+    return {
+      journalId: pending.journalId, workerGeneration: pending.workerGeneration,
+      markerDigest: hash(JSON.stringify(pending)), attempt: installation, instance: installation,
+      boot: (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim(),
+      namespace: await readlink("/proc/self/ns/pid"), pid: process.pid,
+      started: stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19],
+    };
+  }
+
+  it("cannot admit a replacement before unlink and leaves a replacement after unlink intact", async () => {
+    const x = await effectFixture();
+    await x.effect("first-marker", "unknown");
+    const previous = (await x.gate.pending(x.fence))!;
+    const pendingPath = join(x.fence.directory, "pending-effect.json");
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let beforeUnlink!: () => void;
+    let afterUnlink!: () => void;
+    let proceed!: () => void;
+    let finish!: () => void;
+    const before = new Promise<void>(resolve => { beforeUnlink = resolve; });
+    const after = new Promise<void>(resolve => { afterUnlink = resolve; });
+    const permitUnlink = new Promise<void>(resolve => { proceed = resolve; });
+    const permitSync = new Promise<void>(resolve => { finish = resolve; });
+    vi.mocked(unlink).mockImplementation(async path => {
+      if (path !== pendingPath) return fs.unlink(path);
+      beforeUnlink();
+      await permitUnlink;
+      await fs.unlink(path);
+      afterUnlink();
+      await permitSync;
+    });
+    // Use a separate in-process gate to model another worker sharing these paths.
+    const repair = finishEffectRelease(x.fence.directory, previous, previous.workerGeneration, () => x.gate.pending(x.fence));
+    let replacement;
+    try {
+      await before;
+      await expect(x.effect("too-early", "unknown")).rejects.toMatchObject({ reason: "unresolved_effect" });
+      proceed();
+      await after;
+      await x.effect("replacement", "unknown");
+      replacement = await x.gate.pending(x.fence);
+      expect(replacement).toMatchObject({ operationId: "replacement" });
+    } finally { proceed(); finish(); }
+    await expect(repair).resolves.toBe(true);
+    expect(await x.gate.pending(x.fence)).toEqual(replacement);
+  });
+
+  it("requires a pinned single-use approval and host proof for an audited release takeover", async () => {
+    let stopped = false;
+    const host: ExclusiveReleaseHost = {
+      withStoppedFinalizer: vi.fn(async (_owner, work) => stopped && await work("verified-host-exclusion")),
+    };
+    const x = await effectFixture(host);
+    await x.effect("needs-exclusive-recovery", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    const ownerPath = join(x.fence.directory, `release-owner-${pending.journalId}-1.json`);
+    const finalizer = await processOwner(pending);
+    await writeFile(ownerPath, JSON.stringify(finalizer), { mode: 0o600 });
+    await writeFile(join(x.fence.directory, `released-${pending.journalId}.json`),
+      JSON.stringify({ operationId: pending.operationId }), { mode: 0o600 });
+    const continuation = "a".repeat(64);
+    const unproven = await approveRelease(x, continuation);
+    await expect(x.resolver.resolveReleaseRecovery(x.connection, unproven, "b".repeat(64))).rejects.toThrow("invalid");
+    await expect(x.resolver.resolveReleaseRecovery(x.connection, unproven, continuation)).resolves.toBe(false);
+    await expect(readFile(join(x.fence.directory, `release-recovery-${unproven}.json`))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+    stopped = true;
+
+    const wrongActor = { ...x.connection,
+      session: { ...x.connection.session, principal: { ...x.connection.session.principal, id: "other-operator" } },
+    } as KernelV03Connection;
+    await expect(x.resolver.resolveReleaseRecovery(wrongActor, await approveRelease(x, continuation), continuation)).rejects.toThrow("authorize");
+    const wrongScope = new FenceStore(x.fence.root, { ...x.fence.scope, projectRef: "other-project" }, control);
+    const unrelated = new PendingMarkerSettlement(wrongScope, x.gate, x.approval, async () => true, host);
+    await expect(unrelated.resolveReleaseRecovery(x.connection, await approveRelease(x, continuation), continuation)).rejects.toThrow("authorize");
+    const wrongRevision = new FenceStore(x.fence.root, x.fence.scope, () => {
+      const current = control();
+      if (current.state !== "ready") throw new Error("Fixture control unavailable.");
+      return { ...current, index: { ...current.index, revision: 2 } };
+    });
+    const stale = new PendingMarkerSettlement(wrongRevision, x.gate, x.approval, async () => true, host);
+    await expect(stale.resolveReleaseRecovery(x.connection, await approveRelease(x, continuation), continuation)).rejects.toThrow("invalid");
+    expect(await x.gate.pending(x.fence)).toEqual(pending);
+
+    const approved = await approveRelease(x, continuation);
+    await expect(x.resolver.resolveReleaseRecovery(x.connection, approved, continuation)).resolves.toBe(true);
+    const audit = JSON.parse(await readFile(join(x.fence.directory, `release-recovery-${approved}.json`), "utf8"));
+    expect(audit).toMatchObject({
+      disposition: "resume_release", journalId: pending.journalId, releaseOwner: { path: ownerPath, finalizer },
+      approvalId: approved, actor: x.connection.session.principal.id, evidence: "verified-host-exclusion", controlRevision: 1,
+    });
+    await expect(x.resolver.resolveReleaseRecovery(x.connection, approved, continuation)).rejects.toThrow("invalid");
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+  });
+
+  it("takes over a matching release only after the recorded finalizer stopped", async () => {
+    const x = await effectFixture();
+    await x.effect("dead-finalizer", "unknown");
+    const pending = (await x.gate.pending(x.fence))!;
+    await writeFile(join(x.fence.directory, `released-${pending.journalId}.json`),
+      JSON.stringify({ operationId: pending.operationId }), { mode: 0o600 });
+    const owner = await processOwner(pending);
+    const ownerPath = join(x.fence.directory, `release-owner-${pending.journalId}-1.json`);
+    await writeFile(ownerPath, JSON.stringify(owner), { mode: 0o600 });
+    x.attachment.revoke("attachment_revoked");
+    await expect(x.resolver.repair()).resolves.toMatchObject({ state: "blocked", reason: "release_pending" });
+    // A reused PID with a different start time cannot be the owning process.
+    await writeFile(ownerPath, JSON.stringify({ ...owner, started: owner.started + "1" }));
+    const restarted = (await WorkerGeneration.start(x.fence.root, control()))!;
+    const restartedGate = new EffectGate(() => 1000, restarted);
+    const resolver = new PendingMarkerSettlement(x.fence, restartedGate, x.approval, async () => false);
+    await expect(resolver.repair()).resolves.toEqual({ state: "resumed" });
+    const takeover = JSON.parse(await readFile(join(x.fence.directory, `release-owner-${pending.journalId}-2.json`), "utf8"));
+    expect(takeover).toMatchObject({ journalId: pending.journalId, workerGeneration: restarted.number });
+    expect(restarted.number).toBeGreaterThan(pending.workerGeneration);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
   });
 
   it("refuses a claim older than the placement stored in the local fence", async () => {

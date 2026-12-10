@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { readdir, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import type { KernelV03Connection } from "../kernel-client";
 import { privateDirectory, privateRead, privateWrite, syncDirectory, missing } from "../shadow/private-files";
+import { finalizerName, releaseReceipt } from "./effect-release";
 import type { EffectGate, EffectMarker } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
 
@@ -12,25 +13,79 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const indexes = /^settled-effects-([0-9a-f]{64})\.json$/;
 const keys = z.array(digest).min(1).max(256).refine(values =>
   values.every((value, index) => index === 0 || values[index - 1] < value));
-const release = z.strictObject({ operationId: z.string().min(1).max(512) });
 const releaseName = /^released-([0-9a-f-]{36})\.json$/;
 const outcomeName = /^effect-([0-9a-f]{64})\.json$/;
 
-/** Exact tombstones carry durable replay evidence without retaining full effect records. */
-async function readCompacted(fence: FenceStore, names?: readonly string[]) {
-  const compacted = new Set<string>();
-  for (const name of names ?? await readdir(fence.directory)) {
-    if (!name.startsWith("settled-effects-") || name.endsWith(".tmp")) continue;
-    const expected = indexes.exec(name)?.[1];
-    const bytes = await privateRead(join(fence.directory, name), 16 * 1024 + 2048);
-    if (expected !== hash(bytes)) throw new Error("A compacted effect index is corrupt.");
-    for (const key of keys.parse(JSON.parse(bytes))) compacted.add(key);
-  }
-  return compacted;
+const indexDirectory = (directory: string) => join(dirname(directory), `settled-effects-${basename(directory)}`);
+const indexVersion = "settled-effects-v1";
+const recordLimit = 64;
+
+async function publish(path: string, bytes: string) {
+  await privateWrite(path, bytes, false).catch(async error => {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST" || await privateRead(path, bytes.length) !== bytes) throw error;
+    // The writer that won the link may not have synced the directory yet.
+    await syncDirectory(dirname(path));
+  });
 }
 
+function indexError(path: string, cause: unknown) {
+  return new Error(`Cannot verify compacted effect evidence at ${path}`, { cause });
+}
+
+async function indexReady(directory: string) {
+  const path = join(directory, indexVersion);
+  try {
+    if (await privateRead(path, 1) !== "1") throw new Error("Unknown index version.");
+  } catch (error) {
+    if (missing(error)) return false;
+    throw indexError(path, error);
+  }
+  const index = indexDirectory(directory);
+  await privateDirectory(index).catch(error => { throw indexError(index, error); });
+  return true;
+}
+
+export async function initializeCompactedIndex(directory: string, legacyNames: readonly string[] = []) {
+  if (await indexReady(directory)) return;
+  const index = indexDirectory(directory);
+  await privateDirectory(index, true).catch(error => { throw indexError(index, error); });
+  // Older snapshots used immutable, content-addressed pages. Leave them intact
+  // and publish readiness only after every one of their keys is durable.
+  for (const name of legacyNames) {
+    if (!name.startsWith("settled-effects-") || name.endsWith(".tmp") || name === indexVersion) continue;
+    const path = join(directory, name);
+    try {
+      const bytes = await privateRead(path, 16 * 1024 + 2048);
+      if (indexes.exec(name)?.[1] !== hash(bytes)) throw new Error("Invalid page digest.");
+      for (const key of keys.parse(JSON.parse(bytes))) await writeKey(directory, key);
+    } catch (error) { throw indexError(path, error); }
+  }
+  await syncDirectory(dirname(directory));
+  await publish(join(directory, indexVersion), "1");
+}
+
+async function writeKey(directory: string, key: string) {
+  const path = join(indexDirectory(directory), key);
+  await publish(path, key).catch(error => { throw indexError(path, error); });
+}
+
+async function hasKey(directory: string, key: string) {
+  const path = join(indexDirectory(directory), key);
+  try {
+    if (await privateRead(path, recordLimit) !== key) throw new Error("Invalid tombstone.");
+    return true;
+  } catch (error) {
+    if (missing(error)) return false;
+    throw indexError(path, error);
+  }
+}
+
+/** One exact, fixed-size record, independent of the number of prior operations. */
 export async function hasCompactedOperation(fence: FenceStore, operationId: string) {
-  return (await readCompacted(fence)).has(hash(operationId));
+  if (!await indexReady(fence.directory)) {
+    throw new Error(`Compacted effect index requires initialization at ${join(fence.directory, indexVersion)}.`);
+  }
+  return hasKey(fence.directory, hash(operationId));
 }
 
 async function verifiedSettled(connection: KernelV03Connection, marker: EffectMarker) {
@@ -73,7 +128,7 @@ export class JournalRetention {
       fence.controlRevision();
       await privateDirectory(fence.directory);
       const initial = await readdir(fence.directory);
-      const compacted = await readCompacted(fence, initial);
+      await initializeCompactedIndex(fence.directory, initial);
       const outcomes: { name: string; key: string; marker: EffectMarker }[] = [];
       for (const name of initial) {
         const key = outcomeName.exec(name)?.[1];
@@ -87,41 +142,48 @@ export class JournalRetention {
       const eligible: { name: string; key: string; marker: EffectMarker }[] = [];
       for (const entry of outcomes.slice(this.retain)) {
         if ((await this.gate.pending(fence))?.operationId === entry.marker.operationId) continue;
-        if (!compacted.has(entry.key)) {
+        if (!await hasKey(fence.directory, entry.key)) {
           try {
-            const released = release.parse(JSON.parse(await privateRead(join(fence.directory, `released-${entry.marker.journalId}.json`), 4096)));
+            const released = releaseReceipt.parse(JSON.parse(await privateRead(join(fence.directory, `released-${entry.marker.journalId}.json`), 4096)));
             if (released.operationId !== entry.marker.operationId || !await verifiedSettled(connection, entry.marker)) continue;
           } catch (error) { if (missing(error)) continue; throw error; }
         }
         eligible.push(entry);
       }
-      for (let start = 0; start < eligible.length; start += 256) {
-        const bucket = eligible.slice(start, start + 256).map(item => item.key).sort();
-        const bytes = JSON.stringify(keys.parse(bucket));
-        const path = join(fence.directory, `settled-effects-${hash(bytes)}.json`);
-        await privateWrite(path, bytes, false).catch(async error => {
-          if ((error as NodeJS.ErrnoException)?.code !== "EEXIST" || await privateRead(path, 16 * 1024 + 2048) !== bytes) throw error;
-        });
-        for (const key of bucket) compacted.add(key);
-      }
+      for (const entry of eligible) await writeKey(fence.directory, entry.key);
       const remove = (name: string) => unlink(join(fence.directory, name)).catch(error => {
         if (!missing(error)) throw error;
       });
+      // Make any observed marker removal durable before discarding its proof.
+      // A marker still present at this barrier waits for the next compaction.
+      const pendingAtBarrier = await this.gate.pending(fence);
+      if (eligible.length || initial.some(name => releaseName.test(name))) await syncDirectory(fence.directory);
       let removedOutcomes = 0;
       for (const entry of eligible) {
         fence.controlRevision();
-        if ((await this.gate.pending(fence))?.operationId === entry.marker.operationId) continue;
+        if (pendingAtBarrier?.operationId === entry.marker.operationId ||
+            (await this.gate.pending(fence))?.operationId === entry.marker.operationId) continue;
         await remove(entry.name);
         await remove(`intent-completion-${entry.key}.json`);
         removedOutcomes++;
       }
+      const owners = new Map<string, string[]>();
+      for (const name of initial) {
+        const journalId = finalizerName.exec(name)?.[1];
+        if (!journalId) continue;
+        const records = owners.get(journalId) ?? [];
+        records.push(name);
+        owners.set(journalId, records);
+      }
       let removedReleases = 0;
       for (const name of initial) {
         const journalId = releaseName.exec(name)?.[1];
-        if (!journalId || (await this.gate.pending(fence))?.journalId === journalId) continue;
+        if (!journalId || pendingAtBarrier?.journalId === journalId ||
+            (await this.gate.pending(fence))?.journalId === journalId) continue;
         try {
-          const entry = release.parse(JSON.parse(await privateRead(join(fence.directory, name), 4096)));
-          if (compacted.has(hash(entry.operationId))) {
+          const entry = releaseReceipt.parse(JSON.parse(await privateRead(join(fence.directory, name), 4096)));
+          if (await hasKey(fence.directory, hash(entry.operationId))) {
+            for (const owner of owners.get(journalId) ?? []) await remove(owner);
             await remove(name);
             removedReleases++;
           }
