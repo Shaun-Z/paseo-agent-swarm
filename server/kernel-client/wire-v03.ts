@@ -455,12 +455,12 @@ const authority_swarm_handback_get_result = z.xor([
   }),
   z.strictObject({
     handback_digest: common_digest,
-    lineage: z.array(lifecycle_lineage_record).max(1280),
+    lineage: z.array(lifecycle_lineage_record).max(1791),
     next_cursor: common_cursor.optional(),
   }),
   z.strictObject({
     handback_digest: common_digest,
-    intents: z.array(authority_handback_intent).max(1536),
+    intents: z.array(authority_handback_intent).max(2815),
     next_cursor: common_cursor.optional(),
   }),
   z.strictObject({

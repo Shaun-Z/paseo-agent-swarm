@@ -422,7 +422,7 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     }
   });
 
-  it("matches hand-back page kinds, cursor placement and the 1536-intent bound", () => {
+  it("matches hand-back page kinds, cursor placement and item bounds", () => {
     const [, page] = wireFixtures["swarm.handback.get"];
     const { handback_digest } = page;
     const [request] = wireFixtures["swarm.handback.get"];
@@ -437,10 +437,14 @@ describe("kernel protocol JSON Schema 2020-12", () => {
       settled: [], policy_digest: handback_digest, handback_digest,
     } };
     const policyPage = { handback_digest, policy: wireFixtures["policy.get"][1].policy };
-    const maxIntents = Array.from({ length: 1536 }, () => page.intents[0]);
+    const maxIntents = Array.from({ length: 2815 }, () => page.intents[0]);
+    const lineageMember = wireFixtures["lineage.get"][1].members[0];
+    const maxLineage = Array.from({ length: 1791 }, () => lineageMember);
     for (const [label, result, valid] of [
       ["intents at limit", { ...page, intents: maxIntents }, true],
       ["intents over limit", { ...page, intents: [...maxIntents, page.intents[0]] }, false],
+      ["lineage at limit", { handback_digest, lineage: maxLineage }, true],
+      ["lineage over limit", { handback_digest, lineage: [...maxLineage, lineageMember] }, false],
       ["empty paginated deliveries", { handback_digest, deliveries: [], next_cursor: "page-3" }, true],
       ["empty paginated lineage", { handback_digest, lineage: [], next_cursor: "page-3" }, true],
       ["policy part", policyPage, true],
