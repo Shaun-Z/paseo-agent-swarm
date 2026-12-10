@@ -91,7 +91,8 @@ export function verifyHello(hello: Hello, result: Record<string, unknown>, insta
       !uint53(result.max_frame) || result.max_frame < PRE_AUTH_MAX || result.max_frame > FRAME_MAX ||
       !uniqueStrings(result.capabilities, 32, capability) ||
       result.capabilities.some((entry, index, all) => !hello.capabilities.includes(entry) ||
-        (index > 0 && all[index - 1] >= entry) || (hello.role === "driver" && !driverCapabilities.has(entry)))) {
+        (index > 0 && all[index - 1] >= entry) || (hello.role === "driver" && !driverCapabilities.has(entry) &&
+          !(result.version === "0.3" && entry === "idempotent_lifecycle")))) {
     throw protocolError("The kernel returned an invalid hello result.");
   }
   const proof = canonicalBytes(result.proof);
@@ -104,7 +105,7 @@ export function verifyHello(hello: Hello, result: Record<string, unknown>, insta
 
 export function readAuth(result: Record<string, unknown>, role: KernelRole, version = "0.1"): { principal: KernelPrincipal; scopes: string[] } {
   const { principal, scopes } = result;
-  if (role === "observer" && version === "0.2" && fields(result, ["principal", "scopes"]) &&
+  if (role === "observer" && (version === "0.2" || version === "0.3") && fields(result, ["principal", "scopes"]) &&
       isObject(principal) && fields(principal, ["kind", "id", "operator"]) && principal.kind === "observer" &&
       identifier(principal.id, "obs") && identifier(principal.operator, "op") &&
       uniqueStrings(scopes, 256, entry => identifier(entry, "swarm"))) {

@@ -1,0 +1,171 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  type KernelEvent, type KernelV03Method,
+} from "../../server/kernel-client";
+import { readWireError } from "../../server/kernel-client/errors";
+import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
+import { baseSend, fakeKernel, signedHello } from "./fake-kernel";
+import { admission, begin, digest, kernelBegin, operated, scoped, session, wireFixtures } from "./wire-v03-fixtures";
+import { generateWireV03 } from "./generate-wire-v03";
+
+const methods = Object.keys(wireFixtures) as KernelV03Method[];
+const versions = ["0.1", "0.2", "0.3"];
+
+function versionedPeer(supported = versions, sendLifecycleHint = false) {
+  return fakeKernel({
+    discovery: { versions: supported },
+    hello(request, connection) {
+      const hello = request.params as Parameters<typeof signedHello>[0];
+      const version = supported.filter(entry => hello.versions.includes(entry)).at(-1);
+      if (!version) {
+        connection.reply({ id: request.id, error: {
+          code: "unsupported_version", message: "No common protocol version", data: { supported },
+        } });
+        return;
+      }
+      connection.reply({ id: request.id, result: signedHello(hello, {
+        version, capabilities: version === "0.3" && hello.capabilities.includes("idempotent_lifecycle") ? ["idempotent_lifecycle"] : [],
+      }) });
+    },
+    request(request, connection) {
+      const [_params, result] = wireFixtures[request.method as KernelV03Method];
+      connection.reply({ id: request.id, result });
+      if (sendLifecycleHint) connection.reply({ event: "lifecycle.available", params: {} });
+    },
+  });
+}
+
+describe("protocol 0.3 wire client", () => {
+  it("keeps the generated codecs in sync with the checked-in schemas", () => {
+    expect(readFileSync(new URL("../../server/kernel-client/wire-v03.ts", import.meta.url), "utf8")).toBe(generateWireV03());
+  });
+
+  it("offers all versions and round-trips every phase-3 wire method", async () => {
+    const peer = await versionedPeer();
+    const client = peer.client({ capabilities: ["idempotent_lifecycle"] });
+    await expect(client.connect()).resolves.toMatchObject({ version: "0.3", capabilities: ["idempotent_lifecycle"] });
+    expect(peer.received[0].frames[0].params.versions).toEqual(versions);
+    for (const method of methods) {
+      const [params, result] = wireFixtures[method];
+      expect(await client.requestV03(method, params), method).toEqual(result);
+      expect(peer.received[0].frames.at(-1)).toMatchObject({ method, params });
+    }
+    expect(peer.received.flatMap(entry => entry.frames.map(frame => frame.method))).toEqual(["hello", "auth", ...methods]);
+  });
+
+  it.each(["0.1", "0.2"])("falls back to %s and blocks 0.3 requests locally", async version => {
+    const peer = await versionedPeer(versions.slice(0, versions.indexOf(version) + 1));
+    const client = peer.client();
+    await expect(client.connect()).resolves.toMatchObject({ version });
+    await expect(client.request("driver.attach", wireFixtures["driver.attach"][0])).rejects.toMatchObject({ code: "unsupported_version" });
+    await expect(client.requestV03("swarm.register", wireFixtures["swarm.register"][0])).rejects.toMatchObject({ code: "unsupported_version" });
+    await expect(client.request("message.send", baseSend)).resolves.toEqual(admission);
+    expect(peer.received[0].frames.map(frame => frame.method)).toEqual(["hello", "auth", "message.send"]);
+  });
+
+  it("refuses a 0.2 kernel when only 0.3 is offered", async () => {
+    const peer = await versionedPeer(["0.1", "0.2"]);
+    const client = peer.client({ versions: ["0.3"] });
+    await expect(client.connect()).rejects.toMatchObject({ code: "unsupported_version", supportedVersions: ["0.1", "0.2"] });
+    expect(peer.received[0].frames.map(frame => frame.method)).toEqual(["hello"]);
+  });
+
+  it("keeps the 0.2-only Shadow offer and request unchanged against a 0.3 peer", async () => {
+    const reply = { windows: [] };
+    const peer = await fakeKernel({
+      discovery: { versions },
+      hello(request, connection) {
+        const hello = request.params as Parameters<typeof signedHello>[0];
+        expect(hello.versions).toEqual(["0.2"]);
+        connection.reply({ id: request.id, result: signedHello(hello, { version: "0.2" }) });
+      },
+      request(request, connection) {
+        connection.reply({ id: request.id, result: reply });
+      },
+    });
+    const client = peer.client({ role: "operator", versions: ["0.2"] });
+    await expect(client.request("shadow.windows", scoped)).resolves.toEqual(reply);
+    expect(peer.received[0].frames.map(frame => frame.method)).toEqual(["hello", "auth", "shadow.windows"]);
+    expect(peer.received[0].frames[2].params).toEqual(scoped);
+  });
+
+  it("receives lifecycle hints on 0.3", async () => {
+    let receive!: (event: KernelEvent) => void;
+    const event = new Promise<KernelEvent>(resolve => { receive = resolve; });
+    const peer = await versionedPeer(versions, true);
+    const client = peer.client({ onEvent: receive });
+    await client.request("driver.intents", scoped);
+    await expect(event).resolves.toEqual({ event: "lifecycle.available", params: {} });
+  });
+
+  it("rejects malformed requests before sending and malformed successful replies as protocol errors", async () => {
+    const peer = await fakeKernel({
+      hello(request, connection) {
+        connection.reply({ id: request.id, result: signedHello(request.params as Parameters<typeof signedHello>[0], { version: "0.3" }) });
+      },
+      request(request, connection) {
+        connection.reply({ id: request.id, result: { messages: [] } });
+      },
+    });
+    const client = peer.client();
+    const withDigest = { ...wireFixtures["member.reset"][0], launch_digest: digest };
+    await expect(client.request("member.reset", withDigest)).rejects.toMatchObject({ code: "invalid_params" });
+    expect(peer.received[0].frames.map(frame => frame.method)).toEqual(["hello", "auth"]);
+    await expect(client.requestV03("message.list", scoped)).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it("decodes 0.3 refusals on the connection and never retries unknown reasons", async () => {
+    let requests = 0;
+    const peer = await fakeKernel({
+      hello(request, connection) {
+        connection.reply({ id: request.id, result: signedHello(request.params as Parameters<typeof signedHello>[0], { version: "0.3" }) });
+      },
+      request(request, connection) {
+        const reason = ++requests === 1 ? "launch_unknown" : "unexpected_reason";
+        connection.reply({ id: request.id, error: { code: "conflict", data: { reason }, message: "private peer text" } });
+      },
+    });
+    const client = peer.client();
+    await expect(client.request("member.reset", wireFixtures["member.reset"][0])).rejects.toMatchObject({ code: "conflict", reason: "launch_unknown" });
+    await expect(client.request("member.reset", wireFixtures["member.reset"][0])).rejects.toMatchObject({ code: "protocol_error" });
+    expect(requests).toBe(2);
+    expect(peer.received).toHaveLength(1);
+    await peer.received[0].closed;
+  });
+
+  it("enforces versioned and code-specific error data", () => {
+    for (const [code, schema] of Object.entries(wireReasonsV03)) {
+      const message = "private peer text";
+      expect(readWireError({ code, message }, "0.3")).toMatchObject({ code });
+      for (const reason of schema.shape.reason.options) {
+        const error = { code, message, data: { reason } };
+        expect(readWireError(error, "0.3")).toMatchObject({ code, reason });
+        expect(readWireError(error, "0.3").message).not.toContain(message);
+        for (const version of ["0.1", "0.2"]) expect(() => readWireError(error, version)).toThrow();
+      }
+      for (const data of [{ reason: "future" }, { reason: "launch_unknown", extra: true }, {}]) {
+        expect(() => readWireError({ code, message, data }, "0.3")).toThrow();
+      }
+    }
+    expect(() => readWireError({ code: "forbidden", message: "Refused", data: { reason: "launch_unknown" } }, "0.3")).toThrow();
+  });
+
+  it("enforces conditional fields and closed difference codes", () => {
+    const switchParams = wireV03["swarm.mode.begin"].params;
+    expect(switchParams.safeParse({ ...begin, to: "native", native_mode: "off" }).success).toBe(true);
+    const { parentless_generated: _parentless, ...missingParentless } = kernelBegin;
+    for (const invalid of [
+      { ...kernelBegin, confirmed_differences: ["future"] },
+      { ...kernelBegin, confirmed_differences: ["round_robin_order", "round_robin_order"] },
+      missingParentless,
+      { ...kernelBegin, native_mode: "off" },
+      { ...begin, to: "native", native_mode: "off", manifest_digest: digest },
+    ]) expect(switchParams.safeParse(invalid).success).toBe(false);
+    const [commit] = wireFixtures["policy.commit"];
+    const { plan: _plan, ...withoutPlan } = commit;
+    expect(wireV03["policy.commit"].params.safeParse(withoutPlan).success).toBe(false);
+    expect(wireV03["policy.commit"].params.safeParse({ ...commit, plan: [{ action: "create", member_id: "lead", replay_key: "key" }] }).success).toBe(false);
+    expect(wireV03["member.terminate"].params.safeParse({ ...operated, scope: "one", actor: session }).success).toBe(false);
+  });
+});

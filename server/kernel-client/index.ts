@@ -8,12 +8,15 @@ import { canonicalBytes, identifier, newHello, readAuth, verifyHello } from "./h
 import type { KernelPrincipal, KernelRole } from "./handshake";
 import { unixTransport } from "./transport";
 import type { KernelPeer, KernelTransport } from "./transport";
+import { wireV03 } from "./wire-v03";
+import type { KernelV03Method, KernelV03OnlyMethod, KernelV03Params, KernelV03Result } from "./wire-v03";
 
 export { KernelClientError } from "./errors";
-export type { KernelWireErrorCode } from "./errors";
+export type { KernelWireErrorCode, KernelV03WireError } from "./errors";
 export type { KernelEvent, DeliveryState, MessageId } from "./connection";
 export type { KernelEndpoint, KernelPeer, KernelTransport } from "./transport";
 export type { KernelPrincipal, KernelRole } from "./handshake";
+export type { KernelV03Method, KernelV03Params, KernelV03Result, KernelV03ErrorReason } from "./wire-v03";
 
 const methods = [
   "policy.commit", "policy.get", "swarm.register", "session.bind", "message.send", "message.get", "message.list",
@@ -23,8 +26,13 @@ const methods = [
 ] as const;
 // Keep automatic retries close to the original attempt and within the kernel's retention window.
 const SEND_RETRY_WINDOW_MS = 60_000;
-export type KernelMethod = typeof methods[number];
+type LegacyMethod = typeof methods[number];
+export type KernelMethod = LegacyMethod | KernelV03OnlyMethod;
 type RpcParams = Record<string, unknown>;
+
+function version03Method(method: string): method is KernelV03Method {
+  return Object.hasOwn(wireV03, method);
+}
 
 export interface MessageSendParams extends RpcParams {
   swarm_id: string;
@@ -117,7 +125,7 @@ export class KernelClient {
     if (typeof options.kernelHome !== "string" || !isAbsolute(options.kernelHome) ||
         options.kernelHome.includes("\0") || !canonicalBytes(options.token) ||
         (options.versions?.length ?? 0) > 16 || (options.capabilities?.length ?? 0) > 32) throw invalidParams();
-    this.#options = { ...options, versions: [...(options.versions ?? ["0.1"])], capabilities: [...(options.capabilities ?? [])] };
+    this.#options = { ...options, versions: [...(options.versions ?? ["0.1", "0.2", "0.3"])], capabilities: [...(options.capabilities ?? [])] };
     this.#handshakeMs = timeout(options.handshakeTimeoutMs);
     this.#requestMs = timeout(options.requestTimeoutMs);
   }
@@ -127,23 +135,35 @@ export class KernelClient {
   }
 
   request(method: "message.send", params: MessageSendParams): Promise<MessageSendResult>;
-  request(method: Exclude<KernelMethod, "message.send">, params: RpcParams): Promise<Record<string, unknown>>;
-  request(method: KernelMethod, params: RpcParams): Promise<Record<string, unknown>>;
-  async request(method: KernelMethod, params: RpcParams): Promise<Record<string, unknown>> {
-    if (!methods.includes(method)) throw invalidParams();
+  request<Method extends KernelMethod>(
+    method: Method, params: Method extends KernelV03OnlyMethod ? KernelV03Params<Method> : RpcParams,
+  ): Promise<Method extends KernelV03OnlyMethod ? KernelV03Result<Method> : RpcParams>;
+  request(method: KernelMethod, params: RpcParams): Promise<RpcParams> {
+    return this.#dispatch(method, params, false);
+  }
+
+  /** Require 0.3, including for the versioned forms of existing methods. */
+  requestV03<Method extends KernelV03Method>(
+    method: Method, params: KernelV03Params<NoInfer<Method>>,
+  ): Promise<KernelV03Result<Method>> {
+    return this.#dispatch(method, params, true) as Promise<KernelV03Result<Method>>;
+  }
+
+  async #dispatch(method: KernelMethod, params: RpcParams, requireV03: boolean): Promise<RpcParams> {
+    if (!version03Method(method) && !methods.includes(method as LegacyMethod)) throw invalidParams();
     if (this.#closed) throw new KernelClientError("client_closed", "The kernel client was closed.");
     if (this.#activeRequests >= MAX_PENDING_REQUESTS) {
       throw new KernelClientError("client_busy", "Too many kernel requests are in flight.");
     }
     this.#activeRequests++;
     try {
-      return await this.#request(method, params);
+      return await this.#request(method, params, requireV03);
     } finally {
       this.#activeRequests--;
     }
   }
 
-  async #request(method: KernelMethod, params: RpcParams) {
+  async #request(method: KernelMethod, params: RpcParams, requireV03: boolean) {
     // Keep the original values for the whole operation, even if the caller mutates its object.
     let snapshot: RpcParams;
     try {
@@ -153,15 +173,27 @@ export class KernelClient {
     }
     if (method === "message.send") validateMessage(snapshot);
 
-    const send = (connection: KernelConnection) => connection.exchange(method, snapshot, this.#requestMs,
-      method === "message.send" ? readSendResult : undefined);
     const { connection, session } = await this.#connection();
-    if (method.startsWith("shadow.") && session.version !== "0.2") {
-      throw new KernelClientError("unsupported_version", "The kernel does not support shadow mode on this connection.");
-    }
+    const codec = version03Method(method) ? wireV03[method] : undefined;
+    const send = ({ connection, session }: { connection: KernelConnection; session: KernelSession }) => {
+      if ((requireV03 || (codec && "minVersion" in codec)) && session.version !== "0.3") {
+        throw new KernelClientError("unsupported_version", "The kernel operation requires protocol 0.3.");
+      }
+      if (method.startsWith("shadow.") && session.version !== "0.2" && session.version !== "0.3") {
+        throw new KernelClientError("unsupported_version", "The kernel does not support shadow mode on this connection.");
+      }
+      const validate = session.version === "0.3" ? codec : undefined;
+      if (validate && !validate.params.safeParse(snapshot).success) throw invalidParams();
+      return connection.exchange(method, snapshot, this.#requestMs, result => {
+        if (validate && !validate.result.safeParse(result).success) {
+          throw protocolError("The kernel returned an invalid protocol 0.3 result.");
+        }
+        if (method === "message.send") readSendResult(result);
+      });
+    };
     const started = Date.now();
     try {
-      return await send(connection);
+      return await send({ connection, session });
     } catch (err) {
       if (method !== "message.send" || !(err instanceof KernelClientError) ||
           (err.code !== "kernel_unavailable" && err.code !== "request_timeout")) throw err;
@@ -174,7 +206,10 @@ export class KernelClient {
       const retry = await this.#connection();
       if (!inRetryWindow()) throw err;
       if (retry.session.nodeId !== session.nodeId || retry.session.principal.id !== session.principal.id) throw unavailable();
-      return send(retry.connection);
+      if (retry.session.version !== session.version) {
+        throw new KernelClientError("unsupported_version", "The kernel protocol changed during retry.");
+      }
+      return send(retry);
     }
   }
 
@@ -240,6 +275,7 @@ export class KernelClient {
     signal.addEventListener("abort", abort, { once: true });
     try {
       const reply = verifyHello(hello, await connection.exchange("hello", hello), discovery.instanceId, discovery.secret);
+      connection.selectVersion(reply.version);
       if (settings.expectedNodeId && settings.expectedNodeId !== reply.node_id) throw unavailable();
       let auth: ReturnType<typeof readAuth> | undefined;
       await connection.exchange("auth", { token: settings.token }, undefined, result => {

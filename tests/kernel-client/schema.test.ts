@@ -2,8 +2,10 @@ import { readFileSync, readdirSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { isObject } from "../../server/kernel-client/errors";
+import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { deliveryId } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
+import { wireFixtures } from "./wire-v03-fixtures";
 
 const root = new URL("../../kernel/protocol/schema/", import.meta.url);
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
@@ -258,6 +260,36 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     expect(ajv.getSchema(schema.$id)).toBeTypeOf("function");
     for (const definition of Object.keys(schema.$defs ?? {})) {
       expect(ajv.getSchema(`${schema.$id}#/$defs/${definition}`)).toBeTypeOf("function");
+    }
+  });
+
+  for (const [method, [params, result]] of Object.entries(wireFixtures)) {
+    it(`matches the 0.3 request and result schemas for ${method}`, () => {
+      const codec = wireV03[method as keyof typeof wireV03];
+      const payloads = [
+        { kind: "params", value: params, parser: codec.params },
+        { kind: "result", value: result, parser: codec.result },
+      ] as const;
+      for (const { kind, value, parser } of payloads) {
+        const ref = methodSchema(`${method}.${kind}`);
+        check(ref, value, method);
+        expect(parser.safeParse(value).success).toBe(true);
+        const withUnknown = { ...value, unexpected: true };
+        check(ref, withUnknown, method, false);
+        expect(parser.safeParse(withUnknown).success).toBe(false);
+      }
+    });
+  }
+
+  it("matches the 0.3 error reason sets without extending the 0.1 envelope", () => {
+    for (const [code, codec] of Object.entries(wireReasonsV03)) {
+      const ref = { name: "error", key: "error_v0_3" };
+      for (const reason of codec.shape.reason.options) {
+        const error = { code, message: "Refused", data: { reason } };
+        check(ref, error, `${code}/${reason}`);
+        check({ name: "error" }, error, code, false);
+      }
+      check(ref, { code, message: "Refused", data: { reason: "unknown_reason" } }, code, false);
     }
   });
 

@@ -2,6 +2,7 @@ import type { Duplex } from "node:stream";
 import { fields, isObject, KernelClientError, protocolError, readWireError, uint53, unavailable } from "./errors";
 import { encodeFrame, FRAME_MAX, FrameDecoder, PRE_AUTH_MAX } from "./framing";
 import { identifier } from "./handshake";
+import { lifecycleAvailableV03 } from "./wire-v03";
 
 export interface MessageId {
   swarm_id: string;
@@ -14,6 +15,7 @@ const deliveryStates = new Set<unknown>(["admitted", "queued", "dispatching", "h
 
 export type KernelEvent =
   | { event: "delivery.available"; params: Record<string, never> }
+  | { event: "lifecycle.available"; params: Record<string, never> }
   | { event: "message.state"; params: {
     message_id: MessageId; delivery_id: string; state: DeliveryState; outcome_unknown: boolean;
   } };
@@ -24,10 +26,13 @@ export function isMessageId(value: unknown): value is MessageId {
     uint53(value.origin_seq) && value.origin_seq > 0;
 }
 
-function readEvent(frame: Record<string, unknown>): KernelEvent {
+function readEvent(frame: Record<string, unknown>, version: string): KernelEvent {
   const { event, params } = frame;
   if (fields(frame, ["event", "params"]) && isObject(params)) {
     if (event === "delivery.available" && fields(params, [])) return { event, params: {} };
+    if (event === "lifecycle.available" && version === "0.3" && lifecycleAvailableV03.safeParse(params).success) {
+      return { event, params: {} };
+    }
     if (event === "message.state" && fields(params, ["message_id", "delivery_id", "state", "outcome_unknown"]) &&
         isMessageId(params.message_id) && identifier(params.delivery_id, "dlv") &&
         deliveryStates.has(params.state) && typeof params.outcome_unknown === "boolean") {
@@ -56,6 +61,7 @@ export class KernelConnection {
   private nextId = 1;
   private frameLimit = PRE_AUTH_MAX;
   private authenticated = false;
+  private version = "0.1";
   private failure?: KernelClientError;
 
   constructor(private readonly stream: Duplex, private readonly onEvent?: (event: KernelEvent) => void) {
@@ -70,6 +76,10 @@ export class KernelConnection {
 
   assertOpen() {
     if (this.failure) throw this.failure;
+  }
+
+  selectVersion(version: string) {
+    this.version = version;
   }
 
   activate(limit: number) {
@@ -110,7 +120,7 @@ export class KernelConnection {
   private receive(frame: ObjectResult) {
     if (Object.hasOwn(frame, "event")) {
       if (!this.authenticated) throw protocolError("The kernel sent an event before authentication.");
-      const event = readEvent(frame);
+      const event = readEvent(frame, this.version);
       if (this.onEvent) {
         // The consumer can handle its own callback errors without invalidating the connection.
         try { this.onEvent(event); } catch { /* Consumer callback failed. */ }
@@ -124,7 +134,7 @@ export class KernelConnection {
     if (fields(frame, ["id", "result"]) && isObject(frame.result)) {
       pending.resolve(frame.result);
     } else if (fields(frame, ["id", "error"])) {
-      const error = readWireError(frame.error);
+      const error = readWireError(frame.error, this.version);
       pending.reject(error);
       if (!this.authenticated || error.code === "protocol_error") this.close(error);
     } else {

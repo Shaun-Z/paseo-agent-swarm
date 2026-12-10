@@ -1,3 +1,6 @@
+import { wireReasonsV03 } from "./wire-v03";
+import type { KernelV03ErrorReason } from "./wire-v03";
+
 const wireMessages = {
   protocol_error: "The kernel reported a protocol error.",
   unsupported_version: "The kernel and client do not support a common protocol version.",
@@ -14,21 +17,32 @@ const wireMessages = {
 } as const;
 
 export type KernelWireErrorCode = keyof typeof wireMessages;
+type ReasonCode = keyof typeof wireReasonsV03;
+export type KernelV03WireError = { message: string } & (
+  | { code: "busy"; data: { retry_after_ms: number } }
+  | { code: "unsupported_version"; data: { supported: string[] } }
+  | { [Code in ReasonCode]: {
+      code: Code; data?: ReturnType<(typeof wireReasonsV03)[Code]["parse"]>;
+    } }[ReasonCode]
+  | { code: Exclude<KernelWireErrorCode, ReasonCode | "busy" | "unsupported_version">; data?: never }
+);
 type ClientErrorCode = "kernel_unavailable" | "handshake_timeout" | "request_timeout" | "client_busy" | "client_closed";
 
 export class KernelClientError extends Error {
   readonly code: KernelWireErrorCode | ClientErrorCode;
   readonly retryAfterMs?: number;
   readonly supportedVersions?: readonly string[];
+  declare readonly reason?: KernelV03ErrorReason;
 
   constructor(code: KernelWireErrorCode | ClientErrorCode, message: string,
-    details: { retryAfterMs?: number; supportedVersions?: readonly string[] } = {},
+    details: { retryAfterMs?: number; supportedVersions?: readonly string[]; reason?: KernelV03ErrorReason } = {},
   ) {
     super(message);
     this.name = "KernelClientError";
     this.code = code;
     this.retryAfterMs = details.retryAfterMs;
     this.supportedVersions = details.supportedVersions;
+    if (details.reason !== undefined) this.reason = details.reason;
   }
 }
 
@@ -59,7 +73,7 @@ export function uniqueStrings(value: unknown, max: number, predicate: (entry: un
 export const versionList = (value: unknown): value is string[] =>
   uniqueStrings(value, 16, versionString) && value.length > 0;
 
-export function readWireError(value: unknown) {
+export function readWireError(value: unknown, version = "0.1") {
   const malformed = () => protocolError("The kernel returned an invalid error envelope.");
   if (!isObject(value) || !fields(value, ["code", "message"], ["data"]) ||
       typeof value.code !== "string" || !Object.hasOwn(wireMessages, value.code) ||
@@ -75,6 +89,12 @@ export function readWireError(value: unknown) {
   if (code === "unsupported_version") {
     if (!isObject(value.data) || !fields(value.data, ["supported"]) || !versionList(value.data.supported)) throw malformed();
     return new KernelClientError(code, wireMessages[code], { supportedVersions: value.data.supported });
+  }
+  if (version === "0.3" && (code === "forbidden" || code === "conflict" || code === "invalid_params") &&
+      Object.hasOwn(value, "data")) {
+    const parsed = wireReasonsV03[code].safeParse(value.data);
+    if (!parsed.success) throw malformed();
+    return new KernelClientError(code, wireMessages[code], { reason: parsed.data.reason });
   }
   if (Object.hasOwn(value, "data")) throw malformed();
   return new KernelClientError(code, wireMessages[code]);
