@@ -382,7 +382,7 @@ const lifecycle_lineage_record = z.strictObject({
   parent_member_id: common_member_id,
   provider: common_provider,
   grants: z.array(policy_grant).max(32),
-  depth: z.int().min(1).max(17),
+  depth: z.int().min(1).max(16),
   state: common_lineage_state,
   origin_node: common_node_id,
   admitted_at_ms: common_timestamp_ms,
@@ -571,7 +571,7 @@ const lifecycle_lineage_member = z.strictObject({
   parent_member_id: common_member_id,
   provider: common_provider,
   grants: z.array(policy_grant).max(32),
-  depth: z.int().min(1).max(17),
+  depth: z.int().min(1).max(16),
   state: common_lineage_state,
   origin_node: common_node_id,
   admitted_at_ms: common_timestamp_ms,
@@ -588,7 +588,7 @@ const lifecycle_proposal = z.strictObject({
   member_id: common_member_id,
   provider: common_provider,
   grants: z.array(policy_grant).max(32),
-  depth: z.int().min(1).max(17),
+  depth: z.int().min(1).max(16),
   request_digest: common_digest,
   launch_digest: common_digest,
   prompt_digest: common_digest,
@@ -1047,7 +1047,7 @@ const error_forbidden_data = z.strictObject({
 });
 
 const error_conflict_data = z.strictObject({
-  reason: z.enum(["not_kernel_primary","not_native","transition_in_progress","transition_closed","already_in_mode","revision_mismatch","not_attached","attachment_revoked","stale_worker","epoch_advanced","launch_unknown","already_consumed","member_exists","member_busy","proposal_exists","proposal_closed","digest_differs","import_mismatch","parentless_member","settlement_incomplete","drain_pending","intent_required","intent_stale","intent_closed","bind_required","replay_key_in_use","operation_conflict"]),
+  reason: z.enum(["not_kernel_primary","not_native","transition_in_progress","transition_closed","already_in_mode","revision_mismatch","not_attached","attachment_revoked","stale_worker","epoch_advanced","launch_unknown","already_consumed","member_exists","member_busy","proposal_exists","proposal_closed","digest_differs","import_mismatch","parentless_member","settlement_incomplete","drain_pending","intent_required","intent_stale","intent_closed","bind_required","replay_key_in_use","operation_conflict","depth_exceeded"]),
 });
 
 const error_invalid_params_data = z.strictObject({

@@ -3,7 +3,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { isObject } from "../../server/kernel-client/errors";
 import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
-import { deliveryId } from "./fake-kernel";
+import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
 import { wireFixtures } from "./wire-v03-fixtures";
 
@@ -83,6 +83,7 @@ const invalidParamNames = new Set([
   "max_65_invalid", "limit_0_rejected", "limit_201_rejected",
   "legacy_absent_evidence_rejected_by_schema", "abandon_with_accept_duplicate"
 ]);
+const resultParamPlaceholders = new Map([["intent_id", `int_${suffix}`]]);
 
 function checkPayload(v: Vector, object: JsonObject, path: string) {
   const label = v.id + path;
@@ -94,6 +95,25 @@ function checkPayload(v: Vector, object: JsonObject, path: string) {
   }
   if (typeof object.method === "string" && Object.hasOwn(object, "params")) {
     let params = object.params;
+    if (isObject(params) && Object.hasOwn(params, "use_results")) {
+      // The testkit supplies these values at runtime. AJV checks the substituted wire shape.
+      const { use_results, ...wireParams } = params;
+      const stepIndex = /^\/input\/steps\/(\d+)(?:\/|$)/.exec(path);
+      if (!isObject(use_results) || !stepIndex || !Array.isArray(v.input.steps)) {
+        throw new Error(`${label}: use_results must be an object in an input step`);
+      }
+      const earlier = v.input.steps.slice(0, Number(stepIndex[1]));
+      for (const [name, reference] of Object.entries(use_results)) {
+        const source = typeof reference === "string" ? reference.split(".")[0] : undefined;
+        if (!source || !earlier.some(step => isObject(step) && step.name === source)) {
+          throw new Error(`${label}: use_results must reference an earlier step for ${name}`);
+        }
+        const placeholder = resultParamPlaceholders.get(name);
+        if (placeholder === undefined) throw new Error(`${label}: unsupported use_results parameter ${name}`);
+        wireParams[name] = placeholder;
+      }
+      params = wireParams;
+    }
     if (v.id === "message-list-ordering-filter-and-pagination" && isObject(params) && Object.hasOwn(params, "use_cursor_from")) {
       // Resolve the vector's prior-page reference to an opaque cursor before checking the wire shape.
       const { use_cursor_from, ...wireParams } = params;
@@ -255,6 +275,18 @@ function checkExtraPayloads(v: Vector) {
 }
 
 describe("kernel protocol JSON Schema 2020-12", () => {
+  it.each(["later", "missing"])("rejects a use_results reference to a %s step", source => {
+    const request = { method: "session.bind", params: {
+      ...wireFixtures["session.bind"][0], use_results: { intent_id: `${source}.intent_id` },
+    } };
+    const fixture: Vector = {
+      id: "result-reference-fixture", spec_section: "14", applies_to: "both",
+      description: "A result reference must come from an earlier step",
+      input: { steps: [{ name: "earlier" }, request, { name: "later" }] }, expected: {},
+    };
+    expect(() => checkPayload(fixture, request, "/input/steps/1")).toThrow("use_results must reference an earlier step");
+  });
+
   it.each(schemas)("validates and compiles $name.json and its definitions", ({ schema }) => {
     expect(ajv.validateSchema(schema), ajv.errorsText(ajv.errors)).toBe(true);
     expect(ajv.getSchema(schema.$id)).toBeTypeOf("function");
