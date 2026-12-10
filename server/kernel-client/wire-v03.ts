@@ -440,15 +440,31 @@ const authority_handback_delivery = z.strictObject({
   outcome_unknown: z.boolean(),
 });
 
-const authority_swarm_handback_get_result = z.strictObject({
-  handback_digest: common_digest,
-  header: authority_handback_header.optional(),
-  policy: policy_policy.optional(),
-  lineage: z.array(lifecycle_lineage_record).max(1280).optional(),
-  intents: z.array(authority_handback_intent).max(1024).optional(),
-  deliveries: z.array(authority_handback_delivery).max(4096).optional(),
-  next_cursor: common_cursor.optional(),
-});
+const authority_swarm_handback_get_result = z.xor([
+  z.strictObject({
+    handback_digest: common_digest,
+    header: authority_handback_header,
+  }),
+  z.strictObject({
+    handback_digest: common_digest,
+    policy: policy_policy,
+  }),
+  z.strictObject({
+    handback_digest: common_digest,
+    lineage: z.array(lifecycle_lineage_record).max(1280),
+    next_cursor: common_cursor.optional(),
+  }),
+  z.strictObject({
+    handback_digest: common_digest,
+    intents: z.array(authority_handback_intent).max(1024),
+    next_cursor: common_cursor.optional(),
+  }),
+  z.strictObject({
+    handback_digest: common_digest,
+    deliveries: z.array(authority_handback_delivery).max(4096),
+    next_cursor: common_cursor.optional(),
+  }),
+]);
 
 const authority_swarm_handback_consume_params = z.strictObject({
   swarm_id: common_swarm_id,
