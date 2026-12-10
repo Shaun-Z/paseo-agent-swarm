@@ -78,8 +78,25 @@ export interface KernelSession {
   readonly peer: KernelPeer;
 }
 
+export interface KernelV03Connection {
+  readonly kernelHome: string;
+  readonly session: KernelSession;
+  readonly signal: AbortSignal;
+  request<Method extends KernelV03Method>(
+    method: Method, params: KernelV03Params<NoInfer<Method>>,
+  ): Promise<KernelV03Result<Method>>;
+}
+
 function invalidParams() {
   return new KernelClientError("invalid_params", "The kernel request has invalid parameters.");
+}
+
+function snapshotParams(params: RpcParams) {
+  try {
+    return decodeObject(Buffer.from(serializeObject(params, FRAME_MAX)));
+  } catch {
+    throw invalidParams();
+  }
 }
 
 function validateMessage(params: RpcParams) {
@@ -134,6 +151,21 @@ export class KernelClient {
     return (await this.#connection()).session;
   }
 
+  /** Use a single authenticated socket for attachment- and lease-bound requests. */
+  async openV03(): Promise<KernelV03Connection> {
+    if (this.#options.versions?.length !== 1 || this.#options.versions[0] !== "0.3") {
+      throw new KernelClientError("unsupported_version", "A connection-bound client must offer only protocol 0.3.");
+    }
+    const { connection, session } = await this.#connection();
+    return {
+      kernelHome: this.#options.kernelHome,
+      session,
+      signal: connection.signal,
+      request: async <Method extends KernelV03Method>(method: Method, params: KernelV03Params<NoInfer<Method>>) =>
+        this.#exchange(connection, session, method, snapshotParams(params), true) as Promise<KernelV03Result<Method>>,
+    };
+  }
+
   request(method: "message.send", params: MessageSendParams): Promise<MessageSendResult>;
   request<Method extends KernelMethod>(
     method: Method, params: Method extends KernelV03OnlyMethod ? KernelV03Params<Method> : RpcParams,
@@ -165,32 +197,12 @@ export class KernelClient {
 
   async #request(method: KernelMethod, params: RpcParams, requireV03: boolean) {
     // Keep the original values for the whole operation, even if the caller mutates its object.
-    let snapshot: RpcParams;
-    try {
-      snapshot = decodeObject(Buffer.from(serializeObject(params, FRAME_MAX)));
-    } catch {
-      throw invalidParams();
-    }
+    const snapshot = snapshotParams(params);
     if (method === "message.send") validateMessage(snapshot);
 
     const { connection, session } = await this.#connection();
-    const codec = version03Method(method) ? wireV03[method] : undefined;
-    const send = ({ connection, session }: { connection: KernelConnection; session: KernelSession }) => {
-      if ((requireV03 || (codec && "minVersion" in codec)) && session.version !== "0.3") {
-        throw new KernelClientError("unsupported_version", "The kernel operation requires protocol 0.3.");
-      }
-      if (method.startsWith("shadow.") && session.version !== "0.2" && session.version !== "0.3") {
-        throw new KernelClientError("unsupported_version", "The kernel does not support shadow mode on this connection.");
-      }
-      const validate = session.version === "0.3" ? codec : undefined;
-      if (validate && !validate.params.safeParse(snapshot).success) throw invalidParams();
-      return connection.exchange(method, snapshot, this.#requestMs, result => {
-        if (validate && !validate.result.safeParse(result).success) {
-          throw protocolError("The kernel returned an invalid protocol 0.3 result.");
-        }
-        if (method === "message.send") readSendResult(result);
-      });
-    };
+    const send = (entry: { connection: KernelConnection; session: KernelSession }) =>
+      this.#exchange(entry.connection, entry.session, method, snapshot, requireV03);
     const started = Date.now();
     try {
       return await send({ connection, session });
@@ -211,6 +223,25 @@ export class KernelClient {
       }
       return send(retry);
     }
+  }
+
+  #exchange(connection: KernelConnection, session: KernelSession, method: KernelMethod, snapshot: RpcParams, requireV03: boolean) {
+    const codec = version03Method(method) ? wireV03[method] : undefined;
+    if (requireV03 && !codec) throw invalidParams();
+    if ((requireV03 || (codec && "minVersion" in codec)) && session.version !== "0.3") {
+      throw new KernelClientError("unsupported_version", "The kernel operation requires protocol 0.3.");
+    }
+    if (method.startsWith("shadow.") && session.version !== "0.2" && session.version !== "0.3") {
+      throw new KernelClientError("unsupported_version", "The kernel does not support shadow mode on this connection.");
+    }
+    const validate = session.version === "0.3" ? codec : undefined;
+    if (validate && !validate.params.safeParse(snapshot).success) throw invalidParams();
+    return connection.exchange(method, snapshot, this.#requestMs, result => {
+      if (validate && !validate.result.safeParse(result).success) {
+        throw protocolError("The kernel returned an invalid protocol 0.3 result.");
+      }
+      if (method === "message.send") readSendResult(result);
+    });
   }
 
   close() {

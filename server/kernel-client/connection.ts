@@ -56,6 +56,7 @@ export const MAX_PENDING_REQUESTS = 16;
 const MAX_QUEUED_BYTES = 2 * (FRAME_MAX + 4);
 
 export class KernelConnection {
+  private readonly lifetime = new AbortController();
   private readonly decoder = new FrameDecoder(PRE_AUTH_MAX);
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
@@ -73,6 +74,7 @@ export class KernelConnection {
   }
 
   get closed() { return this.failure !== undefined; }
+  get signal() { return this.lifetime.signal; }
 
   assertOpen() {
     if (this.failure) throw this.failure;
@@ -174,6 +176,7 @@ export class KernelConnection {
   close(error: KernelClientError = new KernelClientError("client_closed", "The kernel client was closed.")) {
     if (this.failure) return;
     this.failure = error;
+    this.lifetime.abort(error);
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(error);
