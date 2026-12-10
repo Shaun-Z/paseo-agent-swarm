@@ -77,7 +77,7 @@ export class WorkerGeneration {
       }
       throw new Error("Worker generation allocation remained contended.");
     } catch (cause) {
-      throw new Error("Worker generation is blocked.", { cause });
+      throw new Error(`Worker generation is blocked under ${root}.`, { cause });
     }
   }
 }

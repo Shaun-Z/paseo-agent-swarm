@@ -32,12 +32,16 @@ export class DriverAttachment {
   readonly signal: AbortSignal;
   readonly nodeId: string;
   readonly kernelHome: string;
+  readonly principalId: string;
+  readonly idempotentLifecycle: boolean;
 
   constructor(private readonly connection: KernelV03Connection, readonly worker: WorkerGeneration,
     readonly swarmId: string, readonly driverEpoch: number, readonly modeRevision: number,
     private readonly now = Date.now) {
     this.nodeId = connection.session.nodeId;
     this.kernelHome = connection.kernelHome;
+    this.principalId = connection.session.principal.id;
+    this.idempotentLifecycle = connection.session.capabilities.includes("idempotent_lifecycle");
     this.signal = AbortSignal.any([connection.signal, this.#lifetime.signal]);
   }
 
@@ -101,6 +105,13 @@ export class DriverAttachment {
       throw new EffectsBlocked("claim_changed");
     }
     if (consume) this.#used.add(lease);
+  }
+
+  claimDeadline(lease: DriverLease) {
+    this.assertLive();
+    const granted = this.#leases.get(lease);
+    if (!granted) throw new EffectsBlocked("claim_changed");
+    return granted.expiresAt;
   }
 
   async checkAuthority(placementRevision: number) {

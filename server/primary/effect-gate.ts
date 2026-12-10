@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { unlink } from "node:fs/promises";
 import { z } from "zod";
@@ -14,7 +14,7 @@ const claimRecord = z.strictObject({
   controlRevision: number, placementRevision: number,
 });
 const marker = claimRecord.extend({
-  status: z.literal("may_have_run"), swarmId: ref, workerGeneration: number.min(1),
+  status: z.literal("may_have_run"), journalId: z.uuid(), swarmId: ref, workerGeneration: number.min(1),
   driverEpoch: number, modeRevision: number, startedAt: number,
 });
 const resultRecord = z.strictObject({
@@ -25,11 +25,12 @@ export type NativeClaim = Readonly<z.infer<typeof claimRecord>>;
 type Marker = z.infer<typeof marker>;
 type ResultRecord = z.infer<typeof resultRecord>;
 
-type NativeResult<T> =
+export type NativeResult<T> =
   | { outcome: "accepted" | "refused"; value: T; evidence: string }
   | { outcome: "unknown"; value: T };
 
 const journalName = (operationId: string) => `effect-${createHash("sha256").update(operationId).digest("hex")}.json`;
+const savedOutcome = z.strictObject({ marker, result: resultRecord });
 
 export class EffectGate {
   #tails = new Map<string, Promise<void>>();
@@ -70,6 +71,42 @@ export class EffectGate {
     }
   }
 
+  /** Clear a journal only when the exact saved effect has a verified kernel completion. */
+  async recoverCompletion(fence: FenceStore, verify: (marker: Readonly<Marker>, result: Readonly<ResultRecord>) => Promise<boolean>) {
+    return this.withSwarms([fence.scope.swarmId], async () => {
+      fence.controlRevision();
+      const pending = await this.pending(fence);
+      if (!pending) return true;
+      const saved = await privateRead(join(fence.directory, journalName(pending.operationId)), 16 * 1024)
+        .then(bytes => savedOutcome.parse(JSON.parse(bytes)), error => {
+          if (missing(error)) return undefined;
+          throw error;
+        });
+      if (!saved || JSON.stringify(saved.marker) !== JSON.stringify(pending) ||
+          (saved.result.outcome !== "accepted" && saved.result.outcome !== "refused") ||
+          !await verify(pending, saved.result)) return false;
+      fence.controlRevision();
+      await this.#release(fence, pending);
+      return true;
+    });
+  }
+
+  async #release(fence: FenceStore, expected: Marker) {
+    // Only one worker may unlink this marker. The exclusive receipt is unique
+    // even if another worker later reserves the same operation.
+    const path = join(fence.directory, `released-${expected.journalId}.json`);
+    try {
+      await privateWrite(path, JSON.stringify({ operationId: expected.operationId }), false);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      if ((await this.pending(fence))?.journalId !== expected.journalId) return;
+      throw new EffectsBlocked("release_pending");
+    }
+    if ((await this.pending(fence))?.journalId !== expected.journalId) throw new EffectsBlocked("journal_changed");
+    await unlink(join(fence.directory, "pending-effect.json"));
+    await syncDirectory(fence.directory);
+  }
+
   async run<T>(options: {
     fence: FenceStore;
     attachment: DriverAttachment;
@@ -77,6 +114,8 @@ export class EffectGate {
     claim: NativeClaim;
     /** Attest the exact lease identity, native binding and control revision from the caller's current state. */
     isCurrent: (claim: NativeClaim) => boolean;
+    prepare?: () => Promise<void>;
+    revalidate?: () => Promise<void>;
     invoke: () => Promise<NativeResult<T>>;
     report: (result: NativeResult<T>, attachment: DriverAttachment) => Promise<void>;
   }): Promise<T> {
@@ -91,7 +130,7 @@ export class EffectGate {
         attachment.assertLive();
         const record = await fence.read();
         if (record.phase !== "stable" || record.mode !== "kernel_primary" || record.revision !== claim.fenceRevision ||
-            record.revisions.placement !== claim.placementRevision || record.revisions.mode !== attachment.modeRevision ||
+            record.revisions.placement > claim.placementRevision || record.revisions.mode !== attachment.modeRevision ||
             record.revisions.driver > attachment.driverEpoch || record.revisions.worker > attachment.worker.number ||
             record.revisions.control > claim.controlRevision) throw new EffectsBlocked("fence_changed");
       };
@@ -106,7 +145,7 @@ export class EffectGate {
       if (await this.pending(fence)) throw new EffectsBlocked("unresolved_effect");
       const outcomePath = join(fence.directory, journalName(claim.operationId));
       const reserved = marker.parse({
-        ...claim, status: "may_have_run", swarmId: attachment.swarmId, workerGeneration: attachment.worker.number,
+        ...claim, status: "may_have_run", journalId: randomUUID(), swarmId: attachment.swarmId, workerGeneration: attachment.worker.number,
         driverEpoch: attachment.driverEpoch, modeRevision: attachment.modeRevision, startedAt: this.now(),
       });
       const pendingPath = join(fence.directory, "pending-effect.json");
@@ -115,10 +154,7 @@ export class EffectGate {
       const save = (result: ResultRecord) => privateWrite(
         outcomePath, JSON.stringify({ marker: reserved, result: resultRecord.parse(result) }), false,
       );
-      const release = async () => {
-        await unlink(pendingPath);
-        await syncDirectory(fence.directory);
-      };
+      const release = () => this.#release(fence, reserved);
       // Check for a completed operation under the exclusive journal marker.
       // Another worker may have finished between the earlier read and this reservation.
       try {
@@ -132,7 +168,9 @@ export class EffectGate {
         throw error;
       }
       try {
+        await options.prepare?.();
         await attachment.checkAuthority(claim.placementRevision);
+        await options.revalidate?.();
         await check();
         finalCheck(true);
       } catch (error) {
