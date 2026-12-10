@@ -83,7 +83,11 @@ const invalidParamNames = new Set([
   "max_65_invalid", "limit_0_rejected", "limit_201_rejected",
   "legacy_absent_evidence_rejected_by_schema", "abandon_with_accept_duplicate"
 ]);
-const resultParamPlaceholders = new Map([["intent_id", `int_${suffix}`]]);
+const resultParamPlaceholders = new Map<string, string | number>([
+  ["cursor", "opaque_cursor"],
+  ["intent_id", `int_${suffix}`],
+  ["lease_epoch", 1],
+]);
 
 function checkPayload(v: Vector, object: JsonObject, path: string) {
   const label = v.id + path;
@@ -132,9 +136,11 @@ function checkPayload(v: Vector, object: JsonObject, path: string) {
       delegatedCase?.expected?.error_code === "protocol_error";
     check(methodSchema(object.method + ".params"), params, label, !invalid);
   }
-  if (typeof object.event === "string" && Object.hasOwn(object, "params")) {
+  if (typeof object.event === "string") {
     // Direction and recipient authorization are semantic checks; the payload is valid in either direction.
-    check(envelope, object, label);
+    // The event envelope shape is unchanged in 0.3. Only the name is new to the registry.
+    const frame = object.event === "lifecycle.available" ? { ...object, event: "delivery.available" } : object;
+    check(envelope, frame, label);
     check(methodSchema(object.event + ".params"), object.params, label);
   }
   if (isObject(object.policy) && object.policy.format === 1) {
@@ -275,6 +281,32 @@ function checkExtraPayloads(v: Vector) {
 }
 
 describe("kernel protocol JSON Schema 2020-12", () => {
+  it("substitutes numeric use_results params from an earlier array result", () => {
+    const { lease_epoch, ...params } = wireFixtures["driver.intent_report"][0];
+    const request = { method: "driver.intent_report", params: {
+      ...params, use_results: { lease_epoch: "leases.intents.0.lease_epoch" },
+    } };
+    const fixture: Vector = {
+      id: "numeric-result-reference-fixture", spec_section: "14", applies_to: "both",
+      description: "A leased intent supplies the epoch",
+      input: { steps: [{ name: "leases" }, request] }, expected: {},
+    };
+    expect(() => checkPayload(fixture, request, "/input/steps/1")).not.toThrow();
+  });
+
+  it("validates protocol event payloads nested in vector expectations", () => {
+    const events = [{ event: "lifecycle.available", params: {} }];
+    const fixture: Vector = {
+      id: "event-payload-fixture", spec_section: "14", applies_to: "both",
+      description: "A lifecycle hint has an empty payload",
+      input: {}, expected: { step_expectations: [{ events }] },
+    };
+    const validate = () => walk(fixture, (object, path) => checkPayload(fixture, object, path));
+    expect(validate).not.toThrow();
+    events[0].params = { unexpected: true };
+    expect(validate).toThrow(/lifecycle\.available\.params/);
+  });
+
   it.each(["later", "missing"])("rejects a use_results reference to a %s step", source => {
     const request = { method: "session.bind", params: {
       ...wireFixtures["session.bind"][0], use_results: { intent_id: `${source}.intent_id` },

@@ -1047,7 +1047,7 @@ const error_forbidden_data = z.strictObject({
 });
 
 const error_conflict_data = z.strictObject({
-  reason: z.enum(["not_kernel_primary","not_native","transition_in_progress","transition_closed","already_in_mode","revision_mismatch","not_attached","attachment_revoked","stale_worker","epoch_advanced","launch_unknown","already_consumed","member_exists","member_busy","proposal_exists","proposal_closed","digest_differs","import_mismatch","parentless_member","settlement_incomplete","drain_pending","intent_required","intent_stale","intent_closed","bind_required","replay_key_in_use","operation_conflict","depth_exceeded"]),
+  reason: z.enum(["not_kernel_primary","not_native","transition_in_progress","transition_closed","already_in_mode","revision_mismatch","not_attached","attachment_revoked","stale_worker","epoch_advanced","launch_unknown","already_consumed","member_exists","member_busy","proposal_exists","proposal_closed","digest_differs","import_mismatch","parentless_member","settlement_incomplete","drain_pending","intent_required","intent_stale","intent_closed","bind_required","replay_key_in_use","operation_conflict","depth_exceeded","accept_duplicate_required"]),
 });
 
 const error_invalid_params_data = z.strictObject({
