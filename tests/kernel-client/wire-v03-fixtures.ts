@@ -52,6 +52,24 @@ const message = {
   delivery: { delivery_id: deliveryId, state: "queued", expires_at_ms: 101, outcome_unknown: false },
 } as const;
 
+const manifest = {
+  transition_id: transition.transition_id, manifest_digest: digest, manifest_count: 3, as_of: asOf,
+};
+export const nativeManifestPage = {
+  ...manifest, to: "native", phase: "draining_out", items: [{
+    item_ref: deliveryId, kind: "message", state_at_begin: "queued", state: "handed_off",
+    outcome_unknown_at_begin: false, outcome_unknown: false,
+  }, {
+    item_ref: intentId, kind: "intent", state_at_begin: "dispatching", state: "uncertain",
+    outcome_unknown_at_begin: false, outcome_unknown: true,
+  }], next_cursor: "manifest-page-2",
+} satisfies KernelV03Result<"swarm.mode.manifest">;
+export const kernelManifestPage = {
+  ...manifest, to: "kernel", phase: "fencing_in", recorded: 1, items: [
+    { item_ref: "outbox-1", kind: "message", disposition: "abandoned", recorded_at_ms: 100 },
+  ],
+} satisfies KernelV03Result<"swarm.mode.manifest">;
+
 export const wireFixtures = {
   "swarm.mode.get": [scoped, { record, policy_revision: 2, lineage_revision: 3 }],
   "swarm.list": [{ limit: 5 }, {
@@ -74,6 +92,8 @@ export const wireFixtures = {
     { item_ref: "outbox-1", kind: "message", disposition: "abandoned" },
     { item_ref: intentId, kind: "intent", disposition: "uncertain" },
   ] }, { recorded: 2, duplicates: 0, total: 2 }],
+  "swarm.mode.manifest": [{ ...scoped, transition_id: transition.transition_id, cursor: "manifest-page-1", limit: 2 },
+    nativeManifestPage],
   "swarm.mode.commit": [{ ...transition, bindings: [{ member_id: "lead", driver_id: driverId, binding }] },
     { ...revisions, sessions: [], settled: [] }],
   "swarm.mode.abort": [{ ...transition, reason: "Cancel" }, { mode_revision: 1 }],

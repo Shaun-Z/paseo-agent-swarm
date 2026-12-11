@@ -48,7 +48,8 @@ const keywords = new Set([
   "$ref", "type", "enum", "const", "required", "properties", "additionalProperties", "propertyNames",
   "items", "minItems", "maxItems", "uniqueItems", "maxProperties", "minimum", "maximum",
   "minLength", "maxLength", "pattern", "x-maxUtf8Bytes", "oneOf", "anyOf", "allOf",
-  "if", "then", "else", "not", "dependentRequired", "description", "x-since",
+  // JSON Schema defaults are annotations. Preserve omission on the wire.
+  "if", "then", "else", "not", "dependentRequired", "description", "default", "x-since",
 ]);
 
 type Document = typeof documents[number];

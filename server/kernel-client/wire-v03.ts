@@ -558,6 +558,51 @@ const authority_swarm_status_result = z.strictObject({
   members_next_cursor: common_cursor.optional(),
 });
 
+const authority_swarm_mode_manifest_params = z.strictObject({
+  swarm_id: common_swarm_id,
+  transition_id: common_transition_id,
+  cursor: common_cursor.optional(),
+  limit: z.int().min(1).max(256).optional(),
+});
+
+const authority_manifest_entry = z.strictObject({
+  item_ref: common_opaque_ref,
+  kind: z.enum(["message","intent"]),
+  state_at_begin: z.union([
+    common_delivery_state,
+    lifecycle_intent_state,
+  ]),
+  outcome_unknown_at_begin: z.boolean(),
+  state: z.union([
+    common_delivery_state,
+    lifecycle_intent_state,
+  ]),
+  outcome_unknown: z.boolean(),
+  reason: common_settlement_reason.optional(),
+});
+
+const authority_recorded_settlement = z.strictObject({
+  item_ref: common_opaque_ref,
+  kind: z.enum(["message","spawn_proposal","spawn_reservation","archive_batch","session_reservation","other","intent"]),
+  disposition: z.enum(["delivered","abandoned","left_native","uncertain","superseded","cleaned"]),
+  recorded_at_ms: common_timestamp_ms,
+});
+
+const authority_swarm_mode_manifest_result = z.strictObject({
+  transition_id: common_transition_id,
+  to: common_authority,
+  phase: z.enum(["fencing_in","draining_out"]),
+  manifest_digest: common_digest,
+  manifest_count: common_uint53,
+  recorded: common_uint53.optional(),
+  items: z.union([
+    z.array(authority_manifest_entry).max(256),
+    z.array(authority_recorded_settlement).max(256),
+  ]),
+  next_cursor: common_cursor.optional(),
+  as_of: common_as_of,
+});
+
 const lifecycle_member_spawn_params = z.strictObject({
   swarm_id: common_swarm_id,
   parent: common_session_ref,
@@ -1074,6 +1119,7 @@ export const wireV03 = {
   "swarm.mode.abort": { params: authority_swarm_mode_abort_params, result: authority_swarm_mode_abort_result, minVersion: "0.3" },
   "capability.check": { params: authority_capability_check_params, result: authority_capability_check_result, minVersion: "0.3" },
   "swarm.status": { params: authority_swarm_status_params, result: authority_swarm_status_result, minVersion: "0.3" },
+  "swarm.mode.manifest": { params: authority_swarm_mode_manifest_params, result: authority_swarm_mode_manifest_result, minVersion: "0.3" },
   "member.spawn": { params: lifecycle_member_spawn_params, result: lifecycle_member_spawn_result, minVersion: "0.3" },
   "member.approve": { params: lifecycle_member_approve_params, result: lifecycle_member_approve_result, minVersion: "0.3" },
   "member.reject": { params: lifecycle_member_reject_params, result: lifecycle_member_reject_result, minVersion: "0.3" },

@@ -6,7 +6,7 @@ import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { shadowWindowPage } from "../../shared/shadow-rpc";
 import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
-import { begin, kernelBegin, offlineFixtures, pagedStatusFixture, wireFixtures } from "./wire-v03-fixtures";
+import { begin, kernelBegin, kernelManifestPage, nativeManifestPage, offlineFixtures, pagedStatusFixture, wireFixtures } from "./wire-v03-fixtures";
 
 const root = new URL("../../kernel/protocol/schema/", import.meta.url);
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
@@ -420,6 +420,50 @@ describe("kernel protocol JSON Schema 2020-12", () => {
       }
     });
   }
+
+  it("preserves both manifest page shapes and accepts an empty page in either direction", () => {
+    const { next_cursor: _cursor, ...nativeLastPage } = nativeManifestPage;
+    const nativeItem = nativeManifestPage.items[0]!;
+    const recordedItem = kernelManifestPage.items[0]!;
+    const maxPage = Array.from({ length: 256 }, (_, index) => ({ ...nativeItem, item_ref: `item-${index}` }));
+    const pages = [
+      ["draining out", nativeManifestPage, true],
+      ["fencing in", kernelManifestPage, true],
+      ["recorded exceeds begin count", { ...kernelManifestPage, recorded: kernelManifestPage.manifest_count + 1 }, true],
+      ["empty draining out", { ...nativeLastPage, items: [] }, true],
+      ["empty fencing in", { ...kernelManifestPage, items: [], recorded: 0 }, true],
+      ["at page limit", { ...nativeManifestPage, items: maxPage }, true],
+      ["over page limit", { ...nativeManifestPage, items: [...maxPage, nativeItem] }, false],
+      ["mixed row shapes", { ...nativeManifestPage, items: [nativeItem, recordedItem] }, false],
+      ["unknown state", { ...nativeManifestPage, items: [{ ...nativeItem, state: "unknown" }] }, false],
+      ["unknown disposition", { ...kernelManifestPage, items: [{ ...recordedItem, disposition: "unknown" }] }, false],
+    ] as const;
+    const result = methodSchema("swarm.mode.manifest.result");
+    for (const [label, value, valid] of pages) {
+      check(result, value, label, valid);
+      expect(wireV03["swarm.mode.manifest"].result.safeParse(value).success, label).toBe(valid);
+    }
+  });
+
+  it("keeps the manifest limit optional and enforces its bounds", () => {
+    const [params] = wireFixtures["swarm.mode.manifest"];
+    const { limit: _limit, cursor: _cursor, ...required } = params;
+    const codec = wireV03["swarm.mode.manifest"].params;
+    expect(codec.parse(required)).toEqual(required);
+    const ref = methodSchema("swarm.mode.manifest.params");
+    for (const [label, value, valid] of [
+      ["omitted limit", required, true],
+      ["minimum limit", { ...required, limit: 1 }, true],
+      ["maximum limit", { ...required, limit: 256 }, true],
+      ["below minimum", { ...required, limit: 0 }, false],
+      ["above maximum", { ...required, limit: 257 }, false],
+      ["missing transition", { swarm_id: required.swarm_id }, false],
+      ["unexpected operation", { ...required, operation_id: "read" }, false],
+    ] as const) {
+      check(ref, value, label, valid);
+      expect(codec.safeParse(value).success, label).toBe(valid);
+    }
+  });
 
   it("matches the driver requirements for beginning a mode switch", () => {
     const { drivers, ...withoutDrivers } = kernelBegin;
