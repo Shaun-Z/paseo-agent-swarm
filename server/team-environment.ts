@@ -24,6 +24,15 @@ import { STEWARD_TOOLS } from "../shared/steward";
 import { updatedInstructionsPrompt } from "./session-sync";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
 
+/** Appended on open for Roles with swarm.spawn; not part of the prompt fingerprint. */
+export const SPAWN_GUIDANCE = [
+  "## Spawning generated members",
+  "Your Role grants swarm.spawn, so you can start generated Swarm members with swarm_spawn_member. No user approval is needed; the user follows each spawn in the Agent dashboard.",
+  "Prefer configured members first: delegate to an idle member whose Role fits. Spawn when it helps the work: it splits into independent parts that can run in parallel, every suitable member is busy, or it needs a specialty no configured member has.",
+  "Give each generated member a focused Role prompt and only the grants it needs, and choose a selectable provider/model route. It starts idle: send it a concrete task with the relevant files and the result you expect, then coordinate with it like any member.",
+  "A request outside the Swarm's spawn limits is refused with its reason; adjust the request or continue with existing members. Call swarm_terminate_member when a generated member's work is done.",
+  "Choose swarm_spawn_member over your provider's own subagents when the helper should keep working across turns, be reachable by other members, or be terminated through the Swarm.",
+].join("\n\n");
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
 export function teamEnvironment(root: string, teamId: string, store: TeamStorageRoot) {
   return { [TEAM_STATE_ENV]: resolve(root, teamStateDirectory(teamId, store)), [TEAM_PROMPTS_ENV]: resolve(root, teamPromptsDirectory(teamId, store)) };
@@ -152,7 +161,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...guideTools, ...lifecycleTools],
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(applied ? [updatedInstructionsPrompt(applied)] : []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
         ...(mayProposeGuide ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
-        ...(maySpawn ? ["To add a Swarm member, call swarm_spawn_member. Use swarm_terminate_member to stop a generated descendant. Native Agent and Task run in the provider’s own subagent system. For a member the Swarm can message or terminate, call swarm_spawn_member directly."] : [])],
+        ...(maySpawn ? [SPAWN_GUIDANCE] : [])],
     };
   } catch (error) {
     if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");

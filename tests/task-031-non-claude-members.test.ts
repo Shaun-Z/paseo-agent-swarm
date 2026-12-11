@@ -633,14 +633,15 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     expect((await readResearch({ workspaceId: "wks" }, h.ctx)).generatedMembers?.map(m => m.id)).toEqual(["oc-1", "pi-1"]);
   });
 
-  it("checks UI limit badges and Pi checkboxes, docs for OpenCode gaps & Pi ack, and all 4 locales", () => {
+  it("checks UI limit badges and provider checkboxes, docs for OpenCode gaps & Pi ack, and all 4 locales", () => {
     const manifest = JSON.parse(readFileSync(resolve(__dirname, "../paseo-plugin.json"), "utf8")) as { requirements: { paseo: string } };
     expect(manifest.requirements.paseo).toBe(">=0.19.0");
 
     const spawnView = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
     expect(spawnView).toContain("limitPi");
     expect(spawnView).toContain("limitCodex");
-    expect(spawnView).toContain("acknowledgements");
+    // The provider checkbox in the spawn policy records the acknowledgement; spawns need no per-member approval.
+    expect(spawnView).not.toContain("acknowledgements");
     expect(spawnView).toContain('accessibilityRole="checkbox"');
 
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");

@@ -1,7 +1,7 @@
 import { MemberMigrationRequestSchema, MigrationConfirmSchema, MigrationPreviewSchema, MigrationResultSchema, MigrationTargetSchema } from "./member-migration";
 import { ConcurrencyPolicySchema, ConcurrencyStatusSchema } from "./concurrency-policy";
 import { SpawnPolicySchema, SpawnRateStatusSchema } from "./spawn-policy";
-import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
+import { GeneratedFeedEventSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
@@ -33,7 +33,7 @@ export const MemberStateSchema = z.object({
   spawnParentMemberId: ResearchIdSchema.optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
-  proposals: z.array(z.union([ModelGuideViewSchema, SpawnProposalViewSchema])),
+  proposals: z.array(ModelGuideViewSchema),
   migrationConflicts: ModelGuideMigrationConflictsSchema.optional(),
 }) });
 export const researchSpawnPolicyRpc = defineRpc({ name: "research.spawn-policy.set", input: z.object({
@@ -45,10 +45,6 @@ export const researchConcurrencySetRpc = defineRpc({ name: "research.concurrency
 export const researchStopGeneratedRpc = defineRpc({ name: "research.generated.stop-all", input: z.object({
   workspaceId: z.string(),
 }), output: z.object({ terminated: z.array(ResearchIdSchema), failed: z.array(ResearchIdSchema) }) });
-export const researchSpawnApprovalRpc = defineRpc({ name: "research.spawn-proposal.approve", input: z.object({
-  workspaceId: z.string(), proposalId: z.uuid(), proposalHash: z.hash("sha256"),
-  acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
-}), output: z.object({ status: z.literal("spawned"), memberId: ResearchIdSchema, agentId: z.string() }) });
 const promotionSelection = z.array(z.strictObject({
   memberId: ResearchIdSchema, specMemberId: ResearchIdSchema.optional(), specRoleId: ResearchIdSchema.optional(),
 })).min(1).max(32);

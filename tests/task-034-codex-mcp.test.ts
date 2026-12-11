@@ -10,8 +10,7 @@ import { GENERATED_LABEL, generatedHash, generatedPromptFile, generatedStore, ge
 import { applyGeneratedIntent, generatedMemberProfile } from "../server/generated-members";
 import { GeneratedStartupError, codexLimits } from "../server/generated-providers";
 import { applyResearch, researchContext, withProjectWriteLock } from "../server/research-team";
-import { approveSpawnProposal, createSpawnMemberTool } from "../server/swarm-spawn";
-import { readSwarmProposals } from "../server/swarm-proposals";
+import { createSpawnMemberTool } from "../server/swarm-spawn";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
 import { MemberSelectionSchema } from "../shared/generated-receipt";
@@ -776,7 +775,7 @@ describe("TASK-034 2. Generated Codex open-hook attachment, receipts, and non-Co
     await expect(generatedEntries(store)).rejects.toThrow(/approval file is invalid/i);
   });
 
-  it("refuses a paseo.read grant for generated Codex at approval without creating sessions", async () => {
+  it("refuses a paseo.read grant for a generated Codex spawn without creating sessions", async () => {
     expect(() => codexLimits([{ capability: "paseo.read", scope: ["list_providers"] }]))
       .toThrow(/cannot use a paseo\.read grant/i);
 
@@ -787,15 +786,8 @@ describe("TASK-034 2. Generated Codex open-hook attachment, receipts, and non-Co
       role,
       launchSnapshot: { provider: "codex", model: "gpt-codex", modeId: "auto" },
     }, { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-    expect(submitted.isError, submitted.text).toBeUndefined();
-    const proposalId = (submitted.structuredContent as { proposalId: string }).proposalId;
-    const view = (await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals.find(p => p.id === proposalId);
-    expect(view?.kind).toBe("spawn");
-    const proposalHash = view && view.kind === "spawn" ? view.proposalHash : "";
-    await expect(approveSpawnProposal({
-      workspaceId: "wks", proposalId, proposalHash,
-      acknowledgements: { "cx-read": true },
-    }, h.ctx)).rejects.toThrow(/cannot use a paseo\.read grant/i);
+    expect(submitted.isError).toBe(true);
+    expect(submitted.text).toMatch(/cannot use a paseo\.read grant/i);
     // Refusal happens before any generated session is created.
     expect(h.f.agents.filter(agent => Boolean(agent.labels[GENERATED_LABEL]))).toEqual([]);
   });

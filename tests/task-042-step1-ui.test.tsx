@@ -36,8 +36,8 @@ function setupPaseo() {
   });
 }
 
-describe("TASK-042 step 1 UI: removed member-proposal entry points & retained spawn/guide views", () => {
-  it("renders spawn and model-guide proposals while dropping v2 MemberProposalReview and legacy member proposal cards", async () => {
+describe("TASK-042 step 1 UI: removed member-proposal entry points & retained model-guide view", () => {
+  it("renders model-guide proposals while dropping spawn, v2 MemberProposalReview and legacy member proposal cards", async () => {
     setupPaseo();
     const spawnId = "11111111-1111-4111-8111-111111111111";
     const guideId = "22222222-2222-4222-8222-222222222222";
@@ -140,8 +140,9 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained sp
       />,
     );
 
-    expect(await screen.findByText(translate("spawn.proposal", { member: "spawned-1" }))).toBeDefined();
-    expect(screen.getByText(translate("modelGuide.title"))).toBeDefined();
+    expect(await screen.findByText(translate("modelGuide.title"))).toBeDefined();
+    // Spawning needs no approval, so a stale spawn record never renders.
+    expect(screen.queryByText(/spawned-1/)).toBeNull();
     expect(screen.getByRole("button", { name: translate("modelGuide.approve") })).toBeDefined();
 
     expect(screen.queryByText("Historical v2 member proposal")).toBeNull();

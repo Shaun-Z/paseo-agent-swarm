@@ -3,13 +3,14 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
-import { createSpawnMemberTool } from "../server/swarm-spawn";
+import { createSpawnMemberTool, setSpawnPolicy } from "../server/swarm-spawn";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { launchIssues } from "../shared/launch-validation";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { MEMBER_LABEL, TEAM_LABEL, validateResearch } from "../shared/research-team";
+import { SpawnPolicySchema } from "../shared/spawn-policy";
 import codexTrial from "./fixtures/codex-trial-catalog.json";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
@@ -226,6 +227,10 @@ function codexSpawnInput(launchOverrides: Record<string, unknown> = {}) {
   };
 }
 
+function expectPassedValidation(result: { text?: string; structuredContent?: unknown }) {
+  expect(result.structuredContent, result.text).toMatchObject({ status: "refused", reasons: ["disabled"] });
+}
+
 async function setupCatalogHarness(options: {
   snapshot: (...args: unknown[]) => Promise<unknown>;
   waitForReady?: (...args: unknown[]) => Promise<unknown>;
@@ -259,6 +264,8 @@ async function seedAppliedTeamWithTool(ctx: Awaited<ReturnType<typeof setupCatal
   const readyTeam = teamFixture();
   readyTeam.roles[0] = { ...readyTeam.roles[0]!, grants: [{ capability: "swarm.spawn" }, { capability: "files.read" }] };
   await applyResearch({ workspaceId: "wks", team: readyTeam, bindings: {} }, f.ctx);
+  // Spawning is off so a request that passes launch validation stops at the policy without starting a member.
+  await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: false }) }, f.ctx);
   const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead" && !agent.archivedAt)!;
   const tool = createSpawnMemberTool({
     projectRoot: f.root,
@@ -298,7 +305,7 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     expect(waitForReadyMock).toHaveBeenCalledTimes(1);
   });
 
-  it("waits for cold-checkout loading Codex on swarm_spawn_member and readSwarmProposals", async () => {
+  it("waits for cold-checkout loading Codex on swarm_spawn_member", async () => {
     const { f, ctx, snapshotMock, waitForReadyMock } = await setupCatalogHarness({
       snapshot: async () => codexTrial.checkoutLoading,
       waitForReady: async () => codexTrial.checkoutReady,
@@ -306,16 +313,14 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     const { tool, toolCtx } = await seedAppliedTeamWithTool(ctx, f);
 
     const submit = await tool.execute(codexSpawnInput(), toolCtx);
-    expect(submit.isError).toBeUndefined();
-    const proposalId = (submit.structuredContent as { proposalId?: string })?.proposalId;
-    expect(proposalId).toEqual(expect.any(String));
+    expectPassedValidation(submit);
     expect(waitForReadyMock).toHaveBeenCalledTimes(1);
     expect(waitForReadyMock).toHaveBeenCalledWith({ cwd: f.root, timeoutMs: 5000 });
 
     snapshotMock.mockClear();
     waitForReadyMock.mockClear();
     const list = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    expect(list.proposals.map(p => p.id)).toEqual([proposalId]);
+    expect(list.proposals).toEqual([]);
   });
 
   it("triggers waitForReady only when a requested enabled provider is loading", async () => {
@@ -335,7 +340,7 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
       codexSpawnInput({ provider: "claude", model: "m", modeId: "default", thinkingOptionId: undefined }),
       toolCtx,
     );
-    expect(submit.isError).toBeUndefined();
+    expectPassedValidation(submit);
     expect(waitForReadyMock).not.toHaveBeenCalled();
   });
 
@@ -354,7 +359,7 @@ describe("TASK-015 F5: catalog readiness and cold-checkout wait consistency", ()
     snapshotMock.mockClear();
     waitForReadyMock.mockClear();
     const submit = await tool.execute(codexSpawnInput(), toolCtx);
-    expect(submit.isError).toBeUndefined();
+    expectPassedValidation(submit);
     expect(waitForReadyMock).toHaveBeenCalledTimes(1);
     expect(snapshotMock).toHaveBeenCalledTimes(2);
   });

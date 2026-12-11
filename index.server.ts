@@ -4,8 +4,8 @@ import { startSwarmDraft, swarmDraftStatus, swarmDraftContext, cancelSwarmDraft 
 import { drafterPreferences, researchDraftContextRpc, researchDraftStartRpc, researchDraftStatusRpc, researchDraftCancelRpc } from "./shared/swarm-draft";
 import { memberMigrationTargets, previewMemberMigration, confirmMemberMigration, cancelLegacyMemberMigration } from "./server/member-migration";
 import { researchMigrationTargetsRpc, researchMigrationPreviewRpc, researchMigrationConfirmRpc, researchMigrationCancelRpc } from "./shared/research-rpc";
-import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
-import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
+import { setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
+import { researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
 import { researchLiveSyncRpc } from "./shared/research-rpc";
@@ -53,7 +53,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMigrationPreviewRpc, previewMemberMigration);
   server.handle(researchMigrationConfirmRpc, confirmMemberMigration);
   server.handle(researchMigrationCancelRpc, cancelLegacyMemberMigration);
-  server.handle(researchSpawnApprovalRpc, approveSpawnProposal);
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
   server.handle(researchConcurrencySetRpc, setTeamConcurrency);
   server.handle(researchStopGeneratedRpc, stopGenerated);

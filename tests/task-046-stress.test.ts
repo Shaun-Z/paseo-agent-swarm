@@ -3,10 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyResearch, readResearch } from "../server/research-team";
+import { readGeneratedEvents } from "../server/generated-events";
 import { activeGenerated, effectiveGenerated } from "../server/generated-layer";
 import { reviewModelGuideProposal } from "../server/model-guide";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
-import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
+import { setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { SpawnPolicySchema } from "../shared/spawn-policy";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { readSwarmProposals } from "../server/swarm-proposals";
@@ -137,17 +138,17 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
     const results = await Promise.all(Array.from({ length: 100 }, (_, index) =>
       h.tool.execute(args(`stress-${index}`), { agent: { id: h.lead.id, workspaceId: "wks" } } as never)));
     const spawned = results.filter(result => (result.structuredContent as { status?: string })?.status === "spawned");
-    const pending = results.filter(result => (result.structuredContent as { status?: string })?.status === "pending");
+    const refused = results.filter(result => (result.structuredContent as { status?: string })?.status === "refused");
     expect(spawned.length).toBeLessThanOrEqual(2);
-    expect(spawned.length + pending.length).toBe(100);
+    expect(spawned.length + refused.length).toBe(100);
     const agents = h.f.agents.filter(agent => !agent.archivedAt && (agent.labels[MEMBER_LABEL] ?? "").startsWith("stress-"));
     expect(agents.length).toBe(spawned.length);
     const read = await readResearch({ workspaceId: "wks" }, h.f.ctx);
     expect(read.errors).toEqual([]);
     expect(read.team?.members.filter(member => member.id.startsWith("stress-")).length).toBe(0);
-    const proposals = await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx);
-    expect(proposals.proposals.length).toBe(pending.length);
-    console.log(JSON.stringify({ metric: "concurrency", spawned: spawned.length, pending: pending.length, active: agents.length }));
+    expect((await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals).toEqual([]);
+    expect((await readGeneratedEvents(h.f.root, h.team.id)).filter(event => event.kind === "generated-member-refused")).toHaveLength(refused.length);
+    console.log(JSON.stringify({ metric: "concurrency", spawned: spawned.length, refused: refused.length, active: agents.length }));
   }, 120_000);
 
   it("runs seeded interleavings of spawn, terminate, policy, Stop All, Apply and reads", async () => {
@@ -164,8 +165,8 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
           if (choice < 0.35) {
             const id = `race-${seed}-${operation}`;
             const result = await h.tool.execute(args(id), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-            expect(result.isError, result.text).toBeUndefined();
             const content = result.structuredContent as { status?: string; agentId?: string };
+            expect(content?.status, result.text).toMatch(/^(spawned|refused)$/);
             if (content.status === "spawned" && content.agentId) live.push(id);
           } else if (choice < 0.55 && live.length) {
             const id = live.shift()!;
@@ -325,19 +326,9 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
     console.log(JSON.stringify({ metric: "faults", operations: ["apply", "promote", "migrate"], codes: ["EACCES", "ENOSPC", "EEXIST"] }));
   }, 120_000);
 
-  it("runs reduced full-mix interleavings including promote, migrate, spawn approval and guide review", async () => {
-    const submitManualSpawn = async (h: Awaited<ReturnType<typeof fixture>>, memberId: string) => {
-      await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: false, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] }) }, h.f.ctx);
-      const result = await h.tool.execute(args(memberId), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-      expect(result.isError, result.text).toBeUndefined();
-      const proposalId = (result.structuredContent as { proposalId: string }).proposalId;
-      const view = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(p => p.id === proposalId);
-      await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] }) }, h.f.ctx);
-      return { proposalId, proposalHash: view && view.kind === "spawn" ? view.proposalHash : "" };
-    };
+  it("runs reduced full-mix interleavings including promote, migrate, spawn and guide review", async () => {
     for (const seed of [46006, 46007]) {
       const h = await fixture({ autoApprove: true, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] });
-      const spawnPending = await submitManualSpawn(h, "mix-a");
       const guideTool = h.session!.tools.find(candidate => candidate.name === "swarm_propose_model_guide")!;
       const guideSubmit = await guideTool.execute({ upserts: [{ modelId: "mix-guide-model", vendor: "Mix", displayName: "Mix Model",
         routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: ["low-latency"],
@@ -355,7 +346,8 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
       for (let operation = 0; operation < 100; operation++) {
         const choice = random();
         if (choice < 0.2 && !spawnDone) {
-          await approveSpawnProposal({ workspaceId: "wks", ...spawnPending }, h.f.ctx);
+          const spawned = await h.tool.execute(args("mix-a"), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
+          expect(spawned.isError, spawned.text).toBeUndefined();
           spawnDone = true;
         } else if (choice < 0.35 && !guideDone) {
           await reviewModelGuideProposal({ workspaceId: "wks", proposalId: guideId, decision: "approve" }, h.f.ctx);
@@ -410,30 +402,21 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
     }
   }, 180_000);
 
-  it("faults spawn approval create/commit and guide approval YAML, then retries", async () => {
-    const h = await fixture({ autoApprove: false, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] });
-    const first = await h.tool.execute(args("fault-a"), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-    expect(first.isError, first.text).toBeUndefined();
-    const proposalId = (first.structuredContent as { proposalId: string }).proposalId;
-    const view1 = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(p => p.id === proposalId);
-    const proposalHash = view1 && view1.kind === "spawn" ? view1.proposalHash : "";
+  it("faults spawn create/commit and guide approval YAML, then retries", async () => {
+    const h = await fixture({ autoApprove: true, maxGeneratedMembers: 10, maxDepth: 2, allowedProviders: ["claude"] });
+    const spawn = (memberId: string) => h.tool.execute(args(memberId), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
     fault.code = "EACCES";
     fault.match = "generated";
-    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId, proposalHash }, h.f.ctx))
-      .rejects.toThrow(/Approval failed|injected EACCES|EACCES|guide|write|failed/i);
+    const first = await spawn("fault-a");
+    expect(first.isError).toBe(true);
+    expect(first.text).toMatch(/Approval failed|injected EACCES|EACCES|guide|write|failed/i);
     fault.code = null; fault.match = null;
-    const approved = await approveSpawnProposal({ workspaceId: "wks", proposalId, proposalHash }, h.f.ctx);
-    expect(approved).toMatchObject({ status: "spawned", memberId: "fault-a" });
+    expect((await spawn("fault-a")).structuredContent).toMatchObject({ status: "spawned", memberId: "fault-a" });
 
-    const second = await h.tool.execute(args("commit-a"), { agent: { id: h.lead.id, workspaceId: "wks" } } as never);
-    expect(second.isError, second.text).toBeUndefined();
-    const secondId = (second.structuredContent as { proposalId: string }).proposalId;
-    const view2 = (await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx)).proposals.find(p => p.id === secondId);
-    const secondHash = view2 && view2.kind === "spawn" ? view2.proposalHash : "";
     fault.code = "EACCES"; fault.match = ".approved";
-    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: secondId, proposalHash: secondHash }, h.f.ctx)).rejects.toThrow();
+    expect((await spawn("commit-a")).isError).toBe(true);
     fault.code = null; fault.match = null;
-    await expect(approveSpawnProposal({ workspaceId: "wks", proposalId: secondId, proposalHash: secondHash }, h.f.ctx)).resolves.toMatchObject({ status: "spawned", memberId: "commit-a" });
+    expect((await spawn("commit-a")).structuredContent).toMatchObject({ status: "spawned", memberId: "commit-a" });
 
     const guide = h.session!.tools.find(candidate => candidate.name === "swarm_propose_model_guide");
     expect(guide).toBeDefined();
@@ -507,7 +490,8 @@ describe.skipIf(!enabled)("TASK-046 mocked stress", () => {
     const list = await readSwarmProposals({ workspaceId: "wks" }, h.f.ctx);
     const listMs = performance.now() - startList;
     expect(read.errors).toEqual([]);
-    expect(list.proposals.length).toBe(500);
+    // Spawn records from releases that queued spawns for approval are skipped, not listed.
+    expect(list.proposals.length).toBe(0);
     console.log(JSON.stringify({ metric: "volume", readMs, listMs, proposals: list.proposals.length, members: read.team?.members.length }));
     expect(readMs).toBeLessThan(2_000);
     expect(listMs).toBeLessThan(2_000);

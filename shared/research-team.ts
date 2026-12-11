@@ -152,10 +152,11 @@ export function memberPrompt(team: ResearchTeam, member: Member, file: string, c
     "Before contacting anyone, read the current directory and use the recipient member's agentId. Never infer identity from a role or an old agent ID.",
     generated ? "Use team_send_message only within your saved grants for tasks, questions and replies. Ask the user if a needed recipient is outside your grant."
       : "Use Paseo's native send_agent_prompt with notifyOnFinish: false for tasks, questions and replies. Send proactively; do not wait for automatic completion callbacks or poll continuously.",
-    "Do not create additional agents, change another member's launch settings, or substitute a provider/model/mode. Only the user configures members.",
+    "Delegate as the work needs: send tasks to other members, start generated members with swarm_spawn_member when that tool is available to you, or use your provider's own subagents for short-lived work inside your turn. Only swarm members are listed in the member directory and can be messaged or terminated through the swarm; agents started any other way are not swarm members.",
+    "The user owns configured members' launch settings (provider, model, mode and thinking). Do not change another member's settings or substitute a different provider, model or mode.",
     `The coordinator member is ${team.orchestratorMemberId}.`,
     member.id === team.orchestratorMemberId
-      ? "You are the Orchestrator. Talk with the user, guide the work, and wake the configured members you need by sending them tasks. Reuse their existing sessions. Read the latest swarm definition before delegating."
+      ? "You are the Orchestrator. Talk with the user, guide the work, and wake the members you need by sending them tasks. Reuse their existing sessions. Read the latest swarm definition before delegating."
       : `Collaborate directly with other members. Before reporting to the coordinator, compose a concise report of key findings or blockers, supporting evidence/file references, implications and decisions needed. Send it yourself using ${generated ? "team_send_message" : "send_agent_prompt"}. Do not forward raw logs or copy ordinary discussion to the coordinator.`,
     `All members share files but have separate conversations. Coordinate overlapping edits. Read the relevant swarm state files in $${TEAM_STATE_ENV} when starting a task.`,
     "The user can intervene in any member's conversation. Incorporate the user's latest direction; if it affects collaborators, compose and send an update to those concerned.",

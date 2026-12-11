@@ -82,8 +82,10 @@ export function useTeamFeedMessages(
       pages,
       structured: ledgerData?.messages ?? [],
       events: ledgerData?.events?.map(event => {
-        const summary = t(event.kind === "generated-member-terminated" ? "spawn.terminated"
-          : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
+        const summary = event.kind === "generated-member-refused"
+          ? [t("spawn.refused", { member: event.memberId }), ...event.reasons.map(reason => t(`spawn.${reason}Reason`))].join(" · ")
+          : t(event.kind === "generated-member-terminated" ? "spawn.terminated"
+            : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
         return {
           id: event.eventId, kind: "event", from: event.byMemberId ?? USER_PARTICIPANT,
           agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,

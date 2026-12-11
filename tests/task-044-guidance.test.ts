@@ -19,7 +19,7 @@ describe("TASK-044 contextual guidance", () => {
     const proposals = source("SwarmProposals.tsx");
     expect(proposals).toContain("!proposals.length && !conflicts.length");
     // Always visible: how each kind of proposal arises, and where configuration changes go instead.
-    for (const key of ["proposals.emptyHow", "emptySpawn", "emptyGuide", "proposals.emptySteward"]) expect(proposals).toContain(key);
+    for (const key of ["emptyHow", "emptyGuide", "emptySpawn", "emptySteward"]) expect(proposals).toContain(`"${key}"`);
     expect(proposals).not.toContain("GuidanceTip ");
     expect(proposals).toContain("query.data.migrationConflicts ?? []");
   });
