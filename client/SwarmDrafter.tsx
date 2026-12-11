@@ -9,9 +9,9 @@ import { TeamAction, type TeamColors } from "./TeamControls";
 import { InfoTip } from "./InfoTip";
 import { messages } from "./i18n";
 
-export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResult, onPending, onBusyChange, onOpenAgent }: {
-  initialAgentId?: string; target: { projectId: string } | { workspaceId: string }; goal: string; cwd: string; colors: TeamColors;
-  onResult(draft: SwarmDraft, goal: string): void; onPending(agentId: string | null): void; onBusyChange?(busy: boolean): void; onOpenAgent?(agentId: string): void;
+export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, loadedRevision, onResult, onPending, onBusyChange, onOpenAgent }: {
+  initialAgentId?: string; target: { projectId: string } | { workspaceId: string }; goal: string; cwd: string; colors: TeamColors; loadedRevision?: number;
+  onResult(draft: SwarmDraft, goal: string, revision: number | undefined): void; onPending(agentId: string | null): void; onBusyChange?(busy: boolean): void; onOpenAgent?(agentId: string): void;
 }) {
   const cache = useQueryClient();
   const { t } = useTranslation(messages);
@@ -23,7 +23,9 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResu
   const [launch, setLaunch] = useState<Member["launchSnapshot"]>({ provider: "", model: "" });
   const [agentId, setAgentId] = useState<string | undefined>(initialAgentId);
   const [warnings, setWarnings] = useState<string[]>([]);
-  const edited = useRef(false), consumed = useRef<string | undefined>(undefined);
+  const edited = useRef(false);
+  // The first submitted revision fills the editor; later ones wait for an explicit load so edits are not lost.
+  const consumed = useRef<{ agentId?: string; revision?: number }>({ agentId: initialAgentId, revision: loadedRevision });
   useEffect(() => {
     if (!edited.current && preferences.status === "ready" && preferences.values.launch) setLaunch(preferences.values.launch);
   }, [preferences.status, preferences.status === "ready" ? preferences.revision : undefined]);
@@ -32,9 +34,9 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResu
     const saved = preferences.status === "ready" && await preferences.save({ launch }, preferences.revision);
     setWarnings(saved ? [] : [t("drafter.preferenceWarning")]);
     return start({ ...target, goal, launch });
-  }, onSuccess: result => { consumed.current = undefined; setAgentId(result.agentId); onPending(result.agentId); setWarnings(current => [...current, ...result.warnings ?? []]); } });
+  }, onSuccess: result => { consumed.current = { agentId: result.agentId }; setAgentId(result.agentId); onPending(result.agentId); setWarnings(current => [...current, ...result.warnings ?? []]); } });
   const query = useQuery({ queryKey: ["research", "draft", target, agentId], queryFn: () => status({ ...target, ...(agentId ? { agentId } : {}) }),
-    enabled: !begin.isPending, retry: false, refetchInterval: result => result.state.data?.pending ? 2000 : false,
+    enabled: !begin.isPending, retry: false, refetchInterval: result => !result.state.data?.pending ? false : result.state.data.running ? 2000 : 8000,
   });
   const stop = useMutation({ mutationFn: async () => {
     await cache.cancelQueries({ queryKey: ["research", "draft", target] });
@@ -52,12 +54,15 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResu
     setMode("agent");
     if (result.pending) setAgentId(result.agentId);
     onPending(result.pending ? result.agentId : null);
-    if (result.status === "done" && result.draft && consumed.current !== result.agentId) {
-      consumed.current = result.agentId;
+    const seen = consumed.current.agentId === result.agentId ? consumed.current.revision : undefined;
+    if (result.draft && seen === undefined) {
+      consumed.current = { agentId: result.agentId, revision: result.revision };
       setWarnings(current => [...current, ...result.warnings ?? []]);
-      onResult(result.draft, result.goal ?? goal);
+      onResult(result.draft, result.goal ?? goal, result.revision);
     }
   }, [result]);
+  const seenRevision = result?.agentId && consumed.current.agentId === result.agentId ? consumed.current.revision : undefined;
+  const newer = result?.draft && result.revision !== undefined && seenRevision !== undefined && result.revision > seenRevision ? result : undefined;
   const running = begin.isPending || result?.status === "running";
   return <View style={{ gap: 10 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -73,6 +78,15 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, onResu
       {!goal.trim() && projectContext.data?.briefRequired && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.briefRequired")}</Text>}
       {projectContext.isError && <Text style={{ color: colors.statusWarning }}>{t("drafter.contextError")}</Text>}
       {running && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.running")}</Text>}
+      {result?.status === "waiting" && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.waiting")}</Text>}
+      {seenRevision !== undefined && !newer && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.loaded", { revision: seenRevision })}</Text>}
+      {newer && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Text style={{ color: colors.accent }}>{t("drafter.newRevision", { revision: newer.revision ?? 0 })}</Text>
+        <TeamAction label={t("drafter.loadRevision")} icon="Download" colors={colors} onPress={() => {
+          consumed.current = { agentId: newer.agentId, revision: newer.revision };
+          onResult(newer.draft!, newer.goal ?? goal, newer.revision);
+        }} />
+      </View>}
       {(result?.pending || agentId) && <TeamAction label={t("drafter.cancel")} icon="X" colors={colors} disabled={stop.isPending || begin.isPending} onPress={() => stop.mutate()} />}
       {(result?.agentId || agentId) && onOpenAgent && <TeamAction label={t("research.history.openConversation")} icon="MessageSquare" colors={colors} onPress={() => onOpenAgent(result?.agentId ?? agentId!)} />}
       {(query.error || result?.errors?.length) && <TeamAction label={t("drafter.check")} icon="RotateCw" colors={colors} onPress={() => { void query.refetch(); }} />}

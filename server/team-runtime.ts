@@ -5,8 +5,20 @@ import { existingRuntimeFile } from "./swarm-paths";
 
 export const RuntimeSchema = z.object({
   workspaceId: z.string(), bindings: z.record(z.string(), z.string()).default({}),
-  members: z.array(z.object({ id: z.string(), agentId: z.string(), fingerprint: z.string() })).default([]),
+  members: z.array(RuntimeMemberSchema()).default([]),
+  /** The Steward session bound to this swarm, if any. It is never a member. */
+  steward: z.object({ agentId: z.string() }).optional(),
 });
+/**
+ * `fingerprint` is the configuration the session is in sync with: its create label, or a later Apply
+ * that updated it in place. `appliedPrompt` is re-appended on every interactive open after such an
+ * update changed the prompt; `pendingFingerprint` waits for the client to confirm live settings.
+ */
+function RuntimeMemberSchema() {
+  return z.object({ id: z.string(), agentId: z.string(), fingerprint: z.string(),
+    appliedPrompt: z.string().optional(), pendingFingerprint: z.string().optional(), reloadPending: z.boolean().optional() });
+}
+export type RuntimeMember = z.infer<ReturnType<typeof RuntimeMemberSchema>>;
 export async function readResearchRuntime(root: string, teamId: string) {
   const file = await existingRuntimeFile(root, teamId);
   return file ? readResearchRuntimeFile(root, file) : null;

@@ -29,6 +29,8 @@ import {
   swarmDraftStatus,
 } from "../server/swarm-draft";
 import { teamSessionEnvironment } from "../server/team-environment";
+import { createStewardTools, stewardSystemPrompt } from "../server/steward";
+import { STEWARD_CONTEXT_TOOL, STEWARD_OF_KEY, STEWARD_PROPOSE_CHANGE_TOOL, STEWARD_SUBMIT_DRAFT_TOOL, STEWARD_TOOLS, stewardDraftFile } from "../shared/steward";
 import { createServerFixture } from "./fixtures/team-server";
 
 let writeProjectFileInterceptor:
@@ -198,6 +200,33 @@ function makeDrafterHarness(fixture: Awaited<ReturnType<typeof createServerFixtu
   };
 }
 
+
+type Harness = ReturnType<typeof makeDrafterHarness>;
+function setAgent(fixture: Harness["fixture"], agentId: string, patch: Record<string, unknown>) {
+  Object.assign(fixture.agents.find(agent => agent.id === agentId)!, patch);
+}
+function stewardTool(harness: Harness, agentId: string, name: string) {
+  const agent = harness.fixture.agents.find(entry => entry.id === agentId)!;
+  return createStewardTools({ paseo: harness.ctx.paseo, agentId, workspaceId: agent.workspaceId!, targetKey: agent.labels[DRAFTER_LABEL]! })
+    .find(tool => tool.name === name)!;
+}
+/** Calls the submit tool the way the host does: schema first, then execute as the Steward itself. */
+async function submitDraft(harness: Harness, agentId: string, draft: unknown) {
+  const tool = stewardTool(harness, agentId, STEWARD_SUBMIT_DRAFT_TOOL);
+  const parsed = tool.input.safeParse(draft);
+  if (!parsed.success) return { isError: true, text: parsed.error.message };
+  const agent = harness.fixture.agents.find(entry => entry.id === agentId)!;
+  return tool.execute(parsed.data, { agent: { id: agentId, workspaceId: agent.workspaceId } } as never);
+}
+function editorPayload(id: string, workspace: string) {
+  const blank = createTeamEditorDraft(
+    { version: 2, id, workspace, goal: "", commonPromptFiles: [], roles: [{ id: "r1", name: "R1", promptFiles: [] }],
+      members: [{ id: "m1", roleId: "r1", launchSnapshot: { provider: "test", model: "m" } }], orchestratorMemberId: "m1" },
+    {}, false, true,
+  );
+  return serializeTeamEditorDraft(fillTeamEditorDraft(blank, CLEAN_DRAFT));
+}
+
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   writeProjectFileInterceptor = null;
@@ -244,44 +273,18 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
     expect(draftLaunchIssues({ provider: "test", model: "m", modeId: "auto", thinkingOptionId: "high" }, snapshot)).toEqual([]);
   });
 
-  it("starts a drafter in a user Workspace with exact launch settings, full prompt context, and zero disk writes", async () => {
+  it("starts a Steward in a user Workspace with a system prompt, continuous launch settings and zero definition writes", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     fixture.addWorkspace({ id: "wks-1", title: "Workspace" });
     const harness = makeDrafterHarness(fixture);
-
-    await mkdir(join(fixture.root, ".agents", "swarm-knowledge"), { recursive: true });
-    await writeFile(join(fixture.root, ".agents", "swarm-knowledge", "models.yaml"), [
-      "version: 3",
-      "entries:",
-      "  - modelId: test-strong",
-      "    vendor: test",
-      "    strengths: [planning, coding]",
-      "    weaknesses: []",
-      "    sources:",
-      "      - title: Model Spec",
-      "        url: https://example.com/spec",
-      "    verifiedAt: '2026-01-01'",
-      "    costTier:",
-      "      value: 2",
-      "      basis: cited",
-      "      sourceIndexes: [0]",
-      "    speedTier:",
-      "      value: 3",
-      "      basis: cited",
-      "      sourceIndexes: [0]",
-      "    routes:",
-      "      - provider: test",
-      "        model: m",
-      "",
-    ].join("\n"));
 
     harness.setFeatures("test/m", {
       error: null,
       features: [{ id: "fast_mode", type: "toggle" }],
     });
 
-    // Omit modeId intentionally to verify no automatic mode fallback/selection is injected.
+    // Omit modeId intentionally: a non-agy provider gets no automatic mode.
     const started = await startSwarmDraft(
       {
         workspaceId: "wks-1",
@@ -296,8 +299,8 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
     expect(harness.createdAgents).toHaveLength(1);
     const created = harness.createdAgents[0]!;
     expect(created.workspaceId).toBe("wks-1");
-    expect(created.title).toBe("Swarm drafter");
-    expect(created.config).toEqual({ provider: "test/m", featureValues: { fast_mode: true } });
+    expect(created.title).toBe("Swarm steward");
+    expect(created.config).toEqual({ provider: "test/m", featureValues: { fast_mode: true }, systemPrompt: stewardSystemPrompt() });
     expect(created.config.modeId).toBeUndefined();
     expect(created.labels).toEqual({ [DRAFTER_LABEL]: "workspace:wks-1" });
     expect(created.metadata).toEqual({
@@ -305,39 +308,69 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
       goal: "Build a research and verification swarm for TS plugins",
       drafterLaunch: JSON.stringify({ provider: "test", model: "m", featureValues: { fast_mode: true } }),
     });
-    expect(created.outputSchema).toBeTruthy();
-
+    // The Steward replies in its conversation; it never runs as a one-shot structured output.
+    expect(created.outputSchema).toBeUndefined();
     expect(created.prompt).toContain("Build a research and verification swarm for TS plugins");
-    expect(created.prompt).toContain("Orchestrator");
-    expect(created.prompt).toContain("Do not modify, create or delete any files");
-    expect(created.prompt).toContain("test-strong");
-    expect(created.prompt).toContain('"provider":"other"');
+    expect(created.prompt).toContain(STEWARD_SUBMIT_DRAFT_TOOL);
+    expect(created.config.systemPrompt).toContain(STEWARD_CONTEXT_TOOL);
 
     // No team definition or runtime directory created by starting a draft.
     expect(existsSync(join(fixture.root, ".agents", "swarms"))).toBe(false);
     expect(existsSync(join(fixture.root, ".agents", "paseo-agent-swarm"))).toBe(false);
     expect(existsSync(join(fixture.root, ".agents", ".runtime"))).toBe(false);
 
-    // Completing on a user Workspace NEVER archives the user Workspace.
-    harness.setWaitResult(started.agentId, { status: "finished", lastMessage: JSON.stringify(CLEAN_DRAFT) });
+    // Running, then waiting for the user without a draft.
+    setAgent(fixture, started.agentId, { status: "running" });
+    expect(await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx)).toMatchObject({ status: "running", running: true, pending: true });
+    setAgent(fixture, started.agentId, { status: "idle" });
+    expect(await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx)).toMatchObject({ status: "waiting", running: false });
+
+    // A submitted draft is done; the Steward stays open for refinement.
+    expect((await submitDraft(harness, started.agentId, CLEAN_DRAFT)).isError).toBeFalsy();
     const done = await swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, harness.ctx);
-    expect(done.status).toBe("done");
-    expect(done.draft).toEqual(CLEAN_DRAFT);
-    expect(done.launchIssues).toEqual([]);
+    expect(done).toMatchObject({ status: "done", revision: 1, draft: CLEAN_DRAFT, launchIssues: [] });
+    expect(fixture.agents.find(a => a.id === started.agentId)?.archivedAt).toBeNull();
+    expect(existsSync(join(fixture.root, ".agents", "swarms"))).toBe(false);
+
+    // A revision replaces the draft and counts up.
+    await submitDraft(harness, started.agentId, { ...CLEAN_DRAFT, rationale: "Refined after feedback." });
+    const revised = await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx);
+    expect(revised.revision).toBe(2);
+    expect(revised.draft?.rationale).toBe("Refined after feedback.");
+
+    // Cancel on a user Workspace archives the Steward and NEVER the user Workspace.
+    const canceledUser = await cancelSwarmDraft({ workspaceId: "wks-1", agentId: started.agentId }, harness.ctx);
+    expect(canceledUser.warnings).toEqual([]);
     expect(fixture.agents.find(a => a.id === started.agentId)?.archivedAt).toBeTruthy();
     expect(fixture.workspaceArchives).toEqual([]);
     expect(fixture.workspaces.find(w => w.id === "wks-1")?.archivingAt).toBeNull();
+    expect(existsSync(join(fixture.root, stewardDraftFile(started.agentId)))).toBe(false);
+    expect(await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx)).toEqual({ status: "idle" });
+  });
 
-    // Cancel on a user Workspace archives the drafter agent and NEVER the user Workspace.
-    const toCancel = await startSwarmDraft(
-      { workspaceId: "wks-1", goal: "User workspace cancel negative check", launch: { provider: "test", model: "m" } },
-      harness.ctx,
-    );
-    const canceledUser = await cancelSwarmDraft({ workspaceId: "wks-1", agentId: toCancel.agentId }, harness.ctx);
-    expect(canceledUser.warnings).toEqual([]);
-    expect(fixture.agents.find(a => a.id === toCancel.agentId)?.archivedAt).toBeTruthy();
-    expect(fixture.workspaceArchives).toEqual([]);
-    expect(fixture.workspaces.find(w => w.id === "wks-1")?.archivingAt).toBeNull();
+  it("starts an agy Steward with unattended permissions and shared Paseo tools by default", async () => {
+    const fixture = await createServerFixture();
+    cleanups.push(fixture.cleanup);
+    fixture.addWorkspace({ id: "wks-1", title: "Workspace" });
+    const harness = makeDrafterHarness(fixture);
+    const snapshot = harness.ctx.paseo.providers.snapshot;
+    (harness.ctx.paseo.providers as unknown as Record<string, unknown>).snapshot = async (options: { cwd: string }) => {
+      const base = await (snapshot as (o: { cwd: string }) => Promise<{ entries: Array<Record<string, unknown>> }>)(options);
+      return { ...base, entries: [...base.entries, { provider: "antigravity-cli", enabled: true, status: "ready",
+        models: [{ id: "gemini", label: "Gemini", isSelectable: true }], modes: [{ id: "default" }, { id: "accept-edits" }] }] };
+    };
+    harness.setFeatures("antigravity-cli/gemini", {
+      error: null,
+      features: [
+        { id: "approvalPolicy", type: "select", options: [{ id: "agy" }, { id: "skip" }] },
+        { id: "shareMcp", type: "select", options: [{ id: "off" }, { id: "on" }] },
+      ],
+    });
+
+    await startSwarmDraft({ workspaceId: "wks-1", goal: "Agy steward", launch: { provider: "antigravity-cli", model: "gemini" } }, harness.ctx);
+    expect(harness.createdAgents[0]!.config).toMatchObject({ provider: "antigravity-cli/gemini", featureValues: { approvalPolicy: "skip", shareMcp: "on" } });
+    // The provider has no full-access mode, so none is invented.
+    expect(harness.createdAgents[0]!.config.modeId).toBeUndefined();
   });
 
   it("refuses drafting when a saved team already exists or workspace directory differs from project root", async () => {
@@ -380,7 +413,7 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
     )).rejects.toThrow(/Project checkout/i);
   });
 
-  it("manages project-level temporary 'Swarm drafter' Workspaces on create failure, done, error, cancel, and archive failure", async () => {
+  it("manages project-level temporary 'Swarm drafter' Workspaces on create failure, replacement, error, cancel, and archive failure", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     fixture.addWorkspace({ id: "wks-1", title: "Workspace" });
@@ -398,7 +431,6 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
     expect(failedWs.metadata?.[DRAFTER_LABEL]).toBe("project:prj_1");
     expect(fixture.workspaceArchives).toContain(failedWs.id);
 
-    // Reset agent create error and start a real project-level drafter.
     harness.failNextAgentCreate(null as unknown as Error);
     const first = await startSwarmDraft(
       { projectId: "prj_1", goal: "First project goal", launch: { provider: "test", model: "m" } },
@@ -408,142 +440,120 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
     expect(firstTempWs.title).toBe("Swarm drafter");
     expect(harness.createdAgents[0]?.metadata?.[DRAFTER_TEMP_LABEL]).toBe(true);
 
-    // 2. Starting again replaces and archives the previous drafter + temporary Workspace.
+    // 2. Starting again replaces and archives the previous Steward + temporary Workspace.
     const second = await startSwarmDraft(
       { projectId: "prj_1", goal: "Replacement project goal", launch: { provider: "test", model: "m" } },
       harness.ctx,
     );
     expect(fixture.agents.find(a => a.id === first.agentId)?.archivedAt).toBeTruthy();
     expect(fixture.workspaceArchives).toContain(firstTempWs.id);
-
     const secondTempWs = harness.createdWorkspaces[2]!;
-    // 3. Running -> restorable by target label without passing agentId.
-    const running = await swarmDraftStatus({ projectId: "prj_1" }, harness.ctx);
-    expect(running).toEqual({ status: "running", pending: true, agentId: second.agentId, goal: "Replacement project goal" });
 
-    // 4. Provider error archives both agent and temporary Workspace.
-    harness.setWaitResult(second.agentId, { status: "error", error: "quota reached" });
+    // 3. Running -> restorable by target label without passing agentId.
+    setAgent(fixture, second.agentId, { status: "running" });
+    const running = await swarmDraftStatus({ projectId: "prj_1" }, harness.ctx);
+    expect(running).toEqual({ status: "running", pending: true, running: true, agentId: second.agentId, goal: "Replacement project goal" });
+
+    // 4. A provider error is reported but keeps the conversation and its Workspace for a reply.
+    setAgent(fixture, second.agentId, { status: "error", lastError: "quota reached" });
     const errored = await swarmDraftStatus({ projectId: "prj_1", agentId: second.agentId }, harness.ctx);
     expect(errored.status).toBe("failed");
-    expect(errored.errors?.[0]).toMatch(/provider error/i);
-    expect(fixture.agents.find(a => a.id === second.agentId)?.archivedAt).toBeTruthy();
-    expect(fixture.workspaceArchives).toContain(secondTempWs.id);
+    expect(errored.errors).toEqual(["The Steward stopped with a provider error. Check its conversation and launch settings, then reply to it or start again. quota reached"]);
+    expect(fixture.agents.find(a => a.id === second.agentId)?.archivedAt).toBeNull();
+    expect(fixture.workspaceArchives).not.toContain(secondTempWs.id);
 
-    // 5. Cancel archives pending drafter and temporary Workspace, surfacing a non-blocking hint if workspace archive fails.
-    const third = await startSwarmDraft(
-      { projectId: "prj_1", goal: "Cancel with archive failure", launch: { provider: "test", model: "m" } },
-      harness.ctx,
-    );
-    const thirdTempWs = harness.createdWorkspaces[3]!;
-    fixture.failWorkspaceArchive(thirdTempWs.id);
+    // 5. Cancel archives the Steward and temporary Workspace, surfacing a non-blocking hint if workspace archive fails.
+    fixture.failWorkspaceArchive(secondTempWs.id);
     const canceled = await cancelSwarmDraft({ projectId: "prj_1" }, harness.ctx);
-    expect(fixture.agents.find(a => a.id === third.agentId)?.archivedAt).toBeTruthy();
+    expect(fixture.agents.find(a => a.id === second.agentId)?.archivedAt).toBeTruthy();
     expect(canceled.warnings).toHaveLength(1);
-    expect(canceled.warnings[0]).toContain(thirdTempWs.id);
+    expect(canceled.warnings[0]).toContain(secondTempWs.id);
     expect((await swarmDraftStatus({ projectId: "prj_1" }, harness.ctx)).status).toBe("idle");
   });
 
-  it("extracts fenced JSON fallback, handles permission pause vs invalid output/secrets, keeps invalid launches, and survives catalog failures", async () => {
+  it("accepts drafts through the submit tool, reports permission waits, keeps unavailable launches and rejects invalid or secret drafts", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     fixture.addWorkspace({ id: "wks-1", title: "Workspace" });
     const harness = makeDrafterHarness(fixture);
 
-    // 1. Permission keeps drafter alive so user can answer and re-poll to fenced JSON success.
     const d1 = await startSwarmDraft(
-      { workspaceId: "wks-1", goal: "Fenced JSON and permission resume", launch: { provider: "test", model: "m" } },
+      { workspaceId: "wks-1", goal: "Permission and invalid launches", launch: { provider: "test", model: "m" } },
       harness.ctx,
     );
-    harness.setWaitResult(
-      d1.agentId,
-      { status: "permission" },
-      {
-        status: "finished",
-        lastMessage: [
-          "Here is the proposed swarm:",
-          "```json",
-          JSON.stringify({
-            ...CLEAN_DRAFT,
-            members: [
-              CLEAN_DRAFT.members[0],
-              { id: "builder-1", roleId: "builder", launch: { provider: "missing-prov", model: "x" } },
-            ],
-          }),
-          "```",
-          "Let me know what you think.",
-        ].join("\n"),
-      },
-    );
 
+    // 1. A permission request keeps the Steward alive so the user can answer it.
+    setAgent(fixture, d1.agentId, { status: "running", requiresAttention: true, attentionReason: "permission" });
     const perm = await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx);
     expect(perm.status).toBe("failed");
     expect(perm.pending).toBe(true);
     expect(perm.errors?.[0]).toMatch(/permission/i);
     expect(fixture.agents.find(a => a.id === d1.agentId)?.archivedAt).toBeNull();
+    setAgent(fixture, d1.agentId, { status: "idle", requiresAttention: false, attentionReason: null });
 
-    // Re-poll after permission resolved -> extracts JSON from fence & retains invalid launch + reports launchIssues!
-    const doneWithInvalidLaunch = await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx);
-    expect(doneWithInvalidLaunch.status).toBe("done");
-    expect(doneWithInvalidLaunch.draft?.members[1]?.launch).toEqual({ provider: "missing-prov", model: "x" });
-    expect(doneWithInvalidLaunch.launchIssues).toEqual([{ memberId: "builder-1", field: "provider" }]);
-    expect(fixture.workspaceArchives).toEqual([]); // User workspace untouched.
+    // 2. Unavailable launches stay in the draft and are reported per field.
+    const withMissing = {
+      ...CLEAN_DRAFT,
+      members: [CLEAN_DRAFT.members[0]!, { id: "builder-1", roleId: "builder", launch: { provider: "missing-prov", model: "x" } }],
+    };
+    const accepted = await submitDraft(harness, d1.agentId, withMissing);
+    expect(accepted.isError).toBeFalsy();
+    expect(accepted.text).toContain("builder-1.provider");
+    const done = await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx);
+    expect(done.status).toBe("done");
+    expect(done.draft?.members[1]?.launch).toEqual({ provider: "missing-prov", model: "x" });
+    expect(done.launchIssues).toEqual([{ memberId: "builder-1", field: "provider" }]);
+    expect(fixture.workspaceArchives).toEqual([]);
 
-    // 2. Catalog load error on completion does NOT fail or block draft result.
-    const d2 = await startSwarmDraft(
-      { workspaceId: "wks-1", goal: "Catalog failure resilience", launch: { provider: "test", model: "m" } },
-      harness.ctx,
-    );
-    harness.setWaitResult(d2.agentId, { status: "finished", lastMessage: JSON.stringify(CLEAN_DRAFT) });
+    // 3. A catalog failure does not block a draft.
     harness.failSnapshot(new Error("catalog timeout"));
-    const doneNoCatalog = await swarmDraftStatus({ workspaceId: "wks-1", agentId: d2.agentId }, harness.ctx);
+    const noCatalog = await submitDraft(harness, d1.agentId, CLEAN_DRAFT);
     harness.failSnapshot(null);
-    expect(doneNoCatalog.status).toBe("done");
-    expect(doneNoCatalog.draft).toEqual(CLEAN_DRAFT);
-    expect(doneNoCatalog.launchIssues).toEqual([]);
+    expect(noCatalog.isError).toBeFalsy();
+    expect(await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx)).toMatchObject({ status: "done", revision: 2, draft: CLEAN_DRAFT, launchIssues: [] });
 
-    // 3. Rejects secrets (OpenAI-style key / GitHub token) and invalid relational outputs.
-    for (const badPayload of [
-      "not json at all",
-      JSON.stringify({ ...CLEAN_DRAFT, orchestratorMemberId: "nobody" }),
-      JSON.stringify({ ...CLEAN_DRAFT, rationale: "Uses sk-live1234567890abcdefghijklmnop secret" }),
-      JSON.stringify({ ...CLEAN_DRAFT, commonPromptText: "token ghp_abcdefghijklmnopqrstuvwxyz1234567890" }),
+    // 4. Secrets and broken references are rejected; the last good revision stays.
+    for (const bad of [
+      { ...CLEAN_DRAFT, orchestratorMemberId: "nobody" },
+      { ...CLEAN_DRAFT, rationale: "Uses sk-live1234567890abcdefghijklmnop secret" },
+      { ...CLEAN_DRAFT, commonPromptText: "token ghp_abcdefghijklmnopqrstuvwxyz1234567890" },
     ]) {
-      const next = await startSwarmDraft(
-        { workspaceId: "wks-1", goal: "Reject bad output", launch: { provider: "test", model: "m" } },
-        harness.ctx,
-      );
-      harness.setWaitResult(next.agentId, { status: "finished", lastMessage: badPayload });
-      const failed = await swarmDraftStatus({ workspaceId: "wks-1", agentId: next.agentId }, harness.ctx);
-      expect(failed.status).toBe("failed");
-      expect(failed.draft).toBeUndefined();
-      expect(failed.errors?.[0]).toMatch(/invalid JSON|possible secrets/i);
-      expect(fixture.agents.find(a => a.id === next.agentId)?.archivedAt).toBeTruthy();
-      expect(fixture.workspaceArchives).toEqual([]);
+      const rejected = await submitDraft(harness, d1.agentId, bad);
+      expect(rejected.isError).toBe(true);
+      expect(rejected.text).toMatch(/orchestrator|possible secrets/i);
     }
+    expect(await swarmDraftStatus({ workspaceId: "wks-1" }, harness.ctx)).toMatchObject({ status: "done", revision: 2, draft: CLEAN_DRAFT });
+    expect(fixture.agents.find(a => a.id === d1.agentId)?.archivedAt).toBeNull();
+
+    // 5. Another session cannot submit for this Steward.
+    const tool = createStewardTools({ paseo: harness.ctx.paseo, agentId: d1.agentId, workspaceId: "wks-1", targetKey: "workspace:wks-1" })
+      .find(entry => entry.name === STEWARD_SUBMIT_DRAFT_TOOL)!;
+    const denied = await tool.execute(CLEAN_DRAFT, { agent: { id: "intruder", workspaceId: "wks-1" } } as never);
+    expect(denied.isError).toBe(true);
   });
 
-  it("injects zero swarm tools or prompts for drafter sessions on create or interactive reopen", async () => {
+  it("injects only the Steward tools for Steward sessions on create or interactive reopen", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     fixture.addWorkspace({ id: "wks-1", title: "Workspace" });
 
-    // Even if a team definition existed and labels carried TEAM_LABEL/MEMBER_LABEL alongside DRAFTER_LABEL,
-    // drafter sessions exit before swarm tool/env injection.
     const baseRequest = {
       agentId: "agent-draft",
       workspaceId: "wks-1",
       cwd: fixture.root,
       provider: "test",
       purpose: "interactive" as const,
-      title: "Swarm drafter",
+      title: "Swarm steward",
       background: false,
       metadata: {},
       mcpServers: {},
-      tools: [],
+      tools: [{ name: "team_send_message", description: "stale", input: {} } as never],
       env: { EXISTING_ENV: "keep" },
       appendSystemPrompt: [],
     };
+    const names = (result: unknown) => ((result as { tools: Array<{ name: string }> }).tools).map(tool => tool.name).sort();
 
+    // Even with team/member labels next to DRAFTER_LABEL, no member env, prompts or messaging are added.
     const onCreate = await teamSessionEnvironment(
       {
         request: {
@@ -554,7 +564,9 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
       },
       fixture.ctx as Parameters<typeof teamSessionEnvironment>[1],
     );
-    expect(onCreate).toBeUndefined();
+    expect(names(onCreate)).toEqual(["team_send_message", ...STEWARD_TOOLS].sort());
+    expect((onCreate as { env: Record<string, string> }).env).toEqual({ EXISTING_ENV: "keep" });
+    expect((onCreate as { appendSystemPrompt: string[] }).appendSystemPrompt).toEqual([]);
 
     // Reopen path: persisted agent carries DRAFTER_LABEL even if request.labels is omitted.
     fixture.addAgent({
@@ -563,16 +575,10 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
       labels: { [DRAFTER_LABEL]: "workspace:wks-1" },
     });
     const onReopen = await teamSessionEnvironment(
-      {
-        request: {
-          ...baseRequest,
-          reason: "resume",
-          labels: {},
-        },
-      },
+      { request: { ...baseRequest, tools: [], reason: "resume", labels: {} } },
       fixture.ctx as Parameters<typeof teamSessionEnvironment>[1],
     );
-    expect(onReopen).toBeUndefined();
+    expect(names(onReopen)).toEqual([...STEWARD_TOOLS].sort());
   });
 
   it("tracks default _common.md and role prompt paths without common-role collision and preserves manual overrides", () => {
@@ -782,145 +788,36 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
   });
 });
 
-describe("TASK-042 drafter lock-scope concurrency and model-guide truncation", () => {
-  it("runs applyResearch without waiting for a blocked swarmDraftStatus poll", async () => {
+describe("TASK-042 Steward polling, context and adoption", () => {
+  it("polls without waiting on the Steward or archiving it, so Apply runs concurrently", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     fixture.addWorkspace({ id: "wks-1", title: "Workspace Alpha" });
     const harness = makeDrafterHarness(fixture);
+    let waits = 0;
+    const prevAgents = harness.ctx.paseo.agents;
+    (harness.ctx.paseo as unknown as Record<string, unknown>).agents = {
+      ...prevAgents,
+      ref: (agentId: string) => ({ ...prevAgents.ref(agentId), waitForFinish: async () => { waits += 1; return new Promise(() => {}); } }),
+    };
 
     const started = await startSwarmDraft(
       { workspaceId: "wks-1", goal: "Concurrent apply", launch: { provider: "test", model: "m" } },
       harness.ctx,
     );
-
-    let enteredWait!: () => void;
-    const inWait = new Promise<void>(resolve => { enteredWait = resolve; });
-    let releaseWait!: (value: WaitResult) => void;
-    const waitGate = new Promise<WaitResult>(resolve => { releaseWait = resolve; });
-
-    const prevAgents = harness.ctx.paseo.agents;
-    (harness.ctx.paseo as unknown as Record<string, unknown>).agents = {
-      ...prevAgents,
-      ref: (agentId: string) => {
-        const ref = prevAgents.ref(agentId);
-        if (agentId !== started.agentId) return ref;
-        return {
-          ...ref,
-          waitForFinish: async () => {
-            enteredWait();
-            return waitGate;
-          },
-        };
-      },
-    };
-
-    const pollPromise = swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, harness.ctx);
-    await inWait;
-
-    // applyResearch acquires withProjectWriteLock immediately while swarmDraftStatus waits outside the lock.
-    const blank = createTeamEditorDraft(
-      {
-        version: 2,
-        id: "team-1",
-        workspace: "Workspace Alpha",
-        goal: "Concurrent apply",
-        commonPromptFiles: [],
-        roles: [{ id: "r1", name: "R1", promptFiles: [] }],
-        members: [{ id: "m1", roleId: "r1", launchSnapshot: { provider: "test", model: "m" } }],
-        orchestratorMemberId: "m1",
-      },
-      {},
-      false,
-      true,
-    );
-    const filled = fillTeamEditorDraft(blank, CLEAN_DRAFT);
-    const applied = await applyResearch({ ...serializeTeamEditorDraft(filled), workspaceId: "wks-1" }, harness.ctx);
-    expect(existsSync(applied.file)).toBe(true);
-
-    releaseWait({ status: "finished", lastMessage: JSON.stringify(CLEAN_DRAFT) });
-    const pollResult = await pollPromise;
-    expect(pollResult.status).toBe("done");
-    expect(pollResult.draft).toEqual(CLEAN_DRAFT);
+    await submitDraft(harness, started.agentId, CLEAN_DRAFT);
+    const [first, second] = await Promise.all([
+      swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, harness.ctx),
+      swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, harness.ctx),
+    ]);
+    expect(first).toEqual(second);
+    expect(first.status).toBe("done");
+    expect(waits).toBe(0);
+    expect(fixture.agents.find(a => a.id === started.agentId)?.archivedAt).toBeNull();
+    expect(fixture.workspaceArchives).toEqual([]);
   });
 
-  it("prevents double archiving on concurrent cancel + status poll and returns idle for stale polls", async () => {
-    const fixture = await createServerFixture();
-    cleanups.push(fixture.cleanup);
-    const harness = makeDrafterHarness(fixture);
-
-    let agentArchives = 0;
-    let workspaceArchives = 0;
-    let enteredWait!: () => void;
-    const inWait = new Promise<void>(resolve => { enteredWait = resolve; });
-    let releaseWait!: (value: WaitResult) => void;
-    const waitGate = new Promise<WaitResult>(resolve => { releaseWait = resolve; });
-
-    const prevAgents = harness.ctx.paseo.agents;
-    const prevWorkspaces = harness.ctx.paseo.workspaces;
-    (harness.ctx.paseo as unknown as Record<string, unknown>).agents = {
-      ...prevAgents,
-      ref: (agentId: string) => {
-        const ref = prevAgents.ref(agentId);
-        return {
-          ...ref,
-          archive: async () => {
-            agentArchives += 1;
-            return ref.archive();
-          },
-          waitForFinish: async () => {
-            enteredWait();
-            return waitGate;
-          },
-        };
-      },
-    };
-    (harness.ctx.paseo as unknown as Record<string, unknown>).workspaces = {
-      ...prevWorkspaces,
-      ref: (wsId: string) => {
-        const ref = prevWorkspaces.ref(wsId);
-        return {
-          ...ref,
-          archive: async () => {
-            workspaceArchives += 1;
-            return ref.archive();
-          },
-        };
-      },
-    };
-
-    const started = await startSwarmDraft(
-      { projectId: fixture.projects[0]!.id, goal: "Cancel race", launch: { provider: "test", model: "m" } },
-      harness.ctx,
-    );
-    const tempWsId = harness.createdWorkspaces[0]!.id;
-
-    const pollPromise = swarmDraftStatus(
-      { projectId: fixture.projects[0]!.id, agentId: started.agentId },
-      harness.ctx,
-    );
-    await inWait;
-
-    const cancelled = await cancelSwarmDraft(
-      { projectId: fixture.projects[0]!.id, agentId: started.agentId },
-      harness.ctx,
-    );
-    expect(cancelled).toEqual({ warnings: [] });
-    expect(agentArchives).toBe(1);
-    expect(workspaceArchives).toBe(1);
-    expect(fixture.workspaceArchives).toEqual([tempWsId]);
-
-    releaseWait({ status: "finished", lastMessage: JSON.stringify(CLEAN_DRAFT) });
-    const stalePoll = await pollPromise;
-    expect(stalePoll).toEqual({ status: "idle" });
-    expect(agentArchives).toBe(1);
-    expect(workspaceArchives).toBe(1);
-
-    const followUp = await swarmDraftStatus({ projectId: fixture.projects[0]!.id }, harness.ctx);
-    expect(followUp).toEqual({ status: "idle" });
-  });
-
-  it("appends (truncated) marker when serialized project model guide exceeds 64 KiB", async () => {
+  it("truncates a large Project model guide in the Steward context", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     fixture.addWorkspace({ id: "wks-1", title: "Workspace Alpha" });
@@ -949,110 +846,71 @@ describe("TASK-042 drafter lock-scope concurrency and model-guide truncation", (
       ].join("\n"),
     );
 
-    await startSwarmDraft(
+    const started = await startSwarmDraft(
       { workspaceId: "wks-1", goal: "Large guide test", launch: { provider: "test", model: "m" } },
       harness.ctx,
     );
-    const prompt = harness.createdAgents[0]?.prompt ?? "";
-    expect(prompt).toContain("\n(truncated)");
+    const result = await stewardTool(harness, started.agentId, STEWARD_CONTEXT_TOOL).execute({}, { agent: { id: started.agentId, workspaceId: "wks-1" } } as never);
+    expect(result.isError).toBeFalsy();
+    const context = JSON.parse(result.text!) as { mode: string; taskBrief: string; modelGuide: string; hostCatalog: unknown };
+    expect(context.mode).toBe("drafting");
+    expect(context.taskBrief).toBe("Large guide test");
+    expect(context.modelGuide).toContain("big-model");
+    expect(context.modelGuide.endsWith("\n(truncated)")).toBe(true);
+    expect(context.modelGuide.length).toBeLessThan(33 * 1024);
+    expect(JSON.stringify(context.hostCatalog)).toContain('"provider":"other"');
   });
 
-  it("finalizes parallel swarmDraftStatus polls once and aborts safely when ownership changes mid-wait", async () => {
+  it("binds a Workspace Steward to the swarm created by Apply", async () => {
+    const fixture = await createServerFixture();
+    cleanups.push(fixture.cleanup);
+    fixture.addWorkspace({ id: "wks-1", title: "Workspace Alpha" });
+    const harness = makeDrafterHarness(fixture);
+    const started = await startSwarmDraft(
+      { workspaceId: "wks-1", goal: "Adopt in workspace", launch: { provider: "test", model: "m" } },
+      harness.ctx,
+    );
+    await submitDraft(harness, started.agentId, CLEAN_DRAFT);
+
+    const applied = await applyResearch({ ...editorPayload("team-1", "Workspace Alpha"), workspaceId: "wks-1", stewardAgentId: started.agentId }, harness.ctx);
+    expect(applied.warnings ?? []).not.toContain("steward-not-adopted");
+    expect(applied.workspaceId).toBe("wks-1");
+    const runtime = JSON.parse(await readFile(join(fixture.root, ".agents", ".runtime", "paseo-agent-swarm", "team-1.json"), "utf8")) as { steward?: { agentId: string } };
+    expect(runtime.steward).toEqual({ agentId: started.agentId });
+    expect(fixture.agents.find(a => a.id === started.agentId)?.archivedAt).toBeNull();
+    expect((fixture.agents.find(a => a.id === started.agentId) as unknown as { metadata: Record<string, unknown> }).metadata[STEWARD_OF_KEY]).toBe("team-1");
+
+    // After adoption the Steward switches to proposing changes.
+    const submitAgain = await submitDraft(harness, started.agentId, CLEAN_DRAFT);
+    expect(submitAgain.isError).toBe(true);
+    expect(submitAgain.text).toContain(STEWARD_PROPOSE_CHANGE_TOOL);
+  });
+
+  it("adopts a project Steward's temporary Workspace as the swarm Workspace and leaves later drafts free", async () => {
     const fixture = await createServerFixture();
     cleanups.push(fixture.cleanup);
     const harness = makeDrafterHarness(fixture);
-
-    let agentArchives = 0;
-    let workspaceArchives = 0;
-    let enteredCount = 0;
-    let bothEntered!: () => void;
-    const allInWait = new Promise<void>(resolve => { bothEntered = resolve; });
-    let releaseWait!: (value: WaitResult) => void;
-    const waitGate = new Promise<WaitResult>(resolve => { releaseWait = resolve; });
-
-    const prevAgents = harness.ctx.paseo.agents;
-    const prevWorkspaces = harness.ctx.paseo.workspaces;
-    (harness.ctx.paseo as unknown as Record<string, unknown>).agents = {
-      ...prevAgents,
-      ref: (agentId: string) => {
-        const ref = prevAgents.ref(agentId);
-        return {
-          ...ref,
-          archive: async () => {
-            agentArchives += 1;
-            return ref.archive();
-          },
-          waitForFinish: async () => {
-            enteredCount += 1;
-            if (enteredCount >= 2) bothEntered();
-            return waitGate;
-          },
-        };
-      },
-    };
-    (harness.ctx.paseo as unknown as Record<string, unknown>).workspaces = {
-      ...prevWorkspaces,
-      ref: (wsId: string) => {
-        const ref = prevWorkspaces.ref(wsId);
-        return {
-          ...ref,
-          archive: async () => {
-            workspaceArchives += 1;
-            return ref.archive();
-          },
-        };
-      },
-    };
-
+    const projectId = fixture.projects[0]!.id;
     const started = await startSwarmDraft(
-      { projectId: fixture.projects[0]!.id, goal: "Parallel poll test", launch: { provider: "test", model: "m" } },
+      { projectId, goal: "Adopt temporary workspace", launch: { provider: "test", model: "m" } },
       harness.ctx,
     );
+    const tempId = harness.createdWorkspaces[0]!.id;
+    await submitDraft(harness, started.agentId, CLEAN_DRAFT);
 
-    const p1 = swarmDraftStatus({ projectId: fixture.projects[0]!.id, agentId: started.agentId }, harness.ctx);
-    const p2 = swarmDraftStatus({ projectId: fixture.projects[0]!.id, agentId: started.agentId }, harness.ctx);
-    await allInWait;
+    const applied = await applyResearch({ ...editorPayload("team-1", "Research Alpha"), projectId, stewardAgentId: started.agentId }, harness.ctx);
+    expect(applied.workspaceId).toBe(tempId);
+    expect(applied.warnings ?? []).not.toContain("steward-not-adopted");
+    const workspace = fixture.workspaces.find(w => w.id === tempId) as unknown as { title: string; metadata?: Record<string, unknown>; archivingAt: string | null };
+    expect(workspace.title).toBe("Research Alpha");
+    expect(workspace.metadata?.[DRAFTER_LABEL]).toBeUndefined();
+    expect(workspace.archivingAt).toBeNull();
+    expect(fixture.workspaceArchives).toEqual([]);
 
-    releaseWait({ status: "finished", lastMessage: JSON.stringify(CLEAN_DRAFT) });
-    const [r1, r2] = await Promise.all([p1, p2]);
-    const statuses = [r1.status, r2.status].sort();
-    expect(statuses).toEqual(["done", "idle"]);
-    expect(agentArchives).toBe(1);
-    expect(workspaceArchives).toBe(1);
-
-    // Ownership change mid-wait -> poll returns idle without archiving detached agent/workspace.
-    let ownershipEntered!: () => void;
-    const ownershipInWait = new Promise<void>(resolve => { ownershipEntered = resolve; });
-    let releaseOwnershipWait!: (value: WaitResult) => void;
-    const ownershipGate = new Promise<WaitResult>(resolve => { releaseOwnershipWait = resolve; });
-    const currentAgents = harness.ctx.paseo.agents;
-    (harness.ctx.paseo as unknown as Record<string, unknown>).agents = {
-      ...currentAgents,
-      ref: (agentId: string) => {
-        const ref = currentAgents.ref(agentId);
-        return {
-          ...ref,
-          waitForFinish: async () => {
-            ownershipEntered();
-            return ownershipGate;
-          },
-        };
-      },
-    };
-
-    const started2 = await startSwarmDraft(
-      { projectId: fixture.projects[0]!.id, goal: "Ownership detached", launch: { provider: "test", model: "m" } },
-      harness.ctx,
-    );
-    const archivesBeforeDetach = agentArchives;
-    const wsArchivesBeforeDetach = workspaceArchives;
-
-    const detachedPoll = swarmDraftStatus({ projectId: fixture.projects[0]!.id, agentId: started2.agentId }, harness.ctx);
-    await ownershipInWait;
-    fixture.agents.find(a => a.id === started2.agentId)!.labels[DRAFTER_LABEL] = "other:detached";
-    releaseOwnershipWait({ status: "finished", lastMessage: JSON.stringify(CLEAN_DRAFT) });
-    await expect(detachedPoll).rejects.toThrow(/no longer belongs to the target/i);
-    expect(agentArchives).toBe(archivesBeforeDetach);
-    expect(workspaceArchives).toBe(wsArchivesBeforeDetach);
+    // The adopted Steward is no longer a pending draft for the Project.
+    expect(await swarmDraftStatus({ projectId }, harness.ctx)).toEqual({ status: "idle" });
+    const next = await startSwarmDraft({ projectId, goal: "Another swarm", launch: { provider: "test", model: "m" } }, harness.ctx);
+    expect(next.warnings).toEqual([]);
+    expect(fixture.agents.find(a => a.id === started.agentId)?.archivedAt).toBeNull();
   });
 });

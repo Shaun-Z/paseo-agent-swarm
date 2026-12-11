@@ -3,6 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, realpath, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { teamDeletePreviewRpc, teamDeleteRpc } from "../shared/research-rpc";
+import { stewardChangeFile } from "../shared/steward";
 import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, runtimeFile, swarmPackageDirectory } from "../shared/swarm-paths";
 import { buildTeamDeleteScope, workspaceSkipReason } from "../shared/team-delete-plan";
 import { TEAM_STORAGE_ROOTS, teamPromptsDirectory, teamStateDirectory } from "../shared/team-storage";
@@ -70,7 +71,9 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
   const configPaths: string[] = [];
   const hints = hintPreferencesFile(team.id);
   if (await ownedEntry(root, hints)) configPaths.push(hints);
-  const runtimeWorkspaceIds: string[] = [];
+  const runtimeWorkspaceIds: string[] = [], stewardIds: string[] = [];
+  const change = stewardChangeFile(team.id);
+  if (await ownedEntry(root, change)) configPaths.push(change);
   for (const { path, entry } of runtimeEntries) {
     if (!entry) continue;
     configPaths.push(path);
@@ -80,6 +83,7 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
         return null;
       });
       if (runtime) runtimeWorkspaceIds.push(runtime.workspaceId);
+      if (runtime?.steward) stewardIds.push(runtime.steward.agentId);
     }
   }
   const recordPaths: string[] = [], storagePaths: string[] = [], recursivePaths = new Set<string>();
@@ -115,7 +119,10 @@ async function deletionPlan(project: Project, file: string, paseo: Api) {
     directory,
     ...(await readdir(join(root, directory))).sort().map(entry => `${directory}/${entry}`).filter(path => path !== file),
   ] : undefined;
-  return { root, teamId: team.id, storagePaths, recursivePaths, configPaths, recordPaths, members: scope.members, externalPaths, remainingPackagePaths, workspaces: candidates };
+  // The Steward is not a member, but it belongs to this swarm and stops with it.
+  const stewards = agents.map(entry => entry.agent).filter(agent => stewardIds.includes(agent.id) && !agent.archivedAt)
+    .map(agent => ({ agentId: agent.id, memberId: "steward" }));
+  return { root, teamId: team.id, storagePaths, recursivePaths, configPaths, recordPaths, members: [...scope.members, ...stewards], externalPaths, remainingPackagePaths, workspaces: candidates };
 }
 
 export async function previewTeamDelete({ projectId, file }: Target, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof teamDeletePreviewRpc>> {

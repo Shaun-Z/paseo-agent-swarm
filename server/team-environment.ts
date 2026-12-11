@@ -18,6 +18,10 @@ import { codexLaunchWrap, codexSandbox } from "./codex-startup";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexStartupFile, generatedStore, pendingGeneratedOpen, promotedSession } from "./generated-layer";
 
 import { SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
+import { readResearchRuntime } from "./team-runtime";
+import { createStewardTools } from "./steward";
+import { STEWARD_TOOLS } from "../shared/steward";
+import { updatedInstructionsPrompt } from "./session-sync";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
 
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
@@ -42,14 +46,19 @@ export async function ensureTeamStorage(projectRoot: string, teamId: string) {
 
 /** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */
 export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext) {
-  if (request.labels?.[DRAFTER_LABEL] || request.purpose !== "interactive" || !request.workspaceId) return;
+  if (request.purpose !== "interactive" || !request.workspaceId) return;
   let generatedCodex = false;
   try {
     const agent = (await paseo.agents.ref(request.agentId).refresh())?.agent;
     if (agent && (agent.archivedAt || agent.workspaceId !== request.workspaceId)) return;
     // Paseo opens newly created agents before registration and passes their create labels here.
     const labels = agent?.labels ?? (request.reason === "create" ? request.labels : undefined);
-    if (labels?.[DRAFTER_LABEL]) return;
+    const stewardKey = labels?.[DRAFTER_LABEL];
+    if (stewardKey) {
+      // The Steward is never a member: it gets only its own configuration tools, no messaging or member env.
+      const tools = createStewardTools({ paseo, agentId: request.agentId, workspaceId: request.workspaceId, targetKey: stewardKey });
+      return { ...request, tools: [...request.tools.filter(existing => !(STEWARD_TOOLS as readonly string[]).includes(existing.name)), ...tools] };
+    }
     const teamId = labels?.[TEAM_LABEL], memberId = labels?.[MEMBER_LABEL];
     if (!teamId || !memberId) return;
     generatedCodex = request.provider === "codex" && Boolean(labels?.[GENERATED_LABEL]);
@@ -132,12 +141,16 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       wrap = codexLaunchWrap(codexSandbox(providerProfile.options.sandbox_mode), observation, enabled.length ? request.agentId : undefined,
         enabled.length ? enabled : undefined);
     }
+    // Apply may have updated this conversation's prompt in place; the creation prompt stays saved on the agent.
+    const runtime = await readResearchRuntime(project.root, team.id).catch(() => null);
+    const applied = runtime?.workspaceId === request.workspaceId
+      ? runtime.members.find(entry => entry.id === memberId && entry.agentId === request.agentId)?.appliedPrompt : undefined;
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...guideTools, ...lifecycleTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(applied ? [updatedInstructionsPrompt(applied)] : []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
         ...(mayProposeGuide ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
         ...(maySpawn ? ["To add a Swarm member, call swarm_spawn_member. Use swarm_terminate_member to stop a generated descendant. Native Agent and Task run in the provider’s own subagent system. For a member the Swarm can message or terminate, call swarm_spawn_member directly."] : [])],
     };

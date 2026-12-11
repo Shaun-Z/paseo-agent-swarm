@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyResearch, exportResearch, loadResearch, readPrompt, readResearch, resetResearchMember } from "../server/research-team";
+import { applyResearch, confirmLiveSync, exportResearch, loadResearch, readPrompt, readResearch, resetResearchMember } from "../server/research-team";
 import { projectTeams, projectTeamsList, reconnectTeam, restoreTeam, deleteTeam } from "../server/team-directory";
 import { buildAgentForest, filterForest } from "../shared/agent-tree";
 import { allPages } from "../server/pagination";
@@ -60,10 +60,12 @@ async function fixture() {
       create: createWorkspace,
       ref: (id: string) => ({ refresh: async () => workspaces.find(entry => entry.id === id) ?? null, agents: { create: (options: Parameters<typeof create>[0]) => { targetWorkspaceId = id; return create(options); } } }),
     },
-    agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }), ref: (id: string) => ({ archive: () => archive(id) }) },
+    agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }), ref: (id: string) => ({ archive: () => archive(id), reload: () => reload(id),
+      timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Plan the survey" } }, { item: { type: "assistant_message", text: "Survey plan drafted" } }] }) } }) },
   };
+  const reload = vi.fn(async (_id: string) => null);
   const ctx = { paseo: api as unknown as PluginHandlerContext["paseo"] };
-  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, listFeatures, fail: (member: string) => { failMember = member; } };
+  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, reload, listFeatures, fail: (member: string) => { failMember = member; } };
 }
 describe("research sessions", () => {
   it("rejects invalid feature overrides before saving a draft or archiving a session", async () => {
@@ -376,14 +378,21 @@ describe("research sessions", () => {
     expect(f.configs.at(-1)).not.toHaveProperty("modeId");
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).profiles).toEqual(first.profiles);
   });
-  it("marks changed prompts pending, resets only the selected member and retains other sessions", async () => {
+  it("updates changed prompts in the existing conversations on Apply, resets only the selected member and retains other sessions", async () => {
     const f = await fixture(), team = teamFixture();
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     await writeFile(join(f.root, "prompts/programmer.md"), "New programmer instructions");
-    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).members.map(m => m.pending)).toEqual([false, true, true]);
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     expect(f.create).toHaveBeenCalledTimes(3);
+    expect(f.archive).not.toHaveBeenCalled();
+    expect(applied.liveUpdates).toBeUndefined();
+    expect(f.reload.mock.calls.map(([id]) => id)).toEqual(["agent-2", "agent-3"]);
+    const runtime = JSON.parse(await readFile(join(f.root, runtimeFile(team.id)), "utf8")) as { members: { id: string; appliedPrompt?: string }[] };
+    expect(runtime.members.find(m => m.id === "coder-a")!.appliedPrompt).toContain("New programmer instructions");
+    expect(runtime.members.find(m => m.id === "lead")!.appliedPrompt).toBeUndefined();
     const read = await readResearch({ workspaceId: "wks" }, f.ctx);
-    expect(read.members.map(m => m.pending)).toEqual([false, true, true]);
+    expect(read.members.map(m => m.pending)).toEqual([false, false, false]);
     const result = await resetResearchMember({ workspaceId: "wks", memberId: "coder-a" }, f.ctx);
     expect(f.archive).toHaveBeenCalledWith("agent-2");
     expect(result.agentId).toBe("agent-4");
@@ -413,6 +422,39 @@ describe("research sessions", () => {
     expect(reset.agentId).not.toBe(id);
     expect(reset.settingsChanged).toBe(false);
     expect(reset.sessionSettings).toMatchObject({ model: "m", thinkingOptionId: "high" });
+  });
+  it("returns changed launch settings for the client and keeps the member pending until it confirms", async () => {
+    const f = await fixture(), team = teamFixture();
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    team.members[1]!.launchSnapshot = { ...team.members[1]!.launchSnapshot, model: "alternative", thinkingOptionId: "low", featureValues: { feature: { enabled: true } } };
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    expect(f.create).toHaveBeenCalledTimes(3);
+    expect(f.reload).not.toHaveBeenCalled();
+    expect(applied.liveUpdates).toEqual([{ memberId: "coder-a", agentId: "agent-2", fingerprint: expect.any(String),
+      settings: { model: "alternative", thinkingOptionId: "low", options: { feature: { enabled: true } } } }]);
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).members[1]!.pending).toBe(true);
+    expect(await confirmLiveSync({ workspaceId: "wks", memberId: "coder-a", agentId: "agent-2", fingerprint: "stale" }, f.ctx)).toEqual({ synced: false });
+    expect(await confirmLiveSync({ workspaceId: "wks", memberId: "coder-a", agentId: "agent-2", fingerprint: applied.liveUpdates![0]!.fingerprint }, f.ctx)).toEqual({ synced: true });
+    expect((await readResearch({ workspaceId: "wks" }, f.ctx)).members[1]!.pending).toBe(false);
+  });
+  it("hands a member over to a new session with a transcript when its provider changes", async () => {
+    const f = await fixture(), team = teamFixture();
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    team.members[2]!.launchSnapshot = { provider: "test", model: "m" };
+    f.agents[2]!.status = "running";
+    await expect(applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx)).rejects.toThrow("coder-b is running a turn");
+    expect(f.archive).not.toHaveBeenCalled();
+    f.agents[2]!.status = "idle";
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    expect(f.archive).toHaveBeenCalledWith("agent-3");
+    expect(f.create).toHaveBeenCalledTimes(4);
+    expect(applied.handoffs).toEqual([{ memberId: "coder-b", agentId: "agent-3", path: expect.stringMatching(/\/handoffs\/coder-b-.*\.md$/) }]);
+    const transcript = await readFile(join(f.root, applied.handoffs![0]!.path), "utf8");
+    expect(transcript).toContain("Previous session: agent-3 (other).");
+    expect(transcript).toContain("Survey plan drafted");
+    expect(String(f.configs.at(-1)!.systemPrompt)).toContain(applied.handoffs![0]!.path);
+    const read = await readResearch({ workspaceId: "wks" }, f.ctx);
+    expect(read.members[2]).toMatchObject({ agentId: "agent-4", pending: false });
   });
   it("keeps missing-session settings separate from its saved launch parameters", async () => {
     const f = await fixture();

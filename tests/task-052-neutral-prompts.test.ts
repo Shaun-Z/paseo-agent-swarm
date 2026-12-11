@@ -6,7 +6,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyResearch, compiled, readResearch, resetResearchMember } from "../server/research-team";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
-import { memberPrompt, ResearchTeamSchema, CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
+import { memberPrompt, ResearchTeamSchema, CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL, runtimeFile, type ResearchTeam } from "../shared/research-team";
+
+/** Session labels never change, so a stale label stands for a stale runtime record too. */
+async function staleRuntime(root: string, teamId: string, memberId: string) {
+  const file = join(root, runtimeFile(teamId));
+  const runtime = JSON.parse(await readFile(file, "utf8")) as { members: { id: string; fingerprint: string }[] };
+  for (const member of runtime.members) if (member.id === memberId) member.fingerprint = "stale-fingerprint";
+  await writeFile(file, JSON.stringify(runtime));
+}
 import { teamMessengerPrompt } from "../server/team-messenger";
 import { swarmProposalPrompt } from "../server/swarm-proposals";
 import { createServerFixture, type ServerFixture } from "./fixtures/team-server";
@@ -168,6 +176,20 @@ describe("TASK-052 prompt preservation contract", () => {
     expect(f.configGet).not.toHaveBeenCalled();
   });
 
+  it("re-appends the prompt Apply updated in place, only for the bound session", async () => {
+    const f = await hookFixture(["Earlier plugin contribution"]);
+    const file = join(f.root, runtimeFile(f.team.id));
+    await mkdir(join(file, ".."), { recursive: true });
+    await writeFile(file, JSON.stringify({ workspaceId: "w", bindings: {}, members: [{ id: "builder", agentId: "a", fingerprint: "x", appliedPrompt: "UPDATED BUILDER PROMPT" }] }));
+    const appended = (await teamSessionEnvironment({ request: f.request }, f.context))?.appendSystemPrompt ?? [];
+    expect(appended[0]).toBe("Earlier plugin contribution");
+    expect(appended[1]).toContain("## Updated swarm instructions");
+    expect(appended[1]).toContain("UPDATED BUILDER PROMPT");
+    await writeFile(file, JSON.stringify({ workspaceId: "w", bindings: {}, members: [{ id: "builder", agentId: "other", fingerprint: "x", appliedPrompt: "UPDATED BUILDER PROMPT" }] }));
+    const unbound = (await teamSessionEnvironment({ request: f.request }, f.context))?.appendSystemPrompt?.join("\n") ?? "";
+    expect(unbound).not.toContain("UPDATED BUILDER PROMPT");
+  });
+
   it("does not alter a non-team session's request", async () => {
     const f = await hookFixture(["Earlier plugin contribution"]);
     delete (f.request.labels as Record<string, string>)[TEAM_LABEL];
@@ -185,7 +207,7 @@ describe("TASK-052 fingerprint change and pending reset", () => {
     return agent;
   }
 
-  it("marks a changed member pending without recreating or archiving it, and resets only on an explicit request", async () => {
+  it("marks a changed member pending, updates it in place on Apply without recreating or archiving it, and resets only on an explicit request", async () => {
     const f = await createServerFixture();
     cleanups.push(f.cleanup);
     f.addWorkspace({ id: "sde-wks", title: "sde" });
@@ -198,16 +220,19 @@ describe("TASK-052 fingerprint change and pending reset", () => {
     // session label no longer matches the newly compiled fingerprint.
     const builder = byMember(f, "builder");
     builder.labels[CONFIG_LABEL] = "stale-fingerprint";
+    await staleRuntime(f.root, team.id, "builder");
 
     const pending = await readResearch({ workspaceId: "sde-wks" }, f.ctx);
     expect(pending.members.find(member => member.id === "builder")?.pending).toBe(true);
     const createsBefore = f.creates.length;
 
-    // Apply must not reset automatically.
+    // Apply updates the existing conversation instead of resetting it.
     await applyResearch({ workspaceId: "sde-wks", team, bindings: {} }, f.ctx);
     expect(f.creates).toHaveLength(createsBefore);
     expect(f.agents.find(entry => entry.id === builder.id)?.archivedAt).toBeNull();
-    expect((await readResearch({ workspaceId: "sde-wks" }, f.ctx)).members.find(member => member.id === "builder")?.pending).toBe(true);
+    expect((await readResearch({ workspaceId: "sde-wks" }, f.ctx)).members.find(member => member.id === "builder")?.pending).toBe(false);
+    const runtime = JSON.parse(await readFile(join(f.root, runtimeFile(team.id)), "utf8")) as { members: { id: string; appliedPrompt?: string }[] };
+    expect(runtime.members.find(member => member.id === "builder")?.appliedPrompt).toContain("swarm state files");
 
     // An explicit reset creates exactly one replacement and leaves the other member alone.
     const other = byMember(f, "lead");

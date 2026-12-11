@@ -100,14 +100,27 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),
 }) });
-export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed"]);
+export const LiveUpdateSchema = z.object({ memberId: z.string(), agentId: z.string(), fingerprint: z.string(), settings: z.object({
+  model: z.string().optional(), modeId: z.string().optional(), thinkingOptionId: z.string().optional(), options: z.record(z.string(), z.unknown()).optional() }) });
+export type LiveUpdate = z.infer<typeof LiveUpdateSchema>;
+export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed", "steward-not-adopted"]);
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
   team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
   promptWrites: z.array(z.object({ path: z.string().min(1), text: z.string().refine(text => utf8Bytes(text) <= 512 * 1024, "Prompt text exceeds 512 KiB; shorten it before Apply") })).optional(),
+  /** While creating: the drafting session that becomes this swarm's Steward. */
+  stewardAgentId: z.string().optional(),
 })), output: z.object({
   workspaceId: z.string(), workspace: z.string().optional(), orchestratorAgentId: z.string(), file: z.string(),
   warnings: z.array(ApplyWarningSchema).optional(), emptyPromptRoles: z.array(z.string()).optional(), staleSessionsArchived: z.array(z.string()).optional(),
+  /** Existing sessions whose model, mode, thinking or options the client must change through their composer. */
+  liveUpdates: z.array(LiveUpdateSchema).optional(),
+  /** Members moved to a new session because their provider or Orchestrator status changed. */
+  handoffs: z.array(z.object({ memberId: z.string(), agentId: z.string(), path: z.string() })).optional(),
+  /** Members whose updated prompt could not be reloaded now; it applies on their next reopen. */
+  reloadFailures: z.array(z.string()).optional(),
 }) });
+export const researchLiveSyncRpc = defineRpc({ name: "research.live-sync", input: z.object({ workspaceId: z.string(), memberId: z.string(), agentId: z.string(), fingerprint: z.string() }),
+  output: z.object({ synced: z.boolean() }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });
 export const researchLoadRpc = defineRpc({ name: "research.load", input: target.and(z.object({ path: z.string().trim().min(1) })), output: z.object({ file: z.string(), team: PackageResearchTeamSchema }) });
 export const researchExportRpc = defineRpc({ name: "research.export", input: z.object({ workspaceId: z.string(), path: z.string().trim().min(1), overwrite: z.boolean().default(false) }), output: z.object({ file: z.string() }) });

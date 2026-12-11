@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTeamEditorDraft, fillTeamEditorDraft, serializeTeamEditorDraft } from "../client/team-editor-draft";
 import { en, ja, ko, zh } from "../shared/messages";
-import { researchDraftContextRpc, researchDraftStartRpc, type SwarmDraft } from "../shared/swarm-draft";
+import { DRAFTER_LABEL, researchDraftContextRpc, researchDraftStartRpc, type SwarmDraft } from "../shared/swarm-draft";
+import { createStewardTools } from "../server/steward";
+import { STEWARD_SUBMIT_DRAFT_TOOL } from "../shared/steward";
 import { applyResearch } from "../server/research-team";
 import { startSwarmDraft, swarmDraftContext, swarmDraftStatus } from "../server/swarm-draft";
 import { createServerFixture } from "./fixtures/team-server";
@@ -66,8 +68,13 @@ function makeHarness(fixture: Awaited<ReturnType<typeof createServerFixture>>) {
     ctx,
     createdWorkspaces,
     createdAgents,
-    setFinished(agentId: string, draft: SwarmDraft) {
-      waitResults.set(agentId, { status: "finished", lastMessage: JSON.stringify(draft) });
+    /** The Steward submits the draft through its tool. */
+    async setFinished(agentId: string, draft: SwarmDraft) {
+      const agent = fixture.agents.find(entry => entry.id === agentId)!;
+      const tool = createStewardTools({ paseo: ctx.paseo, agentId, workspaceId: agent.workspaceId!, targetKey: agent.labels[DRAFTER_LABEL]! })
+        .find(entry => entry.name === STEWARD_SUBMIT_DRAFT_TOOL)!;
+      const result = await tool.execute(draft, { agent: { id: agentId, workspaceId: agent.workspaceId } } as never);
+      if (result.isError) throw new Error(result.text);
     },
   };
 }
@@ -137,7 +144,7 @@ describe("TASK-044 Task brief i18n, YAML goal preservation, workspace-aware prom
     expect(prompt).toMatch(/In rationale, briefly identify the specific Workspace facts and brief points/i);
     expect(prompt).toContain("Task brief: Prioritize regression verification over docs");
 
-    h.setFinished(started.agentId, SAMPLE_DRAFT);
+    await h.setFinished(started.agentId, SAMPLE_DRAFT);
     const status = await swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, h.ctx);
     expect(status.status).toBe("done");
     expect(status.draft?.rationale).toBe(SAMPLE_DRAFT.rationale);

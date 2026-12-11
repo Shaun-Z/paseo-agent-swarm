@@ -5,7 +5,7 @@ import { clearStoredCreateDraft } from "./create-draft-store";
 import { writeDraftPrompts } from "./draft-prompt-writes";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -14,7 +14,7 @@ import { workspaceLabel } from "../shared/apply-plan";
 import { LABEL } from "../shared/cleanup";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { AgentProfileSchema, canonical, CONFIG_LABEL, MEMBER_LABEL, memberPrompt, PackageResearchTeamSchema, ProjectPathSchema, ResearchIdSchema, ResearchTeamSchema, runtimeFile, TEAM_LABEL, validateResearch, type ResearchTeam } from "../shared/research-team";
-import { HintIdSchema, HintRoleIdsSchema, researchDismissHintRpc, type HintId, type researchApplyRpc, type researchExportRpc, type researchLoadRpc, type researchReadRpc, type researchResetRpc } from "../shared/research-rpc";
+import { HintIdSchema, HintRoleIdsSchema, researchDismissHintRpc, type HintId, type researchApplyRpc, type researchExportRpc, type researchLoadRpc, type researchReadRpc, type researchResetRpc, type researchLiveSyncRpc } from "../shared/research-rpc";
 import { rolesWithSpawnGrant } from "../shared/swarm-grants";
 import { launchCatalog } from "./launch-catalog";
 import { seedProjectModelGuide } from "./model-guide";
@@ -34,6 +34,10 @@ import { teamConcurrencyStatus } from "./team-messenger";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
+import { DRAFTER_LABEL, DRAFTER_TEMP_LABEL } from "../shared/swarm-draft";
+import { handoffPrompt, handoffTranscript, liveSettingsChange, memberFingerprint, writeHandoff, type LiveSettings } from "./session-sync";
+import type { RuntimeMember } from "./team-runtime";
+import { STEWARD_OF_KEY, stewardDraftFile } from "../shared/steward";
 
 type Api = PluginHandlerContext["paseo"];
 type Target = { workspaceId: string } | { projectId: string };
@@ -110,10 +114,9 @@ export async function compiled(root: string, team: ResearchTeam, file: string, c
   return new Map(team.members.map(member => {
     const provenance = generated?.launch.get(member.id);
     const systemPrompt = memberPrompt(promptTeam, member, file, common, roles.get(member.roleId)!, runtime, !!provenance);
-    const fingerprint = createHash("sha256").update(canonical({
-      config: member.launchSnapshot, systemPrompt, env, ...(provenance ? { generated: { key: provenance.key, member: provenance.member } } : {}),
-    })).digest("hex");
-    return [member.id, { systemPrompt, fingerprint }];
+    const generatedProvenance = provenance ? { key: provenance.key, member: provenance.member } : undefined;
+    const fingerprintFor = (config: typeof member.launchSnapshot) => memberFingerprint(config, systemPrompt, env, generatedProvenance);
+    return [member.id, { systemPrompt, fingerprint: fingerprintFor(member.launchSnapshot), fingerprintFor }];
   }));
 }
 
@@ -267,7 +270,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const fingerprintMatches = promotion
         ? promotion.item.oldFingerprint === agent.labels[CONFIG_LABEL] && promotion.item.newFingerprint === fingerprint &&
           promotion.item.specConfigHash === generatedHash([member, effective.roles.find(role => role.id === member.roleId)])
-        : agent?.labels[CONFIG_LABEL] === fingerprint;
+        : agent?.labels[CONFIG_LABEL] === fingerprint || (!!agent && runtime?.members.find(entry => entry.id === member.id && entry.agentId === agent.id)?.fingerprint === fingerprint);
       const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
       const spawnParentMemberId = generated?.launch.get(member.id)?.parent?.memberId;
       members.push({ id: member.id, agentId: agent?.id ?? null, status: memberSessionStatus(agent), pending,
@@ -377,6 +380,15 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   if (workspacePath && await realpath(workspacePath) !== root) throw new Error("Research swarms require a workspace in the Project checkout");
   const workspaceId = leadWorkspace.id;
   // Validate every member before archiving. On failure, leave the definition and runtime binding intact.
+  const needsHandoff = (member: ResearchTeam["members"][number], agent: ReturnType<typeof candidates>[number]) =>
+    agent.provider !== member.launchSnapshot.provider || (agent.labels[LABEL] === "orchestrator") !== (member.id === team.orchestratorMemberId);
+  if (!approval) for (const member of team.members) {
+    if (member.id === resetId || generated.launch.has(member.id)) continue;
+    const agent = candidates(entries, workspaceId, team.id, member.id).find(candidate => !staleSessions.has(candidate.id));
+    if (agent && needsHandoff(member, agent) && agent.status === "running") {
+      throw new Error(`${member.id} is running a turn. Wait for it to finish or stop it, then Apply again to move it to its new session.`);
+    }
+  }
   for (const agentId of staleSessions) {
     const { archivedAt } = await paseo.agents.ref(agentId).archive();
     if (!archivedAt) throw new Error(`Could not archive stale session ${agentId}.`);
@@ -389,7 +401,14 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   }
   if (destinationAppeared) prompts = await compiled(root, team, file, undefined, generated);
   const env = await ensureTeamStorage(project.root, team.id);
-  const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap(member => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [{ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" }] : []; }) };
+  const boundEntry = (memberId: string, agent: { id: string; labels: Record<string, string> }): RuntimeMember =>
+    previous?.members.find(entry => entry.id === memberId && entry.agentId === agent.id) ?? { id: memberId, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" };
+  const savedLaunch = new Map(sameWorkspace?.team.members.map(member => [member.id, member.launchSnapshot]) ?? []);
+  const liveUpdates: { memberId: string; agentId: string; fingerprint: string; settings: LiveSettings }[] = [];
+  const handoffs: { memberId: string; agentId: string; path: string }[] = [];
+  const reloads: string[] = [], reloadFailures: string[] = [];
+  const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap((member): RuntimeMember[] => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [boundEntry(member.id, agent)] : []; }),
+    ...(previous?.steward ? { steward: previous.steward } : {}) };
   if (!inPackage && [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles)].some(path => path.startsWith(`${PROMPT_STORE}/`))) {
     const ignore = await promptIgnoreWrite(project.root);
     if (ignore) await atomic(join(project.root, ignore.file), ignore.text);
@@ -426,15 +445,43 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
       }
     }
     if (member.id === resetId && agent) { await paseo.agents.ref(agent.id).archive(); agent = undefined; }
+    let handoff: string | undefined;
+    let synced: RuntimeMember | undefined;
+    if (agent && !approval && !extra && !promotedSession(generated, workspaceId, member.id, agent)) {
+      const bound = boundEntry(member.id, agent);
+      if (agent.labels[CONFIG_LABEL] === prompt.fingerprint || bound.fingerprint === prompt.fingerprint) synced = bound;
+      else if (needsHandoff(member, agent)) {
+        const path = await writeHandoff(project.root, team.id, member.id, await handoffTranscript(paseo, agent.id, agent.provider));
+        handoff = handoffPrompt(path, agent.provider);
+        if (!(await paseo.agents.ref(agent.id).archive()).archivedAt) throw new Error(`Could not archive the previous session of ${member.id}.`);
+        handoffs.push({ memberId: member.id, agentId: agent.id, path });
+        agent = undefined;
+      } else {
+        // Same provider: keep the conversation. The prompt is re-appended on reopen; settings go through the composer.
+        // An unconfirmed earlier update has no trustworthy baseline: compare with the observed session instead.
+        const before = bound.pendingFingerprint ? undefined : savedLaunch.get(member.id);
+        const baseline = savedLaunch.get(member.id);
+        const promptChanged = bound.appliedPrompt !== undefined ? bound.appliedPrompt !== prompt.systemPrompt
+          : !baseline || prompt.fingerprintFor(baseline) !== bound.fingerprint;
+        const settings = liveSettingsChange(before, member.launchSnapshot, sessionSettingsOf(agent));
+        const running = agent.status === "running";
+        synced = { id: member.id, agentId: agent.id, fingerprint: settings ? bound.fingerprint : prompt.fingerprint,
+          ...(promptChanged || bound.appliedPrompt !== undefined ? { appliedPrompt: promptChanged ? prompt.systemPrompt : bound.appliedPrompt } : {}),
+          ...(settings ? { pendingFingerprint: prompt.fingerprint } : {}),
+          ...(promptChanged && running ? { reloadPending: true } : bound.reloadPending ? { reloadPending: true } : {}) };
+        if (settings) liveUpdates.push({ memberId: member.id, agentId: agent.id, fingerprint: prompt.fingerprint, settings });
+        if (promptChanged && !running) reloads.push(agent.id);
+      }
+    }
     if (!agent) {
       const { provider, model, ...settings } = member.launchSnapshot;
       const agentId = extra ? await reserveGeneratedSession(root, project.id, team.id, extra.key, member.id) : undefined;
       const handle = await paseo.workspaces.ref(workspaceId).agents.create({
-        config: { provider: `${provider}/${model}`, ...settings, systemPrompt: prompt.systemPrompt,
+        config: { provider: `${provider}/${model}`, ...settings, systemPrompt: handoff ? `${prompt.systemPrompt}\n\n${handoff}` : prompt.systemPrompt,
           ...(extra ? { options: extra.member.options, mcpServers: {} } : {}) },
         env: extra ? { ...env, ...extra.member.env } : env,
         ...(agentId ? { agentId } : {}),
-        idempotencyKey: agentId ?? (resetId === member.id ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`),
+        idempotencyKey: agentId ?? (resetId === member.id || handoff ? randomUUID() : `${project.id}:${team.id}:${member.id}:${prompt.fingerprint}:${entries.filter(entry => entry.agent.labels[TEAM_LABEL] === team.id && entry.agent.labels[MEMBER_LABEL] === member.id && entry.agent.archivedAt).map(entry => entry.agent.id).sort().join(",")}`),
         title: member.name ?? member.id,
         labels: { [TEAM_LABEL]: team.id, [MEMBER_LABEL]: member.id, [CONFIG_LABEL]: prompt.fingerprint, role: member.roleId,
           ...(extra ? { [GENERATED_LABEL]: extra.key } : {}),
@@ -447,8 +494,12 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
       });
       if (agentId && handle.id !== agentId) throw new Error("The host did not honor the generated session reservation.");
       directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint });
-    } else directory.members.push({ id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" });
+    } else directory.members.push(synced ?? boundEntry(member.id, agent));
     await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
+    if (agent && reloads.at(-1) === agent.id) {
+      // The open hook reads the runtime written above and appends the updated prompt.
+      try { await paseo.agents.ref(agent.id).reload(); } catch { reloadFailures.push(member.id); }
+    }
     const spawnIntent = !approval && extra && spawnIntents.get(extra.key);
     if (spawnIntent) {
       const { agentId } = directory.members.at(-1)!;
@@ -458,13 +509,18 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
   return { workspaceId, workspace: workspaceLabel(leadWorkspace), orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
     emptyPromptRoles: team.roles.filter(role => !role.promptFiles.length).map(role => role.name),
-    ...(guideWarning ? { warnings: [guideWarning] } : {}), ...(staleSessions.size ? { staleSessionsArchived: [...staleSessions] } : {}) };
+    ...(guideWarning ? { warnings: [guideWarning] } : {}), ...(staleSessions.size ? { staleSessionsArchived: [...staleSessions] } : {}),
+    ...(liveUpdates.length ? { liveUpdates } : {}), ...(handoffs.length ? { handoffs } : {}),
+    ...(reloadFailures.length ? { reloadFailures } : {}) };
 }
-export async function applyResearch({ team: input, bindings, storageOriginId, promptWrites, ...target }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
+export async function applyResearch({ team: input, bindings, storageOriginId, promptWrites, stewardAgentId, ...requested }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
   const team = PackageResearchTeamSchema.parse(input);
   const origin = ResearchIdSchema.optional().parse(storageOriginId);
-  const project = await projectOf(paseo, target);
+  const project = await projectOf(paseo, requested);
   return withProjectWriteLock(project.root, async () => {
+    // A project-level Steward drafted in its own temporary Workspace; that Workspace becomes the swarm's.
+    const target: Target = stewardAgentId && "projectId" in requested
+      ? await adoptStewardWorkspace(paseo, project, requested, stewardAgentId, team.workspace) ?? requested : requested;
     const context = await researchContext(target, paseo, project);
     const existing = context.own?.team;
     if (promptWrites?.length) {
@@ -476,8 +532,13 @@ export async function applyResearch({ team: input, bindings, storageOriginId, pr
     // Existing policy is managed independently. A stale editor draft cannot undo Stop All.
     const spec = existing ? { ...team, spawnPolicy: existing.spawnPolicy, concurrency: existing.concurrency } : team;
     const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true, archiveStaleSessions: true });
+    if (stewardAgentId && !existing) {
+      const bound = await bindStewardAfterCreate(paseo, project.root, spec.id, result.workspaceId, stewardAgentId, requested).catch(() => false);
+      if (!bound) result.warnings = [...result.warnings ?? [], "steward-not-adopted"];
+    }
     try {
-      await clearStoredCreateDraft(project.root, target);
+      await clearStoredCreateDraft(project.root, requested);
+      if (target !== requested) await clearStoredCreateDraft(project.root, target);
       await clearStoredCreateDraft(project.root, { workspaceId: result.workspaceId });
     } catch {
       // Apply has committed; report cleanup separately rather than misreporting a failed Apply.
@@ -583,4 +644,72 @@ export async function resetResearchMember({ workspaceId, memberId }: RpcInput<ty
     const directory = await readResearchRuntime(project.root, own.team.id);
     return { agentId: directory!.members.find(member => member.id === memberId)!.agentId };
   });
+}
+
+/** The client changed a session's settings through its composer; record it as in sync with the saved swarm. */
+export async function confirmLiveSync({ workspaceId, memberId, agentId, fingerprint }: RpcInput<typeof researchLiveSyncRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchLiveSyncRpc>> {
+  const project = await projectOf(paseo, { workspaceId });
+  return withProjectWriteLock(project.root, async () => {
+    const { own } = await researchContext({ workspaceId }, paseo, project);
+    if (!own) throw new Error("The Workspace no longer has a swarm.");
+    const root = await realpath(project.root);
+    const file = await existingRuntimeFile(root, own.team.id);
+    const runtime = file ? await readResearchRuntimeFile(root, file) : null;
+    const entry = runtime?.workspaceId === workspaceId ? runtime.members.find(candidate => candidate.id === memberId && candidate.agentId === agentId) : undefined;
+    if (!file || !runtime || !entry || entry.pendingFingerprint !== fingerprint) return { synced: false };
+    const prompts = await compiled(root, own.team, own.file);
+    if (prompts.get(memberId)?.fingerprint !== fingerprint) return { synced: false };
+    const { pendingFingerprint: _pending, ...rest } = entry;
+    runtime.members = runtime.members.map(candidate => candidate === entry ? { ...rest, fingerprint } : candidate);
+    await atomic(join(root, file), JSON.stringify(runtime, null, 2) + "\n");
+    return { synced: true };
+  });
+}
+
+/** Reload a member whose prompt changed while it was running, once its turn ends. */
+export async function reloadAfterTurn(agent: { id: string; workspaceId: string | null }, paseo: Api) {
+  if (!agent.workspaceId) return;
+  const snapshot = (await paseo.agents.ref(agent.id).refresh())?.agent;
+  const teamId = snapshot?.labels[TEAM_LABEL], memberId = snapshot?.labels[MEMBER_LABEL];
+  if (!snapshot || snapshot.archivedAt || !teamId || !memberId || snapshot.status === "running") return;
+  const project = await projectOf(paseo, { workspaceId: agent.workspaceId });
+  const root = await realpath(project.root);
+  const due = await withProjectWriteLock(root, async () => {
+    const file = await existingRuntimeFile(root, teamId);
+    const runtime = file ? await readResearchRuntimeFile(root, file) : null;
+    const entry = runtime?.workspaceId === agent.workspaceId ? runtime.members.find(candidate => candidate.id === memberId && candidate.agentId === agent.id) : undefined;
+    if (!file || !runtime || !entry?.reloadPending) return false;
+    const { reloadPending: _pending, ...rest } = entry;
+    runtime.members = runtime.members.map(candidate => candidate === entry ? rest : candidate);
+    await atomic(join(root, file), JSON.stringify(runtime, null, 2) + "\n");
+    return true;
+  });
+  if (due) await paseo.agents.ref(agent.id).reload();
+}
+
+const createKey = (target: Target) => "workspaceId" in target ? `workspace:${target.workspaceId}` : `project:${target.projectId}`;
+/** The temporary Workspace of a project-level Steward, renamed to the swarm's title and no longer temporary. */
+async function adoptStewardWorkspace(paseo: Api, project: Project, target: { projectId: string }, agentId: string, title: string): Promise<Target | undefined> {
+  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+  if (!agent || agent.archivedAt || !agent.workspaceId || agent.labels[DRAFTER_LABEL] !== createKey(target)) return undefined;
+  const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh();
+  if (!workspace || workspace.archivingAt || workspace.projectId !== project.id || workspace.metadata?.[DRAFTER_LABEL] !== createKey(target) ||
+      await realpath(workspace.workspaceDirectory) !== await realpath(project.root)) return undefined;
+  if (workspaceLabel(workspace) !== title.trim()) await paseo.workspaces.ref(workspace.id).setTitle(title.trim());
+  return { workspaceId: workspace.id };
+}
+async function bindStewardAfterCreate(paseo: Api, projectRoot: string, teamId: string, workspaceId: string, agentId: string, requested: Target) {
+  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+  if (!agent || agent.archivedAt || agent.workspaceId !== workspaceId || agent.labels[DRAFTER_LABEL] !== createKey(requested)) return false;
+  const root = await realpath(projectRoot);
+  const file = await existingRuntimeFile(root, teamId) ?? runtimeFile(teamId);
+  const runtime = await readResearchRuntimeFile(root, file);
+  if (!runtime || runtime.workspaceId !== workspaceId) return false;
+  await atomic(join(root, file), JSON.stringify({ ...runtime, steward: { agentId } }, null, 2) + "\n");
+  // The submitted draft is now the saved definition.
+  await unlink(join(root, stewardDraftFile(agentId))).catch(() => {});
+  // Best effort: the drafting markers no longer mean "temporary".
+  await paseo.workspaces.ref(workspaceId).setMetadata({ [DRAFTER_LABEL]: null }).catch(() => {});
+  await paseo.agents.ref(agentId).setMetadata({ [DRAFTER_TEMP_LABEL]: false, [STEWARD_OF_KEY]: teamId }).catch(() => {});
+  return true;
 }

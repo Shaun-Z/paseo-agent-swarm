@@ -23,7 +23,9 @@ export const CreateEditorDraftSchema = z.object({
   commonPromptPathDefault: z.boolean().optional(), draftRationale: z.string().optional(),
 });
 export type TeamEditorDraft = z.infer<typeof CreateEditorDraftSchema>;
-export const CreateDraftStateSchema = z.object({ draft: CreateEditorDraftSchema, step: CreateStepSchema, pendingDrafter: z.string().nullable() });
+export const CreateDraftStateSchema = z.object({ draft: CreateEditorDraftSchema, step: CreateStepSchema, pendingDrafter: z.string().nullable(),
+  /** The Steward draft revision already loaded into the editor; later revisions are offered, not forced. */
+  drafterRevision: z.number().int().positive().optional() });
 export type CreateDraftState = z.infer<typeof CreateDraftStateSchema>;
 export const CreateDraftRecordSchema = z.object({ version: z.literal(1), target: CreateTargetSchema, projectId: z.string(), updatedAt: z.string(), state: CreateDraftStateSchema,
   // Preserve an in-flight poll's validated result if the panel unmounts before consuming it.

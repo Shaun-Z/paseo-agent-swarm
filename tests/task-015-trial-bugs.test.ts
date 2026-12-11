@@ -259,7 +259,7 @@ async function seedAppliedTeamWithTool(ctx: Awaited<ReturnType<typeof setupCatal
   const readyTeam = teamFixture();
   readyTeam.roles[0] = { ...readyTeam.roles[0]!, grants: [{ capability: "swarm.spawn" }, { capability: "files.read" }] };
   await applyResearch({ workspaceId: "wks", team: readyTeam, bindings: {} }, f.ctx);
-  const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead")!;
+  const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead" && !agent.archivedAt)!;
   const tool = createSpawnMemberTool({
     projectRoot: f.root,
     workspaceId: "wks",

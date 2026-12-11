@@ -24,7 +24,9 @@ export const researchDraftStartRpc = defineRpc({ name: "research.draft.start", i
   output: z.object({ agentId: z.string(), warnings: z.array(z.string()).optional() }),
 });
 export const researchDraftStatusRpc = defineRpc({ name: "research.draft.status", input: target.and(z.object({ agentId: z.string().optional() })),
-  output: z.object({ status: z.enum(["idle", "running", "failed", "done"]), agentId: z.string().optional(), goal: z.string().optional(), pending: z.boolean().optional(),
+  // "waiting": the Steward is idle without a submitted draft and needs a reply in its conversation.
+  output: z.object({ status: z.enum(["idle", "running", "waiting", "failed", "done"]), agentId: z.string().optional(), goal: z.string().optional(), pending: z.boolean().optional(),
+    running: z.boolean().optional(), revision: z.number().optional(),
     draft: SwarmDraftSchema.optional(), errors: z.array(z.string()).optional(), warnings: z.array(z.string()).optional(),
     launchIssues: z.array(z.object({ memberId: z.string(), field: z.enum(["provider", "model", "modeId", "thinkingOptionId"]) })).optional(),
   }),
