@@ -579,7 +579,7 @@ const authority_manifest_entry = z.strictObject({
   ]),
   outcome_unknown: z.boolean(),
   reason: common_settlement_reason.optional(),
-});
+}).refine(value => ((!Object.hasOwn(value, "kind") || value["kind"] === "message") && hasFields(value, ["kind"]) ? (!Object.hasOwn(value, "state_at_begin") || common_delivery_state.safeParse(value["state_at_begin"]).success) && (!Object.hasOwn(value, "state") || common_delivery_state.safeParse(value["state"]).success) && !(hasFields(value, ["reason"])) : true)).refine(value => ((!Object.hasOwn(value, "kind") || value["kind"] === "intent") && hasFields(value, ["kind"]) ? (!Object.hasOwn(value, "state_at_begin") || lifecycle_intent_state.safeParse(value["state_at_begin"]).success) && (!Object.hasOwn(value, "state") || lifecycle_intent_state.safeParse(value["state"]).success) : true));
 
 const authority_recorded_settlement = z.strictObject({
   item_ref: common_opaque_ref,

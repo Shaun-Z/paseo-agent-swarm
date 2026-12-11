@@ -80,7 +80,7 @@ export function generateWireV03() {
   }
 
   // Conditions in these wire schemas test property presence, value, and array length.
-  function condition(schema: Schema): string {
+  function condition(schema: Schema, document: Document): string {
     const terms: string[] = [];
     for (const [keyword, value] of Object.entries(schema)) {
       if (keyword === "required") {
@@ -92,6 +92,7 @@ export function generateWireV03() {
           const check = property.const !== undefined ? `${access} === ${literal(property.const)}`
             : property.enum ? `${literal(property.enum)}.some(option => option === ${access})`
             : property.minItems !== undefined ? `!Array.isArray(${access}) || ${access}.length >= ${literal(property.minItems)}`
+            : property.$ref ? `${codec(property, document, "")}.safeParse(${access}).success`
             : undefined;
           if (!check || Object.keys(property).length !== 1) {
             throw new Error(`Unsupported conditional property constraint for ${key}`);
@@ -99,11 +100,11 @@ export function generateWireV03() {
           terms.push(`(!Object.hasOwn(value, ${literal(key)}) || ${check})`);
         }
       } else if (keyword === "not") {
-        terms.push(`!(${condition(schema.not!)})`);
+        terms.push(`!(${condition(schema.not!, document)})`);
       } else if (keyword === "anyOf") {
-        terms.push(`(${schema.anyOf!.map(condition).join(" || ")})`);
+        terms.push(`(${schema.anyOf!.map(branch => condition(branch, document)).join(" || ")})`);
       } else if (keyword === "if") {
-        terms.push(`(${condition(schema.if!)} ? ${condition(schema.then ?? {})} : ${condition(schema.else ?? {})})`);
+        terms.push(`(${condition(schema.if!, document)} ? ${condition(schema.then ?? {}, document)} : ${condition(schema.else ?? {}, document)})`);
       } else if (keyword !== "then" && keyword !== "else") {
         throw new Error(`Unsupported conditional keyword: ${keyword}`);
       }
@@ -168,9 +169,9 @@ export function generateWireV03() {
     } else if (schema.type) {
       throw new Error(`Unsupported schema type: ${schema.type}`);
     }
-    if (schema.not) expression += `.refine(value => ${condition({ not: schema.not })})`;
-    if (schema.if) expression += `.refine(value => ${condition({ if: schema.if, then: schema.then, else: schema.else })})`;
-    for (const rule of schema.allOf ?? []) expression += `.refine(value => ${condition(rule)})`;
+    if (schema.not) expression += `.refine(value => ${condition({ not: schema.not }, document)})`;
+    if (schema.if) expression += `.refine(value => ${condition({ if: schema.if, then: schema.then, else: schema.else }, document)})`;
+    for (const rule of schema.allOf ?? []) expression += `.refine(value => ${condition(rule, document)})`;
     for (const [key, required] of Object.entries(schema.dependentRequired ?? {})) {
       expression += `.refine(value => !Object.hasOwn(value, ${literal(key)}) || hasFields(value, ${literal(required)}))`;
     }

@@ -445,6 +445,31 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     }
   });
 
+  it("validates both manifest state fields against each row's kind", () => {
+    const [message, intent] = nativeManifestPage.items;
+    const ref = methodSchema("swarm.mode.manifest.result");
+    const codec = wireV03["swarm.mode.manifest"].result;
+    const matches = (row: unknown, label: string, valid = true) => {
+      const page = { ...nativeManifestPage, items: [row] };
+      check(ref, page, label, valid);
+      expect(codec.safeParse(page).success, label).toBe(valid);
+    };
+    for (const field of ["state", "state_at_begin"] as const) {
+      for (const state of ["pending", "done", "cancelled"]) {
+        matches({ ...message, [field]: state }, `message ${field}=${state}`, false);
+      }
+      for (const state of ["queued", "handed_off", "admitted"]) {
+        matches({ ...intent, [field]: state }, `intent ${field}=${state}`, false);
+      }
+    }
+    for (const state of ["dispatching", "uncertain", "failed"]) {
+      matches({ ...message, state, state_at_begin: state }, `message accepts ${state}`);
+      matches({ ...intent, state, state_at_begin: state }, `intent accepts ${state}`);
+    }
+    matches({ ...intent, state: "failed", reason: "member_terminated" }, "terminal intent with reason");
+    matches({ ...message, state: "failed", reason: "member_terminated" }, "delivery with reason", false);
+  });
+
   it("keeps the manifest limit optional and enforces its bounds", () => {
     const [params] = wireFixtures["swarm.mode.manifest"];
     const { limit: _limit, cursor: _cursor, ...required } = params;
