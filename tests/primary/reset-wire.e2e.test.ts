@@ -1,22 +1,26 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/reset-wire.e2e.test.ts
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection, type KernelV03Method, type KernelV03Params } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { AttachmentManager } from "../../server/primary/attachment";
 import { ContentBundles, contentDigest } from "../../server/primary/content-bundles";
+import { consumeOfflineDowngrade, type DowngradeRequest } from "../../server/primary/downgrade";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { IntentExecutor, type NativeIntentAdapter } from "../../server/primary/intent-executor";
 import { requestReset } from "../../server/primary/reset";
-import { settlementManifestDigest } from "../../server/primary/settlement";
+import { readPendingNativeTransition, settlementManifestDigest } from "../../server/primary/settlement";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
-import { operatorPtySkipReason, runOperatorPty } from "../kernel-client/operator-pty";
+import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
 
+const exec = promisify(execFile);
 const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
 const policy: KernelV03Params<"policy.commit">["policy"] = {
   format: 1,
@@ -50,7 +54,7 @@ async function registerFixture() {
   });
   const driverClient = openDriver();
   const driver = await driverClient.openV03();
-  return { binary, home, registration, operator, driver, driverClient, openDriver,
+  return { binary, home, kernel, registration, operator, driver, driverClient, openDriver,
     operatorId: operatorCredential.principalId, driverId: driverCredential.principalId };
 }
 
@@ -88,7 +92,7 @@ async function approve<Method extends GatedMethod>(fixture: Fixture, method: Met
   const receipt = join(fixture.home, `receipt-${id}.json`);
   await writeFile(request, JSON.stringify({ format: 1, operator: fixture.operatorId, kind: "operation", method, params, receipt }),
     { mode: 0o600, flag: "wx" });
-  await runOperatorPty(fixture.binary, fixture.home, ["approve", "--request", request], ["Passphrase: "], passphrase);
+  await runKernelPty(fixture.binary, fixture.home, ["operator", "approve", "--request", request], ["Passphrase: "], passphrase);
 }
 
 const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : process.platform !== "linux" ? "requires Linux" : undefined;
@@ -98,10 +102,10 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     await expect(x.operator.request("swarm.mode.begin", x.begin)).rejects.toMatchObject(approvalRequired);
   }, 30_000);
 
-  it.skipIf(!!operatorPtySkipReason)(`uses CLI grants for the fixture cutover and create, then completes a token-only Reset${operatorPtySkipReason ? ` (skipped: ${operatorPtySkipReason})` : ""}`, async () => {
+  it.skipIf(!!operatorPtySkipReason)(`recovers a token-only Reset and verifies the frozen manifest and offline CLI hand-back${operatorPtySkipReason ? ` (skipped: ${operatorPtySkipReason})` : ""}`, async () => {
     const x = await baselineFixture();
     const passphrase = randomBytes(24).toString("base64url");
-    await runOperatorPty(x.binary, x.home, ["passphrase", "set", "--id", x.operatorId],
+    await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", x.operatorId],
       ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
     await expect(x.operator.request("swarm.mode.begin", x.begin)).rejects.toMatchObject(approvalRequired);
     await approve(x, "swarm.mode.begin", x.begin, passphrase);
@@ -187,7 +191,8 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
       state: "paused", reason: "disconnected", intentId: reset.intentId,
     });
     await expect(gate.pending(fence)).resolves.toMatchObject({ claimId: reset.intentId });
-    const recoveryDriver = await x.openDriver().openV03();
+    const recoveryClient = x.openDriver();
+    const recoveryDriver = await recoveryClient.openV03();
     await expect(executor.recover(recoveryDriver)).resolves.toBe(true);
     await expect(gate.pending(fence)).resolves.toBeUndefined();
     expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -204,5 +209,71 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
       status: "committed", params_digest: contentDigest(serializeObject({ method, params }, FRAME_MAX, true)),
       result: { revoked: initial.session, session: { epoch: initial.session.epoch + 1 } },
     });
+
+    const mode = await x.operator.request("swarm.mode.get", x.swarm);
+    const stable = await fence.read();
+    const close = Date.now();
+    const rollback: KernelV03Params<"swarm.mode.begin"> = {
+      ...x.swarm, operation_id: "reset-fixture-drain", to: "native", native_mode: "shadow",
+      expected_mode_revision: mode.record.mode_revision, expected_policy_revision: mode.policy_revision,
+      expected_lineage_revision: mode.lineage_revision, expected_placement_revision: mode.record.placement_revision,
+      expected_driver_epoch: mode.record.driver_epoch, drain_timeout_ms: 60_000,
+      host: { control_revision: 1, worker_ref: "reset-fixture", barrier: { closed_at_ms: close, workers_quiesced: true } },
+    };
+    const offline: DowngradeRequest = {
+      ...x.swarm, operation_id: rollback.operation_id, native_mode: "shadow",
+      expected_mode_revision: rollback.expected_mode_revision, expected_policy_revision: rollback.expected_policy_revision,
+      expected_lineage_revision: rollback.expected_lineage_revision, expected_placement_revision: rollback.expected_placement_revision,
+      expected_driver_epoch: rollback.expected_driver_epoch,
+    };
+    await approve(x, "swarm.mode.begin", rollback, passphrase);
+    await fence.advance(stable.revision, { phase: "requested", plan: {
+      operationId: rollback.operation_id, target: "shadow", expected: stable.revisions,
+      approvalExpiresAt: close + 60_000,
+      paramsDigest: contentDigest(serializeObject({ method: "swarm.downgrade", params: offline }, FRAME_MAX, true)),
+      policyDigest: approved.policy_digest,
+      lineageDigest: digest, differencesDigest: digest,
+    } });
+    const blocked = await fence.advance(stable.revision + 1, { phase: "blocking", barrier: { closedAt: close, deadline: close + 60_000 } });
+    const drain = await x.operator.request("swarm.mode.begin", rollback);
+    const settling = await fence.advance(blocked.revision, { phase: "settling", settlement: {
+      manifestDigest: drain.manifest_digest, quiescenceProof: digest, dispositions: [],
+    } });
+    const verified = await readPendingNativeTransition(fence, x.operator, settling.revision);
+    expect(verified.begin).toEqual(drain);
+    expect(verified.items).toHaveLength(drain.manifest_count);
+    expect(settlementManifestDigest(verified.items)).toBe(drain.manifest_digest);
+
+    const awaiting = await fence.advance(settling.revision, { phase: "awaiting_receipt" });
+    const handback = await consumeOfflineDowngrade(fence, awaiting.revision, offline, async () => {
+      // This isolated fixture owns its only Driver and can prove it holds no pending effect.
+      recoveryClient.close();
+      if (!attachment.signal.aborted || await gate.pending(fence)) return false;
+      await x.kernel.stop();
+      return true;
+    }, {
+      async downgrade(scope, params) {
+        const request = join(scope.kernelHome, "offline-request.json");
+        const receipt = join(scope.kernelHome, "offline-receipt.json");
+        const output = join(scope.kernelHome, "offline-result.json");
+        await writeFile(request, JSON.stringify({
+          format: 1, operator: x.operatorId, kind: "operation", method: "swarm.downgrade", params, receipt,
+        }), { mode: 0o600, flag: "wx" });
+        await runKernelPty(x.binary, scope.kernelHome, ["swarm", "downgrade", "--request", request, "--receipt", receipt],
+          ["Passphrase: "], passphrase, output);
+        return { receipt: await readFile(receipt), record: await readFile(output) };
+      },
+      async consume(scope, receipt, consumerOperationId) {
+        const { stdout } = await exec(x.binary, [
+          "--home", scope.kernelHome, "swarm", "receipt", "consume", "--receipt-id", receipt.receipt_id,
+          "--swarm", receipt.swarm_id, "--operation-id", receipt.operation_id, "--digest", receipt.handback_digest,
+          "--consumer-operation-id", consumerOperationId,
+        ], { cwd: scope.kernelHome, timeout: 10_000, maxBuffer: FRAME_MAX });
+        return Buffer.from(stdout);
+      },
+    });
+    expect(handback.handback.header).toMatchObject({ offline: true, operation_id: offline.operation_id });
+    expect(handback.consumed).not.toBeNull();
+    await expect(fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt" });
   }, 100_000);
 });

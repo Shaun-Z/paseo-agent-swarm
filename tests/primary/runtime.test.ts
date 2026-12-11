@@ -1,12 +1,12 @@
 import * as childProcess from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
 import { FenceStore } from "../../server/primary/fence-store";
-import { initializeWorkerGenerations } from "../../server/primary/generation";
+import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { applyResearch, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
 import { ControlStore } from "../../server/shadow/control-store";
@@ -182,6 +182,64 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
       await expect(resetResearchMember(input, x.f.ctx, route)).rejects.toMatchObject({ reason: "reset_not_wired" });
       for (const directory of [generations, witness]) expect((await readdir(directory)).sort()).toEqual(["1.slot", "identity"]);
     }
+  });
+
+  it("requires a fresh worker to exceed the kernel generation and reuses only its own equal slot", async () => {
+    const x = await fixture("primary");
+    const route = x.runtime();
+    const generations = join(x.paths.control, "worker-generations");
+    const witness = join(x.paths.control, "worker-generation-witness");
+    const reset = () => resetResearchMember(input, x.f.ctx, route);
+
+    x.authority.record.worker_generation = 1;
+    await expect(reset()).rejects.toMatchObject({ reason: "generation_mismatch" });
+    for (const directory of [generations, witness]) expect(await readdir(directory)).toEqual(["identity"]);
+
+    const control = await new ControlStore(x.paths).refresh(x.f.ctx.paseo, { readOnly: true });
+    await expect(WorkerGeneration.start(x.paths.control, control)).resolves.toMatchObject({ number: 1 });
+    await expect(reset()).rejects.toMatchObject({ reason: "reset_not_wired" });
+
+    x.authority.record.worker_generation = 2;
+    await expect(reset()).rejects.toMatchObject({ reason: "reset_not_wired" });
+    x.authority.record.worker_generation = 3;
+    await expect(reset()).rejects.toMatchObject({ reason: "generation_mismatch" });
+    for (const directory of [generations, witness]) {
+      expect((await readdir(directory)).sort()).toEqual(["1.slot", "2.slot", "identity"]);
+    }
+  });
+
+  it.each([
+    ["auth-refused", ["hello", "auth"]],
+    ["malformed-authority", ["hello", "auth", "swarm.mode.get"]],
+  ] as const)("leaves generation evidence unchanged on %s", async (failure, frames) => {
+    const x = await fixture("primary");
+    x.open.mockRestore();
+    const peer = await fakeKernel({
+      discovery: { versions: ["0.3"] },
+      hello(frame, connection) {
+        connection.reply({ id: frame.id, result: signedHello(frame.params as Hello, { version: "0.3", node_id: nodeId }) });
+      },
+      ...(failure === "auth-refused" && {
+        auth(frame, connection) {
+          connection.reply({ id: frame.id, error: { code: "unauthenticated", message: "Fixture refusal" } });
+        },
+      }),
+      request(frame, connection) {
+        connection.reply({ id: frame.id, result: { record: "malformed" } });
+      },
+    });
+    await writeFile(join(x.values.kernelHome!, "discovery.json"), JSON.stringify(peer.discovery), { mode: 0o600 });
+    const generationEvidence = () => Promise.all(["worker-generations", "worker-generation-witness"].map(async name => {
+      const directory = join(x.paths.control, name);
+      const files = (await readdir(directory)).sort();
+      return Promise.all(files.map(async file => ({ file, bytes: await readFile(join(directory, file), "utf8") })));
+    }));
+    const before = await generationEvidence();
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "kernel_unavailable" });
+    expect(await generationEvidence()).toEqual(before);
+    expect(peer.received).toHaveLength(1);
+    expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(frames);
+    expect(x.f.creates).toEqual([]);
   });
 
   it("retries a failed worker allocation after the namespace is repaired", async () => {

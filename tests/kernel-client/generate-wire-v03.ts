@@ -166,6 +166,8 @@ export function generateWireV03() {
       if (schema.maximum !== undefined) expression += `.max(${schema.maximum})`;
     } else if (schema.type === "boolean") {
       expression = "z.boolean()";
+    } else if (schema.type === "null") {
+      expression = "z.null()";
     } else if (schema.type) {
       throw new Error(`Unsupported schema type: ${schema.type}`);
     }
@@ -192,6 +194,8 @@ export function generateWireV03() {
   }
   const find = (name: string) => documents.find(document => document.name === name)!;
   const lifecycleEvent = reference(find("events"), "/$defs/lifecycle.available.params");
+  const cliDefinitions = ["downgrade_request", "downgrade_receipt", "handback_record"].map(key =>
+    `  ${key}: ${reference(find("authority"), `/$defs/${key}`)},`);
   const reasons = ["forbidden", "conflict", "invalid_params"].map(code =>
     `  ${code}: ${reference(find("error"), `/$defs/${code}_data`)},`);
   return `// Generated from kernel/protocol/schema/*.json. Edit the protocol schemas instead.
@@ -205,6 +209,10 @@ ${[...definitions].map(([name, definition]) => `const ${name} = ${definition};`)
 
 export const wireV03 = {
 ${registry.join("\n")}
+} as const;
+
+export const downgradeCliV03 = {
+${cliDefinitions.join("\n")}
 } as const;
 
 export const wireReasonsV03 = {

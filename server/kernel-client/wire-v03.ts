@@ -1093,6 +1093,44 @@ const session_session_bind_result = z.strictObject({
 
 const events_lifecycle_available_params = common_empty;
 
+const authority_downgrade_request = z.strictObject({
+  swarm_id: common_swarm_id,
+  operation_id: common_operation_id,
+  native_mode: common_native_mode,
+  expected_mode_revision: common_uint53,
+  expected_policy_revision: common_uint53,
+  expected_lineage_revision: common_uint53,
+  expected_placement_revision: common_uint53,
+  expected_driver_epoch: common_uint53,
+});
+
+const authority_downgrade_receipt = z.strictObject({
+  format: z.literal(1),
+  receipt_id: common_handback_id,
+  swarm_id: common_swarm_id,
+  operation_id: common_operation_id,
+  handback_digest: common_digest,
+});
+
+const authority_handback_record = z.strictObject({
+  format: z.literal(1),
+  handback: z.strictObject({
+    header: authority_handback_header,
+    policy: policy_policy,
+    lineage: z.array(lifecycle_lineage_record).max(1791),
+    intents: z.array(authority_handback_intent).max(2815),
+    deliveries: z.array(authority_handback_delivery).max(4096),
+  }),
+  handback_digest: common_digest,
+  consumed: z.xor([
+    z.null(),
+    z.strictObject({
+      consumed_at_ms: common_timestamp_ms,
+      consumer_operation_id: common_operation_id,
+    }),
+  ]),
+});
+
 const error_forbidden_data = z.strictObject({
   reason: z.enum(["approval_required","not_live","not_granted","delegation_exceeds","invalid_chain","not_ancestor","configured_target"]),
 });
@@ -1144,6 +1182,12 @@ export const wireV03 = {
   "message.get": { params: message_message_get_params, result: message_message_get_result },
   "message.list": { params: message_message_list_params, result: message_message_list_result },
   "session.bind": { params: session_session_bind_params, result: session_session_bind_result },
+} as const;
+
+export const downgradeCliV03 = {
+  downgrade_request: authority_downgrade_request,
+  downgrade_receipt: authority_downgrade_receipt,
+  handback_record: authority_handback_record,
 } as const;
 
 export const wireReasonsV03 = {

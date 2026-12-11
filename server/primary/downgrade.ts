@@ -1,0 +1,110 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { decodeObject, FRAME_MAX, serializeObject } from "../kernel-client/framing";
+import { downgradeCliV03 } from "../kernel-client/wire-v03";
+import { EffectsBlocked } from "./attachment";
+import { contentDigest } from "./content-bundles";
+import type { FenceScope, FenceStore } from "./fence-store";
+
+export type DowngradeRequest = z.output<typeof downgradeCliV03.downgrade_request>;
+type Receipt = z.output<typeof downgradeCliV03.downgrade_receipt>;
+type Handback = z.output<typeof downgradeCliV03.handback_record>;
+const recordLimit = 32 * FRAME_MAX;
+const receiptLimit = 4 * 1024;
+
+/** Implemented by the pinned CLI boundary. It may resume the same durable request. */
+export interface OfflineDowngradeCli {
+  downgrade(scope: Readonly<FenceScope>, request: Readonly<DowngradeRequest>): Promise<{ receipt: Uint8Array; record: Uint8Array }>;
+  consume(scope: Readonly<FenceScope>, receipt: Readonly<Receipt>, consumerOperationId: string): Promise<Uint8Array>;
+}
+
+function readBoundary<T>(codec: z.ZodType<T>, bytes: Uint8Array, limit: number): T {
+  if (bytes.byteLength > limit) throw new EffectsBlocked("invalid_handback");
+  try { return codec.parse(decodeObject(bytes)); }
+  catch { throw new EffectsBlocked("invalid_handback"); }
+}
+
+function digestHandback({ deliveries, header, intents, lineage, policy }: Handback["handback"]) {
+  const { handback_digest: _digest, consumed: _consumed, ...storedHeader } = header;
+  const hash = createHash("sha256");
+  const canonical = (value: Record<string, unknown>) => serializeObject(value, FRAME_MAX, true);
+  function list(key: string, items: Record<string, unknown>[]) {
+    hash.update(`"${key}":[`);
+    for (const [index, item] of items.entries()) {
+      if (index) hash.update(",");
+      hash.update(canonical(item));
+    }
+    hash.update("],");
+  }
+  hash.update("{");
+  list("deliveries", deliveries);
+  hash.update(`"header":${canonical(storedHeader)},`);
+  list("intents", intents);
+  list("lineage", lineage);
+  hash.update(`"policy":${canonical(policy)}}`);
+  return "sha256:" + hash.digest("hex");
+}
+
+function verifyOfflineRecord(bytes: Uint8Array, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) {
+  const result = readBoundary(downgradeCliV03.handback_record, bytes, recordLimit);
+  const { header } = result.handback;
+  const { revisions } = header;
+  const consumed = result.consumed;
+  const consumptionMatches = header.consumed && consumed
+    ? header.consumed.consumer_operation_id === consumed.consumer_operation_id &&
+      header.consumed.consumed_at_ms === consumed.consumed_at_ms
+    : header.consumed === undefined && consumed === null;
+  if (!consumptionMatches || !header.offline || header.transition_id || header.handback_id !== receipt.receipt_id || header.node_id !== scope.nodeId ||
+      header.swarm_id !== request.swarm_id || header.operation_id !== request.operation_id ||
+      result.handback_digest !== receipt.handback_digest || header.handback_digest !== receipt.handback_digest ||
+      revisions.mode_revision.before !== request.expected_mode_revision || revisions.mode_revision.after !== request.expected_mode_revision + 1 ||
+      revisions.policy_revision.before !== request.expected_policy_revision || revisions.policy_revision.after !== request.expected_policy_revision ||
+      revisions.lineage_revision.before !== request.expected_lineage_revision ||
+      revisions.placement_revision.before !== request.expected_placement_revision ||
+      revisions.placement_revision.after !== request.expected_placement_revision ||
+      revisions.driver_epoch.before !== request.expected_driver_epoch || revisions.driver_epoch.after !== request.expected_driver_epoch + 1 ||
+      digestHandback(result.handback) !== receipt.handback_digest) throw new EffectsBlocked("handback_mismatch");
+  return result;
+}
+
+/** Collect verified hand-back evidence with admission closed. Publication remains a separate reconciliation step. */
+export async function consumeOfflineDowngrade(fence: FenceStore, revision: number, input: unknown,
+  stopAndQuiesceDriver: (scope: Readonly<FenceScope>) => Promise<boolean>, cli: OfflineDowngradeCli,
+) {
+  const decoded = downgradeCliV03.downgrade_request.safeParse(input);
+  if (!decoded.success) throw new EffectsBlocked("invalid_downgrade_request");
+  const request = Object.freeze(decoded.data);
+  const verifyFence = async () => {
+    const record = await fence.read();
+    if (record.revision !== revision || record.phase !== "awaiting_receipt" || record.mode !== "kernel_primary" ||
+        record.plan.target !== request.native_mode || fence.scope.swarmId !== request.swarm_id ||
+        record.plan.operationId !== request.operation_id || record.plan.expected.control !== fence.controlRevision() ||
+        record.plan.expected.mode !== request.expected_mode_revision || record.plan.expected.policy !== request.expected_policy_revision ||
+        record.plan.expected.lineage !== request.expected_lineage_revision || record.plan.expected.placement !== request.expected_placement_revision ||
+        record.plan.expected.driver !== request.expected_driver_epoch ||
+        record.plan.paramsDigest !== contentDigest(serializeObject({ method: "swarm.downgrade", params: request }, FRAME_MAX, true))) {
+      throw new EffectsBlocked("fence_changed");
+    }
+  };
+  await verifyFence();
+  if (!await stopAndQuiesceDriver(fence.scope).catch(() => false)) throw new EffectsBlocked("driver_not_quiesced");
+  await verifyFence();
+
+  const output = await cli.downgrade(fence.scope, request);
+  const receipt = Object.freeze(readBoundary(downgradeCliV03.downgrade_receipt, output.receipt, receiptLimit));
+  if (receipt.swarm_id !== request.swarm_id || receipt.operation_id !== request.operation_id) {
+    throw new EffectsBlocked("handback_mismatch");
+  }
+  const first = verifyOfflineRecord(output.record, receipt, fence.scope, request);
+  // Stable across retries in this installation, including loss of the consume reply.
+  const consumerOperationId = "handback:" + contentDigest(JSON.stringify([fence.scope.installation, request.operation_id])).slice(7);
+  if (first.consumed && first.consumed.consumer_operation_id !== consumerOperationId) {
+    throw new EffectsBlocked("handback_already_consumed");
+  }
+  await verifyFence();
+  const result = verifyOfflineRecord(await cli.consume(fence.scope, receipt, consumerOperationId), receipt, fence.scope, request);
+  if (result.consumed?.consumer_operation_id !== consumerOperationId) throw new EffectsBlocked("handback_mismatch");
+  await verifyFence();
+  return result;
+}
+

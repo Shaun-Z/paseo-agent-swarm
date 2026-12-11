@@ -14,12 +14,13 @@ export const operatorPtySkipReason = process.platform !== "linux" ? "requires Li
 const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
 
 /** Talks to the real CLI TTY using synthetic secrets. Never print its transcript. */
-export async function runOperatorPty(binary: string, home: string, args: readonly string[],
-  prompts: readonly string[], passphrase: string,
+export async function runKernelPty(binary: string, home: string, args: readonly string[],
+  prompts: readonly string[], passphrase: string, stdoutFile?: string,
 ) {
   if (!script || !tty || !stty || operatorPtySkipReason) throw new Error(operatorPtySkipReason ?? "No PTY tool.");
-  const cli = [binary, "--home", home, "operator", ...args].map(quote).join(" ");
-  const command = `printf 'Kernel test terminal: '; ${quote(tty)} && exec ${cli}`;
+  const cli = [binary, "--home", home, ...args].map(quote).join(" ");
+  const redirect = stdoutFile ? ` > ${quote(stdoutFile)}` : "";
+  const command = `umask 077; printf 'Kernel test terminal: '; ${quote(tty)} && exec ${cli}${redirect}`;
   const child = spawn(script, ["-q", "-e", "-E", "never", "-c", command, "/dev/null"], {
     cwd: home, env: { ...process.env, LC_ALL: "C", SHELL: "/bin/sh" },
     stdio: ["pipe", "pipe", "pipe"],

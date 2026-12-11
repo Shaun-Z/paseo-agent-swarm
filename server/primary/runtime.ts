@@ -189,7 +189,9 @@ export class PrimaryRuntime {
   }
 
   async #workerFor(root: string, snapshot: Extract<ControlSnapshot, { state: "ready" }>, minimum: number) {
-    const allocation = this.#worker ??= WorkerGeneration.start(root, snapshot, minimum);
+    // This worker may reuse its own identity. A fresh worker must advance the
+    // kernel's generation so attach cannot be mistaken for someone else's reconnect.
+    const allocation = this.#worker ??= WorkerGeneration.start(root, snapshot, minimum + 1);
     const worker = await allocation.catch(() => {
       if (this.#worker === allocation) this.#worker = undefined;
       throw new PrimaryUnavailable("generation_mismatch");

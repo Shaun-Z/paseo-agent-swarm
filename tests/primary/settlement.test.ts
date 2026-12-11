@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { KernelClient, type KernelV03Connection, type KernelV03Params } from "../../server/kernel-client";
+import { KernelClient, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../../server/kernel-client";
 import { AttachmentManager, sessionBindingKey } from "../../server/primary/attachment";
 import { finishEffectRelease } from "../../server/primary/effect-release";
 import { EffectGate, type NativeClaim } from "../../server/primary/effect-gate";
@@ -15,7 +15,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import type { Intent } from "../../server/primary/intent-executor";
 import { hasCompactedOperation, JournalRetention } from "../../server/primary/journal-retention";
 import {
-  PendingMarkerSettlement, SettlementLane, settlementManifestDigest,
+  PendingMarkerSettlement, readNativeTransitionManifest, SettlementLane, settlementManifestDigest,
   type ExclusiveReleaseHost, type MarkerApproval, type NativeSettlementAdapter, type SettlementClock, type SettlementItem,
 } from "../../server/primary/settlement";
 import { ApprovalStore } from "../../server/shadow/approvals";
@@ -87,12 +87,15 @@ function item(item_ref: string, state: SettlementItem["state"], details: Partial
   };
 }
 
-async function fixture(primary = false) {
+type ManifestPage = KernelV03Result<"swarm.mode.manifest">;
+
+async function fixture(primary = false, manifestPages: readonly (ManifestPage | "stale_cursor")[] = []) {
   const root = await mkdtemp(join(tmpdir(), "primary-settlement-"));
   rootPaths.push(root);
   const clock = clockFixture();
   const submitted = new Map<string, SettleItem>();
   const settleRequests: KernelV03Params<"swarm.mode.settle">[] = [];
+  const manifestRequests: KernelV03Params<"swarm.mode.manifest">[] = [];
   const lookupRequests: KernelV03Params<"operation.lookup">[] = [];
   const operationProof = new Map<string, string>();
   type SettleItem = KernelV03Params<"swarm.mode.settle">["items"][number];
@@ -116,6 +119,17 @@ async function fixture(primary = false) {
         ...(!primary && { transition: { transition_id: transitionId, operation_id: "switch-operation",
           from: "native", to: "kernel", phase: "fencing_in", started_at_ms: 1000, drain_deadline_ms: 90_000 } }),
       }, policy_revision: 1, lineage_revision: 0 });
+      if (request.method === "swarm.mode.manifest") {
+        const page = manifestPages[manifestRequests.length];
+        manifestRequests.push(request.params as KernelV03Params<"swarm.mode.manifest">);
+        if (page === "stale_cursor") return connection.reply({ id: request.id, error: {
+          code: "invalid_params", message: "cursor is not valid for these params",
+        } });
+        if (!page) return connection.reply({ id: request.id, error: {
+          code: "conflict", message: "Transition closed", data: { reason: "transition_closed" },
+        } });
+        return respond(page);
+      }
       if (request.method === "swarm.mode.settle") {
         const params = request.params as KernelV03Params<"swarm.mode.settle">;
         settleRequests.push(params);
@@ -194,7 +208,7 @@ async function fixture(primary = false) {
     return new AttachmentManager(worker, nodeId, () => driver.openV03(), undefined, () => 1000).attach(swarmId, 1);
   }
 
-  return { root, connection, operator, driver, fence, gate, lane, freeze, attach, submitted, settleRequests, lookupRequests, operationProof, lifecycle,
+  return { root, connection, operator, driver, fence, gate, lane, freeze, attach, submitted, settleRequests, manifestRequests, lookupRequests, operationProof, lifecycle,
     clock, loseReply() { loseSettle = true; } };
 }
 
@@ -209,6 +223,75 @@ const fenced = () => true;
 const unattempted = { state: "not_attempted", evidence: "durable-native-no-attempt" } as const;
 
 // Private records really fsync; the clock budget is fully controlled by the tests.
+describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
+  const message = { item_ref: deliveryId, kind: "message", state_at_begin: "queued", state: "handed_off",
+    outcome_unknown_at_begin: false, outcome_unknown: false } as const;
+  const intent = { item_ref: intentId, kind: "intent", state_at_begin: "dispatching", state: "uncertain",
+    outcome_unknown_at_begin: false, outcome_unknown: true } as const;
+  const begin = {
+    transition_id: transitionId, phase: "draining_out", drain_deadline_ms: 90_000, driver_epoch: 1,
+    manifest_count: 2, manifest_digest: settlementManifestDigest([message, intent]),
+  } as const;
+  const page: ManifestPage = {
+    transition_id: transitionId, to: "native", phase: "draining_out",
+    manifest_count: begin.manifest_count, manifest_digest: begin.manifest_digest, items: [message],
+    next_cursor: "second", as_of: {
+      mode_revision: 1, policy_revision: 1, lineage_revision: 0, placement_revision: 2, driver_epoch: 1, read_at_ms: 1000,
+    },
+  };
+  const { next_cursor: _cursor, ...pageBase } = page;
+  const lastPage: ManifestPage = { ...pageBase, items: [intent], as_of: { ...page.as_of, policy_revision: 2 } };
+
+  it("follows opaque cursors and verifies identities even if current state revisions advance", async () => {
+    const x = await fixture(true, [page, lastPage]);
+    await expect(readNativeTransitionManifest(x.fence, x.connection, begin)).resolves.toEqual([message, intent]);
+    expect(x.manifestRequests).toEqual([
+      { swarm_id: swarmId, transition_id: transitionId },
+      { swarm_id: swarmId, transition_id: transitionId, cursor: "second" },
+    ]);
+  });
+
+  it("accepts a complete empty frozen manifest", async () => {
+    const empty = { ...begin, manifest_count: 0, manifest_digest: settlementManifestDigest([]) };
+    const x = await fixture(true, [{ ...pageBase, manifest_count: 0, manifest_digest: empty.manifest_digest, items: [] }]);
+    await expect(readNativeTransitionManifest(x.fence, x.connection, empty)).resolves.toEqual([]);
+  });
+
+  it.each([
+    ["missing last row", [page, { ...lastPage, items: [] }]],
+    ["different item with same count", [page, { ...lastPage, items: [{ ...intent, item_ref: "other-intent" }] }]],
+    ["repeated item", [page, { ...lastPage, items: [message] }]],
+    ["changed begin digest", [page, { ...lastPage, manifest_digest: digest }]],
+    ["wrong direction", [{ ...pageBase, to: "kernel", phase: "fencing_in", items: [], recorded: 0 }]],
+    ["empty page with another cursor", [{ ...page, items: [] }]],
+    ["repeated cursor", [page, { ...lastPage, next_cursor: "second" }]],
+  ] satisfies [string, ManifestPage[]][])("refuses %s", async (_label, pages) => {
+    const x = await fixture(true, pages);
+    await expect(readNativeTransitionManifest(x.fence, x.connection, begin)).rejects.toMatchObject({ reason: "manifest_mismatch" });
+  });
+
+  it("discards partial pages and restarts cursorless once on a stale cursor", async () => {
+    const freshMessage = { ...message, state: "failed" as const };
+    const x = await fixture(true, [page, "stale_cursor", { ...page, next_cursor: "fresh", items: [freshMessage] }, lastPage]);
+    await expect(readNativeTransitionManifest(x.fence, x.connection, begin)).resolves.toEqual([freshMessage, intent]);
+    expect(x.manifestRequests.map(params => params.cursor)).toEqual([undefined, "second", undefined, "fresh"]);
+  });
+
+  it.each([
+    ["cursorless refusal", ["stale_cursor"]],
+    ["second stale cursor", [page, "stale_cursor", page, "stale_cursor"]],
+  ] satisfies [string, (ManifestPage | "stale_cursor")[]][])("surfaces the %s", async (_label, pages) => {
+    const x = await fixture(true, pages);
+    await expect(readNativeTransitionManifest(x.fence, x.connection, begin)).rejects.toMatchObject({ code: "invalid_params" });
+    expect(x.manifestRequests).toHaveLength(pages.length);
+  });
+
+  it("preserves the closed-transition refusal for hand-back recovery", async () => {
+    const x = await fixture(true);
+    await expect(readNativeTransitionManifest(x.fence, x.connection, begin)).rejects.toMatchObject({ reason: "transition_closed" });
+  });
+});
+
 describe("frozen settlement lane", { timeout: 15_000 }, () => {
   it("settles each old admission class and pages abandoned and uncertain separately", async () => {
     const x = await fixture();

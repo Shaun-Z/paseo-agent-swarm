@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import type { KernelV03Connection, KernelV03Params, KernelV03Result } from "../kernel-client";
+import { KernelClientError, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { wireV03 } from "../kernel-client/wire-v03";
 import type { ApprovalStore } from "../shadow/approvals";
@@ -95,6 +95,86 @@ export function settlementManifestDigest(items: readonly Pick<SettlementItem, "i
     left.item_ref < right.item_ref ? -1 : left.item_ref > right.item_ref ? 1 : 0);
   // Opaque refs are ASCII, so this is both byte order and code-unit order.
   return "sha256:" + hash(JSON.stringify(identities));
+}
+
+type BeginResult = KernelV03Result<"swarm.mode.begin">;
+type ManifestPage = KernelV03Result<"swarm.mode.manifest">;
+type FrozenKernelItem = Extract<ManifestPage["items"][number], { state_at_begin: string }>;
+
+// SPEC §14.9/§14.10 bounds the frozen delivery and intent sets separately.
+const maximumNativeManifest = 4_096 + 1_791;
+
+/** Verify the full frozen item set. Current states are observations from separate reads. */
+export async function readNativeTransitionManifest(fence: FenceStore, connection: KernelV03Connection, begin: BeginResult) {
+  pinnedOperator(fence, connection);
+  const revision = fence.controlRevision();
+  const { transition_id, manifest_digest, manifest_count } = begin;
+  if (begin.phase !== "draining_out" || manifest_count > maximumNativeManifest) throw new EffectsBlocked("manifest_mismatch");
+
+  const items: FrozenKernelItem[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  let restarted = false;
+  for (;;) {
+    let page: ManifestPage;
+    try {
+      page = await connection.request("swarm.mode.manifest", {
+        swarm_id: fence.scope.swarmId, transition_id, ...(cursor && { cursor }),
+      });
+    } catch (error) {
+      if (!cursor || restarted || !(error instanceof KernelClientError) || error.code !== "invalid_params") throw error;
+      restarted = true;
+      cursor = undefined;
+      items.length = 0;
+      cursors.clear();
+      continue;
+    }
+    if (connection.signal.aborted || fence.controlRevision() !== revision ||
+        page.transition_id !== transition_id || page.to !== "native" || page.phase !== "draining_out" ||
+        page.manifest_digest !== manifest_digest || page.manifest_count !== manifest_count || page.recorded !== undefined ||
+        items.length + page.items.length > manifest_count) throw new EffectsBlocked("manifest_mismatch");
+    for (const item of page.items) {
+      if (!("state_at_begin" in item) || (items.length && items[items.length - 1]!.item_ref >= item.item_ref)) {
+        throw new EffectsBlocked("manifest_mismatch");
+      }
+      items.push(item);
+    }
+    cursor = page.next_cursor;
+    if (!cursor) break;
+    if (!page.items.length || cursors.has(cursor)) throw new EffectsBlocked("manifest_mismatch");
+    cursors.add(cursor);
+  }
+
+  if (items.length !== manifest_count || settlementManifestDigest(items) !== manifest_digest) {
+    throw new EffectsBlocked("manifest_mismatch");
+  }
+  return items;
+}
+
+/** Resume a draining-out transition from its original begin result before doing hand-back work. */
+export async function readPendingNativeTransition(fence: FenceStore, connection: KernelV03Connection, revision: number) {
+  pinnedOperator(fence, connection);
+  const record = await fence.read();
+  const scope = { swarm_id: fence.scope.swarmId };
+  if (record.revision !== revision || record.mode !== "kernel_primary" ||
+      (record.phase !== "settling" && record.phase !== "awaiting_receipt") ||
+      record.plan.target === "kernel_primary") throw new EffectsBlocked("fence_changed");
+
+  const live = await connection.request("swarm.mode.get", scope);
+  const transition = live.record.transition;
+  if (live.record.authority !== "kernel" || live.record.mode_revision !== record.plan.expected.mode ||
+      transition?.phase !== "draining_out" || transition.operation_id !== record.plan.operationId) {
+    throw new EffectsBlocked("transition_changed");
+  }
+  const lookup = await connection.request("operation.lookup", { method: "swarm.mode.begin", operation_id: record.plan.operationId });
+  const begin = lookup.status === "committed" ? wireV03["swarm.mode.begin"].result.safeParse(lookup.result) : undefined;
+  if (!begin?.success || begin.data.transition_id !== transition.transition_id ||
+      begin.data.drain_deadline_ms !== transition.drain_deadline_ms ||
+      begin.data.manifest_digest !== record.settlement.manifestDigest) throw new EffectsBlocked("manifest_mismatch");
+
+  const items = await readNativeTransitionManifest(fence, connection, begin.data);
+  if ((await fence.read()).revision !== revision) throw new EffectsBlocked("fence_changed");
+  return { begin: begin.data, items };
 }
 
 async function optionalRead(path: string, limit: number) {
