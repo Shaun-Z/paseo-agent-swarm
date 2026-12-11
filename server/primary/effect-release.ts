@@ -57,7 +57,7 @@ async function processStart(pid: number) {
   return started;
 }
 
-async function processIdentity() {
+export async function processIdentity() {
   const [boot, namespace, started, procSelf] = await Promise.all([
     readFile("/proc/sys/kernel/random/boot_id", "utf8"),
     readlink("/proc/self/ns/pid"),

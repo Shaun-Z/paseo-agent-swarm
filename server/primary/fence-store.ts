@@ -53,6 +53,7 @@ export type FenceScope = z.infer<typeof scope>;
 export type FenceRecord = z.infer<typeof record>;
 export type FenceRevisions = z.infer<typeof revisions>;
 export type FencePlan = z.infer<typeof plan>;
+export class FenceInstallationMismatch extends Error {}
 type Checkpoint = z.infer<typeof checkpoint>;
 type ModeResult = KernelV03Result<"swarm.mode.get">;
 type CommitResult = KernelV03Result<"swarm.mode.commit">;
@@ -286,6 +287,9 @@ export class FenceStore {
       if (name !== `${expected}.checkpoint`) throw new Error("The local fence checkpoint sequence is broken.");
       const bytes = await privateRead(join(this.directory, name), limit);
       const value = checkpoint.parse(JSON.parse(bytes));
+      if (value.record.scope.installation !== this.scope.installation) {
+        throw new FenceInstallationMismatch("The local fence belongs to a different installation.");
+      }
       if (value.record.revision !== expected || JSON.stringify(value.record.scope) !== JSON.stringify(this.scope) ||
           value.previous !== (top ? hash(top.bytes) : null) ||
           this.#seen?.revision === expected && this.#seen.digest !== hash(bytes)) {

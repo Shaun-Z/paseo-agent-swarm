@@ -29,6 +29,8 @@ const enrolmentSchema = z.strictObject({
     scope: shadowScope.optional() }).optional(),
   pendingBaseline: z.strictObject({ operationId: z.uuid(), policyDigest: z.string(), sourceDigest: z.string(),
     appliedSourceDigest: z.string().optional(), observedFrom: revision }).optional(),
+  // Set before closing native admission and retained until verified hand-back.
+  primaryFence: z.literal(true).optional(),
   retired: z.boolean().optional(),
 });
 
@@ -98,9 +100,9 @@ export class ControlStore {
     }).catch(() => {});
   }
 
-  refresh(paseo: Api) {
+  refresh(paseo: Api, { readOnly = false } = {}) {
     return this.#serial(async () => {
-      try { return await this.#load(paseo); }
+      try { return await this.#load(paseo, readOnly); }
       catch { return this.#snapshot = { state: "unavailable" } as const; }
     });
   }
@@ -149,7 +151,7 @@ export class ControlStore {
     return next;
   }
 
-  async #load(paseo: Api): Promise<ControlSnapshot> {
+  async #load(paseo: Api, readOnly = false): Promise<ControlSnapshot> {
     const marker = await privateRead(this.paths.marker, 128).catch(async error => {
       if (missing(error) && !this.#last) return null;
       await this.protect?.();
@@ -174,7 +176,10 @@ export class ControlStore {
       index.revision < last.revision || (index.revision === last.revision && sha256 !== last.sha256)))) {
       throw new Error("The kernel control index was rolled back or replaced.");
     }
-    if (index.revision > durable.revision) await this.#commitWatermark(index, bytes, true);
+    if (index.revision > durable.revision) {
+      if (readOnly) throw new Error("The kernel control revision is not yet witnessed.");
+      await this.#commitWatermark(index, bytes, true);
+    }
     else this.#publish(index, sha256);
     return this.#snapshot;
   }

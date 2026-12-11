@@ -1,0 +1,216 @@
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
+import { FenceStore } from "../../server/primary/fence-store";
+import { initializeWorkerGenerations } from "../../server/primary/generation";
+import { PrimaryRuntime } from "../../server/primary/runtime";
+import { applyResearch, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
+import { ControlStore } from "../../server/shadow/control-store";
+import { shadowPaths } from "../../server/shadow/paths";
+import { teamFixture } from "../fixtures/research";
+import { createServerFixture } from "../fixtures/team-server";
+import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
+import type { Hello } from "../../server/kernel-client/handshake";
+
+const cleanups: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
+});
+
+const suffix = "0".repeat(26);
+const nodeId = `node_${suffix}`;
+const swarmId = `swarm_${suffix}`;
+const input = { workspaceId: "wks", memberId: "lead" };
+const token = Buffer.alloc(32, 7).toString("base64url");
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: boolean; foreign?: boolean; storage?: boolean } = {}) {
+  const f = await createServerFixture();
+  cleanups.push(f.cleanup);
+  const home = await realpath(await mkdtemp(join(tmpdir(), "primary-reset-")));
+  cleanups.push(() => rm(home, { recursive: true, force: true }));
+  const paths = shadowPaths(home)!;
+  const values: { kernelHome?: string; operatorTokenPath?: string; binaryPath?: string; binarySha256?: string } = {};
+  const storage = vi.fn(async () => options.storage !== false);
+  const runtime = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values }) }, paths, storage);
+  const store = new ControlStore(paths);
+  const paseo = f.ctx.paseo;
+  const authority: KernelV03Result<"swarm.mode.get"> = {
+    record: { authority: "kernel", native_mode: "shadow", mode_revision: 1, driver_epoch: 1, worker_generation: 0,
+      placement_revision: 1, placement: { project_ref: "prj_1", workspace_ref: "wks" } },
+    policy_revision: 1, lineage_revision: 1,
+  };
+  const request = vi.fn(async (_method: string, _params: unknown) => authority);
+  const session = { nodeId, version: "0.3", instanceId: `inst_${suffix}`, maxFrame: 65536,
+    capabilities: [], scopes: [], principal: { kind: "operator", id: `op_${suffix}` }, peer: { transport: "unix" },
+  } satisfies KernelSession;
+  const open = vi.spyOn(KernelClient.prototype, "openV03").mockImplementation(async () => ({
+    kernelHome: values.kernelHome!,
+    session,
+    request,
+    signal: new AbortController().signal,
+  } as KernelV03Connection));
+
+  let fence: FenceStore | undefined;
+  if (mode !== "off") {
+    await store.initialize(paseo);
+    const index = await store.update(paseo, 0, { id: randomUUID(), action: "test" }, draft => {
+      draft.enrolments.push({ key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: "team",
+        definition: ".agents/swarms/research.yaml", mode: "shadow", modeRevision: 0, placementRevision: 0, nodeId,
+        kernelProjectId: `proj_${suffix}`, swarmId, baselineRevision: 0, baselineTrusted: true,
+        primaryFence: mode === "primary" ? true : undefined });
+    });
+    if (mode === "primary") {
+      const kernelHome = join(home, "primary-kernel");
+      const operatorTokenPath = join(home, "operator.token");
+      const binaryPath = join(home, "kernel-bin");
+      Object.assign(values, { kernelHome, operatorTokenPath, binaryPath, binarySha256: hash("fixture executable") });
+      await mkdir(kernelHome, { mode: 0o700 });
+      await writeFile(operatorTokenPath, `${token}\n`, { mode: 0o600 });
+      await writeFile(binaryPath, "fixture executable", { mode: 0o700 });
+      await initializeWorkerGenerations(paths.control, index.installation);
+      const installation = options.foreign ? randomUUID() : index.installation;
+      fence = new FenceStore(paths.control, { installation, projectRef: "prj_1", swarmId, nodeId, kernelHome }, () => ({
+        state: "ready", index: { ...index, installation },
+      }));
+      if (options.fence !== false) await fence.initialize("kernel_primary", {
+        control: 1, mode: 1, driver: 1, worker: 0, placement: 1, policy: 1, lineage: 1,
+      });
+    }
+  }
+  return { f, paths, home, values, storage, runtime, open, request, session, authority, fence };
+}
+
+describe("Reset authority preflight", { timeout: 15_000 }, () => {
+  it("gives Off and Shadow the same native Reset result and error, with no primary discovery", async () => {
+    const outcomes = [];
+    for (const mode of ["off", "shadow"] as const) {
+      const x = await fixture(mode);
+      const route = x.runtime();
+      await applyResearch({ workspaceId: "wks", team: teamFixture(), bindings: {} }, x.f.ctx);
+      const result = await resetResearchMember(input, x.f.ctx, route);
+      await expect(resetResearchMember({ ...input, memberId: "absent" }, x.f.ctx, route)).rejects.toThrow("Unknown swarm member");
+      expect(result).toEqual({ agentId: expect.any(String) });
+      expect(x.f.creates).toHaveLength(4);
+      expect(x.open).not.toHaveBeenCalled();
+      expect(x.storage).not.toHaveBeenCalled();
+      expect(x.f.sends).toHaveLength(0);
+      if (mode === "off") expect(await readdir(x.home)).toEqual([]);
+      outcomes.push(result);
+    }
+    expect(outcomes[0]).toEqual(outcomes[1]);
+  });
+
+  it.each([
+    ["unsupported_platform", { storage: false }],
+    ["fence_missing", { fence: false }],
+    ["installation_mismatch", { foreign: true }],
+  ] as const)("refuses %s before the Project lock or session adapter", async (reason, options) => {
+    const x = await fixture("primary", options);
+    await withProjectWriteLock(x.f.root, async () => {
+      await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ code: "primary_unavailable", reason });
+    });
+    expect(x.open).not.toHaveBeenCalled();
+    expect(x.f.creates).toEqual([]);
+  });
+
+  it("blocks a corrupt fence and lost control records after a restart", async () => {
+    const x = await fixture("primary");
+    await writeFile(join(x.fence!.directory, "current.json"), "{}");
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "fence_untrusted" });
+    await Promise.all([rm(x.paths.marker), rm(x.paths.control, { recursive: true })]);
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "fence_missing" });
+    expect(x.open).not.toHaveBeenCalled();
+    expect(x.f.creates).toEqual([]);
+  });
+
+  it("refuses a restart while the fence is in flight without consulting the kernel", async () => {
+    const x = await fixture("primary");
+    const record = await x.fence!.read();
+    const digest = `sha256:${hash("plan")}`;
+    await x.fence!.advance(record.revision, { phase: "requested", plan: { operationId: randomUUID(), paramsDigest: digest,
+      target: "shadow", expected: record.revisions, approvalExpiresAt: Date.now() + 60_000, policyDigest: digest,
+      lineageDigest: digest, differencesDigest: digest } });
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "transition_in_progress" });
+    expect(x.open).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit kernel home", async () => {
+    const x = await fixture("primary");
+    delete x.values.kernelHome;
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "kernel_home_not_configured" });
+    expect(x.open).not.toHaveBeenCalled();
+  });
+
+  it("reports outage when a configured kernel home has no running service", async () => {
+    const x = await fixture("primary");
+    x.open.mockRestore();
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "kernel_unavailable" });
+    expect(await readdir(x.values.kernelHome!)).toEqual([]);
+    expect(x.f.creates).toEqual([]);
+  });
+
+  it("refuses a different kernel node before sending the Operator token", async () => {
+    const x = await fixture("primary");
+    x.open.mockRestore();
+    const peer = await fakeKernel({ discovery: { versions: ["0.3"] },
+      hello(frame, connection) {
+        connection.reply({ id: frame.id, result: signedHello(frame.params as Hello, { version: "0.3" }) });
+      },
+    });
+    await writeFile(join(x.values.kernelHome!, "discovery.json"), JSON.stringify(peer.discovery), { mode: 0o600 });
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "node_mismatch" });
+    expect(peer.received).toHaveLength(1);
+    expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(["hello"]);
+    expect(x.f.creates).toEqual([]);
+  });
+
+  it.each(["symlink", "bad_mode", "writable_parent", "checkout", "bad_pin"] as const)("refuses unsafe credentials or binary (%s)", async kind => {
+    const x = await fixture("primary");
+    const original = x.values.operatorTokenPath!;
+    if (kind === "symlink") {
+      x.values.operatorTokenPath = join(x.home, "link");
+      await symlink(original, x.values.operatorTokenPath);
+    } else if (kind === "bad_mode") {
+      await chmod(original, 0o400);
+    } else if (kind === "writable_parent") {
+      const dir = join(x.home, "writable");
+      await mkdir(dir);
+      await chmod(dir, 0o777);
+      x.values.operatorTokenPath = join(dir, "operator.token");
+      await writeFile(x.values.operatorTokenPath, token, { mode: 0o600 });
+    } else if (kind === "checkout") {
+      x.values.operatorTokenPath = join(x.f.root, "operator.token");
+      await writeFile(x.values.operatorTokenPath, token, { mode: 0o600 });
+    } else {
+      x.values.binarySha256 = hash("different file");
+    }
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "kernel_configuration_invalid" });
+    expect(x.open).not.toHaveBeenCalled();
+  });
+
+  it.each(["kernel_unavailable", "unsupported_version", "node_mismatch", "generation_mismatch",
+    "revision_mismatch", "reset_not_wired"] as const)("blocks %s without invoking a native operation", async reason => {
+    const x = await fixture("primary");
+    if (reason === "kernel_unavailable") x.open.mockRejectedValue(new KernelClientError(reason, "disconnected"));
+    if (reason === "unsupported_version") x.session.version = "0.2";
+    if (reason === "node_mismatch") x.session.nodeId = `node_${"1".repeat(26)}`;
+    if (reason === "generation_mismatch") x.authority.record.worker_generation = 2;
+    if (reason === "revision_mismatch") x.authority.record.mode_revision++;
+    await withProjectWriteLock(x.f.root, async () => {
+      await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason });
+    });
+    expect(x.open).toHaveBeenCalledOnce();
+    if (["generation_mismatch", "revision_mismatch", "reset_not_wired"].includes(reason)) {
+      expect(x.request.mock.calls).toEqual([["swarm.mode.get", { swarm_id: swarmId }]]);
+    } else {
+      expect(x.request).not.toHaveBeenCalled();
+    }
+    expect(x.f.creates).toEqual([]);
+    expect(x.f.sends).toEqual([]);
+  });
+});

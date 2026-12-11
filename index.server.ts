@@ -22,6 +22,7 @@ import { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "./shar
 import { removeGeneratedMember } from "./server/swarm-spawn";
 import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTeamConcurrency } from "./server/team-messenger";
 import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
+import { PrimaryRuntime, primarySettings } from "./server/primary/runtime";
 import { consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
 import { shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
@@ -40,6 +41,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchCreateDraftDiscardRpc, discardCreateDraft);
   server.handle(researchCreateDraftListRpc, listCreateDrafts);
   server.registerSettings(drafterPreferences);
+  const primary = new PrimaryRuntime(server.registerSettings(primarySettings));
   server.handle(researchDraftContextRpc, swarmDraftContext);
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
@@ -67,7 +69,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchStopGeneratedRpc, stopGenerated);
   server.handle(researchFeedRpc, readTeamFeed);
   server.handle(researchApplyRpc, applyResearch);
-  server.handle(researchResetRpc, resetResearchMember);
+  server.handle(researchResetRpc, (input, context) => resetResearchMember(input, context, primary));
   server.handle(researchLoadRpc, loadResearch);
   server.handle(researchExportRpc, exportResearch);
   server.handle(researchBrowseHostRpc, browseHost);

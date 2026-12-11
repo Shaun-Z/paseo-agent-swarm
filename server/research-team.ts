@@ -600,7 +600,9 @@ export async function exportResearch({ workspaceId, path, overwrite }: RpcInput<
     return { file };
   });
 }
-export async function resetResearchMember({ workspaceId, memberId }: RpcInput<typeof researchResetRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchResetRpc>> {
+export async function resetResearchMember({ workspaceId, memberId }: RpcInput<typeof researchResetRpc>, { paseo }: PluginHandlerContext,
+  primary?: import("./primary/runtime").PrimaryRuntime): Promise<RpcOutput<typeof researchResetRpc>> {
+  await primary?.beforeReset(workspaceId, paseo);
   const project = await projectOf(paseo, { workspaceId });
   return withProjectWriteLock(project.root, async () => {
     const context = await researchContext({ workspaceId }, paseo, project);

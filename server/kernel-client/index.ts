@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import { KernelConnection, MAX_PENDING_REQUESTS, isMessageId } from "./connection";
 import type { KernelEvent, MessageId } from "./connection";
 import { readDiscovery } from "./discovery";
-import { fields, KernelClientError, protocolError, unavailable } from "./errors";
+import { fields, KernelClientError, KernelNodeMismatch, protocolError, unavailable } from "./errors";
 import { decodeObject, FRAME_MAX, serializeObject } from "./framing";
 import { canonicalBytes, identifier, newHello, readAuth, verifyHello } from "./handshake";
 import type { KernelPrincipal, KernelRole } from "./handshake";
@@ -11,7 +11,7 @@ import type { KernelPeer, KernelTransport } from "./transport";
 import { wireV03 } from "./wire-v03";
 import type { KernelV03Method, KernelV03OnlyMethod, KernelV03Params, KernelV03Result } from "./wire-v03";
 
-export { KernelClientError } from "./errors";
+export { KernelClientError, KernelNodeMismatch } from "./errors";
 export type { KernelWireErrorCode, KernelV03WireError } from "./errors";
 export type { KernelEvent, DeliveryState, MessageId } from "./connection";
 export type { KernelEndpoint, KernelPeer, KernelTransport } from "./transport";
@@ -307,7 +307,7 @@ export class KernelClient {
     try {
       const reply = verifyHello(hello, await connection.exchange("hello", hello), discovery.instanceId, discovery.secret);
       connection.selectVersion(reply.version);
-      if (settings.expectedNodeId && settings.expectedNodeId !== reply.node_id) throw unavailable();
+      if (settings.expectedNodeId && settings.expectedNodeId !== reply.node_id) throw new KernelNodeMismatch();
       let auth: ReturnType<typeof readAuth> | undefined;
       await connection.exchange("auth", { token: settings.token }, undefined, result => {
         auth = readAuth(result, settings.role, reply.version);

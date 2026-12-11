@@ -49,6 +49,11 @@ export class KernelClientError extends Error {
 export const protocolError = (message: string) => new KernelClientError("protocol_error", message);
 export const unavailable = () => new KernelClientError("kernel_unavailable", "The kernel is unavailable.");
 
+/** A verified hello belonged to an unexpected node. The bearer token has not been sent. */
+export class KernelNodeMismatch extends KernelClientError {
+  constructor() { super("kernel_unavailable", "The kernel is unavailable."); }
+}
+
 export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
