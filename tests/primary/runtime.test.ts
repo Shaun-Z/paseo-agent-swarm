@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,10 +16,24 @@ import { createServerFixture } from "../fixtures/team-server";
 import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import type { Hello } from "../../server/kernel-client/handshake";
 
+const processMethods = vi.hoisted(() => ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const);
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const spies = Object.fromEntries(processMethods.map(method => [method, vi.fn(() => {
+    throw new Error(`The Reset route invoked child_process.${method}`);
+  })]));
+  return { ...actual, ...spies, default: { ...actual, ...spies } };
+});
+
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
-  vi.restoreAllMocks();
-  await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
+  try {
+    for (const method of processMethods) expect(childProcess[method], method).not.toHaveBeenCalled();
+  } finally {
+    for (const method of processMethods) vi.mocked(childProcess[method]).mockClear();
+    vi.restoreAllMocks();
+    await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
+  }
 });
 
 const suffix = "0".repeat(26);
@@ -35,7 +50,7 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
   cleanups.push(() => rm(home, { recursive: true, force: true }));
   const paths = shadowPaths(home)!;
   const values: { kernelHome?: string; operatorTokenPath?: string; binaryPath?: string; binarySha256?: string } = {};
-  const storage = vi.fn(async () => options.storage !== false);
+  const storage = vi.fn(async (_paths: readonly string[]) => options.storage !== false);
   const runtime = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values }) }, paths, storage);
   const store = new ControlStore(paths);
   const paseo = f.ctx.paseo;
@@ -154,6 +169,48 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     expect(x.f.creates).toEqual([]);
   });
 
+  it("allocates one worker generation after outage recovery and reuses it across requests", async () => {
+    const x = await fixture("primary");
+    const route = x.runtime();
+    const generations = join(x.paths.control, "worker-generations");
+    const witness = join(x.paths.control, "worker-generation-witness");
+    x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+    await expect(resetResearchMember(input, x.f.ctx, route)).rejects.toMatchObject({ reason: "kernel_unavailable" });
+    for (const directory of [generations, witness]) expect(await readdir(directory)).toEqual(["identity"]);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(resetResearchMember(input, x.f.ctx, route)).rejects.toMatchObject({ reason: "reset_not_wired" });
+      for (const directory of [generations, witness]) expect((await readdir(directory)).sort()).toEqual(["1.slot", "identity"]);
+    }
+  });
+
+  it("retries a failed worker allocation after the namespace is repaired", async () => {
+    const x = await fixture("primary");
+    const route = x.runtime();
+    const generations = join(x.paths.control, "worker-generations");
+    await chmod(generations, 0o755);
+    await expect(resetResearchMember(input, x.f.ctx, route)).rejects.toMatchObject({ reason: "generation_mismatch" });
+    expect(await readdir(generations)).toEqual(["identity"]);
+    await chmod(generations, 0o700);
+    await expect(resetResearchMember(input, x.f.ctx, route)).rejects.toMatchObject({ reason: "reset_not_wired" });
+    expect((await readdir(generations)).sort()).toEqual(["1.slot", "identity"]);
+  });
+
+  it("refuses a nonlocal token directory before authentication or worker allocation", async () => {
+    const x = await fixture("primary");
+    const blocked: string[] = [];
+    x.storage.mockImplementation(async paths => {
+      for (const path of paths) {
+        if (await realpath(path) === x.home) blocked.push(path);
+      }
+      return blocked.length === 0;
+    });
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "kernel_configuration_invalid" });
+    expect(blocked).toEqual([expect.stringMatching(/^\/proc\/self\/fd\/\d+$/)]);
+    expect(x.open).not.toHaveBeenCalled();
+    expect(await readdir(join(x.paths.control, "worker-generations"))).toEqual(["identity"]);
+  });
+
   it("refuses a different kernel node before sending the Operator token", async () => {
     const x = await fixture("primary");
     x.open.mockRestore();
@@ -209,6 +266,10 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
       expect(x.request.mock.calls).toEqual([["swarm.mode.get", { swarm_id: swarmId }]]);
     } else {
       expect(x.request).not.toHaveBeenCalled();
+    }
+    if (reason !== "reset_not_wired") {
+      expect(await readdir(join(x.paths.control, "worker-generations"))).toEqual(["identity"]);
+      expect(await readdir(join(x.paths.control, "worker-generation-witness"))).toEqual(["identity"]);
     }
     expect(x.f.creates).toEqual([]);
     expect(x.f.sends).toEqual([]);

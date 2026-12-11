@@ -830,6 +830,56 @@ describe("pending marker repair and journal retention", { timeout: 15_000 }, () 
     await expect(restarted.compact(x.fence, driver)).resolves.toEqual({ removedOutcomes: 0, removedReleases: 0 });
   });
 
+  it.each(["owner", "receipt"] as const)("retains pending release evidence when compaction cannot remove a settled %s", async point => {
+    const x = await effectFixture();
+    const settledId = "already-settled";
+    const pendingId = "interrupted-release";
+    await x.effect(settledId, "accepted", { kernelOperation: compactionProof });
+    x.operationProof.set(settledId, digest);
+    const settled = (await x.gate.readOutcome(x.fence, `effect-${hash(settledId)}.json`)).marker;
+
+    await x.effect(pendingId, "unknown", { kernelOperation: compactionProof });
+    x.operationProof.set(pendingId, digest);
+    const pending = (await x.gate.pending(x.fence))!;
+    const markerPath = join(x.fence.directory, "pending-effect.json");
+    const ownerPath = (journalId: string) => join(x.fence.directory, `release-owner-${journalId}-1.json`);
+    const receiptPath = (journalId: string) => join(x.fence.directory, `released-${journalId}.json`);
+    const { unlink: remove } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(unlink).mockImplementation(async path => {
+      if (path === markerPath) throw new Error("release interrupted");
+      await remove(path);
+    });
+    await expect(x.resolver.resolveNative(pending.journalId, async original => ({
+      state: "accepted", operationId: original.operationId, requestKey: original.requestKey, evidence: "exact-receipt",
+    }))).rejects.toThrow("release interrupted");
+
+    const protectedPaths = [markerPath, ownerPath(pending.journalId), receiptPath(pending.journalId)];
+    const evidence = await Promise.all(protectedPaths.map(path => readFile(path, "utf8")));
+    const failPath = point === "owner" ? ownerPath(settled.journalId) : receiptPath(settled.journalId);
+    vi.mocked(unlink).mockClear().mockImplementation(async path => {
+      if (path === failPath) throw new Error("compaction interrupted");
+      await remove(path);
+    });
+    const driver = await x.driver.openV03();
+    await expect(new JournalRetention(x.gate, 0).compact(x.fence, driver)).rejects.toThrow("compaction interrupted");
+    expect(vi.mocked(unlink)).toHaveBeenCalledWith(failPath);
+    for (const path of protectedPaths) expect(vi.mocked(unlink)).not.toHaveBeenCalledWith(path);
+    expect(await Promise.all(protectedPaths.map(path => readFile(path, "utf8")))).toEqual(evidence);
+
+    vi.mocked(unlink).mockImplementation(remove);
+    const worker = (await WorkerGeneration.start(x.fence.root, control()))!;
+    const freshGate = new EffectGate(() => 1000, worker);
+    await expect(freshGate.pending(x.fence)).resolves.toEqual(pending);
+    await expect(x.effect(pendingId, "accepted")).rejects.toMatchObject({ reason: "unresolved_effect" });
+    const resolver = new PendingMarkerSettlement(x.fence, freshGate, x.approval, async () => true);
+    await expect(resolver.repair()).resolves.toEqual({ state: "resumed" });
+    const retention = new JournalRetention(freshGate, 0);
+    await retention.compact(x.fence, driver);
+    await expect(hasCompactedOperation(x.fence, pendingId)).resolves.toBe(true);
+    await expect(retention.compact(x.fence, driver)).resolves.toEqual({ removedOutcomes: 0, removedReleases: 0 });
+    await expect(x.effect(pendingId, "accepted")).rejects.toMatchObject({ reason: "operation_already_recorded" });
+  });
+
   it("compacts concurrently in two Node processes while one releases the pending marker", { timeout: 45_000 }, async () => {
     const x = await effectFixture();
     await x.effect(compactedOperation, "accepted", { kernelOperation: compactionProof });

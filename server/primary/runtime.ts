@@ -67,7 +67,7 @@ function absolutePath(path: string | undefined): path is string {
   return !!path && path.length <= 4096 && isAbsolute(path) && resolve(path) === path && !/[\u0000-\u001f\u007f-\u009f]/.test(path);
 }
 
-async function readOperatorToken(path: string, checkouts: readonly string[]) {
+async function readPrimaryToken(path: string, checkouts: readonly string[], checkStorage: typeof supportedStorage) {
   rejectCheckoutOverlap([path], checkouts);
   const parentPath = dirname(path);
   const parent = await open(parentPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -75,7 +75,8 @@ async function readOperatorToken(path: string, checkouts: readonly string[]) {
     const directory = await parent.stat();
     const descriptorPath = `/proc/self/fd/${parent.fd}`;
     if (directory.uid !== process.geteuid?.() || (directory.mode & 0o022) !== 0 ||
-        await realpath(descriptorPath) !== parentPath) throw new PrimaryUnavailable("kernel_configuration_invalid");
+        await realpath(descriptorPath) !== parentPath ||
+        !await checkStorage([descriptorPath]).catch(() => false)) throw new PrimaryUnavailable("kernel_configuration_invalid");
     const file = await open(join(descriptorPath, basename(path)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
@@ -156,10 +157,6 @@ export class PrimaryRuntime {
         record.revisions.mode < row.modeRevision || record.revisions.placement < row.placementRevision) {
       throw new PrimaryUnavailable("revision_mismatch");
     }
-    const worker = await (this.#worker ??= WorkerGeneration.start(this.paths.control, snapshot)).catch(() => undefined);
-    if (!worker || worker.number < record.revisions.worker) throw new PrimaryUnavailable("generation_mismatch");
-    if (worker.installation !== snapshot.index.installation) throw new PrimaryUnavailable("installation_mismatch");
-
     const token = await this.#credentials({ ...this.paths, kernel: kernelHome }, paseo, binaryPath, binarySha256, operatorTokenPath);
     const client = new KernelClient({ kernelHome, role: "operator", token, versions: ["0.3"], expectedNodeId: scope.nodeId });
     try {
@@ -169,7 +166,7 @@ export class PrimaryRuntime {
       const authority = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId });
       const current = authority.record;
       if (current.transition) throw new PrimaryUnavailable("transition_in_progress");
-      if (current.worker_generation > worker.number || current.worker_generation < record.revisions.worker) {
+      if (current.worker_generation < record.revisions.worker) {
         throw new PrimaryUnavailable("generation_mismatch");
       }
       if (current.authority !== "kernel" || current.mode_revision !== record.revisions.mode ||
@@ -178,6 +175,10 @@ export class PrimaryRuntime {
           current.placement?.project_ref !== row.projectId || current.placement.workspace_ref !== row.workspaceId) {
         throw new PrimaryUnavailable("revision_mismatch");
       }
+      if (connection.signal.aborted) throw new PrimaryUnavailable("kernel_unavailable");
+      if (this.#snapshot.state !== "ready" || this.#snapshot.index.installation !== snapshot.index.installation ||
+          this.#snapshot.index.revision !== snapshot.index.revision) throw new PrimaryUnavailable("revision_mismatch");
+      await this.#workerFor(this.paths.control, snapshot, current.worker_generation);
     } catch (error) {
       if (error instanceof PrimaryUnavailable) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
@@ -185,6 +186,17 @@ export class PrimaryRuntime {
         ? "unsupported_version" : "kernel_unavailable");
     } finally { client.close(); }
     throw new PrimaryUnavailable("reset_not_wired");
+  }
+
+  async #workerFor(root: string, snapshot: Extract<ControlSnapshot, { state: "ready" }>, minimum: number) {
+    const allocation = this.#worker ??= WorkerGeneration.start(root, snapshot, minimum);
+    const worker = await allocation.catch(() => {
+      if (this.#worker === allocation) this.#worker = undefined;
+      throw new PrimaryUnavailable("generation_mismatch");
+    });
+    if (!worker || worker.number < minimum) throw new PrimaryUnavailable("generation_mismatch");
+    if (worker.installation !== snapshot.index.installation) throw new PrimaryUnavailable("installation_mismatch");
+    return worker;
   }
 
   async #checkPlatform(paths: readonly string[]) {
@@ -204,7 +216,7 @@ export class PrimaryRuntime {
       if (await realpath(paths.kernel) !== paths.kernel) throw new PrimaryUnavailable("kernel_configuration_invalid");
       await this.#checkPlatform([paths.kernel]);
       await checkKernelBinary(paths, paseo, { path, sha256 });
-      return await readOperatorToken(tokenPath, checkouts);
+      return await readPrimaryToken(tokenPath, checkouts, this.checkStorage);
     } catch (error) {
       if (error instanceof PrimaryUnavailable) throw error;
       throw new PrimaryUnavailable("kernel_configuration_invalid");

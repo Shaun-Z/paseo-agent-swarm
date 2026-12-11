@@ -5,7 +5,7 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { KernelClient, KernelClientError } from "../../server/kernel-client";
+import { KernelClient, KernelClientError, type KernelClientOptions } from "../../server/kernel-client";
 import { readDiscovery } from "../../server/kernel-client/discovery";
 import { fields, isObject } from "../../server/kernel-client/errors";
 import { canonicalBytes, identifier } from "../../server/kernel-client/handshake";
@@ -112,9 +112,9 @@ export class KernelHarness {
     }
   }
 
-  client(role: "operator" | "driver", token: string) {
+  client(role: "operator" | "driver", token: string, options?: Pick<KernelClientOptions, "versions" | "capabilities">) {
     const client = new KernelClient({
-      kernelHome: this.home, role, token, capabilities: role === "driver" ? ["ack"] : [],
+      kernelHome: this.home, role, token, capabilities: role === "driver" ? ["ack"] : [], ...options,
     });
     this.#clients.push(client);
     return client;

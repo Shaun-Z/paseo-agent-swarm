@@ -43,6 +43,8 @@ type FixtureOptions = {
   kind?: Intent["kind"];
   idempotent?: boolean;
   outcomeUnknown?: boolean;
+  placementFloor?: number;
+  kernelPlacementRevision?: number;
   refuse?: { method: string; code: string; reason: string };
   lose?: "bind" | "report" | "before_report";
   noApprovedLaunch?: boolean;
@@ -80,7 +82,7 @@ async function fixture(options: FixtureOptions = {}) {
   let epoch = 0;
   let modeRevision = 1;
   let policyRevision = 1;
-  let placementRevision = 1;
+  let placementRevision = options.kernelPlacementRevision ?? 1;
   let time = 100;
   let transition = false;
   let aborted = false;
@@ -181,7 +183,7 @@ async function fixture(options: FixtureOptions = {}) {
   const holder = new AttachmentManager(worker, nodeId, () => client.openV03(), undefined, () => time);
   const attachment = await holder.attach(swarmId, 1);
   const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: placement.project_ref, kernelHome: peer.home }, control);
-  await fence.initialize("kernel_primary", baselines);
+  await fence.initialize("kernel_primary", { ...baselines, placement: options.placementFloor ?? baselines.placement });
   const adapter = {
     execute: vi.fn<NativeIntentAdapter["execute"]>(async () => bindingKind ? verified : {
       kind: "done", evidence: "native-operation-result", ...(kind === "workspace" && { placement }),
@@ -234,6 +236,25 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
     const method = kind === "rebind" ? "session.bind" : "driver.intent_report";
     expect(x.requests.at(-1)).toMatchObject({ method });
     if (kind === "workspace") expect(x.requests.at(-1)?.params.outcome).toEqual({ kind: "done", placement });
+  });
+
+  it("rejects a placement revision older than the durable floor before the adapter", async () => {
+    const x = await fixture({ placementFloor: 2 });
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "fence_changed" });
+    expect(x.adapter.verify).not.toHaveBeenCalled();
+    expect(x.adapter.execute).not.toHaveBeenCalled();
+  });
+
+  it("accepts a placement newer than the floor only when the kernel confirms it", async () => {
+    const current = await fixture({ placementFloor: 0 });
+    await expect(current.executor().runNext(current.attachment)).resolves.toMatchObject({ state: "completed" });
+    expect(current.adapter.execute).toHaveBeenCalledOnce();
+
+    const stale = await fixture({ placementFloor: 0, kernelPlacementRevision: 2 });
+    await expect(stale.executor().runNext(stale.attachment)).resolves.toMatchObject({
+      state: "paused", reason: "authority_changed",
+    });
+    expect(stale.adapter.execute).not.toHaveBeenCalled();
   });
 
   it("uses token-only Reset and preserves the old launch and native key across retry", async () => {
@@ -317,6 +338,28 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
     obsolete.adapter.lookup.mockImplementationOnce(async () => { obsolete.stopMember(); return { state: "not_attempted" }; });
     await expect(obsolete.executor().runNext(obsolete.attachment)).resolves.toMatchObject({ state: "paused", reason: "intent_stale" });
     expect(obsolete.adapter.execute).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a lapsed Reset lease as proof it is safe to replay", async () => {
+    const x = await fixture({ kind: "reset", idempotent: true });
+    await expect(requestReset(await x.operator.openV03(), resetParams)).resolves.toEqual({ status: "queued", intentId });
+    // Model the kernel returning the abandoned dispatch to pending after lapse.
+    // The new lease has a fresh epoch, but the first native attempt is unresolved.
+    const lapsed = x.rows.get(intentId)!;
+    lapsed.lease_epoch = 1;
+    lapsed.outcome_unknown = true;
+    x.adapter.lookup.mockResolvedValueOnce({ state: "unknown" });
+
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({
+      state: "paused", reason: "outcome_unknown", kernelState: "pending",
+    });
+    expect(x.adapter.lookup).toHaveBeenCalledExactlyOnceWith(resetParams.replay_key);
+    expect(x.adapter.execute).not.toHaveBeenCalled();
+    expect(x.requests.find(frame => frame.method === "driver.intent_report")?.params).toMatchObject({
+      intent_id: intentId, lease_epoch: 2, outcome: { kind: "uncertain" },
+    });
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "pending_effect" });
+    expect(x.adapter.execute).not.toHaveBeenCalled();
   });
 
   it("keeps an earlier uncertain attempt unresolved when today's preflight fails", async () => {

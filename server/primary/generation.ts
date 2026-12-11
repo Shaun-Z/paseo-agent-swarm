@@ -50,7 +50,7 @@ async function slots(path: string, installation: string) {
 export class WorkerGeneration {
   private constructor(readonly installation: string, readonly number: number) {}
 
-  static async start(root: string, control: ControlSnapshot): Promise<WorkerGeneration | undefined> {
+  static async start(root: string, control: ControlSnapshot, minimum = 0): Promise<WorkerGeneration | undefined> {
     if (control.state === "off") return;
     if (control.state !== "ready") throw new Error("Worker generation is blocked by unavailable provisioning records.");
     const { installation } = control.index;
@@ -65,6 +65,8 @@ export class WorkerGeneration {
           throw new Error("Worker generation slots were lost or rolled back.");
         }
         const number = reserved.length + 1;
+        // Kernel authority can establish a higher floor than our local witnesses.
+        if (number < minimum) throw new Error("Worker generation is below the required authority floor.");
         const name = `${number}.slot`;
         try {
           await privateWrite(join(reservations, name), record(installation, number), false);
