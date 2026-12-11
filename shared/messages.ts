@@ -216,7 +216,6 @@ export const en = {
   guidance: {
     dismiss: "Dismiss hint",
     dismissError: "Could not dismiss the hint. Try again.",
-    proposalsEmpty: "Spawn requests and model guide updates appear here.",
     promote: "Use Promote generated members to add these members to the Swarm definition.",
     spawnGrant: "Spawning requires a Role with the swarm.spawn grant.",
     spawnRoles: "Configured Roles with swarm.spawn: {{roles}}",
@@ -295,6 +294,10 @@ export const en = {
   proposals: {
     title: "Proposals",
     empty: "No proposals yet.",
+    emptyHow: "Members send two kinds of requests here for your approval:",
+    emptySpawn: "Spawn requests. A Role needs Spawn members (Roles → Permissions → Custom); Default leaves it off. Its members can then call swarm_spawn_member. A request waits here when Automatically approve in-policy spawns is off or a policy limit is reached; with automatic approval, in-policy requests start without appearing here.",
+    emptyGuide: "Model guide updates. The Orchestrator, or a Role with Propose model-guide updates, calls swarm_propose_model_guide with sourced model facts. It rarely does this unprompted: ask it, for example, to research the swarm’s models with sources and propose the results.",
+    emptySteward: "To change this swarm’s members or prompts, use the Steward tab.",
     readError: "Could not load proposals.",
     showPrompt: "Show prompt",
     hidePrompt: "Hide prompt",
@@ -855,7 +858,6 @@ export const ko: Shape<typeof en> = {
   guidance: {
     dismiss: "안내 닫기",
     dismissError: "안내를 닫지 못했습니다. 다시 시도해 주세요.",
-    proposalsEmpty: "멤버 생성 요청과 모델 가이드 업데이트가 여기에 표시됩니다.",
     promote: "생성된 멤버를 설정에 추가하여 현재 멤버를 스웜 정의에 포함하세요.",
     spawnGrant: "멤버를 생성하려면 swarm.spawn 권한이 있는 역할이 필요합니다.",
     spawnRoles: "swarm.spawn 권한이 설정된 역할: {{roles}}",
@@ -934,6 +936,10 @@ export const ko: Shape<typeof en> = {
   proposals: {
     title: "제안",
     empty: "아직 제안이 없습니다.",
+    emptyHow: "멤버가 승인을 요청하는 두 가지 요청이 여기에 표시됩니다.",
+    emptySpawn: "멤버 생성 요청. Role에 멤버 생성 권한이 필요하며(역할 → 권한 → 사용자 지정), 기본값에서는 꺼져 있습니다. 권한이 있으면 해당 멤버가 swarm_spawn_member를 호출할 수 있습니다. 정책 범위 내 생성을 자동 승인이 꺼져 있거나 정책 한도에 도달하면 요청이 여기서 대기합니다. 자동 승인이 켜져 있으면 정책 범위 내 요청은 여기에 표시되지 않고 바로 시작됩니다.",
+    emptyGuide: "모델 가이드 업데이트. Orchestrator 또는 모델 가이드 업데이트 제안 권한이 있는 Role이 출처가 있는 모델 정보를 swarm_propose_model_guide로 제안합니다. 스스로 제안하는 경우는 드무니, 예를 들어 스웜이 사용하는 모델을 출처와 함께 조사해 결과를 제안하도록 직접 요청하세요.",
+    emptySteward: "이 스웜의 멤버나 프롬프트를 바꾸려면 Steward 탭을 사용하세요.",
     readError: "제안을 불러올 수 없습니다.",
     showPrompt: "프롬프트 보기",
     hidePrompt: "프롬프트 숨기기",
@@ -1488,7 +1494,6 @@ export const ja: Shape<typeof en> = {
   guidance: {
     dismiss: "ヒントを閉じる",
     dismissError: "ヒントを閉じられませんでした。もう一度お試しください。",
-    proposalsEmpty: "メンバーの生成リクエストとモデルガイドの更新がここに表示されます。",
     promote: "生成されたメンバーを設定に追加すると、スウォーム定義のメンバーになります。",
     spawnGrant: "メンバーを生成するには、swarm.spawn 権限を持つロールが必要です。",
     spawnRoles: "swarm.spawn 権限が設定されたロール：{{roles}}",
@@ -1567,6 +1572,10 @@ export const ja: Shape<typeof en> = {
   proposals: {
     title: "提案",
     empty: "提案はまだありません。",
+    emptyHow: "メンバーが承認を求める2種類のリクエストがここに表示されます。",
+    emptySpawn: "メンバーの生成リクエスト。Role に「メンバーを生成」の権限が必要です（役割 → 権限 → カスタム）。デフォルトではオフです。権限があるとそのメンバーは swarm_spawn_member を呼び出せます。「ポリシー内の生成を自動承認」がオフの場合やポリシーの上限に達した場合、リクエストはここで待機します。自動承認がオンなら、ポリシー内のリクエストはここに表示されずにそのまま開始されます。",
+    emptyGuide: "モデルガイドの更新。Orchestrator、または「モデルガイドの更新を提案」の権限を持つ Role が、出典付きのモデル情報を swarm_propose_model_guide で提案します。自発的に提案することはまれなので、たとえばスウォームが使うモデルを出典付きで調べて結果を提案するよう直接依頼してください。",
+    emptySteward: "このスウォームのメンバーやプロンプトを変更するには、Steward タブを使ってください。",
     readError: "提案を読み込めませんでした。",
     showPrompt: "プロンプトを表示",
     hidePrompt: "プロンプトを非表示",
@@ -2121,7 +2130,6 @@ export const zh: Shape<typeof en> = {
   guidance: {
     dismiss: "关闭提示",
     dismissError: "无法关闭提示。请重试。",
-    proposalsEmpty: "这里会显示成员生成请求和模型指南更新。",
     promote: "使用“将生成成员加入配置”把这些成员加入蜂群定义。",
     spawnGrant: "生成成员需要角色拥有 swarm.spawn 权限。",
     spawnRoles: "拥有 swarm.spawn 权限的已配置角色：{{roles}}",
@@ -2200,6 +2208,10 @@ export const zh: Shape<typeof en> = {
   proposals: {
     title: "提案",
     empty: "暂无提案。",
+    emptyHow: "成员会在这里提交两类需要你审批的请求：",
+    emptySpawn: "成员派生请求。Role 需要拥有“派生成员”权限（角色 → 权限 → 自定义），默认值下该权限关闭。有权限后，该 Role 的成员可以调用 swarm_spawn_member。当“自动批准符合策略的生成请求”关闭或达到策略上限时，请求会在这里等待审批；开启自动批准时，符合策略的请求会直接启动，不会出现在这里。",
+    emptyGuide: "模型指南更新。Orchestrator 或拥有“提出模型指南更新”权限的 Role 会通过 swarm_propose_model_guide 提交带来源的模型信息。它很少主动这样做，可以直接让它去做，例如调研蜂群使用的模型并附上来源，然后提交结果。",
+    emptySteward: "要修改这个蜂群的成员或 prompt，请使用 Steward 标签页。",
     readError: "无法加载提案。",
     showPrompt: "显示提示词",
     hidePrompt: "隐藏提示词",

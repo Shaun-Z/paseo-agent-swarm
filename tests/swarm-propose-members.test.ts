@@ -480,8 +480,8 @@ describe("TASK-012 5. Proposal view sorting, read-time re-validation, read-only 
     // explicitly requested host-local hint preference control (TASK-054).
     expect(viewSource).not.toMatch(/\b(apply|delete|reset)\b/i);
     expect(viewSource).not.toMatch(/research(?:Apply|Reset|Delete|MemberApproval|SpawnApproval|GeneratedRemove|SpawnPolicy|ConcurrencySet)Rpc/);
-    expect(viewSource).toContain("GuidanceTip");
-    expect(viewSource).toContain('"proposals-empty"');
+    // The empty-state explanation is always visible, not a dismissable tip.
+    expect(viewSource).toContain('"proposals.emptyHow"');
     expect(viewSource).toContain("colors.");
     expect(viewSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
 

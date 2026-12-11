@@ -34,7 +34,7 @@ Provider-native subagents, such as Claude's Agent tool, run inside one member's 
 
 ## Proposals
 
-**Proposals** shows spawn requests and model-guide updates. Historical member-proposal records remain on disk but are no longer shown. The Orchestrator member-proposal tool and composition selection/approval flow have been removed. **Draft with an agent** is available when creating a new swarm; existing swarms are edited manually.
+**Proposals** shows spawn requests and model-guide updates. When it is empty, it explains when each kind appears (a Role with `swarm.spawn` whose request needs review, or a model-guide proposal you ask the Orchestrator for) and points swarm configuration changes to the **Steward** tab. Historical member-proposal records remain on disk but are no longer shown. The Orchestrator member-proposal tool and composition selection/approval flow have been removed. **Draft with an agent** is available when creating a new swarm; existing swarms are edited manually.
 
 With the Swarm’s automatic approval policy enabled, a Role with `swarm.spawn` can create generated descendants on the allowed providers within the configured count and depth. Out-of-policy requests go to Proposals. An identical retry from the same parent session reuses its pending proposal, and the Role prompt is collapsed until expanded. Termination archives generated descendants and retains their history. Released member and Role IDs can be reused once no active generated member uses them. If an identical pending request is later spawned automatically, the proposal shows that the member was already spawned. Stop All turns off automatic approval and then archives generated sessions deepest first.
 

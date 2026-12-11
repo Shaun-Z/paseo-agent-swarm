@@ -100,7 +100,7 @@ Tap a member to highlight its neighbours and open details below the graph, inclu
 
 ## Proposals
 
-**Proposals** shows spawn requests and model-guide updates for human review. Historical member-proposal records remain on disk but are no longer shown. The Orchestrator member-proposal tool and composition selection/approval flow have been removed. **Draft with an agent** is available when creating a new swarm; existing swarms are edited manually.
+**Proposals** shows spawn requests and model-guide updates for human review. When it is empty, it explains when each kind appears (a Role with `swarm.spawn` whose request needs review, or a model-guide proposal you ask the Orchestrator for) and points swarm configuration changes to the **Steward** tab. Historical member-proposal records remain on disk but are no longer shown. The Orchestrator member-proposal tool and composition selection/approval flow have been removed. **Draft with an agent** is available when creating a new swarm; existing swarms are edited manually.
 
 In **Members**, select active generated members and preview their promotion to the Swarm definition. Keeping the member ID preserves its session and launch settings until reset. Renaming the member archives the session and the next Apply starts a new one. Rename a shared Role to copy its prompt when another generated member still uses it. A parent with live generated children keeps its ID unless those children are promoted together or terminated first. Promotion retains the original approval history and removes the member from automatic spawn limits.
 

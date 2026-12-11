@@ -6,7 +6,7 @@ import { Text, View } from "react-native";
 import { researchProposalsRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { ModelGuideConflicts, ModelGuideProposal } from "./ModelGuideProposal";
-import { GuidanceTip, type HintPreferences } from "./GuidanceTip";
+import type { HintPreferences } from "./GuidanceTip";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -26,10 +26,14 @@ export function SwarmProposals({ preferences, colors }: { preferences: HintPrefe
   const proposals = query.data.proposals.filter(record => record.kind === "spawn" || record.kind === "model-guide");
   const conflicts = query.data.migrationConflicts ?? [];
   return <View style={{ gap: 12 }}>
-    {!proposals.length && !conflicts.length && <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+    {!proposals.length && !conflicts.length && <View style={{ gap: 8 }}>
       <Text style={{ color: colors.foreground }}>{t("proposals.empty")}</Text>
-      <GuidanceTip preferences={preferences} colors={colors}
-        label={t("proposals.title")} hints={[{ id: "proposals-empty", text: t("guidance.proposalsEmpty") }]} />
+      <Text style={{ color: colors.foregroundMuted }}>{t("proposals.emptyHow")}</Text>
+      {(["emptySpawn", "emptyGuide"] as const).map(key => <View key={key} style={{ flexDirection: "row", gap: 8, paddingLeft: 4 }}>
+        <View style={{ width: 4, height: 4, borderRadius: 2, marginTop: 8, backgroundColor: colors.foregroundMuted }} />
+        <Text style={{ flex: 1, color: colors.foregroundMuted }}>{t(`proposals.${key}`)}</Text>
+      </View>)}
+      <Text style={{ color: colors.foregroundMuted }}>{t("proposals.emptySteward")}</Text>
     </View>}
     <ModelGuideConflicts conflicts={conflicts} colors={colors} />
     {proposals.map(record => {
