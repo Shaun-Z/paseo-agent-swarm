@@ -3,9 +3,10 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { isObject } from "../../server/kernel-client/errors";
 import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
+import { shadowWindowPage } from "../../shared/shadow-rpc";
 import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
-import { begin, kernelBegin, offlineFixtures, wireFixtures } from "./wire-v03-fixtures";
+import { begin, kernelBegin, offlineFixtures, pagedStatusFixture, wireFixtures } from "./wire-v03-fixtures";
 
 const root = new URL("../../kernel/protocol/schema/", import.meta.url);
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
@@ -582,6 +583,40 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     for (const name of ["swarm.downgrade", "downgrade_request", "downgrade_receipt", "handback_record"]) {
       expect(Object.hasOwn(wireV03, name), name).toBe(false);
     }
+  });
+
+  it("matches optional opaque status member cursors and the 512-member page bound", () => {
+    const { params, result } = pagedStatusFixture;
+    const codec = wireV03["swarm.status"];
+    const members = Array.from({ length: 512 }, (_, index) => ({
+      ...result.members[0], member_id: `member-${String(index).padStart(3, "0")}`,
+    }));
+    for (const [kind, value, valid] of [
+      ["params", params, true],
+      ["params", { ...params, member_cursor: "not a cursor" }, false],
+      ["params", { swarm_id: params.swarm_id, members_next_cursor: result.members_next_cursor }, false],
+      ["result", { ...result, members }, true],
+      ["result", { ...result, members: [...members, { ...members[0], member_id: "member-512" }] }, false],
+      ["result", { ...result, members_next_cursor: "x".repeat(257) }, false],
+    ] as const) {
+      check(methodSchema(`swarm.status.${kind}`), value, "status member pagination", valid);
+      expect(codec[kind].safeParse(value).success).toBe(valid);
+    }
+  });
+
+  it("accepts optional 0.3 window auth_method and preserves the strict 0.2 window shape", () => {
+    const window = vector("shadow-capture-ordering-and-out-of-order").input.fixture.windows[0];
+    const ref = { name: "shadow", key: "window_record" };
+    check(ref, window, "window without recorded auth");
+    expect(shadowWindowPage.safeParse({ windows: [window] }).success).toBe(true);
+    for (const auth_method of ["token", "token+passphrase"]) {
+      const attributed = { ...window, auth_method };
+      check(ref, attributed, auth_method);
+      expect(shadowWindowPage.safeParse({ windows: [attributed] }).success).toBe(false);
+    }
+    check(ref, { ...window, auth_method: null }, "window with null auth method", false);
+    check(ref, { ...window, auth_method: "unknown" }, "window with unknown auth method", false);
+    check(ref, { ...window, grant_id: "host-grant" }, "window with grant ID", false);
   });
 
   it("matches the 0.3 error reason sets without extending the 0.1 envelope", () => {

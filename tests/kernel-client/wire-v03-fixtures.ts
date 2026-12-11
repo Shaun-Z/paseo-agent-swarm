@@ -131,6 +131,12 @@ export const wireFixtures = {
   "message.list": [{ ...scoped, viewer: session }, { messages: [message], as_of: asOf }],
 } satisfies { [Method in KernelV03Method]: [KernelV03Params<Method>, KernelV03Result<Method>] };
 
+const [statusParams, statusResult] = wireFixtures["swarm.status"];
+export const pagedStatusFixture = {
+  params: { ...statusParams, member_cursor: "opaque_member_page_2" },
+  result: { ...statusResult, members_next_cursor: "opaque_member_page_3" },
+};
+
 const handbackRevision = { before: 1, after: 2 };
 export const offlineFixtures = {
   downgrade: {

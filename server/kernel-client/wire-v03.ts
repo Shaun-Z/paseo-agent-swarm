@@ -521,6 +521,7 @@ const authority_capability_check_result = z.strictObject({
 
 const authority_swarm_status_params = z.strictObject({
   swarm_id: common_swarm_id,
+  member_cursor: common_cursor.optional(),
 });
 
 const common_occupancy_state = z.enum(["running","awaiting_permission","initializing","idle"]);
@@ -554,6 +555,7 @@ const authority_swarm_status_result = z.strictObject({
   }),
   attached: z.boolean(),
   as_of: common_as_of,
+  members_next_cursor: common_cursor.optional(),
 });
 
 const lifecycle_member_spawn_params = z.strictObject({
