@@ -329,7 +329,33 @@ function checkExtraPayloads(v: Vector) {
   }
 }
 
+function checkVector(v: Vector) {
+  expect(shape(v), ajv.errorsText(shape.errors)).toBe(true);
+  if (v.input.frame_hex) checkRawFrame(v);
+  walk(v, (object, path) => checkPayload(v, object, path));
+  checkExtraPayloads(v);
+}
+
 describe("kernel protocol JSON Schema 2020-12", () => {
+  it("keeps authority runner controls outside wire params and event frames", () => {
+    const [params] = wireFixtures["swarm.mode.get"];
+    const request = { name: "read", method: "swarm.mode.get", params, advance_ms: 100 };
+    const fixture: Vector = {
+      id: "authority-runner-controls-fixture", spec_section: "14.12", applies_to: "kernel",
+      description: "Authority runner controls prepare the request and check event routing",
+      input: { steps: [
+        { name: "seed", seed_authority: { [params.swarm_id]: { authority: "kernel", mode_revision: 1 } } },
+        request,
+      ] },
+      expected: { step_expectations: [{
+        name: "read", event_versions: ["delivery.available 0.1", "message.state 0.3", "lifecycle.available"],
+      }] },
+    };
+    expect(() => checkVector(fixture)).not.toThrow();
+    const invalid = { ...request, params: { ...params, advance_ms: request.advance_ms } };
+    expect(() => checkPayload(fixture, invalid, "/input/steps/1")).toThrow(/swarm\.mode\.get\.params.*additional properties/);
+  });
+
   it("substitutes numeric use_results params from an earlier array result", () => {
     const { lease_epoch, ...params } = wireFixtures["driver.intent_report"][0];
     const request = { method: "driver.intent_report", params: {
@@ -580,10 +606,5 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     }
   });
 
-  it.each(vectors)("$id", v => {
-    expect(shape(v), ajv.errorsText(shape.errors)).toBe(true);
-    if (v.input.frame_hex) checkRawFrame(v);
-    walk(v, (object, path) => checkPayload(v, object, path));
-    checkExtraPayloads(v);
-  });
+  it.each(vectors)("$id", checkVector);
 });
