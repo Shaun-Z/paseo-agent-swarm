@@ -101,6 +101,22 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
 }
 
 describe("Reset authority preflight", { timeout: 15_000 }, () => {
+  it("keeps a healthy protected route closed before it resolves a native target or reads Driver credentials", async () => {
+    const x = await fixture("primary");
+    const resolveResetHost = vi.fn(async () => { throw new Error("The disabled route resolved a native target."); });
+    const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: {
+      ...x.values, driverTokenPath: join(x.home, "absent-driver.token"),
+    } }) }, x.paths, x.storage, resolveResetHost);
+    await expect(resetResearchMember(input, x.f.ctx, runtime)).rejects.toMatchObject({ reason: "reset_not_wired" });
+    const plan = vi.fn();
+    await expect(runtime.withTransition("wks", x.f.ctx.paseo, plan)).rejects.toMatchObject({ reason: "reset_not_wired" });
+    expect(resolveResetHost).not.toHaveBeenCalled();
+    expect(plan).not.toHaveBeenCalled();
+    expect(x.open).toHaveBeenCalledOnce();
+    expect(x.f.creates).toEqual([]);
+    expect(x.f.sends).toEqual([]);
+  });
+
   it("gives Off and Shadow the same native Reset result and error, with no primary discovery", async () => {
     const outcomes = [];
     for (const mode of ["off", "shadow"] as const) {
@@ -241,6 +257,43 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(frames);
     expect(x.f.creates).toEqual([]);
   });
+
+  it.each(["killed", "blocked", "slow", "wrong version"] as const)(
+    "keeps Reset closed with no native fallback when the peer is %s", async failure => {
+      const x = await fixture("primary");
+      x.open.mockRestore();
+      const peer = await fakeKernel({
+        discovery: { versions: ["0.3"] },
+        hello(frame, connection) {
+          connection.reply({ id: frame.id, result: signedHello(frame.params as Hello, {
+            version: failure === "wrong version" ? "0.2" : "0.3", node_id: nodeId,
+          }) });
+        },
+        request(frame, connection) {
+          if (failure === "killed") connection.socket.destroy();
+          if (failure === "slow") {
+            const timer = setTimeout(() => connection.reply({ id: frame.id, result: x.authority }), 5500);
+            void connection.closed.then(() => clearTimeout(timer));
+          }
+        },
+      });
+      await writeFile(join(x.values.kernelHome!, "discovery.json"), JSON.stringify(peer.discovery), { mode: 0o600 });
+      await withProjectWriteLock(x.f.root, async () => {
+        await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({
+          reason: failure === "wrong version" ? "unsupported_version" : "kernel_unavailable",
+        });
+      });
+      expect(peer.received).toHaveLength(1);
+      expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(
+        failure === "wrong version" ? ["hello"] : ["hello", "auth", "swarm.mode.get"],
+      );
+      for (const namespace of ["worker-generations", "worker-generation-witness"]) {
+        expect(await readdir(join(x.paths.control, namespace))).toEqual(["identity"]);
+      }
+      expect(x.f.creates).toEqual([]);
+      expect(x.f.sends).toEqual([]);
+    },
+  );
 
   it("retries a failed worker allocation after the namespace is repaired", async () => {
     const x = await fixture("primary");

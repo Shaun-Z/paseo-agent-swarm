@@ -14,8 +14,9 @@ import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { IntentExecutor, type NativeIntentAdapter } from "../../server/primary/intent-executor";
+import { ManagedPrimary } from "../../server/primary/managed";
 import { requestReset } from "../../server/primary/reset";
-import { readPendingNativeTransition, settlementManifestDigest } from "../../server/primary/settlement";
+import { settlementManifestDigest } from "../../server/primary/settlement";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
@@ -239,7 +240,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     const settling = await fence.advance(blocked.revision, { phase: "settling", settlement: {
       manifestDigest: drain.manifest_digest, quiescenceProof: digest, dispositions: [],
     } });
-    const verified = await readPendingNativeTransition(fence, x.operator, settling.revision);
+    const verified = await new ManagedPrimary(fence, gate).transition.readManifest(x.operator, settling.revision);
     expect(verified.begin).toEqual(drain);
     expect(verified.items).toHaveLength(drain.manifest_count);
     expect(settlementManifestDigest(verified.items)).toBe(drain.manifest_digest);

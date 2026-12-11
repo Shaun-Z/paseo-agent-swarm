@@ -15,7 +15,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import type { Intent } from "../../server/primary/intent-executor";
 import { hasCompactedOperation, JournalRetention } from "../../server/primary/journal-retention";
 import {
-  PendingMarkerSettlement, readNativeTransitionManifest, SettlementLane, settlementManifestDigest,
+  PendingMarkerSettlement, readNativeTransitionManifest, readPendingNativeTransition, SettlementLane, settlementManifestDigest,
   type ExclusiveReleaseHost, type MarkerApproval, type NativeSettlementAdapter, type SettlementClock, type SettlementItem,
 } from "../../server/primary/settlement";
 import { ApprovalStore } from "../../server/shadow/approvals";
@@ -89,7 +89,11 @@ function item(item_ref: string, state: SettlementItem["state"], details: Partial
 
 type ManifestPage = KernelV03Result<"swarm.mode.manifest">;
 
-async function fixture(primary = false, manifestPages: readonly (ManifestPage | "stale_cursor")[] = []) {
+async function fixture(primary = false, manifestPages: readonly (ManifestPage | "stale_cursor")[] = [], overrides: {
+  transition?: NonNullable<KernelV03Result<"swarm.mode.get">["record"]["transition"]>;
+  lookup?: KernelV03Result<"operation.lookup">;
+  deliveryLeaseTtlMs?: number;
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), "primary-settlement-"));
   rootPaths.push(root);
   const clock = clockFixture();
@@ -118,6 +122,7 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
         worker_generation: generation, placement_revision: 2,
         ...(!primary && { transition: { transition_id: transitionId, operation_id: "switch-operation",
           from: "native", to: "kernel", phase: "fencing_in", started_at_ms: 1000, drain_deadline_ms: 90_000 } }),
+        ...(overrides.transition && { transition: overrides.transition }),
       }, policy_revision: 1, lineage_revision: 0 });
       if (request.method === "swarm.mode.manifest") {
         const page = manifestPages[manifestRequests.length];
@@ -156,10 +161,11 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
         return respond({ driver_epoch: ++driverEpoch, mode_revision: 1 });
       }
       if (request.method === "driver.lease") return respond({ leases: [{
-        delivery_id: deliveryId, lease_epoch: ++leaseEpoch, lease_ttl_ms: 10_000,
+        delivery_id: deliveryId, lease_epoch: ++leaseEpoch, lease_ttl_ms: overrides.deliveryLeaseTtlMs ?? 10_000,
         message: { message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: 1 }, summary: "fixture",
           body: "fixture", from_member_id: "sender", to_member_id: "recipient", thread_id: "thread", admitted_at_ms: 1,
-          delivery: { delivery_id: deliveryId, outcome_unknown: false, state: "dispatching", expires_at_ms: 9000 } },
+          delivery: { delivery_id: deliveryId, outcome_unknown: overrides.deliveryLeaseTtlMs !== undefined && leaseEpoch >= 3,
+            state: "dispatching", expires_at_ms: overrides.deliveryLeaseTtlMs === undefined ? 9000 : 600_000 } },
         recipient: { member_id: "recipient", session: expectedSession, binding: { kind: "paseo", agent_id: "native-target" } },
       }] });
       if (request.method === "driver.intents") return respond({ intents: [lifecycle] });
@@ -169,6 +175,7 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
       if (request.method === "operation.lookup") {
         const params = request.params as KernelV03Params<"operation.lookup">;
         lookupRequests.push(params);
+        if (overrides.lookup) return respond(overrides.lookup);
         const params_digest = operationProof.get(params.operation_id);
         return respond(params_digest ? { status: "committed", params_digest, result: {} } : { status: "absent" });
       }
@@ -205,7 +212,7 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
 
   async function attach() {
     if (!worker) throw new Error("Fixture has no primary worker.");
-    return new AttachmentManager(worker, nodeId, () => driver.openV03(), undefined, () => 1000).attach(swarmId, 1);
+    return new AttachmentManager(worker, nodeId, () => driver.openV03(), undefined, () => clock.clock.sample().wallMs).attach(swarmId, 1);
   }
 
   return { root, connection, operator, driver, fence, gate, lane, freeze, attach, submitted, settleRequests, manifestRequests, lookupRequests, operationProof, lifecycle,
@@ -285,6 +292,34 @@ describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
     await expect(readNativeTransitionManifest(x.fence, x.connection, begin)).rejects.toMatchObject({ code: "invalid_params" });
     expect(x.manifestRequests).toHaveLength(pages.length);
   });
+
+  it.each(["stale fence", "different operation", "absent begin", "different deadline", "different digest"] as const)(
+    "refuses a pending native transition with %s before paging", async failure => {
+      const x = await fixture(true, [], {
+        transition: { transition_id: transitionId, operation_id: failure === "different operation" ? "different" : "switch-operation",
+          from: "kernel", to: "native", phase: "draining_out", started_at_ms: 1000, drain_deadline_ms: begin.drain_deadline_ms },
+        lookup: failure === "absent begin" ? { status: "absent" } : {
+          status: "committed", params_digest: digest, result: {
+            ...begin,
+            ...(failure === "different deadline" && { drain_deadline_ms: begin.drain_deadline_ms + 1 }),
+            ...(failure === "different digest" && { manifest_digest: digest }),
+          },
+        },
+      });
+      await x.fence.advance(1, { phase: "requested", plan: {
+        target: "shadow", operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
+        expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+      } });
+      await x.fence.advance(2, { phase: "blocking", barrier });
+      const record = await x.fence.advance(3, { phase: "settling", settlement: {
+        manifestDigest: begin.manifest_digest, quiescenceProof: digest, dispositions: [],
+      } });
+      await expect(readPendingNativeTransition(x.fence, x.connection, failure === "stale fence" ? record.revision - 1 : record.revision))
+        .rejects.toMatchObject({ reason: failure === "stale fence" ? "fence_changed" :
+          failure === "different operation" ? "transition_changed" : "manifest_mismatch" });
+      expect(x.manifestRequests).toEqual([]);
+    },
+  );
 
   it("preserves the closed-transition refusal for hand-back recovery", async () => {
     const x = await fixture(true);
@@ -442,6 +477,38 @@ describe("frozen settlement lane", { timeout: 15_000 }, () => {
     await expect(lane.submit(x.connection, fenced)).rejects.toMatchObject({ code: "conflict", reason: "operation_conflict" });
   });
 });
+
+it("never invokes Paseo for an expired delivery lease and does not replay an unresolved delivery after lapse",
+  { timeout: 15_000 }, async () => {
+    const x = await fixture(true, [], { deliveryLeaseTtlMs: 120_000 });
+    const attachment = await x.attach();
+    const lease = (await attachment.request("driver.lease", {})).leases[0]!;
+    const expire = attachment.claimDeadline(lease);
+    expect(expire).toBe(121_000);
+    const invoke = vi.fn(async () => ({ outcome: "unknown" as const, value: "uncertain" }));
+    const run = (claimed: typeof lease) => x.gate.run({
+      fence: x.fence, attachment, lease: claimed,
+      claim: { kind: "delivery", claimId: claimed.delivery_id, leaseEpoch: claimed.lease_epoch,
+        operationId: "original-delivery", requestKey: "native-delivery-key", expiresAt: attachment.claimDeadline(claimed),
+        nativeHandle: "native-target", expectedBinding: sessionBindingKey(expectedSession),
+        controlRevision: 1, fenceRevision: 1, placementRevision: 2 },
+      isCurrent: () => true, invoke, report: async () => {},
+    });
+    x.clock.set({ wallMs: expire });
+    await expect(run(lease)).rejects.toMatchObject({ reason: "claim_changed" });
+    expect(invoke).not.toHaveBeenCalled();
+
+    const dispatched = (await attachment.request("driver.lease", {})).leases[0]!;
+    await expect(run(dispatched)).resolves.toBe("uncertain");
+    x.clock.set({ wallMs: attachment.claimDeadline(dispatched) });
+    await expect(run(dispatched)).rejects.toMatchObject({ reason: "claim_changed" });
+    const replacement = (await attachment.request("driver.lease", {})).leases[0]!;
+    // The kernel may issue a fresh lease after the old one lapses. That lease
+    // cannot make an unresolved native effect safe to replay.
+    await expect(run(replacement)).rejects.toMatchObject({ reason: "unresolved_effect" });
+    expect(invoke).toHaveBeenCalledOnce();
+  },
+);
 
 describe("pending marker repair and journal retention", { timeout: 15_000 }, () => {
   async function effectFixture(exclusiveHost?: ExclusiveReleaseHost) {

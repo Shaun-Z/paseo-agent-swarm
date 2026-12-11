@@ -10,6 +10,7 @@ import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { IntentExecutor, type Intent, type IntentTarget, type NativeIntentAdapter, type NativeIntentOutcome } from "../../server/primary/intent-executor";
+import { ManagedPrimary } from "../../server/primary/managed";
 import { requestReset } from "../../server/primary/reset";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
@@ -41,6 +42,7 @@ const resetParams: KernelV03Params<"member.reset"> = {
 
 type FixtureOptions = {
   kind?: Intent["kind"];
+  currentClock?: boolean;
   idempotent?: boolean;
   outcomeUnknown?: boolean;
   placementFloor?: number;
@@ -68,9 +70,10 @@ async function fixture(options: FixtureOptions = {}) {
   const publication = kind === "publish" ? { publication_digest: await bundles.putPublication([
     { path: "plan.yaml", content: "approved plan" }, { path: "prompts/lead.md", content: prompt },
   ]) } : {};
+  const issuedAt = options.currentClock ? Date.now() : 1;
   const row: Intent = {
     intent_id: intentId, swarm_id: swarmId, kind, origin: "apply", replay_key: "reserved-key", state: "pending",
-    lease_epoch: 0, outcome_unknown: !!options.outcomeUnknown, issued_at_ms: 1, expires_at_ms: 1000,
+    lease_epoch: 0, outcome_unknown: !!options.outcomeUnknown, issued_at_ms: issuedAt, expires_at_ms: issuedAt + 999 + (options.currentClock ? 60_000 : 0),
     ...digests, ...publication, ...(memberKind && { member_id: "lead", generation: 3 }),
     ...(needsSession && { expected_session: approvedSession }), ...(kind === "archive" && { binding: oldBinding }),
     ...(kind === "workspace" && { project_ref: placement.project_ref }), ...(kind === "rebind" && { placement }),
@@ -198,7 +201,7 @@ async function fixture(options: FixtureOptions = {}) {
   const gate = new EffectGate(() => time, worker);
   const executor = (freshGate = gate) => new IntentExecutor(fence, freshGate, bundles, adapter, () => target);
   return {
-    attachment, operator, client, requests, adapter, rows, fence, gate, bundles, holder, executor, row,
+    attachment, operator, client, requests, adapter, rows, fence, gate, bundles, holder, executor, row, worker, target,
     shiftRevision() { policyRevision++; },
     changeTarget(change: Partial<IntentTarget>) { target = { ...target, ...change }; },
     expire() { time = 1000; },
@@ -210,6 +213,35 @@ async function fixture(options: FixtureOptions = {}) {
 
 // Exercise real private files and fsyncs against the fake kernel IPC.
 describe("primary Apply intent executor", { timeout: 15_000 }, () => {
+  it("binds the managed Reset and returns the new native ID only after kernel completion", async () => {
+    const x = await fixture({ kind: "reset", currentClock: true });
+    const managed = new ManagedPrimary(x.fence, new EffectGate(Date.now, x.worker));
+    const operator = await x.operator.openV03();
+    await expect(managed.reset(operator, await x.client.openV03(), x.worker, "lead", { target: x.target, native: x.adapter }))
+      .resolves.toEqual({ agentId: newBinding.agent_id });
+    const reset = x.requests.find(request => request.method === "member.reset");
+    expect(reset?.params).toMatchObject({ expected_session: approvedSession, member_id: "lead" });
+    expect(x.adapter.execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      requestKey: reset?.params.replay_key, launch: { launch, prompt },
+    }));
+    expect(x.rows.get(intentId)?.state).toBe("done");
+    await expect(x.gate.pending(x.fence)).resolves.toBeUndefined();
+  });
+
+  it("pauses the managed Reset with no native invocation when lookup cannot prove a lapsed lease", async () => {
+    const x = await fixture({ kind: "reset", outcomeUnknown: true, currentClock: true });
+    const managed = new ManagedPrimary(x.fence, new EffectGate(Date.now, x.worker));
+    const operator = await x.operator.openV03();
+    const driver = await x.client.openV03();
+    x.adapter.lookup.mockResolvedValue({ state: "unknown" });
+    const reset = () => managed.reset(operator, driver, x.worker, "lead", { target: x.target, native: x.adapter });
+    await expect(reset()).rejects.toMatchObject({ reason: "reset_incomplete" });
+    await expect(reset()).rejects.toMatchObject({ reason: "pending_effect" });
+    expect(x.adapter.execute).not.toHaveBeenCalled();
+    expect(x.adapter.lookup).toHaveBeenCalledOnce();
+    expect(x.rows.get(intentId)?.state).toBe("uncertain");
+  });
+
   it("executes the approved launch and binds the exact intent", async () => {
     const x = await fixture();
     await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "completed", intentId, kernelState: "done" });

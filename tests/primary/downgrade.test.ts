@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -7,7 +7,8 @@ import type { z } from "zod";
 import { downgradeCliV03 } from "../../server/kernel-client/wire-v03";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { contentDigest } from "../../server/primary/content-bundles";
-import { consumeOfflineDowngrade, type DowngradeRequest, type OfflineDowngradeCli } from "../../server/primary/downgrade";
+import { consumeOfflineDowngrade, digestHandback, offlineConsumerOperationId, offlineRecordLimit, type DowngradeRequest, type OfflineDowngradeCli } from "../../server/primary/downgrade";
+import { OfflineDowngradeFiles } from "../../server/primary/downgrade-files";
 import { FenceStore } from "../../server/primary/fence-store";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
@@ -15,7 +16,9 @@ import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
 const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
 const digest = (value: Record<string, unknown>) => contentDigest(serializeObject(value, FRAME_MAX, true));
 
-async function fixture() {
+type Handback = z.output<typeof downgradeCliV03.handback_record>["handback"];
+
+async function fixture(fill?: (handback: Handback) => void) {
   const root = await mkdtemp(join(tmpdir(), "offline-downgrade-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const kernelHome = join(root, "kernel");
@@ -34,9 +37,10 @@ async function fixture() {
   const before = { before: 1, after: 1 };
   header.revisions = { policy_revision: before, lineage_revision: before, placement_revision: before,
     mode_revision: { before: 1, after: 2 }, driver_epoch: { before: 1, after: 2 } };
-  const handback = { ...structuredClone(offlineFixtures.record.handback), header };
+  const handback: Handback = { ...structuredClone(offlineFixtures.record.handback), header };
+  fill?.(handback);
   const { handback_digest: _old, ...storedHeader } = header;
-  const handbackDigest = digest({ ...handback, header: storedHeader });
+  const handbackDigest = fill ? digestHandback(handback) : digest({ ...handback, header: storedHeader });
   header.handback_digest = handbackDigest;
   const receipt = { format: 1, receipt_id: header.handback_id, swarm_id: header.swarm_id,
     operation_id: request.operation_id, handback_digest: handbackDigest };
@@ -107,5 +111,98 @@ it.each(["invalid receipt", "foreign receipt", "invalid record", "changed record
     await expect(x.run()).rejects.toMatchObject({ reason });
     expect(x.consume).not.toHaveBeenCalled();
     await expect(x.fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt" });
+  },
+);
+
+const allowTestStorage = async () => true;
+const operatorId = "op_00000000000000000000000001";
+
+async function fileFixture(fill?: (handback: Handback) => void) {
+  const x = await fixture(fill);
+  const directory = join(x.fence.directory, `offline-handback-${contentDigest(x.request.operation_id).slice(7)}`);
+  await mkdir(directory, { mode: 0o700 });
+  const save = (name: string, value: unknown) => writeFile(join(directory, name), bytes(value), { mode: 0o600 });
+  const request = { format: 1, operator: operatorId, kind: "operation", method: "swarm.downgrade", params: x.request };
+  await save("request.json", request);
+  await save("receipt.json", x.receipt);
+  await save("handback.json", x.record);
+  const consumed = { consumed_at_ms: 100, consumer_operation_id: offlineConsumerOperationId(x.fence.scope, x.request.operation_id) };
+  await save("consumed.json", { ...x.record, consumed, handback: { ...x.record.handback, header: { ...x.record.handback.header, consumed } } });
+  const files = new OfflineDowngradeFiles(x.fence, operatorId, allowTestStorage);
+  const run = () => consumeOfflineDowngrade(x.fence, 5, x.request, x.stopAndQuiesce, files);
+  return { ...x, directory, files, save, run, consumed };
+}
+
+it("reads and verifies the human-produced downgrade and consumption files without a process", { timeout: 15_000 }, async () => {
+  const x = await fileFixture();
+  await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
+  await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
+});
+
+it("refuses a foreign operator, a shared file, and a symlink at the offline boundary", { timeout: 15_000 }, async () => {
+  const x = await fileFixture();
+  const other = new OfflineDowngradeFiles(x.fence, "op_00000000000000000000000002", allowTestStorage);
+  await expect(other.downgrade(x.fence.scope, x.request)).rejects.toMatchObject({ reason: "invalid_downgrade_request" });
+  const nonlocal = new OfflineDowngradeFiles(x.fence, operatorId, async paths => {
+    expect(paths.every(path => path.startsWith("/proc/self/fd/"))).toBe(true);
+    return false;
+  });
+  await expect(nonlocal.downgrade(x.fence.scope, x.request)).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+  const path = join(x.directory, "handback.json");
+  await chmod(path, 0o644);
+  await expect(x.run()).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+  await rm(path);
+  await symlink(join(x.directory, "consumed.json"), path);
+  await expect(x.run()).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+});
+
+async function padRecord(path: string, record: unknown, size: number) {
+  const json = bytes(record);
+  await writeFile(path, json);
+  const file = await open(path, "a");
+  try {
+    const spaces = Buffer.alloc(64 * 1024, 0x20);
+    for (let left = size - json.length; left > 0; left -= spaces.length) {
+      await file.writeFile(spaces.subarray(0, left));
+    }
+  } finally { await file.close(); }
+}
+
+it("accepts a valid record at the byte cap and refuses the next byte before decoding", { timeout: 15_000 }, async () => {
+  const x = await fileFixture();
+  const path = join(x.directory, "handback.json");
+  await padRecord(path, x.record, offlineRecordLimit);
+  await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
+  await truncate(path, offlineRecordLimit + 1);
+  await expect(x.run()).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+});
+
+it.skipIf(process.env.SWARM_P316D1_MEMORY !== "1")(
+  "measures peak RSS while verifying a 20 MiB offline record", { timeout: 30_000 }, async () => {
+    const x = await fileFixture(handback => {
+      // Near-cap lineage: each canonical grants value is below the kernel's 8 KiB limit.
+      const scope = Array.from({ length: 121 }, (_, i) => `member-${i.toString().padStart(3, "0")}-${"x".repeat(53)}`);
+      const member = handback.lineage[0]!;
+      handback.lineage = Array.from({ length: 1791 }, (_, index) => ({
+        ...member, generation: index + 1, grants: [{ capability: "team.message", scope }],
+      }));
+      const intent = handback.intents[0]!;
+      handback.intents = Array.from({ length: 2815 }, (_, index) => ({
+        ...intent, intent_id: `int_${index.toString(16).toUpperCase().padStart(26, "0")}`, replay_key: `intent-${index}-${"x".repeat(100)}`,
+      }));
+      handback.deliveries = Array.from({ length: 4096 }, (_, index) => ({
+        delivery_id: `dlv_${index.toString(16).toUpperCase().padStart(26, "0")}`,
+        message_id: { swarm_id: handback.header.swarm_id, origin_node: handback.header.node_id, origin_seq: index + 1 },
+        from_member_id: "lead", to_member_id: member.member_id,
+        state: { before: "uncertain", after: "uncertain" }, outcome_unknown: true,
+      }));
+    });
+    const recordBytes = 20 * 1024 * 1024;
+    expect(bytes(x.record).byteLength).toBeGreaterThan(15 * 1024 * 1024);
+    await padRecord(join(x.directory, "handback.json"), x.record, recordBytes);
+    const beforeKiB = process.resourceUsage().maxRSS;
+    await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
+    const peakKiB = process.resourceUsage().maxRSS;
+    console.info(JSON.stringify({ recordBytes, beforeKiB, peakKiB, increaseKiB: peakKiB - beforeKiB }));
   },
 );

@@ -1,20 +1,28 @@
 import { defineSettings } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath, statfs } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { KernelClient, KernelClientError, KernelNodeMismatch } from "../kernel-client";
+import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Connection } from "../kernel-client";
 import { canonicalBytes } from "../kernel-client/handshake";
 import { ControlStore, type ControlSnapshot } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
 import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
+import { EffectGate } from "./effect-gate";
 import { processIdentity } from "./effect-release";
 import { FenceInstallationMismatch, FenceStore } from "./fence-store";
 import { WorkerGeneration } from "./generation";
+import { hostLocalStorage } from "./local-storage";
+import { ManagedPrimary, type ResetHost } from "./managed";
+import type { PrimaryTransition } from "./transition";
 
 type Api = PluginHandlerContext["paseo"];
+type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => Promise<ResetHost | undefined>;
+
+// Activation requires a later change. There is no setting or environment override.
+const primaryActivationEnabled: boolean = false;
 
 export const primarySettings = defineSettings({
   id: "kernel-primary", scope: "host", version: 1,
@@ -27,6 +35,7 @@ export const primarySettings = defineSettings({
   }),
 });
 type Settings = PluginSettings<typeof primarySettings.schema>;
+type PrimarySettingsValues = z.output<typeof primarySettings.schema>;
 
 const unavailableMessages = {
   unsupported_platform: "Kernel-primary requires Linux process identity and host-local protected storage.",
@@ -52,15 +61,10 @@ export class PrimaryUnavailable extends Error {
   }
 }
 
-// Recognize local Linux filesystems whose process and directory evidence stay on this host.
-const localFilesystems = new Set([0xef53, 0x58465342, 0x9123683e, 0xf2f52010]);
 async function supportedStorage(paths: readonly string[]) {
   if (process.platform !== "linux") return false;
   await processIdentity();
-  for (const path of paths) {
-    if (!localFilesystems.has((await statfs(path)).type >>> 0)) return false;
-  }
-  return true;
+  return hostLocalStorage(paths);
 }
 
 function absolutePath(path: string | undefined): path is string {
@@ -93,20 +97,56 @@ async function readPrimaryToken(path: string, checkouts: readonly string[], chec
   } finally { await parent.close(); }
 }
 
-/** Reset's authority preflight. A healthy primary route stays closed until the Driver is wired. */
+/** Resolve Reset authority before the native handler can acquire the Project lock. */
 export class PrimaryRuntime {
   readonly #control?: ControlStore;
   readonly #protectedWorkspaces = new Set<string>();
   readonly #fences = new Map<string, FenceStore>();
   #snapshot: ControlSnapshot = { state: "off" };
   #worker?: Promise<WorkerGeneration | undefined>;
+  #gate?: EffectGate;
+  readonly #managed = new Map<FenceStore, ManagedPrimary>();
 
   constructor(private readonly settings: Pick<Settings, "read">, private readonly paths = shadowPaths(process.env.PASEO_HOME),
-    private readonly checkStorage = supportedStorage) {
+    private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost) {
     if (paths) this.#control = new ControlStore(paths);
   }
 
-  async beforeReset(workspaceId: string, paseo: Api): Promise<void> {
+  async beforeReset(workspaceId: string, paseo: Api, memberId?: string): Promise<{ agentId: string } | undefined> {
+    return this.#withFence(workspaceId, paseo, true, async ({ connection, fence, worker, values, paths }) => {
+      if (!primaryActivationEnabled || !memberId || !this.resolveResetHost) throw new PrimaryUnavailable("reset_not_wired");
+      const host = await this.resolveResetHost(paseo, workspaceId, memberId);
+      if (!host || host.target.workspaceRef !== workspaceId) throw new PrimaryUnavailable("reset_not_wired");
+      const { kernelHome, nodeId } = fence.scope;
+      const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo,
+        values.binaryPath, values.binarySha256, values.driverTokenPath);
+      const driver = new KernelClient({ kernelHome, role: "driver", token, versions: ["0.3"],
+        expectedNodeId: nodeId, capabilities: ["lifecycle"] });
+      try {
+        return await this.#operations(fence, worker).reset(connection, await driver.openV03(), worker, memberId, host);
+      } finally { driver.close(); }
+    });
+  }
+
+  async withTransition<T>(workspaceId: string, paseo: Api,
+    work: (planner: PrimaryTransition, connection: KernelV03Connection) => Promise<T>) {
+    if (!primaryActivationEnabled) throw new PrimaryUnavailable("reset_not_wired");
+    return this.#withFence(workspaceId, paseo, false,
+      ({ connection, fence, worker }) => work(this.#operations(fence, worker).transition, connection));
+  }
+
+  #operations(fence: FenceStore, worker: WorkerGeneration) {
+    let operations = this.#managed.get(fence);
+    if (!operations) {
+      operations = new ManagedPrimary(fence, this.#gate ??= new EffectGate(Date.now, worker));
+      this.#managed.set(fence, operations);
+    }
+    return operations;
+  }
+
+  async #withFence<T>(workspaceId: string, paseo: Api, stableReset: boolean,
+    work: (trusted: { connection: KernelV03Connection; fence: FenceStore; worker: WorkerGeneration;
+      values: PrimarySettingsValues; paths: ShadowPaths }) => Promise<T>) {
     const settings = await this.settings.read().catch(() => undefined);
     const values = settings?.status === "ready" ? settings.values : undefined;
     const provisioned = settings?.status === "invalid" || (values && Object.keys(values).length > 0);
@@ -152,8 +192,8 @@ export class PrimaryRuntime {
     }), error => {
       throw new PrimaryUnavailable(missing(error) ? "fence_missing" : "fence_untrusted");
     });
-    if (record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");
-    if (record.mode !== "kernel_primary" || record.revisions.control > snapshot.index.revision ||
+    if (stableReset && record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");
+    if ((stableReset && record.mode !== "kernel_primary") || record.revisions.control > snapshot.index.revision ||
         record.revisions.mode < row.modeRevision || record.revisions.placement < row.placementRevision) {
       throw new PrimaryUnavailable("revision_mismatch");
     }
@@ -165,27 +205,27 @@ export class PrimaryRuntime {
       if (connection.session.nodeId !== scope.nodeId) throw new PrimaryUnavailable("node_mismatch");
       const authority = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId });
       const current = authority.record;
-      if (current.transition) throw new PrimaryUnavailable("transition_in_progress");
+      if (stableReset && current.transition) throw new PrimaryUnavailable("transition_in_progress");
       if (current.worker_generation < record.revisions.worker) {
         throw new PrimaryUnavailable("generation_mismatch");
       }
-      if (current.authority !== "kernel" || current.mode_revision !== record.revisions.mode ||
+      if (stableReset && (current.authority !== "kernel" || current.mode_revision !== record.revisions.mode ||
           current.placement_revision !== record.revisions.placement || current.driver_epoch < record.revisions.driver ||
           authority.policy_revision < record.revisions.policy || authority.lineage_revision < record.revisions.lineage ||
-          current.placement?.project_ref !== row.projectId || current.placement.workspace_ref !== row.workspaceId) {
+          current.placement?.project_ref !== row.projectId || current.placement.workspace_ref !== row.workspaceId)) {
         throw new PrimaryUnavailable("revision_mismatch");
       }
       if (connection.signal.aborted) throw new PrimaryUnavailable("kernel_unavailable");
       if (this.#snapshot.state !== "ready" || this.#snapshot.index.installation !== snapshot.index.installation ||
           this.#snapshot.index.revision !== snapshot.index.revision) throw new PrimaryUnavailable("revision_mismatch");
-      await this.#workerFor(this.paths.control, snapshot, current.worker_generation);
+      const worker = await this.#workerFor(this.paths.control, snapshot, current.worker_generation);
+      return await work({ connection, fence, worker, values, paths: this.paths });
     } catch (error) {
       if (error instanceof PrimaryUnavailable) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
       throw new PrimaryUnavailable(error instanceof KernelClientError && error.code === "unsupported_version"
         ? "unsupported_version" : "kernel_unavailable");
     } finally { client.close(); }
-    throw new PrimaryUnavailable("reset_not_wired");
   }
 
   async #workerFor(root: string, snapshot: Extract<ControlSnapshot, { state: "ready" }>, minimum: number) {

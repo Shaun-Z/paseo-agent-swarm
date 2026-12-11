@@ -12,12 +12,13 @@
 // apply → idempotent re-apply → prompt edit + reset → spawn/terminate/Stop All → destroy.
 import { createPaseoClient, type PaseoAgent, type PaseoAgentCreateOptions, type PaseoClient, type PaseoWorkspace } from "@getpaseo/client";
 import type { AgentToolContext, PluginHandlerContext } from "@getpaseo/plugin/server";
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { stringify } from "yaml";
 import { generatedLimit } from "../shared/generated-profiles";
 import { LABEL } from "../shared/cleanup";
@@ -26,10 +27,20 @@ import { SpawnProviderSchema, type SpawnPolicy } from "../shared/spawn-policy";
 import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
 import { removeGeneratedMember, createSpawnMemberTool, stopGenerated } from "../server/swarm-spawn";
 import { deleteTeam, previewTeamDelete } from "../server/team-directory";
+import type { KernelV03Params } from "../server/kernel-client";
+import { FRAME_MAX, serializeObject } from "../server/kernel-client/framing";
+import { contentDigest } from "../server/primary/content-bundles";
+import { settlementManifestDigest } from "../server/primary/settlement";
+import { KernelHarness, resolveExecutable } from "./kernel-client/e2e-harness";
+import { operatorPtySkipReason, runKernelPty } from "./kernel-client/operator-pty";
 
 const ENABLED = process.env.PASEO_E2E === "1";
 const TARGET_URL = process.env.PASEO_URL ?? "ws://127.0.0.1:6768/ws";
 const PRODUCTION_PORT = "6767";
+// Run only in a separately assigned dev-daemon slot, with PASEO_E2E=1,
+// PASEO_ATK_041=1, SWARM_KERNEL_BIN set, and Vitest's -t ATK-041 filter.
+const ATK_041 = process.env.PASEO_ATK_041 === "1";
+const kernelBinary = ATK_041 ? resolveExecutable(process.env.SWARM_KERNEL_BIN) : undefined;
 const PRODUCTION_HOME = resolve(homedir(), ".paseo");
 const EXPLICIT_HOME = (globalThis as { paseoTestHomeSetup?: { inheritedHome?: string } }).paseoTestHomeSetup?.inheritedHome;
 
@@ -193,6 +204,13 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
 
   beforeAll(async () => {
     assertSafeLiveTarget(TARGET_URL);
+    if (ATK_041 && (!kernelBinary || operatorPtySkipReason)) {
+      throw new Error(operatorPtySkipReason ?? "ATK-041 requires an executable SWARM_KERNEL_BIN.");
+    }
+    if (ATK_041 && (TARGET_URL !== "ws://127.0.0.1:6768/ws" ||
+        !EXPLICIT_HOME || realpathSync(EXPLICIT_HOME) !== join(realpathSync(homedir()), ".paseo-dev"))) {
+      throw new Error("ATK-041 requires the development daemon at ~/.paseo-dev on 127.0.0.1:6768.");
+    }
     api = createPaseoClient({ url: TARGET_URL, reconnect: { enabled: false }, connectTimeoutMs: 10_000, clientId: `swarm-e2e-${nonce}` });
     await api.connect();
     root = await mkdtemp(join(realpathSync(tmpdir()), `paseo-swarm-e2e-${nonce}-`));
@@ -368,26 +386,113 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
     workerAgentId = reset.agentId;
   }, 120_000);
 
-  it("spawns two members, sends an over-rate request to review, then stops generated members", async () => {
+  async function requestSpawn(suffix: string) {
     const scope = {
       projectRoot: realRoot, workspaceId, teamId: team.id, senderMemberId: "lead", senderAgentId: leadAgentId,
       paseo: api as unknown as AgentToolContext["paseo"],
     };
-    const requestSpawn = async (suffix: string) => {
-      const input = {
-        memberId: `generated-${suffix}`,
-        name: `Generated ${suffix}`,
-        role: { id: `generated-role-${suffix}`, name: `Generated ${suffix}`, promptBody: `Synthetic generated Role ${suffix} for ${nonce}. Do nothing.`, grants: [] },
-        launchSnapshot: { provider: team.members[0]!.launchSnapshot.provider, model: team.members[0]!.launchSnapshot.model },
-      };
-      const result = await createSpawnMemberTool(scope).execute(input, {
-        agent: { id: leadAgentId, workspaceId } as AgentToolContext["agent"],
-        paseo: api as unknown as AgentToolContext["paseo"],
-        signal: new AbortController().signal,
-      });
-      if (result.isError) throw new Error(result.text ?? "spawn failed");
-      return result.structuredContent as { status: string; memberId: string; agentId: string };
+    const input = {
+      memberId: `generated-${suffix}`,
+      name: `Generated ${suffix}`,
+      role: { id: `generated-role-${suffix}`, name: `Generated ${suffix}`, promptBody: `Synthetic generated Role ${suffix} for ${nonce}. Do nothing.`, grants: [] },
+      launchSnapshot: { provider: team.members[0]!.launchSnapshot.provider, model: team.members[0]!.launchSnapshot.model },
     };
+    const result = await createSpawnMemberTool(scope).execute(input, {
+      agent: { id: leadAgentId, workspaceId } as AgentToolContext["agent"],
+      paseo: api as unknown as AgentToolContext["paseo"],
+      signal: new AbortController().signal,
+    });
+    if (result.isError) throw new Error(result.text ?? "spawn failed");
+    return result.structuredContent as { status: string; memberId: string; agentId: string };
+  }
+
+  it.skipIf(!ATK_041)(
+    "ATK-041 blocks parentless import and binds a real generated session to the approved lineage", async () => {
+      if (!kernelBinary) throw new Error("ATK-041 requires SWARM_KERNEL_BIN.");
+      const generated = await requestSpawn("import");
+      expect(generated.status).toBe("spawned");
+      await waitIdle(api, generated.agentId);
+      const read = await readResearch({ workspaceId }, context());
+      expect(read.errors).toEqual([]);
+      expect(read.generatedMembers).toEqual(expect.arrayContaining([expect.objectContaining({ id: generated.memberId })]));
+
+      // Only this disposable kernel fixture changes authority. The dev-daemon plugin stays native.
+      const home = await mkdtemp(join(realpathSync(tmpdir()), "paseo-atk-041-kernel-"));
+      const kernel = new KernelHarness(kernelBinary, home);
+      onTestFinished(() => kernel.dispose(), 15_000);
+      await kernel.prepare();
+      const operatorCredential = await kernel.createOperator();
+      const driverCredential = await kernel.createDriver(operatorCredential);
+      await kernel.start();
+      const operator = await kernel.client("operator", operatorCredential.token, { versions: ["0.3"] }).openV03();
+      const placement = { project_ref: projectId, workspace_ref: workspaceId };
+      const registration = await operator.request("swarm.register", {
+        locator: projectId, team_id: team.id, operation_id: "atk-041-register",
+        registration: { ...placement, team_title: team.workspace },
+      });
+      expect(registration.created).toBe(true);
+      const swarm = { swarm_id: registration.swarm_id };
+      const provider = team.members[0]!.launchSnapshot.provider;
+      const generatedRole = "generated-role-import";
+      const policy: KernelV03Params<"policy.commit">["policy"] = {
+        format: 1, orchestrator_member_id: "lead",
+        roles: [{ role_id: "lead" }, { role_id: "worker" }, { role_id: generatedRole, grants: [] }],
+        members: [
+          { member_id: "lead", role_id: "lead", provider },
+          { member_id: "worker", role_id: "worker", provider },
+          { member_id: generated.memberId, role_id: generatedRole, provider, parent_member_id: "lead" },
+        ],
+        concurrency: { per_provider: {}, expiry_minutes: 30 },
+      };
+      const policyDigest = (value: typeof policy) => contentDigest(serializeObject(value, FRAME_MAX, true));
+      const baseline = await operator.request("policy.commit", {
+        ...swarm, expected_revision: 0, digest: policyDigest(policy), policy, operation_id: "atk-041-baseline",
+      });
+      const { record, lineage_revision } = await operator.request("swarm.mode.get", swarm);
+      const resultingPolicy = { ...policy, members: policy.members.filter(member => !member.parent_member_id) };
+      const begin: KernelV03Params<"swarm.mode.begin"> = {
+        ...swarm, operation_id: "atk-041-begin", to: "kernel", expected_mode_revision: record.mode_revision,
+        expected_policy_revision: baseline.revision, expected_lineage_revision: lineage_revision,
+        expected_placement_revision: record.placement_revision, expected_driver_epoch: record.driver_epoch,
+        drain_timeout_ms: 60_000,
+        host: { control_revision: 1, worker_ref: "atk-041-fixture", barrier: { closed_at_ms: Date.now(), workers_quiesced: true } },
+        manifest_count: 0, manifest_digest: settlementManifestDigest([]), placement, import: [generated.memberId],
+        parentless_generated: [], confirmed_differences: [], resulting_policy_digest: policyDigest(resultingPolicy),
+        drivers: [driverCredential.principalId],
+      };
+      await expect(operator.request("swarm.mode.begin", begin)).rejects.toMatchObject({ reason: "approval_required" });
+
+      const passphrase = randomBytes(24).toString("base64url");
+      await runKernelPty(kernelBinary, home, ["operator", "passphrase", "set", "--id", operatorCredential.principalId],
+        ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
+      const approveBegin = async (params: typeof begin) => {
+        const file = join(home, `${params.operation_id}.json`);
+        await writeFile(file, JSON.stringify({ format: 1, operator: operatorCredential.principalId, kind: "operation",
+          method: "swarm.mode.begin", params }), { mode: 0o600, flag: "wx" });
+        await runKernelPty(kernelBinary, home, ["operator", "approve", "--request", file], ["Passphrase: "], passphrase);
+      };
+      const parentless = { ...begin, operation_id: "atk-041-parentless", parentless_generated: [generated.memberId] };
+      await approveBegin(parentless);
+      await expect(operator.request("swarm.mode.begin", parentless)).rejects.toMatchObject({ reason: "parentless_member" });
+      await expect(operator.request("swarm.mode.get", swarm)).resolves.toMatchObject({ record: { authority: "native" } });
+
+      await approveBegin(begin);
+      const transition = await operator.request("swarm.mode.begin", begin);
+      await operator.request("swarm.mode.commit", {
+        transition_id: transition.transition_id, operation_id: "atk-041-commit",
+        bindings: [{ member_id: generated.memberId, driver_id: driverCredential.principalId,
+          binding: { kind: "paseo", agent_id: generated.agentId } }],
+      });
+      const active = await operator.request("swarm.status", swarm);
+      expect(active).toMatchObject({ record: { authority: "kernel" } });
+      expect(active.members).toEqual(expect.arrayContaining([expect.objectContaining({ member_id: generated.memberId, state: "active" })]));
+      const migratedPolicy = await operator.request("policy.get", swarm);
+      expect(migratedPolicy.policy.members.map(member => member.member_id)).not.toContain(generated.memberId);
+      expect((await refreshAgent(api, generated.agentId))?.labels[MEMBER_LABEL]).toBe(generated.memberId);
+    }, 180_000,
+  );
+
+  it("spawns two members, sends an over-rate request to review, then stops generated members", async () => {
     const spawn = async (suffix: string) => {
       const outcome = await requestSpawn(suffix);
       expect(outcome.status).toBe("spawned");

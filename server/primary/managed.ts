@@ -1,0 +1,80 @@
+import type { KernelV03Connection } from "../kernel-client";
+import { AttachmentManager, EffectsBlocked, sessionBindingKey } from "./attachment";
+import { ContentBundles, contentDigest } from "./content-bundles";
+import type { EffectGate } from "./effect-gate";
+import type { FenceStore } from "./fence-store";
+import type { WorkerGeneration } from "./generation";
+import { IntentExecutor, type IntentTarget, type NativeIntentAdapter } from "./intent-executor";
+import { JournalRetention } from "./journal-retention";
+import { requestReset } from "./reset";
+import { PrimaryTransition } from "./transition";
+
+export type ResetHost = {
+  target: IntentTarget;
+  native: NativeIntentAdapter;
+};
+
+export class ManagedPrimary {
+  #resetting = false;
+  readonly transition: PrimaryTransition;
+  readonly #retention: JournalRetention;
+
+  constructor(private readonly fence: FenceStore, private readonly gate: EffectGate) {
+    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting);
+    this.#retention = new JournalRetention(gate);
+  }
+
+  async reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,
+    memberId: string, host: ResetHost) {
+    if (this.#resetting) throw new EffectsBlocked("reset_in_progress");
+    this.#resetting = true;
+    try { return await this.#reset(operator, driver, worker, memberId, host); }
+    finally { this.#resetting = false; }
+  }
+
+  async #reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,
+    memberId: string, host: ResetHost) {
+    const fence = await this.fence.read();
+    const { target, native } = host;
+    const member = target.member;
+    const session = member?.session;
+    if (fence.phase !== "stable" || fence.mode !== "kernel_primary" || !member || !session || !member.binding ||
+        member.id !== memberId || target.projectRef !== this.fence.scope.projectRef ||
+        target.placementRevision !== fence.revisions.placement || target.policyRevision < fence.revisions.policy ||
+        operator.signal.aborted || operator.session.principal.kind !== "operator" ||
+        operator.session.nodeId !== this.fence.scope.nodeId || operator.kernelHome !== this.fence.scope.kernelHome ||
+        driver.signal.aborted || driver.kernelHome !== this.fence.scope.kernelHome) throw new EffectsBlocked("target_changed");
+
+    const original = await this.gate.pending(this.fence);
+    let intentId: string | undefined;
+    const executor = new IntentExecutor(this.fence, this.gate, new ContentBundles(this.fence.root), native,
+      intent => intent.intent_id === intentId && intent.kind === "reset" ? target : undefined);
+    if (original) {
+      await executor.recover(driver);
+      throw new EffectsBlocked("pending_effect");
+    }
+
+    await this.#retention.compact(this.fence, driver);
+    const attachment = await this.gate.withSwarms([this.fence.scope.swarmId], async () => {
+      if ((await this.fence.read()).revision !== fence.revision || await this.gate.pending(this.fence)) {
+        throw new EffectsBlocked("fence_changed");
+      }
+      const attached = await new AttachmentManager(worker, this.fence.scope.nodeId, async () => driver)
+        .attach(this.fence.scope.swarmId, fence.revisions.mode);
+      await attached.checkAuthority(target.placementRevision);
+      const key = contentDigest(JSON.stringify([this.fence.scope.swarmId, member.id, member.generation, sessionBindingKey(session)]));
+      const reset = await requestReset(operator, {
+        swarm_id: this.fence.scope.swarmId, member_id: memberId, expected_session: session,
+        operation_id: `reset:${key.slice(7)}`, replay_key: `reset:${key.slice(7)}`,
+      });
+      if (reset.status !== "queued") throw new EffectsBlocked(reset.reason);
+      intentId = reset.intentId;
+      return attached;
+    });
+    const completion = await executor.runNext(attachment);
+    if (completion.state !== "completed" || completion.intentId !== intentId || !completion.binding) {
+      throw new EffectsBlocked("reset_incomplete");
+    }
+    return { agentId: completion.binding.agent_id };
+  }
+}

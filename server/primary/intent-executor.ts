@@ -61,7 +61,7 @@ export interface NativeIntentAdapter {
 
 export type IntentExecution =
   | { state: "idle" }
-  | { state: "completed" | "refused" | "paused"; intentId?: string; reason?: string; kernelState?: IntentState };
+  | { state: "completed" | "refused" | "paused"; intentId?: string; reason?: string; kernelState?: IntentState; binding?: Binding };
 
 const completion = z.discriminatedUnion("method", [
   z.strictObject({ method: z.literal("session.bind"), params: wireV03["session.bind"].params }),
@@ -244,7 +244,8 @@ export class IntentExecutor {
       });
       if (executed.outcome.kind === "unknown") return { state: "paused", intentId, reason: "outcome_unknown", kernelState };
       if (executed.outcome.kind === "refused") return { state: "refused", intentId, reason: executed.outcome.reason, kernelState };
-      return { state: "completed", intentId, kernelState };
+      return { state: "completed", intentId, kernelState,
+        ...(executed.outcome.kind === "bound" && { binding: executed.outcome.binding }) };
     } catch (error) {
       return { state: "paused", ...(intentId && { intentId }), reason: refusal(error) };
     }

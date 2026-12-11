@@ -9,8 +9,8 @@ import type { FenceScope, FenceStore } from "./fence-store";
 export type DowngradeRequest = z.output<typeof downgradeCliV03.downgrade_request>;
 type Receipt = z.output<typeof downgradeCliV03.downgrade_receipt>;
 type Handback = z.output<typeof downgradeCliV03.handback_record>;
-const recordLimit = 32 * FRAME_MAX;
-const receiptLimit = 4 * 1024;
+export const offlineRecordLimit = 32 * FRAME_MAX;
+export const offlineReceiptLimit = 4 * 1024;
 
 /** Implemented by the pinned CLI boundary. It may resume the same durable request. */
 export interface OfflineDowngradeCli {
@@ -24,7 +24,7 @@ function readBoundary<T>(codec: z.ZodType<T>, bytes: Uint8Array, limit: number):
   catch { throw new EffectsBlocked("invalid_handback"); }
 }
 
-function digestHandback({ deliveries, header, intents, lineage, policy }: Handback["handback"]) {
+export function digestHandback({ deliveries, header, intents, lineage, policy }: Handback["handback"]) {
   const { handback_digest: _digest, consumed: _consumed, ...storedHeader } = header;
   const hash = createHash("sha256");
   const canonical = (value: Record<string, unknown>) => serializeObject(value, FRAME_MAX, true);
@@ -46,7 +46,7 @@ function digestHandback({ deliveries, header, intents, lineage, policy }: Handba
 }
 
 function verifyOfflineRecord(bytes: Uint8Array, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) {
-  const result = readBoundary(downgradeCliV03.handback_record, bytes, recordLimit);
+  const result = readBoundary(downgradeCliV03.handback_record, bytes, offlineRecordLimit);
   const { header } = result.handback;
   const { revisions } = header;
   const consumed = result.consumed;
@@ -65,6 +65,19 @@ function verifyOfflineRecord(bytes: Uint8Array, receipt: Receipt, scope: FenceSc
       revisions.driver_epoch.before !== request.expected_driver_epoch || revisions.driver_epoch.after !== request.expected_driver_epoch + 1 ||
       digestHandback(result.handback) !== receipt.handback_digest) throw new EffectsBlocked("handback_mismatch");
   return result;
+}
+
+export function offlineConsumerOperationId(scope: Readonly<FenceScope>, operationId: string) {
+  return "handback:" + contentDigest(JSON.stringify([scope.installation, operationId])).slice(7);
+}
+
+async function readOfflineEvidence(cli: OfflineDowngradeCli, scope: Readonly<FenceScope>, request: DowngradeRequest) {
+  const output = await cli.downgrade(scope, request);
+  const receipt = Object.freeze(readBoundary(downgradeCliV03.downgrade_receipt, output.receipt, offlineReceiptLimit));
+  if (receipt.swarm_id !== request.swarm_id || receipt.operation_id !== request.operation_id) {
+    throw new EffectsBlocked("handback_mismatch");
+  }
+  return { receipt, consumed: verifyOfflineRecord(output.record, receipt, scope, request).consumed };
 }
 
 /** Collect verified hand-back evidence with admission closed. Publication remains a separate reconciliation step. */
@@ -90,15 +103,10 @@ export async function consumeOfflineDowngrade(fence: FenceStore, revision: numbe
   if (!await stopAndQuiesceDriver(fence.scope).catch(() => false)) throw new EffectsBlocked("driver_not_quiesced");
   await verifyFence();
 
-  const output = await cli.downgrade(fence.scope, request);
-  const receipt = Object.freeze(readBoundary(downgradeCliV03.downgrade_receipt, output.receipt, receiptLimit));
-  if (receipt.swarm_id !== request.swarm_id || receipt.operation_id !== request.operation_id) {
-    throw new EffectsBlocked("handback_mismatch");
-  }
-  const first = verifyOfflineRecord(output.record, receipt, fence.scope, request);
+  const { receipt, consumed } = await readOfflineEvidence(cli, fence.scope, request);
   // Stable across retries in this installation, including loss of the consume reply.
-  const consumerOperationId = "handback:" + contentDigest(JSON.stringify([fence.scope.installation, request.operation_id])).slice(7);
-  if (first.consumed && first.consumed.consumer_operation_id !== consumerOperationId) {
+  const consumerOperationId = offlineConsumerOperationId(fence.scope, request.operation_id);
+  if (consumed && consumed.consumer_operation_id !== consumerOperationId) {
     throw new EffectsBlocked("handback_already_consumed");
   }
   await verifyFence();
