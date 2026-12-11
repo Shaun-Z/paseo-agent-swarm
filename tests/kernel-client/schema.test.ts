@@ -5,7 +5,7 @@ import { isObject } from "../../server/kernel-client/errors";
 import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
-import { begin, kernelBegin, wireFixtures } from "./wire-v03-fixtures";
+import { begin, kernelBegin, offlineFixtures, wireFixtures } from "./wire-v03-fixtures";
 
 const root = new URL("../../kernel/protocol/schema/", import.meta.url);
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
@@ -94,8 +94,54 @@ const resultParamPlaceholders = new Map<string, string | number>([
   ["transition_id", `trn_${suffix}`],
 ]);
 
+function substituteResults(v: Vector, params: unknown, path: string) {
+  if (!isObject(params) || !Object.hasOwn(params, "use_results")) return params;
+  const { use_results, ...resolved } = params;
+  const match = /^\/input\/(?:cases\/(\d+)\/)?steps\/(\d+)(?:\/|$)/.exec(path);
+  const steps = match?.[1] === undefined ? v.input.steps : v.input.cases?.[Number(match[1])]?.steps;
+  const label = v.id + path;
+  if (!isObject(use_results) || !match || !Array.isArray(steps)) {
+    throw new Error(`${label}: use_results must be an object in an input step`);
+  }
+  const earlier = steps.slice(0, Number(match[2]));
+  for (const [name, reference] of Object.entries(use_results)) {
+    const source = typeof reference === "string" ? reference.split(".")[0] : undefined;
+    if (!source || !earlier.some(step => isObject(step) && step.name === source)) {
+      throw new Error(`${label}: use_results must reference an earlier step for ${name}`);
+    }
+    const placeholder = resultParamPlaceholders.get(name);
+    if (placeholder === undefined) throw new Error(`${label}: unsupported use_results parameter ${name}`);
+    resolved[name] = placeholder;
+  }
+  return resolved;
+}
+
+const cliStepDirectives = ["offline_downgrade", "receipt_show", "receipt_consume"] as const;
+
+function checkCliStep(v: Vector, step: JsonObject, path: string) {
+  for (const directive of cliStepDirectives) {
+    if (!Object.hasOwn(step, directive)) continue;
+    const label = `${v.id}${path}/${directive}`;
+    const spec = step[directive];
+    const params = substituteResults(v, isObject(spec) ? spec.params : undefined, `${path}/${directive}`);
+    if (!isObject(params)) throw new Error(`${label}: params must be an object`);
+    if (directive === "offline_downgrade") {
+      check({ name: "authority", key: "downgrade_request" }, params, label);
+    } else if (directive === "receipt_show") {
+      expect(Object.keys(params), label).toEqual(["handback_id"]);
+      check(common("handback_id"), params.handback_id, label);
+    } else {
+      // The CLI receipt identifies the original downgrade in addition to the wire consume fields.
+      const { operation_id, ...consume } = params;
+      check(common("operation_id"), operation_id, label);
+      check(methodSchema("swarm.handback.consume.params"), consume, label);
+    }
+  }
+}
+
 function checkPayload(v: Vector, object: JsonObject, path: string) {
   const label = v.id + path;
+  if (/^\/input\/(?:cases\/\d+\/)?steps\/\d+$/.test(path)) checkCliStep(v, object, path);
   if (Object.hasOwn(object, "id") && (Object.hasOwn(object, "params") || Object.hasOwn(object, "result") ||
       Object.hasOwn(object, "error") || invalidEnvelopes.has(v.id))) {
     const valid = !invalidEnvelopes.has(v.id);
@@ -103,26 +149,7 @@ function checkPayload(v: Vector, object: JsonObject, path: string) {
     if (!valid) return;
   }
   if (typeof object.method === "string" && Object.hasOwn(object, "params")) {
-    let params = object.params;
-    if (isObject(params) && Object.hasOwn(params, "use_results")) {
-      // The testkit supplies these values at runtime. AJV checks the substituted wire shape.
-      const { use_results, ...wireParams } = params;
-      const stepIndex = /^\/input\/steps\/(\d+)(?:\/|$)/.exec(path);
-      if (!isObject(use_results) || !stepIndex || !Array.isArray(v.input.steps)) {
-        throw new Error(`${label}: use_results must be an object in an input step`);
-      }
-      const earlier = v.input.steps.slice(0, Number(stepIndex[1]));
-      for (const [name, reference] of Object.entries(use_results)) {
-        const source = typeof reference === "string" ? reference.split(".")[0] : undefined;
-        if (!source || !earlier.some(step => isObject(step) && step.name === source)) {
-          throw new Error(`${label}: use_results must reference an earlier step for ${name}`);
-        }
-        const placeholder = resultParamPlaceholders.get(name);
-        if (placeholder === undefined) throw new Error(`${label}: unsupported use_results parameter ${name}`);
-        wireParams[name] = placeholder;
-      }
-      params = wireParams;
-    }
+    let params = substituteResults(v, object.params, path);
     if (v.id === "message-list-ordering-filter-and-pagination" && isObject(params) && Object.hasOwn(params, "use_cursor_from")) {
       // Resolve the vector's prior-page reference to an opaque cursor before checking the wire shape.
       const { use_cursor_from, ...wireParams } = params;
@@ -194,6 +221,21 @@ function checkRawFrame(v: Vector) {
 
 function checkExtraPayloads(v: Vector) {
   const { input, expected, id } = v;
+  for (const { steps, checks } of [
+    { steps: input.steps, checks: expected.step_expectations },
+    ...(input.cases ?? []).map((entry: JsonObject) => ({
+      steps: entry.steps, checks: isObject(entry.expected) ? entry.expected.step_expectations : undefined,
+    })),
+  ]) {
+    if (!Array.isArray(steps) || !Array.isArray(checks)) continue;
+    const cliSteps = new Set(steps.filter(step => isObject(step) &&
+      cliStepDirectives.some(directive => Object.hasOwn(step, directive))).map(step => step.name));
+    for (const item of checks) {
+      if (isObject(item) && cliSteps.has(item.name) && Object.hasOwn(item, "result")) {
+        check({ name: "authority", key: "handback_record" }, item.result, `${id}/${item.name}/result`);
+      }
+    }
+  }
   if (id.startsWith("discovery-")) {
     for (const field of ["file_content", "base_valid_file", "valid_file_content", "discovery_file"]) {
       if (input[field]) check(discovery, input[field], id + "/input/" + field);
@@ -474,6 +516,46 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     const { handback_id, ...withoutId } = result;
     check(methodSchema("swarm.handback.consume.result"), withoutId, handback_id, false);
     expect(wireV03["swarm.handback.consume"].result.safeParse(withoutId).success).toBe(false);
+  });
+
+  it("validates offline downgrade and receipt directives separately from the wire registry", () => {
+    const { downgrade, receipt, record } = offlineFixtures;
+    const [consume] = wireFixtures["swarm.handback.consume"];
+    const show = { params: { use_results: { handback_id: "down.handback.header.handback_id" } } };
+    const consumeParams = {
+      swarm_id: consume.swarm_id, operation_id: downgrade.operation_id,
+      consumer_operation_id: consume.consumer_operation_id,
+      use_results: { handback_id: "down.handback.header.handback_id", handback_digest: "show.handback_digest" },
+    };
+    const fixture: Vector = {
+      id: "offline-downgrade-fixture", spec_section: "12.5", applies_to: "kernel",
+      description: "The CLI commands validate their inputs and print complete hand-back records",
+      input: { steps: [
+        { name: "down", offline_downgrade: { operator: "operator", params: downgrade } },
+        { name: "show", receipt_show: show },
+        { name: "consume", receipt_consume: { params: consumeParams } },
+      ] },
+      expected: { step_expectations: [
+        { name: "down", result: record },
+        { name: "show", result_fields: { "handback.intents.0.outcome_unknown": true } },
+        { name: "consume", result: { ...record, consumed: { consumed_at_ms: 101, consumer_operation_id: consume.consumer_operation_id } } },
+      ] },
+    };
+    const validate = () => {
+      walk(fixture, (object, path) => checkPayload(fixture, object, path));
+      checkExtraPayloads(fixture);
+    };
+    expect(validate).not.toThrow();
+    check({ name: "authority", key: "downgrade_receipt" }, receipt, "receipt file");
+    check({ name: "authority", key: "downgrade_receipt" }, { ...receipt, extra: true }, "receipt with extra field", false);
+    expect(() => checkPayload(fixture, { receipt_consume: { params: {
+      ...consumeParams, operation_id: null,
+    } } }, "/input/steps/2")).toThrow(/operation_id/);
+    expect(() => checkPayload(fixture, { method: "swarm.downgrade", params: downgrade }, "/input/steps/0"))
+      .toThrow("No schema for swarm.downgrade.params");
+    for (const name of ["swarm.downgrade", "downgrade_request", "downgrade_receipt", "handback_record"]) {
+      expect(Object.hasOwn(wireV03, name), name).toBe(false);
+    }
   });
 
   it("matches the 0.3 error reason sets without extending the 0.1 envelope", () => {

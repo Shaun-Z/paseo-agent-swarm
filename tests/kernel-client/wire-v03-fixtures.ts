@@ -131,3 +131,31 @@ export const wireFixtures = {
   "message.list": [{ ...scoped, viewer: session }, { messages: [message], as_of: asOf }],
 } satisfies { [Method in KernelV03Method]: [KernelV03Params<Method>, KernelV03Result<Method>] };
 
+const handbackRevision = { before: 1, after: 2 };
+export const offlineFixtures = {
+  downgrade: {
+    ...operated, native_mode: "shadow",
+    expected_mode_revision: 1, expected_policy_revision: 2, expected_lineage_revision: 3,
+    expected_placement_revision: 5, expected_driver_epoch: 4,
+  },
+  receipt: {
+    format: 1, receipt_id: handbackId, ...operated, handback_digest: digest,
+  },
+  record: {
+    format: 1, handback_digest: digest, consumed: null,
+    handback: {
+      header: {
+        ...operated, transition_id: transition.transition_id, node_id: nodeId, kernel_version: "0.1.0",
+        handback_id: handbackId, offline: true, committed_at_ms: 100,
+        revisions: {
+          mode_revision: handbackRevision, policy_revision: handbackRevision, lineage_revision: handbackRevision,
+          placement_revision: handbackRevision, driver_epoch: handbackRevision,
+        },
+        settled: [], policy_digest: digest, handback_digest: digest,
+      },
+      policy: wireFixtures["policy.get"][1].policy, lineage: [member],
+      intents: wireFixtures["swarm.handback.get"][1].intents, deliveries: [],
+    },
+  },
+};
+

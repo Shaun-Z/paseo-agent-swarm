@@ -178,6 +178,8 @@ export function generateWireV03() {
 
   const registry: string[] = [];
   for (const document of documents.filter(entry => !["events", "error", "common"].includes(entry.name))) {
+    // Only method parameter definitions register requests. The standalone CLI
+    // downgrade and receipt schemas never enter the wire registry.
     for (const key of Object.keys(document.$defs).filter(key => key.endsWith(".params"))) {
       const method = key.slice(0, -".params".length);
       const params = reference(document, `/$defs/${key}`);
