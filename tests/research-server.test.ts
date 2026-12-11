@@ -22,7 +22,7 @@ async function fixture() {
   const project = { projectId: "prj", projectRootPath: root, projectDisplayName: "Research" };
   const workspace = { ...project, id: "wks", name: "research", title: "research", workspaceDirectory: root, archivingAt: null };
   const workspaces = [workspace];
-  type Agent = { id: string; workspaceId: string; labels: Record<string,string>; provider: string; model: string | null; currentModeId?: string | null; thinkingOptionId?: string | null; effectiveThinkingOptionId?: string | null; status: string; archivedAt: string | null; requiresAttention: boolean };
+  type Agent = { id: string; workspaceId: string; labels: Record<string,string>; provider: string; model: string | null; currentModeId?: string | null; thinkingOptionId?: string | null; effectiveThinkingOptionId?: string | null; status: string; archivedAt: string | null; requiresAttention: boolean; options?: Record<string, unknown> };
   const agents: Agent[] = [];
   const configs: Record<string, unknown>[] = [];
   const archive = vi.fn(async (id: string) => { agents.find(a => a.id === id)!.archivedAt = "now"; return { archivedAt: "now" }; });
@@ -60,12 +60,21 @@ async function fixture() {
       create: createWorkspace,
       ref: (id: string) => ({ refresh: async () => workspaces.find(entry => entry.id === id) ?? null, agents: { create: (options: Parameters<typeof create>[0]) => { targetWorkspaceId = id; return create(options); } } }),
     },
-    agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }), ref: (id: string) => ({ archive: () => archive(id), reload: () => reload(id),
+    agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }), ref: (id: string) => ({ refresh: async () => { const agent = agents.find(entry => entry.id === id); return agent ? { agent } : null; },
+      archive: () => archive(id), reload: () => reload(id), setOptions: (patch: Record<string, unknown>) => setOptions(id, patch),
       timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Plan the survey" } }, { item: { type: "assistant_message", text: "Survey plan drafted" } }] }) } }) },
   };
   const reload = vi.fn(async (_id: string) => null);
+  /** `agents.ref(id).setOptions`: top-level keys replace, `null` removes, like the host composer. */
+  const setOptions = vi.fn(async (id: string, patch: Record<string, unknown>) => {
+    const agent = agents.find(entry => entry.id === id);
+    if (!agent) throw new Error(`Unknown agent ${id}`);
+    const options = { ...agent.options };
+    for (const [key, value] of Object.entries(patch)) { if (value === null) delete options[key]; else options[key] = value; }
+    agent.options = options;
+  });
   const ctx = { paseo: api as unknown as PluginHandlerContext["paseo"] };
-  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, reload, listFeatures, fail: (member: string) => { failMember = member; } };
+  return { root, ctx, workspace, workspaces, agents, configs, create, createWorkspace, archive, reload, setOptions, listFeatures, fail: (member: string) => { failMember = member; } };
 }
 describe("research sessions", () => {
   it("rejects invalid feature overrides before saving a draft or archiving a session", async () => {
@@ -431,9 +440,16 @@ describe("research sessions", () => {
     expect(f.create).toHaveBeenCalledTimes(3);
     expect(f.reload).not.toHaveBeenCalled();
     expect(applied.liveUpdates).toEqual([{ memberId: "coder-a", agentId: "agent-2", fingerprint: expect.any(String),
-      settings: { model: "alternative", thinkingOptionId: "low", options: { feature: { enabled: true } } } }]);
+      settings: { model: "alternative", thinkingOptionId: "low" } }]);
+    // Options are applied by the server, not queued for the client composer.
+    expect(f.setOptions).toHaveBeenCalledWith("agent-2", { feature: { enabled: true } });
+    expect(f.agents[1]!.options).toEqual({ feature: { enabled: true } });
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).members[1]!.pending).toBe(true);
     expect(await confirmLiveSync({ workspaceId: "wks", memberId: "coder-a", agentId: "agent-2", fingerprint: "stale" }, f.ctx)).toEqual({ synced: false });
+    // The client pushed the model and thinking; confirmation waits for the session to show them.
+    f.agents[1]!.model = "alternative";
+    f.agents[1]!.thinkingOptionId = "low";
+    f.agents[1]!.effectiveThinkingOptionId = "low";
     expect(await confirmLiveSync({ workspaceId: "wks", memberId: "coder-a", agentId: "agent-2", fingerprint: applied.liveUpdates![0]!.fingerprint }, f.ctx)).toEqual({ synced: true });
     expect((await readResearch({ workspaceId: "wks" }, f.ctx)).members[1]!.pending).toBe(false);
   });

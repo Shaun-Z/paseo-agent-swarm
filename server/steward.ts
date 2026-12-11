@@ -445,8 +445,32 @@ export async function approveStewardChange({ workspaceId, revision }: RpcInput<t
     if (!check.team || check.issues.length) throw new Error(check.issues.join("\n"));
     // Spawn policy and concurrency are managed separately and never come from a proposal.
     const team = { ...check.team, spawnPolicy: own.team.spawnPolicy, concurrency: own.team.concurrency };
-    for (const file of change.files) await writeProjectFile(root, promptLocation(own.file, file.path), file.text);
-    const result = await applyResearchUnlocked(context, team, {}, paseo, { archiveStaleSessions: true });
+    // Apply compiles the proposed prompts from memory and writes them only after all of its refusals passed, so a
+    // refused approve changes no file and the same revision can be approved later.
+    const overrides = new Map(change.files.map(file => [ProjectPathSchema.parse(file.path), Buffer.from(file.text, "utf8")]));
+    const definitionBefore = await projectImportText(root, own.file);
+    const written: { location: string; before: string | null; text: string }[] = [];
+    const writePrompts = async () => {
+      for (const file of change.files) {
+        const location = promptLocation(own.file, file.path);
+        written.push({ location, before: await projectImportText(root, location), text: file.text });
+        await writeProjectFile(root, location, file.text);
+      }
+    };
+    let result: Awaited<ReturnType<typeof applyResearchUnlocked>>;
+    try { result = await applyResearchUnlocked(context, team, {}, paseo, { archiveStaleSessions: true, promptOverrides: overrides, beforeWrite: writePrompts }); }
+    catch (error) {
+      // Last resort for a failure after the prompts were written but before the definition was: put back each
+      // prompt that still holds the proposed text. Once the definition changed, sessions follow it and stay.
+      if (written.length && await projectImportText(root, own.file).catch(() => undefined) === definitionBefore) {
+        for (const entry of written.reverse()) {
+          if (await projectImportText(root, entry.location).catch(() => undefined) !== entry.text) continue;
+          if (entry.before === null) await unlink(join(root, entry.location)).catch(() => {});
+          else await writeProjectFile(root, entry.location, entry.before).catch(() => {});
+        }
+      }
+      throw error;
+    }
     await unlink(join(root, stewardChangeFile(own.team.id))).catch(() => {});
     return result;
   });

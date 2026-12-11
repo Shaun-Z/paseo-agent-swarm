@@ -13,8 +13,9 @@ const mocks = vi.hoisted(() => ({
   settings: vi.fn<() => unknown>(),
   toastShow: vi.fn<(message: string) => void>(),
   toastError: vi.fn<(message: string) => void>(),
+  composers: vi.fn<() => unknown>(() => []),
 }));
-export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText, settings: mockSettings, toastShow: mockToastShow, toastError: mockToastError } = mocks;
+export const { rpc: mockRpc, paseo: mockPaseo, copyText: mockCopyText, settings: mockSettings, toastShow: mockToastShow, toastError: mockToastError, composers: mockComposers } = mocks;
 
 function lookup(key: string): unknown {
   let value: unknown = en;
@@ -39,6 +40,7 @@ vi.mock("@getpaseo/plugin/client", async () => {
     defineTranslations: (value: Record<string, unknown>) => ({ ...value, message: translate }),
     useTranslation: () => ({ t: translate }),
     useRpc: ({ name }: { name: string }) => (input: unknown) => mocks.rpc(name, input),
+    useComposers: () => mocks.composers(),
     usePaseo: mocks.paseo,
     useSettings: () => mocks.settings() ?? {
       status: "ready",
@@ -101,6 +103,8 @@ afterEach(() => {
   mockCopyText.mockReset();
   mockToastShow.mockReset();
   mockToastError.mockReset();
+  mockComposers.mockReset();
+  mockComposers.mockReturnValue([]);
 });
 
 export function renderClient(ui: ReactElement) {

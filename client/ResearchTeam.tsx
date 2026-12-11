@@ -1,6 +1,6 @@
 import { useCreateDraft } from "./useCreateDraft";
 import { SwarmDrafter } from "./SwarmDrafter";
-import { LiveSettingsSync } from "./LiveSettingsSync";
+import { LIVE_SYNC_BUSY, LiveSettingsSync, liveUpdateKey, PendingLiveSync } from "./LiveSettingsSync";
 import { StewardPanel, useSteward } from "./StewardPanel";
 import type { LiveUpdate } from "../shared/research-rpc";
 import { researchDraftCancelRpc, researchDraftStatusRpc } from "../shared/swarm-draft";
@@ -373,19 +373,26 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const [resetRow, setResetRow] = useState<number | null>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
   const [savedFingerprint, setSavedFingerprint] = useState<string | null>(null);
-  const [liveQueue, setLiveQueue] = useState<{ workspaceId: string; updates: LiveUpdate[] } | null>(null);
+  const [liveQueue, setLiveQueueState] = useState<{ workspaceId: string; updates: LiveUpdate[] } | null>(null);
+  // Updates this mount pushed right after Apply; the mount retry never repeats them.
+  const [pushedKeys, setPushedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const setLiveQueue = (queue: { workspaceId: string; updates: LiveUpdate[] }) => {
+    setPushedKeys(current => new Set([...current, ...queue.updates.map(liveUpdateKey)]));
+    setLiveQueueState(queue);
+  };
   const stewardState = useSteward("workspaceId" in target ? target.workspaceId : undefined);
   const stewardApplied = (result: Applied) => {
     toast.show(t("steward.applied"));
     if (result.liveUpdates?.length) setLiveQueue({ workspaceId: result.workspaceId, updates: result.liveUpdates });
     for (const handoff of result.handoffs ?? []) toast.show(t("research.liveSync.handoff", { member: handoff.memberId }));
     for (const member of result.reloadFailures ?? []) toast.show(t("research.liveSync.reloadFailed", { member }));
+    for (const failure of result.optionFailures ?? []) toast.show(t("research.liveSync.optionsRejected", { member: failure.memberId, error: failure.error }));
     // The editor must not keep the pre-change draft, or a later Apply would revert the Steward's change.
     setDraft(null); setSavedFingerprint(null);
   };
   const settleLive = (memberId: string, error?: string) => {
-    if (error) toast.show(error === "unavailable" ? t("research.liveSync.unavailable", { member: memberId }) : t("research.liveSync.failed", { member: memberId, error }));
-    setLiveQueue(current => {
+    if (error && error !== LIVE_SYNC_BUSY) toast.show(error === "unavailable" ? t("research.liveSync.unavailable", { member: memberId }) : t("research.liveSync.failed", { member: memberId, error }));
+    setLiveQueueState(current => {
       const updates = current?.updates.filter(update => update.memberId !== memberId) ?? [];
       return current && updates.length ? { ...current, updates } : null;
     });
@@ -469,6 +476,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     if (result.liveUpdates?.length) setLiveQueue({ workspaceId: result.workspaceId, updates: result.liveUpdates });
     for (const handoff of result.handoffs ?? []) toast.show(t("research.liveSync.handoff", { member: handoff.memberId }));
     for (const member of result.reloadFailures ?? []) toast.show(t("research.liveSync.reloadFailed", { member }));
+    for (const failure of result.optionFailures ?? []) toast.show(t("research.liveSync.optionsRejected", { member: failure.memberId, error: failure.error }));
     const { team: savedTeam, bindings: savedBindings } = serializeTeamEditorDraft(submitted);
     setSavedFingerprint(canonical({ team: { ...savedTeam, workspace: appliedWorkspace }, bindings: savedBindings }));
     if (onApplied) {
@@ -584,6 +592,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     data.members.some(state => state.id === member.id && state.agentId !== null)) ?? [];
   const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
+    {"workspaceId" in target && <PendingLiveSync workspaceId={target.workspaceId} updates={data.members.flatMap(member => member.liveUpdate ? [member.liveUpdate] : [])} exclude={pushedKeys} />}
     {liveQueue?.updates.map(update => <LiveSettingsSync key={`${update.agentId}:${update.fingerprint}`} workspaceId={liveQueue.workspaceId} update={update} onSettled={settleLive} />)}
     <View style={{ paddingHorizontal: surface.layout.compact ? 12 : 20, paddingTop: 14, paddingBottom: 12, gap: 14, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>

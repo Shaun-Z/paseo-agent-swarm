@@ -1,6 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { realpath } from "node:fs/promises";
 import { canonical, type Member } from "../shared/research-team";
+import { isDefaultThinking, sessionSettingsOf, type AgentSettings } from "../shared/member-settings";
 import { teamStateDirectory } from "../shared/team-storage";
 import { writeProjectFile } from "./project-files";
 import { resolveTeamStorageRoot } from "./swarm-paths";
@@ -25,19 +26,46 @@ export function updatedInstructionsPrompt(systemPrompt: string) {
 }
 
 /** Launch fields the client must push through the running agent's composer. Provider never changes here. */
-export type LiveSettings = { model?: string; modeId?: string; thinkingOptionId?: string; options?: Record<string, unknown> };
-export function liveSettingsChange(previous: Launch | undefined, next: Launch, session: { model: string | null; modeId: string | null; thinkingOptionId: string | null }): LiveSettings | null {
+export type LiveSettings = { model?: string; modeId?: string; thinkingOptionId?: string };
+type ObservedAgent = AgentSettings & { options?: Record<string, unknown> | null };
+const fieldsOf = (settings: LiveSettings) => ({ model: settings.model, modeId: settings.modeId, thinkingOptionId: settings.thinkingOptionId });
+
+/**
+ * What the session runs with. `applied` is the launch recorded at create or on a confirmed sync. Without it
+ * (runtimes written before it existed) the observed snapshot is used, and a value the session does not
+ * report counts as matching rather than as a change.
+ */
+export function sessionBaseline(applied: Launch | undefined, next: Launch, agent: ObservedAgent): LiveSettings {
+  if (applied) return fieldsOf(applied);
+  const observed = sessionSettingsOf(agent);
+  const thinking = agent.thinkingOptionId ?? (isDefaultThinking(next.thinkingOptionId) ? null : observed.effectiveThinkingOptionId);
+  return { model: observed.model ?? next.model, modeId: observed.modeId ?? next.modeId, thinkingOptionId: thinking ?? next.thinkingOptionId };
+}
+const sameThinking = (a: string | null | undefined, b: string | null | undefined) => a === b || (isDefaultThinking(a) && isDefaultThinking(b));
+export function liveSettingsChange(baseline: LiveSettings, next: Launch): LiveSettings | null {
   const change: LiveSettings = {};
-  const changed = <K extends "model" | "modeId" | "thinkingOptionId">(key: K) =>
-    next[key] !== undefined && (previous ? previous[key] !== next[key] : session[key] !== next[key]);
-  if (changed("model")) change.model = next.model;
-  if (changed("modeId")) change.modeId = next.modeId;
-  if (changed("thinkingOptionId")) change.thinkingOptionId = next.thinkingOptionId;
-  const before = previous?.featureValues ?? {}, after = next.featureValues ?? {};
-  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
-    .filter(key => canonical(before[key] ?? null) !== canonical(after[key] ?? null));
-  if (previous && keys.length) change.options = Object.fromEntries(keys.map(key => [key, after[key] ?? null]));
+  if (next.model !== undefined && baseline.model !== next.model) change.model = next.model;
+  if (next.modeId !== undefined && baseline.modeId !== next.modeId) change.modeId = next.modeId;
+  if (next.thinkingOptionId !== undefined && !sameThinking(baseline.thinkingOptionId, next.thinkingOptionId)) change.thinkingOptionId = next.thinkingOptionId;
   return Object.keys(change).length ? change : null;
+}
+/** Whether the agent snapshot runs `target`. A value the snapshot does not report does not match. */
+export function liveSettingsMatch(target: LiveSettings, agent: ObservedAgent) {
+  const observed = sessionSettingsOf(agent);
+  return (target.model === undefined || observed.model === target.model) &&
+    (target.modeId === undefined || observed.modeId === target.modeId) &&
+    (target.thinkingOptionId === undefined || sameThinking(agent.thinkingOptionId, target.thinkingOptionId) ||
+      (!isDefaultThinking(target.thinkingOptionId) && observed.effectiveThinkingOptionId === target.thinkingOptionId));
+}
+/**
+ * The patch that makes the session's own options equal the saved feature values. Keys the swarm set before
+ * (`removable`) and no longer sets are removed with `null`; other keys, such as `config.json` defaults, stay.
+ */
+export function optionsPatch(actual: Record<string, unknown>, target: Record<string, unknown>, removable: Iterable<string>): Record<string, unknown> | null {
+  const patch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(target)) if (canonical(actual[key] ?? null) !== canonical(value ?? null)) patch[key] = value ?? null;
+  for (const key of removable) if (!(key in target) && key in actual) patch[key] = null;
+  return Object.keys(patch).length ? patch : null;
 }
 
 type TimelineItem = { type?: string; text?: string; name?: string; status?: string; message?: string };

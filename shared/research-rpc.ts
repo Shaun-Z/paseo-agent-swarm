@@ -26,11 +26,17 @@ export const researchBrowseHostRpc = defineRpc({ name: "research.browse-host", i
   directory: z.string(), parent: z.string().nullable(), projectRoot: z.string(), home: z.string(), truncated: z.boolean(),
   entries: z.array(z.object({ name: z.string(), path: z.string(), kind: z.enum(["file", "directory"]) })),
 }) });
+/** Model, mode and thinking the client pushes through a running member's composer. Options are applied by the server. */
+export const LiveSettingsSchema = z.object({ model: z.string().optional(), modeId: z.string().optional(), thinkingOptionId: z.string().optional() });
+export const LiveUpdateSchema = z.object({ memberId: z.string(), agentId: z.string(), fingerprint: z.string(), settings: LiveSettingsSchema });
+export type LiveUpdate = z.infer<typeof LiveUpdateSchema>;
 export const MemberStateSchema = z.object({
   id: z.string(), agentId: z.string().nullable(), status: z.string(), pending: z.boolean(), error: z.string().nullable(),
   sessionSettings: SessionSettingsSchema.nullable(), settingsChanged: z.boolean(),
   staleSessionIds: z.array(z.string()).optional(),
   spawnParentMemberId: ResearchIdSchema.optional(),
+  /** A model, mode or thinking change that was not confirmed yet; the panel and dashboard retry it on mount. */
+  liveUpdate: LiveUpdateSchema.optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(ModelGuideViewSchema),
@@ -96,9 +102,6 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),
 }) });
-export const LiveUpdateSchema = z.object({ memberId: z.string(), agentId: z.string(), fingerprint: z.string(), settings: z.object({
-  model: z.string().optional(), modeId: z.string().optional(), thinkingOptionId: z.string().optional(), options: z.record(z.string(), z.unknown()).optional() }) });
-export type LiveUpdate = z.infer<typeof LiveUpdateSchema>;
 export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed", "steward-not-adopted"]);
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
   team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
@@ -108,8 +111,10 @@ export const researchApplyRpc = defineRpc({ name: "research.apply", input: targe
 })), output: z.object({
   workspaceId: z.string(), workspace: z.string().optional(), orchestratorAgentId: z.string(), file: z.string(),
   warnings: z.array(ApplyWarningSchema).optional(), emptyPromptRoles: z.array(z.string()).optional(), staleSessionsArchived: z.array(z.string()).optional(),
-  /** Existing sessions whose model, mode, thinking or options the client must change through their composer. */
+  /** Existing sessions whose model, mode or thinking the client must change through their composer. */
   liveUpdates: z.array(LiveUpdateSchema).optional(),
+  /** Members whose provider rejected the changed options. They stay pending until a later Apply or a Reset. */
+  optionFailures: z.array(z.object({ memberId: z.string(), error: z.string() })).optional(),
   /** Members moved to a new session because their provider or Orchestrator status changed. */
   handoffs: z.array(z.object({ memberId: z.string(), agentId: z.string(), path: z.string() })).optional(),
   /** Members whose updated prompt could not be reloaded now; it applies on their next reopen. */

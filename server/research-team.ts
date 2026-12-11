@@ -35,7 +35,7 @@ import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName,
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
 import { DRAFTER_LABEL, DRAFTER_TEMP_LABEL } from "../shared/swarm-draft";
-import { handoffPrompt, handoffTranscript, liveSettingsChange, memberFingerprint, writeHandoff, type LiveSettings } from "./session-sync";
+import { handoffPrompt, handoffTranscript, liveSettingsChange, liveSettingsMatch, memberFingerprint, optionsPatch, sessionBaseline, writeHandoff, type LiveSettings } from "./session-sync";
 import type { RuntimeMember } from "./team-runtime";
 import { STEWARD_OF_KEY, stewardDraftFile } from "../shared/steward";
 
@@ -140,6 +140,14 @@ async function planStorageMigration(root: string, team: ResearchTeam, originId: 
     copies.set(file, await readFile(join(root, source)));
   }
   return copies;
+}
+/**
+ * Whether a session runs `fingerprint`. Its runtime entry is authoritative once written: an in-place update
+ * moves it past the create label, and an unconfirmed or rejected update keeps it behind.
+ */
+function inSync(entry: RuntimeMember | undefined | false | null, label: string | undefined, fingerprint: string | undefined) {
+  if (!fingerprint) return false;
+  return entry ? entry.fingerprint === fingerprint && !entry.pendingFingerprint : label === fingerprint;
 }
 function candidates(entries: Awaited<ReturnType<typeof allAgents>>, workspaceId: string, teamId: string, memberId: string) {
   return entries.map(entry => entry.agent).filter(agent => !agent.archivedAt && agent.workspaceId === workspaceId && agent.labels[TEAM_LABEL] === teamId && agent.labels[MEMBER_LABEL] === memberId);
@@ -270,12 +278,16 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const fingerprintMatches = promotion
         ? promotion.item.oldFingerprint === agent.labels[CONFIG_LABEL] && promotion.item.newFingerprint === fingerprint &&
           promotion.item.specConfigHash === generatedHash([member, effective.roles.find(role => role.id === member.roleId)])
-        : agent?.labels[CONFIG_LABEL] === fingerprint || (!!agent && runtime?.members.find(entry => entry.id === member.id && entry.agentId === agent.id)?.fingerprint === fingerprint);
+        : inSync(agent && runtime?.members.find(entry => entry.id === member.id && entry.agentId === agent.id), agent?.labels[CONFIG_LABEL], fingerprint);
       const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
       const spawnParentMemberId = generated?.launch.get(member.id)?.parent?.memberId;
+      const entry = agent && runtime?.members.find(candidate => candidate.id === member.id && candidate.agentId === agent.id);
+      const liveUpdate = entry && entry.pendingFingerprint && entry.pendingSettings && Object.keys(entry.pendingSettings).length
+        ? { memberId: member.id, agentId: entry.agentId, fingerprint: entry.pendingFingerprint, settings: entry.pendingSettings } : undefined;
       members.push({ id: member.id, agentId: agent?.id ?? null, status: memberSessionStatus(agent), pending,
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
         error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}),
+        ...(liveUpdate ? { liveUpdate } : {}),
         ...(spawnParentMemberId ? { spawnParentMemberId } : {}) });
     }
   }
@@ -285,7 +297,11 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     ...(concurrencyStatus ? { concurrencyStatus } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */
-export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean } = {}) {
+export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean;
+  /** Prompt text to compile with in place of the files on disk, keyed by definition path. */
+  promptOverrides?: ReadonlyMap<string, Buffer>;
+  /** Runs after every refusal check and before Apply writes or changes anything. */
+  beforeWrite?: () => Promise<void> } = {}) {
   const { project, workspaces, workspace, listing, own, resolution } = context;
   const { resetId, storageOriginId, approval } = options;
   const key = (value: string) => value.trim().toLowerCase();
@@ -341,7 +357,8 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   const copies = !inPackage && originId && originId.toLowerCase() !== team.id.toLowerCase()
     ? await planStorageMigration(root, team, originId)
     : undefined;
-  let prompts = await compiled(root, team, file, copies, generated);
+  const sources = options.promptOverrides?.size ? new Map([...copies ?? [], ...options.promptOverrides]) : copies;
+  let prompts = await compiled(root, team, file, sources, generated);
   let leadWorkspace: (typeof workspaces)[number] | undefined = activeWorkspace;
   const runtime = await existingRuntimeFile(root, team.id) ?? runtimeFile(team.id);
   let previous: Awaited<ReturnType<typeof readResearchRuntimeFile>> = null;
@@ -389,6 +406,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
       throw new Error(`${member.id} is running a turn. Wait for it to finish or stop it, then Apply again to move it to its new session.`);
     }
   }
+  await options.beforeWrite?.();
   for (const agentId of staleSessions) {
     const { archivedAt } = await paseo.agents.ref(agentId).archive();
     if (!archivedAt) throw new Error(`Could not archive stale session ${agentId}.`);
@@ -399,13 +417,14 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   for (const [path, contents] of copies ?? []) {
     if (!await writeProjectFile(root, path, contents, false)) destinationAppeared = true;
   }
-  if (destinationAppeared) prompts = await compiled(root, team, file, undefined, generated);
+  if (destinationAppeared) prompts = await compiled(root, team, file, options.promptOverrides, generated);
   const env = await ensureTeamStorage(project.root, team.id);
   const boundEntry = (memberId: string, agent: { id: string; labels: Record<string, string> }): RuntimeMember =>
     previous?.members.find(entry => entry.id === memberId && entry.agentId === agent.id) ?? { id: memberId, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" };
   const savedLaunch = new Map(sameWorkspace?.team.members.map(member => [member.id, member.launchSnapshot]) ?? []);
   const liveUpdates: { memberId: string; agentId: string; fingerprint: string; settings: LiveSettings }[] = [];
   const handoffs: { memberId: string; agentId: string; path: string }[] = [];
+  const optionFailures: { memberId: string; error: string }[] = [];
   const reloads: string[] = [], reloadFailures: string[] = [];
   const directory = { workspaceId, bindings: Object.fromEntries(team.members.filter(member => bindings[member.id] ?? previous?.bindings[member.id]).map(member => [member.id, bindings[member.id] ?? previous!.bindings[member.id]!])), members: team.members.flatMap((member): RuntimeMember[] => { const agent = candidates(entries, workspaceId, team.id, member.id)[0]; return agent ? [boundEntry(member.id, agent)] : []; }),
     ...(previous?.steward ? { steward: previous.steward } : {}) };
@@ -449,7 +468,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
     let synced: RuntimeMember | undefined;
     if (agent && !approval && !extra && !promotedSession(generated, workspaceId, member.id, agent)) {
       const bound = boundEntry(member.id, agent);
-      if (agent.labels[CONFIG_LABEL] === prompt.fingerprint || bound.fingerprint === prompt.fingerprint) synced = bound;
+      if (inSync(previous?.members.find(entry => entry.id === member.id && entry.agentId === agent!.id), agent.labels[CONFIG_LABEL], prompt.fingerprint)) synced = bound;
       else if (needsHandoff(member, agent)) {
         const path = await writeHandoff(project.root, team.id, member.id, await handoffTranscript(paseo, agent.id, agent.provider));
         handoff = handoffPrompt(path, agent.provider);
@@ -457,18 +476,34 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
         handoffs.push({ memberId: member.id, agentId: agent.id, path });
         agent = undefined;
       } else {
-        // Same provider: keep the conversation. The prompt is re-appended on reopen; settings go through the composer.
-        // An unconfirmed earlier update has no trustworthy baseline: compare with the observed session instead.
-        const before = bound.pendingFingerprint ? undefined : savedLaunch.get(member.id);
+        // Same provider: keep the conversation. The prompt is re-appended on reopen; options are applied here and
+        // model, mode and thinking go through the client composer. Compare with what the session runs, never with
+        // the definition on disk: Load, hand edits and Git import may already hold the new launch.
         const baseline = savedLaunch.get(member.id);
+        const applied = bound.appliedLaunch;
         const promptChanged = bound.appliedPrompt !== undefined ? bound.appliedPrompt !== prompt.systemPrompt
-          : !baseline || prompt.fingerprintFor(baseline) !== bound.fingerprint;
-        const settings = liveSettingsChange(before, member.launchSnapshot, sessionSettingsOf(agent));
+          : ![applied, baseline, member.launchSnapshot].some(launch => launch && prompt.fingerprintFor(launch) === bound.fingerprint);
+        const settings = liveSettingsChange(sessionBaseline(applied, member.launchSnapshot, agent), member.launchSnapshot);
+        // A host that does not report options gives no evidence of a difference beyond the recorded launch.
+        const actualOptions = agent.options ?? applied?.featureValues ?? {};
+        const targetOptions = member.launchSnapshot.featureValues ?? {};
+        // Snapshot options include config.json defaults and the agent's own picks: only keys this swarm set are removed.
+        const patch = optionsPatch(actualOptions, targetOptions, Object.keys(applied?.featureValues ?? {}));
+        let optionsApplied = true;
+        if (patch) {
+          try { await paseo.agents.ref(agent.id).setOptions(patch); }
+          catch (error) { optionsApplied = false; optionFailures.push({ memberId: member.id, error: error instanceof Error ? error.message : String(error) }); }
+        }
         const running = agent.status === "running";
-        synced = { id: member.id, agentId: agent.id, fingerprint: settings ? bound.fingerprint : prompt.fingerprint,
+        const base = applied ?? { ...member.launchSnapshot, ...sessionBaseline(undefined, member.launchSnapshot, agent) };
+        const appliedLaunch = { ...base, featureValues: optionsApplied ? member.launchSnapshot.featureValues : applied?.featureValues };
+        if (!appliedLaunch.featureValues || !Object.keys(appliedLaunch.featureValues).length) delete appliedLaunch.featureValues;
+        const current = !settings && optionsApplied;
+        synced = { id: member.id, agentId: agent.id, fingerprint: current ? prompt.fingerprint : bound.fingerprint,
           ...(promptChanged || bound.appliedPrompt !== undefined ? { appliedPrompt: promptChanged ? prompt.systemPrompt : bound.appliedPrompt } : {}),
-          ...(settings ? { pendingFingerprint: prompt.fingerprint } : {}),
-          ...(promptChanged && running ? { reloadPending: true } : bound.reloadPending ? { reloadPending: true } : {}) };
+          ...(settings ? { pendingFingerprint: prompt.fingerprint, pendingSettings: settings } : {}),
+          ...(promptChanged && running ? { reloadPending: true } : bound.reloadPending ? { reloadPending: true } : {}),
+          appliedLaunch: current ? member.launchSnapshot : appliedLaunch };
         if (settings) liveUpdates.push({ memberId: member.id, agentId: agent.id, fingerprint: prompt.fingerprint, settings });
         if (promptChanged && !running) reloads.push(agent.id);
       }
@@ -493,7 +528,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
         throw error;
       });
       if (agentId && handle.id !== agentId) throw new Error("The host did not honor the generated session reservation.");
-      directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint });
+      directory.members.push({ id: member.id, agentId: handle.id, fingerprint: prompt.fingerprint, appliedLaunch: member.launchSnapshot });
     } else directory.members.push(synced ?? boundEntry(member.id, agent));
     await atomic(join(root, runtime), JSON.stringify(directory, null, 2) + "\n");
     if (agent && reloads.at(-1) === agent.id) {
@@ -510,7 +545,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   return { workspaceId, workspace: workspaceLabel(leadWorkspace), orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
     emptyPromptRoles: team.roles.filter(role => !role.promptFiles.length).map(role => role.name),
     ...(guideWarning ? { warnings: [guideWarning] } : {}), ...(staleSessions.size ? { staleSessionsArchived: [...staleSessions] } : {}),
-    ...(liveUpdates.length ? { liveUpdates } : {}), ...(handoffs.length ? { handoffs } : {}),
+    ...(liveUpdates.length ? { liveUpdates } : {}), ...(optionFailures.length ? { optionFailures } : {}), ...(handoffs.length ? { handoffs } : {}),
     ...(reloadFailures.length ? { reloadFailures } : {}) };
 }
 export async function applyResearch({ team: input, bindings, storageOriginId, promptWrites, stewardAgentId, ...requested }: RpcInput<typeof researchApplyRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchApplyRpc>> {
@@ -646,7 +681,10 @@ export async function resetResearchMember({ workspaceId, memberId }: RpcInput<ty
   });
 }
 
-/** The client changed a session's settings through its composer; record it as in sync with the saved swarm. */
+/**
+ * The client changed a session's model, mode or thinking through its composer. Record it once the agent
+ * snapshot shows the target; options the provider rejected during Apply keep the member pending.
+ */
 export async function confirmLiveSync({ workspaceId, memberId, agentId, fingerprint }: RpcInput<typeof researchLiveSyncRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchLiveSyncRpc>> {
   const project = await projectOf(paseo, { workspaceId });
   return withProjectWriteLock(project.root, async () => {
@@ -658,11 +696,19 @@ export async function confirmLiveSync({ workspaceId, memberId, agentId, fingerpr
     const entry = runtime?.workspaceId === workspaceId ? runtime.members.find(candidate => candidate.id === memberId && candidate.agentId === agentId) : undefined;
     if (!file || !runtime || !entry || entry.pendingFingerprint !== fingerprint) return { synced: false };
     const prompts = await compiled(root, own.team, own.file);
-    if (prompts.get(memberId)?.fingerprint !== fingerprint) return { synced: false };
-    const { pendingFingerprint: _pending, ...rest } = entry;
-    runtime.members = runtime.members.map(candidate => candidate === entry ? { ...rest, fingerprint } : candidate);
+    const member = own.team.members.find(candidate => candidate.id === memberId);
+    if (!member || prompts.get(memberId)?.fingerprint !== fingerprint) return { synced: false };
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    const target = entry.pendingSettings ?? {};
+    if (!agent || agent.archivedAt || !liveSettingsMatch(target, agent)) return { synced: false };
+    const { pendingFingerprint: _pending, pendingSettings: _settings, ...rest } = entry;
+    const appliedLaunch = { ...entry.appliedLaunch ?? member.launchSnapshot, ...target };
+    // Options are applied by Apply; a rejected patch left them behind and Apply or Reset must resolve it.
+    const optionsInSync = canonical(appliedLaunch.featureValues ?? {}) === canonical(member.launchSnapshot.featureValues ?? {});
+    const next = { ...rest, appliedLaunch, ...(optionsInSync ? { fingerprint } : {}) };
+    runtime.members = runtime.members.map(candidate => candidate === entry ? next : candidate);
     await atomic(join(root, file), JSON.stringify(runtime, null, 2) + "\n");
-    return { synced: true };
+    return { synced: optionsInSync };
   });
 }
 
