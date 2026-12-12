@@ -169,7 +169,8 @@ export async function cancelSwarmDraft(input: RpcInput<typeof researchDraftCance
       const agent = (await paseo.agents.ref(id).refresh())?.agent;
       if (!agent || agent.labels[DRAFTER_LABEL] !== targetKey(input)) throw new Error("This drafter does not belong to the target.");
       if (!agent.archivedAt) warnings.push(...await finishDrafter(paseo, input, project, id));
-      await removeStewardDraft(await realpath(project.root), id);
+      try { await removeStewardDraft(await realpath(project.root), id); }
+      catch (error) { warnings.push(`Could not remove the submitted draft of ${id}: ${error instanceof Error ? error.message : String(error)}`); }
     }
     return { warnings };
   });

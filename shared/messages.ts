@@ -242,6 +242,7 @@ export const en = {
   applyWarnings: {
     "create-draft-cleanup-failed": "Apply succeeded, but its saved create draft could not be cleared. Open the configuration again to retry cleanup.",
     "steward-not-adopted": "The swarm was applied, but its drafting session could not become the Steward. Start a Steward from the Steward tab.",
+    "steward-change-cleanup-failed": "The change was applied, but its pending record could not be removed. Check .agents/.runtime/paseo-agent-swarm/steward/changes.",
     "model-guide-invalid": "The Project model guide is invalid. Check .agents/swarm-knowledge/models.yaml.",
     "model-guide-seed-failed": "Apply succeeded. The Project model guide could not be seeded. Check .agents/swarm-knowledge and try Apply again.",
   },
@@ -939,6 +940,7 @@ export const ko: Shape<typeof en> = {
   applyWarnings: {
     "create-draft-cleanup-failed": "적용은 완료되었지만 저장된 구성 초안을 지우지 못했습니다. 구성을 다시 열어 정리를 시도하세요.",
     "steward-not-adopted": "스웜은 적용되었지만 초안 세션을 Steward로 전환하지 못했습니다. Steward 탭에서 Steward를 시작하세요.",
+    "steward-change-cleanup-failed": "변경 사항은 적용되었지만 대기 중인 변경 기록을 지우지 못했습니다. .agents/.runtime/paseo-agent-swarm/steward/changes를 확인하세요.",
     "model-guide-invalid": "프로젝트 모델 가이드가 올바르지 않습니다. .agents/swarm-knowledge/models.yaml을 확인하세요.",
     "model-guide-seed-failed": "적용했습니다. 프로젝트 모델 가이드의 초기 파일을 만들지 못했습니다. .agents/swarm-knowledge를 확인하고 다시 적용하세요.",
   },
@@ -1630,6 +1632,7 @@ export const ja: Shape<typeof en> = {
   applyWarnings: {
     "create-draft-cleanup-failed": "適用は完了しましたが、保存した構成の下書きを削除できませんでした。構成を再度開いて削除を再試行してください。",
     "steward-not-adopted": "スウォームは適用されましたが、ドラフト用セッションを Steward にできませんでした。Steward タブから Steward を開始してください。",
+    "steward-change-cleanup-failed": "変更は適用されましたが、保留中の変更の記録を削除できませんでした。.agents/.runtime/paseo-agent-swarm/steward/changes を確認してください。",
     "model-guide-invalid": "プロジェクトのモデルガイドが無効です。.agents/swarm-knowledge/models.yaml を確認してください。",
     "model-guide-seed-failed": "適用しました。プロジェクトのモデルガイドの初期ファイルを作成できませんでした。.agents/swarm-knowledge を確認して、もう一度適用してください。",
   },
@@ -2321,6 +2324,7 @@ export const zh: Shape<typeof en> = {
   applyWarnings: {
     "create-draft-cleanup-failed": "应用已成功，但无法清除已保存的配置草稿。请重新打开配置以重试清理。",
     "steward-not-adopted": "Swarm 已应用，但起草会话未能成为 Steward。请在 Steward 标签页中启动 Steward。",
+    "steward-change-cleanup-failed": "更改已应用，但无法删除其待处理记录。请检查 .agents/.runtime/paseo-agent-swarm/steward/changes。",
     "model-guide-invalid": "项目模型指南无效。请检查 .agents/swarm-knowledge/models.yaml。",
     "model-guide-seed-failed": "已应用，但未能创建项目模型指南的初始文件。请检查 .agents/swarm-knowledge 后重试应用。",
   },

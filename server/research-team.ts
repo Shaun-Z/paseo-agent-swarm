@@ -797,8 +797,9 @@ async function bindStewardAfterCreate(paseo: Api, projectRoot: string, teamId: s
   const runtime = await readResearchRuntimeFile(root, file);
   if (!runtime || runtime.workspaceId !== workspaceId) return false;
   await atomic(join(root, file), JSON.stringify({ ...runtime, steward: { agentId } }, null, 2) + "\n");
-  // The submitted draft is now the saved definition.
-  await unlink(join(root, stewardDraftFile(agentId))).catch(() => {});
+  // The submitted draft is now the saved definition, so a copy that cannot be removed is never read again.
+  const draft = stewardDraftFile(agentId);
+  await projectFileInfo(root, draft).then(info => info ? unlink(join(root, draft)) : undefined).catch(() => {});
   // Best effort: the drafting markers no longer mean "temporary".
   await paseo.workspaces.ref(workspaceId).setMetadata({ [DRAFTER_LABEL]: null }).catch(() => {});
   await paseo.agents.ref(agentId).setMetadata({ [DRAFTER_TEMP_LABEL]: false, [STEWARD_OF_KEY]: teamId }).catch(() => {});

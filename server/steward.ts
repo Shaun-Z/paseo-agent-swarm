@@ -15,7 +15,7 @@ import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { launchCatalog } from "./launch-catalog";
 import { readProjectModelGuide } from "./model-guide";
-import { projectImportText, writeProjectFile } from "./project-files";
+import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { applyResearchUnlocked, atomic, readResearch, researchContext, withProjectWriteLock } from "./research-team";
 import { existingRuntimeFile } from "./swarm-paths";
 import { projectOf } from "./team-directory";
@@ -169,7 +169,8 @@ async function readDraftRecord(root: string, agentId: string) {
 }
 export async function stewardDraft(root: string, agentId: string) { return readDraftRecord(root, agentId); }
 export async function removeStewardDraft(root: string, agentId: string) {
-  await unlink(join(root, stewardDraftFile(agentId))).catch(() => {});
+  const file = stewardDraftFile(agentId);
+  if (await projectFileInfo(root, file)) await unlink(join(root, file));
 }
 
 /** Validate a submitted draft the same way the editor and Apply will. */
@@ -430,7 +431,8 @@ export async function discardStewardChange({ workspaceId, revision }: RpcInput<t
     const { own } = await ownOf(workspaceId, paseo, project);
     const change = await readChangeRecord(root, own.team.id).catch(() => null);
     if (change && change.workspaceId === workspaceId && change.revision !== revision) throw new Error("The change was replaced. Review the latest revision.");
-    await unlink(join(root, stewardChangeFile(own.team.id))).catch(() => {});
+    const file = stewardChangeFile(own.team.id);
+    if (await projectFileInfo(root, file)) await unlink(join(root, file));
     return {};
   });
 }
@@ -465,6 +467,8 @@ export async function approveStewardChange({ workspaceId, revision }: RpcInput<t
     catch (error) {
       // Last resort for a failure after the prompts were written but before the definition was: put back each
       // prompt that still holds the proposed text. Once the definition changed, sessions follow it and stay.
+      // The read below refuses symlinks. A prompt that cannot be put back stays visible in the pending change's
+      // review, so report the Apply error.
       if (written.length && await projectImportText(root, own.file).catch(() => undefined) === definitionBefore) {
         for (const entry of written.reverse()) {
           if (await projectImportText(root, entry.location).catch(() => undefined) !== entry.text) continue;
@@ -480,7 +484,13 @@ export async function approveStewardChange({ workspaceId, revision }: RpcInput<t
         observedDefinitionChange(paseo, scope, "other");
       }
     }
-    await unlink(join(root, stewardChangeFile(own.team.id))).catch(() => {});
+    try {
+      const file = stewardChangeFile(own.team.id);
+      if (await projectFileInfo(root, file)) await unlink(join(root, file));
+    } catch {
+      // The change is applied; report cleanup separately rather than misreporting a failed approval.
+      result.warnings = [...result.warnings ?? [], "steward-change-cleanup-failed"];
+    }
     return result;
   });
 }

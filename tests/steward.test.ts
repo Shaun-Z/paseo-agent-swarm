@@ -216,7 +216,7 @@ describe("Swarm Steward for a saved swarm", () => {
       await writeFile(protectedFile, "protected", { mode: 0o600 });
       await mkdir(dirname(changeDir), { recursive: true });
       await symlink(runtime.control.paths.control, changeDir);
-      await discardStewardChange({ workspaceId: "wks", revision: 1 }, fixture.ctx);
+      await expect(discardStewardChange({ workspaceId: "wks", revision: 1 }, fixture.ctx)).rejects.toThrow("not a regular Project path");
       expect(await readFile(protectedFile, "utf8")).toBe("protected");
 
       fixture.workspaces[0]!.projectRootPath = changeDir;

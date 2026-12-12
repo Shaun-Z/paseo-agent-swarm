@@ -102,7 +102,7 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),
 }) });
-export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed", "steward-not-adopted"]);
+export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed", "steward-not-adopted", "steward-change-cleanup-failed"]);
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
   team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
   promptWrites: z.array(z.object({ path: z.string().min(1), text: z.string().refine(text => utf8Bytes(text) <= 512 * 1024, "Prompt text exceeds 512 KiB; shorten it before Apply") })).optional(),
