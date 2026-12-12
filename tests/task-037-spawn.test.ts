@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,8 @@ import { CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team"
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 import { flush, hold, track } from "./fixtures/async";
+import { paseoMirrorReader, paseoMirrorWriter } from "../server/primary/native-mirror";
+import type { Enrolment } from "../server/shadow/control-store";
 import { shadowRuntime, startShadowRuntime } from "../server/shadow/runtime";
 import { digest, livePolicyProjection, policyProjection } from "../server/shadow/policy";
 import { nodeId, suffix, swarmId } from "./kernel-client/fake-kernel";
@@ -1144,5 +1146,37 @@ describe("TASK-054 generated feed restoration", () => {
     expect(restored).toHaveLength(2);
     expect(restored.map(event => event.agentId)).toEqual(expect.arrayContaining([appliedAgent.id, reset.agentId]));
     expect(new Set(restored.map(event => event.eventId)).size).toBe(2);
+  });
+});
+
+describe("hand-back from the kernel", () => {
+  it("retires the approval and the runtime entry of exactly the ended member, and can be repeated", async () => {
+    const h = await setupTeam({ policy: { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] } });
+    for (const memberId of ["ended", "kept"]) {
+      const spawned = await spawnFrom(h, { id: h.lead.id, memberId: "lead" }, memberId);
+      expect(spawned.isError, spawned.text).toBeUndefined();
+    }
+    const { file } = await readResearch({ workspaceId: "wks" }, h.ctx);
+    const definition = relative(h.f.root, resolve(h.f.root, file!));
+    const row = { projectId: h.f.projects[0]!.id, workspaceId: "wks", teamId: h.team.id, definition } as Enrolment;
+    const reader = paseoMirrorReader(h.ctx.paseo), writer = paseoMirrorWriter(h.ctx.paseo);
+    const text = (await reader.definition(row))!;
+    const before = await reader.members(row, text);
+    const agentId = before.runtime!.find(member => member.memberId === "ended")!.agentId;
+    const { key } = await receiptFor(h, "ended");
+    expect(before.receipts.find(receipt => receipt.key === key)).toMatchObject({ members: ["ended"] });
+    expect(before.receipts.find(receipt => receipt.key === key)!.sessions.get(agentId)).toBe("ended");
+    await expect(reader.session(agentId)).resolves.toEqual({ state: "live", teamId: h.team.id, memberId: "ended" });
+    await expect(reader.labelled(row, "ended")).resolves.toEqual([agentId]);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await writer.archive(agentId);
+      await writer.removeMembers(row, { receipts: [{ key, memberId: "ended" }], runtimeRemovals: [{ memberId: "ended", agentId }] });
+      const after = await reader.members(row, text);
+      expect(after.runtime).toEqual(before.runtime!.filter(member => member.memberId !== "ended"));
+      expect(after.receipts.flatMap(receipt => receipt.members)).toEqual(["kept"]);
+    }
+    await expect(reader.session(agentId)).resolves.toEqual({ state: "archived" });
+    await expect(reader.labelled(row, "ended")).resolves.toEqual([]);
   });
 });

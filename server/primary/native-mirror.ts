@@ -2,23 +2,25 @@ import { realpath } from "node:fs/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { MEMBER_LABEL, PackageResearchTeamSchema, ResearchTeamSchema, TEAM_LABEL } from "../../shared/research-team";
 import { swarmPackageDirectory } from "../../shared/swarm-paths";
-import { activeGenerated } from "../generated-layer";
+import { activeGenerated, finishGeneratedApproval, generatedEntries, generatedStore, writeGeneratedMirror } from "../generated-layer";
 import type { KernelV03Connection } from "../kernel-client";
 import { assertNoPendingMigration } from "../migration-guard";
 import { allPages } from "../pagination";
-import { projectImportText } from "../project-files";
+import { projectImportText, writeProjectFile } from "../project-files";
 import type { Enrolment } from "../shadow/control-store";
+import { existingRuntimeFile } from "../swarm-paths";
 import { parseTeamConfig } from "../team-config";
 import { projectOf } from "../team-directory";
-import { readResearchRuntime } from "../team-runtime";
+import { readResearchRuntime, readResearchRuntimeFile } from "../team-runtime";
 import { EffectsBlocked } from "./attachment";
 import { approvedDefinition, markPublished, publishedDefinitions, wasPublished } from "./definition-copies";
-import { DefinitionRefused, mirrorDefinition } from "./definition-mirror";
+import { DefinitionRefused, mirrorDefinition, syncProjectFile, writeMirroredDefinition } from "./definition-mirror";
 import type { HandbackRecord } from "./downgrade";
 import type { HandbackMirror } from "./enrolment";
 import type { FenceStore } from "./fence-store";
 import { generatedSessions } from "./generated-sessions";
 import { intentPages, type Intent, type NativeIntentAdapter } from "./intent-executor";
+import { readMirrorRecord, saveMirrorRecord, type MirrorRecord } from "./mirror-record";
 import { decideSessions, type MemberRecord, type SessionSource } from "./session-mirror";
 import { unboundSessions } from "./stop";
 
@@ -69,6 +71,55 @@ export function paseoMirrorReader(paseo: PluginHandlerContext["paseo"]): MirrorR
 const teamOf = (file: string, text: string) => (swarmPackageDirectory(file) ? PackageResearchTeamSchema : ResearchTeamSchema)
   .parse(parseTeamConfig(file, text));
 
+/** Change the native side of a hand-back. Every call can be repeated, and its result is on disk when it returns. */
+export interface MirrorWriter {
+  archive(agentId: string): Promise<void>;
+  /** Retire the native approvals first, so that a crash never leaves a member that can come back. */
+  removeMembers(row: Row, sessions: Pick<MirrorRecord["sessions"], "receipts" | "runtimeRemovals">): Promise<void>;
+  writeDefinition(row: Row, definition: MirrorRecord["definition"]): Promise<"written" | "changed">;
+}
+
+/** These writers skip the native fence on purpose. Only `apply` may use them, inside `exclusive` after the consume. */
+export function paseoMirrorWriter(paseo: PluginHandlerContext["paseo"]): MirrorWriter {
+  const rootOf = async ({ projectId }: Row) => realpath((await projectOf(paseo, { projectId })).root);
+  return {
+    async archive(agentId) { await paseo.agents.ref(agentId).archive(); },
+    async removeMembers(row, { receipts, runtimeRemovals }) {
+      const root = await rootOf(row);
+      if (receipts.length) {
+        const store = await generatedStore(root, row.projectId, row.teamId, true);
+        const entries = new Map((await generatedEntries(store)).map(entry => [entry.key, entry]));
+        for (const key of new Set(receipts.map(item => item.key))) {
+          const entry = entries.get(key);
+          if (!entry) continue;
+          const ended = receipts.filter(item => item.key === key).map(item => item.memberId);
+          for (const memberId of ended) {
+            await finishGeneratedApproval(store, key, `removed.${memberId}`);
+            await syncProjectFile(store.home, `${store.dir}/${key}.removed.${memberId}.json`);
+          }
+          await writeGeneratedMirror(root, store, entry.intent, "approved", [...new Set([...entry.removed, ...ended])]);
+        }
+      }
+      const file = await existingRuntimeFile(root, row.teamId);
+      const runtime = file && runtimeRemovals.length ? await readResearchRuntimeFile(root, file) : null;
+      if (!file || !runtime) return;
+      const members = runtime.members.filter(member =>
+        !runtimeRemovals.some(item => item.memberId === member.id && item.agentId === member.agentId));
+      if (members.length !== runtime.members.length) await writeProjectFile(root, file, JSON.stringify({ ...runtime, members }, null, 2) + "\n");
+      await syncProjectFile(root, file);
+    },
+    async writeDefinition(row, definition) { return writeMirroredDefinition(await rootOf(row), definition); },
+  };
+}
+
+/** The Swarm stays closed until these sessions are archived. The user can archive them and try again. */
+export class SessionsNotArchived extends EffectsBlocked {
+  constructor(readonly members: readonly { memberId?: string; agentId: string }[]) {
+    super("sessions_not_archived");
+    this.message = `These sessions are still running. Archive them in Paseo, then finish the hand-back again: ${members.map(({ memberId = "unknown member", agentId }) => `${memberId} (${agentId})`).join(", ")}.`;
+  }
+}
+
 /** An approved Apply is still writing files, or nobody knows whether it did. */
 export class PublishOpen extends EffectsBlocked {
   constructor(readonly replayKeys: readonly string[]) {
@@ -79,7 +130,8 @@ export class PublishOpen extends EffectsBlocked {
 
 /** Decide what a hand-back writes to the native side. */
 export class NativeMirror implements HandbackMirror {
-  constructor(private readonly reader: MirrorReader, private readonly lookup: NativeIntentAdapter["lookup"]) {}
+  constructor(private readonly reader: MirrorReader, private readonly writer: MirrorWriter,
+    private readonly lookup: NativeIntentAdapter["lookup"]) {}
 
   /** Find every problem while the kernel is still in charge. This changes nothing on the native side. */
   async check(fence: FenceStore, connection: KernelV03Connection, row: Row) {
@@ -139,6 +191,63 @@ export class NativeMirror implements HandbackMirror {
     const approved = await evidence("approved_definition", async () => approvedDefinition(fence, policyDigest), undefined);
     const definition = mirrorDefinition(row.definition, text, policy, { published: published[0]?.text, approved });
     return { text, definition, lost, evidence, accepted: new Set(published.flatMap(copy => copy.members.map(member => member.id))) };
+  }
+
+  async apply(fence: FenceStore, row: Row, { handback, handback_digest: handbackDigest }: HandbackRecord, policyDigest: string) {
+    const published = async (replayKey: string) => await wasPublished(fence, replayKey) ||
+      handback.intents.some(intent => intent.kind === "publish" && intent.replay_key === replayKey && intent.state.after === "done");
+    const save = async (next: MirrorRecord) => {
+      await saveMirrorRecord(fence, next);
+      return next;
+    };
+    let current = await readMirrorRecord(fence, handbackDigest) ?? await save({ format: 1, handbackDigest, done: false,
+      ...await this.decide(fence, row, handback, policyDigest, published, "after") });
+    if (current.done) return current;
+
+    current = await this.#archive(row, current, save);
+    await this.writer.removeMembers(row, current.sessions);
+    for (let attempt = 0; await this.writer.writeDefinition(row, current.definition) === "changed"; attempt++) {
+      if (attempt === 2) throw new EffectsBlocked("definition_changed");
+      // Somebody edited the file after the decision. Compare again, and keep the decision about sessions.
+      const { definition } = await this.#definition(fence, row, handback.policy, policyDigest, published, "after");
+      current = await save({ ...current, definition });
+    }
+    // A stop between the write above and this record leaves one gap: if the user switches spawning on again before the
+    // repeat, the file looks like the old one and the repeat switches spawning off again. It can never switch it on.
+    // From here the file belongs to the user. Nothing writes it again for this hand-back.
+    return save({ ...current, done: true });
+  }
+
+  async verify(fence: FenceStore, { handback_digest }: HandbackRecord) {
+    const saved = await readMirrorRecord(fence, handback_digest);
+    if (!saved?.done) return false;
+    // Somebody may have brought a session back since. `apply` is finished, so only this names it.
+    const live: { memberId?: string; agentId: string }[] = [];
+    for (const { agentId, memberId } of saved.sessions.archive) {
+      if ((await this.reader.session(agentId)).state === "live") live.push({ ...(memberId && { memberId }), agentId });
+    }
+    if (live.length) throw new SessionsNotArchived(live);
+    return true;
+  }
+
+  async #archive(row: Row, current: MirrorRecord, save: (next: MirrorRecord) => Promise<MirrorRecord>) {
+    const failed: { memberId?: string; agentId: string }[] = [];
+    for (const { agentId, memberId } of current.sessions.archive) {
+      // An earlier attempt may have archived it, and time may have passed since the decision.
+      const session = await this.reader.session(agentId);
+      if (session.state !== "live") continue;
+      if (session.teamId !== row.teamId || !session.memberId || (memberId !== undefined && session.memberId !== memberId)) {
+        const { sessions } = current;
+        current = await save({ ...current, sessions: { ...sessions, archive: sessions.archive.filter(item => item.agentId !== agentId),
+          mislabelled: [...sessions.mislabelled, { ...(memberId && { memberId }), agentId }] } });
+        continue;
+      }
+      // Only a fresh reading decides, because a lost reply does not show whether the archive happened.
+      await this.writer.archive(agentId).catch(() => {});
+      if ((await this.reader.session(agentId)).state === "live") failed.push({ ...(memberId && { memberId }), agentId });
+    }
+    if (failed.length) throw new SessionsNotArchived(failed);
+    return current;
   }
 
   async #openPublishes(fence: FenceStore, connection: KernelV03Connection) {

@@ -10,21 +10,43 @@ import { ContentBundles, contentDigest } from "../../server/primary/content-bund
 import type { DrainHost } from "../../server/primary/drain";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
+import { saveGeneratedSession } from "../../server/primary/generated-sessions";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { ManagedPrimary } from "../../server/primary/managed";
 import { onlineConsumerOperationId } from "../../server/primary/online-handback";
 import { hostClock } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
-import { enrolmentFixture } from "./enrolment-fixture";
+import { enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
 import { approve, baselineFixture, binary, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
+import { liveSessions, nativeSide } from "./mirror-fixture";
 
 const minimumFrame = 16 * 1024;
 const memberCount = 80;
 
+/** In the layout of the YAML writer, so that a hand-back changes only the one value. */
+const spawningSource = `version: 2
+id: team
+workspace: fixture
+orchestratorMemberId: lead
+roles:
+  - { id: member, name: Member, grants: [ { capability: swarm.spawn }, { capability: team.message } ] }
+members:
+  - { id: lead, roleId: member, launchSnapshot: { provider: claude, model: big } }
+  - { id: worker, roleId: member, launchSnapshot: { provider: claude, model: big } }
+spawnPolicy:
+  # the limits of this Project
+  autoApprove: true # spawn freely
+  maxGeneratedMembers: 4
+  maxDepth: 2
+  allowedProviders: [ claude ]
+`;
+const spawning: typeof policy = { ...policy, roles: [{ role_id: "member", grants: [{ capability: "swarm.spawn" }, { capability: "team.message" }] }],
+  spawn_policy: { auto_approve: true, max_generated_members: 4, max_depth: 2, allowed_providers: ["claude"] } };
+
 /** A disposable Swarm that the production planner has switched to the kernel. No Driver ever attaches to it. */
-async function cutover() {
-  const x = await baselineFixture();
+async function cutover(text = fixtureDefinition, approved = policy) {
+  const x = await baselineFixture(approved, contentDigest(text));
   const { operator } = x;
   const passphrase = randomBytes(24).toString("base64url");
   await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", x.operatorId],
@@ -34,6 +56,7 @@ async function cutover() {
   const scope = { installation: randomUUID(), swarmId: x.swarm.swarm_id, projectRef: placement.project_ref,
     nodeId: x.driver.session.nodeId, kernelHome: x.home };
   const enrolment = enrolmentFixture(scope, { workspaceId: placement.workspace_ref, mode: "off" });
+  enrolment.ports.native.definition.mockResolvedValue(text);
   const open = () => {
     const fence = new FenceStore(root, scope, enrolment.control);
     return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true, enrolment.ports) };
@@ -94,14 +117,14 @@ async function drain(x: Cutover, drainTimeoutMs: number) {
 }
 
 /** Bind both members and queue messages for `worker` through a Driver that is gone before the drain begins. */
-async function queueMessages(x: Cutover, count: number, approved = policy,
+async function queueMessages(x: Cutover, count: number, approved = x.policy,
   more?: (attachment: DriverAttachment, sessions: ReadonlyMap<string, { session_id: string; epoch: number }>) => Promise<void>) {
   const { operator, swarm } = x;
   await initializeWorkerGenerations(x.root, x.scope.installation);
   const worker = (await WorkerGeneration.start(x.root, x.enrolment.control()))!;
   const create: KernelV03Params<"policy.commit"> = {
     ...swarm, expected_revision: (await operator.request("swarm.mode.get", swarm)).policy_revision, operation_id: "fixture-create-members",
-    policy: approved, digest: approved === policy ? digest : contentDigest(JSON.stringify(approved)),
+    policy: approved, digest: approved === x.policy ? x.digest : contentDigest(JSON.stringify(approved)),
     plan: approved.members.map(({ member_id }) => ({ action: "create", member_id, launch_digest: digest, prompt_digest: digest,
       replay_key: `create-${member_id}` })),
   };
@@ -177,13 +200,17 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     expect(send).toHaveBeenCalledTimes(2);
   }, 60_000);
 
-  it("stops every generated member during the drain, names their sessions and still finishes the hand-back", async () => {
-    const x = await cutover();
+  it("stops every generated member during the drain, names their sessions and ends them in the native files and sessions", async () => {
+    const x = await cutover(spawningSource, spawning);
+    const side = nativeSide(spawningSource);
+    Object.assign(x.enrolment.ports, { mirror: side.open() });
+    const start = (memberId: string) => { side.native.sessions.set(`agent-${memberId}`, { state: "live", teamId: "team", memberId }); };
+    side.native.sessions.clear();
+    ["lead", "worker", "helper-a"].forEach(start);
+    Object.assign(side.native, { receipts: ["helper-a"], runtime: ["lead", "worker", "helper-a"] });
     const { operator, swarm } = x;
     const bundles = new ContentBundles(x.root);
     const launch = { launch_digest: await bundles.put("launch", "{}"), prompt_digest: await bundles.put("prompt", "Fixture prompt") };
-    const spawning: typeof policy = { ...policy, roles: [{ role_id: "member", grants: [{ capability: "swarm.spawn" }, { capability: "team.message" }] }],
-      spawn_policy: { auto_approve: true, max_generated_members: 4, max_depth: 2, allowed_providers: ["claude"] } };
     // `helper-a` has a session and a waiting message. The create of `helper-b` is still pending when the drain begins.
     const { worker, sessions } = await queueMessages(x, 1, spawning, async (attachment, bound) => {
       const from = bound.get("lead")!;
@@ -193,6 +220,8 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
       const [create] = (await attachment.request("driver.intents", { ...swarm, max: 1 })).intents;
       await attachment.request("session.bind", { ...swarm, member_id: "helper-a", intent_id: create.intent_id,
         binding: { kind: "paseo", agent_id: "agent-helper-a" }, operation_id: "bind-helper-a" });
+      const { members } = await operator.request("lineage.get", swarm);
+      await saveGeneratedSession(x.open().fence, { memberId: "helper-a", agentId: "agent-helper-a", generation: members[0]!.generation });
       await attachment.request("message.send", { ...swarm, from, to: "helper-a", idempotency_key: "to-helper-a", thread_id: "drain",
         summary: "Message to a helper", body: "Disposable fixture message" });
       await expect(spawn("helper-b")).resolves.toMatchObject({ outcome: "admitted" });
@@ -208,6 +237,8 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
     const execute = vi.fn<DrainHost["intents"]["execute"]>(async () => {
       stopped = await stop();
+      start("helper-b");
+      side.created.set("spawn-helper-b", "agent-helper-b");
       return { kind: "bound", binding: { kind: "paseo", agent_id: "agent-helper-b" }, ready: true, evidence: "fixture-created" };
     });
     const host: DrainHost = { ...drainHost(sessions.get("worker")!, send),
@@ -248,7 +279,17 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     expect(lineage_revision.after).toBeGreaterThan(expected.lineage);
     expect(handback.intents.filter(item => item.kind !== "create").map(item => [item.kind, item.binding?.agent_id, item.state.after, item.reason]).sort())
       .toEqual([["archive", "agent-helper-a", "failed", "switch_abandoned"], ["cleanup", undefined, "failed", "switch_abandoned"]]);
-    await expect(managed.transition.finish(operator, committed.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+
+    // Stop in the middle of the native changes. Another worker finishes them from disk.
+    expect(side.log).toEqual([]);
+    side.crash.at = 3;
+    await expect(managed.transition.finish(operator, committed.record.revision, async () => true)).rejects.toThrow("fixture crash");
+    expect(x.enrolment.row()).toMatchObject({ primaryFence: true });
+    await expect(x.open().planner.finish(operator, committed.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+    expect([...side.log].sort()).toEqual(["archive agent-helper-a", "archive agent-helper-b", "definition", "receipts", "receipts", "runtime"]);
+    expect(liveSessions(side)).toEqual(["agent-lead", "agent-worker"]);
+    expect(side.native).toMatchObject({ text: spawningSource.replace("autoApprove: true", "autoApprove: false"), receipts: [], runtime: ["lead", "worker"] });
   }, 60_000);
 
   it("returns a message of a Swarm that never switched but shares the Driver credential", async () => {

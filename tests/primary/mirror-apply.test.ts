@@ -1,0 +1,138 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, onTestFinished } from "vitest";
+import { contentDigest } from "../../server/primary/content-bundles";
+import type { HandbackRecord } from "../../server/primary/downgrade";
+import type { FenceStore } from "../../server/primary/fence-store";
+import { archivedByMirror, readMirrorRecord } from "../../server/primary/mirror-record";
+import type { Enrolment } from "../../server/shadow/control-store";
+import { everything, expectResult, file, nativeSide, saveCutover, source, stopped, stoppedRecord, stops } from "./mirror-fixture";
+
+const row = { projectId: "project", workspaceId: "workspace", teamId: "team", definition: file } as Enrolment;
+const handback_digest = contentDigest("hand-back");
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), "mirror-apply-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, "fence-fixture");
+  await mkdir(directory, { mode: 0o700 });
+  const fence = { root, directory, scope: { swarmId: "swarm" } } as unknown as FenceStore;
+  await saveCutover(fence);
+  const side = nativeSide();
+  const record = { format: 1, consumed: null, handback_digest, handback: { header: {}, ...stoppedRecord() } } as unknown as HandbackRecord;
+  return { ...side, fence, record, apply: () => side.open().apply(fence, row, record, contentDigest(source)),
+    verify: () => side.open().verify(fence, record) };
+}
+
+describe("native mirror", () => {
+  it("ends the members, switches spawning off and keeps what nobody can tell visible", async () => {
+    const x = await setup();
+    await expect(x.verify()).resolves.toBe(false);
+    await expect(x.apply()).resolves.toMatchObject({ done: true, lost: [], definition: { spawningStopped: true },
+      sessions: { mayStillRun: [{ memberId: "two", replayKey: "lost", candidates: ["agent-hint"] }] } });
+    expect(x.log).toEqual(everything);
+    expectResult(x);
+    await expect(x.verify()).resolves.toBe(true);
+  });
+
+  it.each(stops)(
+    "gives the same result after a stop at %s (step %d, reached the native side: %s)", async (name, at, after) => {
+      const x = await setup();
+      Object.assign(x.crash, { at, after });
+      const archive = name.startsWith("archive");
+      const first = x.apply();
+      // The fixture's archive error looks like a lost reply, so only an archive that did not happen stops the hand-back.
+      if (archive && after) await first;
+      else await expect(first).rejects.toThrow(archive ? "Archive them in Paseo" : "fixture crash");
+      if (!archive || !after) await expect(x.verify()).resolves.toBe(false);
+      x.crash.at = Infinity;
+      const result = await x.apply();
+      expectResult(x);
+      expect(result.done).toBe(true);
+      // Nothing is archived twice.
+      const archives = x.log.filter(item => item.startsWith("archive"));
+      expect([...archives].sort()).toEqual(everything.filter(item => item.startsWith("archive")).sort());
+      const length = x.log.length;
+      await expect(x.apply()).resolves.toEqual(result);
+      expect(x.log).toHaveLength(length);
+    });
+
+  it("names a session that cannot be archived, changes nothing else and continues once the user archived it", async () => {
+    const x = await setup();
+    const { archive } = x.writer;
+    x.writer.archive = async agentId => { if (agentId === "agent-two") throw new Error("busy"); return archive(agentId); };
+    await expect(x.apply()).rejects.toMatchObject({ reason: "sessions_not_archived", members: [{ memberId: "two", agentId: "agent-two" }],
+      message: expect.stringContaining("two (agent-two)") });
+    expect(x.native).toMatchObject({ text: source, receipts: ["one", "two"], runtime: ["lead", "one", "two"] });
+    x.native.sessions.set("agent-two", { state: "archived" });
+    await x.apply();
+    expectResult(x);
+  });
+
+  it("compares again when the user edits the file between the decision and the write", async () => {
+    const x = await setup();
+    const { removeMembers } = x.writer;
+    x.writer.removeMembers = async (...args) => {
+      await removeMembers(...args);
+      x.native.text = x.native.text.replace("model: big", "model: mine");
+    };
+    await x.apply();
+    expect(x.native.text).toBe(stopped.replace("model: big", "model: mine"));
+
+    const y = await setup();
+    const original = y.writer.removeMembers;
+    y.writer.removeMembers = async (...args) => { await original(...args); y.native.text = "roles: ["; };
+    await expect(y.apply()).rejects.toMatchObject({ reason: "definition_unreadable" });
+    expect(y.native.text).toBe("roles: [");
+    y.writer.removeMembers = original;
+    y.native.text = source;
+    await y.apply();
+    expectResult(y);
+    expect(y.log.filter(item => item.startsWith("archive"))).toHaveLength(3);
+  });
+
+  it("never writes the file again after the result is saved, even if the user returns to the old value", async () => {
+    const x = await setup();
+    await x.apply();
+    x.native.text = source;
+    await x.apply();
+    expect(x.native.text).toBe(source);
+    await expect(x.verify()).resolves.toBe(true);
+  });
+
+  it("refuses a conflict before the first change", async () => {
+    const x = await setup();
+    x.record.handback.policy.concurrency.per_provider = { claude: 1 };
+    x.native.text = `${source}concurrency:\n  perProvider: { claude: 5 }\n`;
+    await expect(x.apply()).rejects.toMatchObject({ reason: "definition_conflict", fields: ["concurrency"] });
+    expect(x.log).toEqual([]);
+    await expect(readMirrorRecord(x.fence, handback_digest)).resolves.toBeUndefined();
+  });
+
+  it("checks the labels again directly before an archive", async () => {
+    const x = await setup();
+    x.crash.at = 0;
+    await expect(x.apply()).rejects.toMatchObject({ reason: "sessions_not_archived" });
+    x.crash.at = Infinity;
+    x.native.sessions.set("agent-one", { state: "live", teamId: "other", memberId: "one" });
+    await expect(x.apply()).resolves.toMatchObject({ done: true, sessions: { mislabelled: [{ memberId: "one", agentId: "agent-one" }] } });
+    expect(x.log).not.toContain("archive agent-one");
+  });
+
+  it("proves an unbound session for journal retention only once the hand-back is done", async () => {
+    const x = await setup();
+    const proved = (key: string, agentId: string) => archivedByMirror(x.fence, key, agentId);
+    x.crash.at = 4;
+    await expect(x.apply()).rejects.toThrow("fixture crash");
+    await expect(proved("failed", "agent-left")).resolves.toBe(false);
+    x.crash.at = Infinity;
+    await x.apply();
+    await expect(proved("failed", "agent-left")).resolves.toBe(true);
+    await expect(proved("failed", "agent-other")).resolves.toBe(false);
+    await expect(proved("lost", "agent-hint")).resolves.toBe(false);
+    await writeFile(join(x.fence.directory, `native-mirror-${handback_digest.slice(7)}.json`), "{}");
+    await expect(proved("failed", "agent-left")).resolves.toBe(false);
+    await expect(x.apply()).rejects.toMatchObject({ reason: "mirror_record_damaged" });
+  });
+});

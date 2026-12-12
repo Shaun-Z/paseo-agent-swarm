@@ -5,7 +5,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Connection, KernelV03Result } from "../../server/kernel-client";
 import { saveDefinitionCopy, wasPublished } from "../../server/primary/definition-copies";
 import type { FenceStore } from "../../server/primary/fence-store";
-import { NativeMirror, paseoMirrorReader } from "../../server/primary/native-mirror";
+import { NativeMirror, paseoMirrorReader, paseoMirrorWriter } from "../../server/primary/native-mirror";
 import { applyResearch } from "../../server/research-team";
 import type { Enrolment } from "../../server/shadow/control-store";
 import { digest, policyProjection } from "../../server/shadow/policy";
@@ -48,7 +48,7 @@ async function setup() {
     if (method === "intent.list") return { intents: kernel.intents.filter(item => item.state === params.state) };
     throw new Error(`Unexpected request ${method}`);
   });
-  const mirror = new NativeMirror(paseoMirrorReader(f.ctx.paseo), async () => ({ state: "unknown" }));
+  const mirror = new NativeMirror(paseoMirrorReader(f.ctx.paseo), paseoMirrorWriter(f.ctx.paseo), async () => ({ state: "unknown" }));
   const agent = (memberId: string) => f.agents.find(item => item.labels["paseo-agent-team.member"] === memberId)!;
   return { f, file, row, fence, text, kernel, policyOf, agent, request,
     /** The decision for a saved record. */

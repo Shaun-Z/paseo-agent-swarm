@@ -419,7 +419,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       x.authority.record = { ...record, authority: "native", native_mode: "off", mode_revision: 0, placement_revision: 0, driver_epoch: 0 };
     }
     const route = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
-      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, mirror: { check: async () => {} } });
+      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } });
     const row = async () => {
       const snapshot = await x.store.refresh(paseo);
       if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");

@@ -7,6 +7,8 @@ import { privateDirectory, privateRead, privateWrite, syncDirectory, missing } f
 import { finalizerName, releaseReceipt } from "./effect-release";
 import type { EffectGate, EffectMarker } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
+import { readCompletionReceipt } from "./intent-executor";
+import { archivedByMirror } from "./mirror-record";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -88,6 +90,13 @@ export async function hasCompactedOperation(fence: FenceStore, operationId: stri
   return hasKey(fence.directory, hash(operationId));
 }
 
+/** After a hand-back the native side owns an unbound session, and the kernel no longer reports its cleanup. */
+async function settledNatively(fence: FenceStore, key: string, marker: EffectMarker) {
+  const saved = await readCompletionReceipt(join(fence.directory, `intent-completion-${key}.json`)).catch(() => undefined);
+  return saved?.completion.method === "session.bind" && saved.intent.replay_key === marker.requestKey &&
+    archivedByMirror(fence, marker.requestKey, saved.completion.params.binding.agent_id);
+}
+
 async function verifiedSettled(connection: KernelV03Connection, marker: EffectMarker, outcome: string) {
   if (marker.kind === "intent") {
     const seen = new Set<string>();
@@ -159,7 +168,9 @@ export class JournalRetention {
         if (!await hasKey(fence.directory, entry.key)) {
           try {
             const released = releaseReceipt.parse(JSON.parse(await privateRead(join(fence.directory, `released-${entry.marker.journalId}.json`), 4096)));
-            if (released.operationId !== entry.marker.operationId || !await verifiedSettled(connection, entry.marker, entry.outcome)) continue;
+            if (released.operationId !== entry.marker.operationId ||
+                !(entry.marker.kind === "intent" && await settledNatively(fence, entry.key, entry.marker)) &&
+                !await verifiedSettled(connection, entry.marker, entry.outcome)) continue;
           } catch (error) { if (missing(error)) continue; throw error; }
         }
         eligible.push(entry);

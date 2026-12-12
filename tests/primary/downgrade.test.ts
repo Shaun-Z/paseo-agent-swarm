@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { z } from "zod";
 import { downgradeCliV03 } from "../../server/kernel-client/wire-v03";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
@@ -12,10 +12,12 @@ import { OfflineDowngradeFiles } from "../../server/primary/downgrade-files";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { PrimaryTransition } from "../../server/primary/transition";
 import { FenceStore } from "../../server/primary/fence-store";
+import { parseTeamConfig } from "../../server/team-config";
 import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
 import { enrolmentFixture } from "./enrolment-fixture";
 import { fillNearCap } from "./handback-fixture";
+import { everything, expectResult, liveSessions, nativeSide, saveCutover, source, stopped, stoppedRecord, stops } from "./mirror-fixture";
 
 const operatorId = "op_00000000000000000000000001";
 const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -175,7 +177,8 @@ it("keeps the planner offline fence closed when the human CLI produces no verifi
   },
 );
 
-it("reconciles an offline hand-back by its pinned row without reading the missing Workspace", { timeout: 15_000 }, async () => {
+/** The restarted kernel after a human ran the offline downgrade. */
+async function offlinePeer() {
   const record = { authority: "native", native_mode: "shadow", mode_revision: 2, driver_epoch: 2, worker_generation: 1, placement_revision: 1 };
   const peer = await fakeKernel({
     discovery: { versions: ["0.3"] },
@@ -192,6 +195,11 @@ it("reconciles an offline hand-back by its pinned row without reading the missin
       connection.reply({ id: frame.id, result: { record, policy_revision: 1, lineage_revision: 1 } });
     },
   });
+  return { peer, record };
+}
+
+it("reconciles an offline hand-back by its pinned row without reading the missing Workspace", { timeout: 15_000 }, async () => {
+  const { peer, record } = await offlinePeer();
   const x = await fileFixture(undefined, peer.home);
   x.enrolment.ports.placement.read.mockRejectedValue(new Error("The Workspace is missing."));
   const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
@@ -263,3 +271,152 @@ it.skipIf(process.env.SWARM_P316D1_MEMORY !== "1")(
     console.info(JSON.stringify({ recordBytes, beforeKiB, peakKiB, increaseKiB: peakKiB - beforeKiB }));
   },
 );
+
+describe("an offline hand-back of a Swarm that a Stop All changed", { timeout: 15_000 }, () => {
+  async function setup(text = source, change: (handback: Handback) => void = () => {}) {
+    const { peer } = await offlinePeer();
+    const x = await fileFixture(handback => { Object.assign(handback, stoppedRecord(text)); change(handback); }, peer.home);
+    await saveCutover(x.fence, text);
+    const side = nativeSide(text);
+    const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
+    /** A plugin that has just started: it knows only what is on disk. */
+    const restart = () => {
+      const fence = new FenceStore(x.fence.root, x.fence.scope, x.enrolment.control);
+      return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true, { ...x.enrolment.ports, mirror: side.open() }) };
+    };
+    const reconcile = () => restart().planner.reconcileOffline(operator, 5, x.request);
+    const finish = async () => {
+      const { fence, planner } = restart();
+      return planner.finish(operator, (await fence.read()).revision, async () => true);
+    };
+    const closed = async () => {
+      await expect(restart().fence.read()).resolves.toMatchObject({ phase: "reconciling" });
+      expect(x.enrolment.row()).toMatchObject({ primaryFence: true });
+    };
+    return { ...x, ...side, reconcile, finish, closed };
+  }
+  const opened = { phase: "stable", mode: "shadow" };
+
+  it("changes nothing before the record is saved, and then no longer needs the files of the CLI", async () => {
+    const x = await setup();
+    await x.reconcile();
+    await x.closed();
+    expect(x.log).toEqual([]);
+    await rm(x.directory, { recursive: true });
+    await expect(x.finish()).resolves.toMatchObject(opened);
+    expect(x.log).toEqual(everything);
+    expectResult(x);
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it.each(stops)("gives the same result after a stop at %s (step %d, reached the native side: %s)", async (name, at, after) => {
+    const x = await setup();
+    await x.reconcile();
+    Object.assign(x.crash, { at, after });
+    // An archive that happened but looked lost is found by reading the session again.
+    if (!name.startsWith("archive") || !after) {
+      await expect(x.finish()).rejects.toThrow(name.startsWith("archive") ? "Archive them in Paseo" : "fixture crash");
+      await x.closed();
+      x.crash.at = Infinity;
+    }
+    await expect(x.finish()).resolves.toMatchObject(opened);
+    expectResult(x);
+    expect([...x.log].sort().filter(item => item.startsWith("archive"))).toEqual(everything.filter(item => item.startsWith("archive")).sort());
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("keeps an edit that the user made between the decision and the write", async () => {
+    const x = await setup();
+    await x.reconcile();
+    const { removeMembers } = x.writer;
+    x.writer.removeMembers = async (...args) => {
+      await removeMembers(...args);
+      x.native.text = x.native.text.replace("model: big", "model: mine");
+    };
+    await x.finish();
+    expectResult(x, stopped.replace("model: big", "model: mine"));
+  });
+
+  it("stays closed on a conflict until the user repairs the file", async () => {
+    const x = await setup(source, ({ policy }) => { policy.concurrency.per_provider = { claude: 1 }; });
+    await x.reconcile();
+    x.native.text = `${source}concurrency:\n  perProvider: { claude: 5 }\n`;
+    await expect(x.finish()).rejects.toMatchObject({ reason: "definition_conflict", fields: ["concurrency"] });
+    await x.closed();
+    expect(x.log).toEqual([]);
+    x.native.text = source;
+    await expect(x.finish()).resolves.toMatchObject(opened);
+    expect(x.native.text).toContain("claude: 1");
+  });
+
+  it("narrows one Role without changing another that shares its anchor", async () => {
+    const shared = source.replace("  - { id: anchor, name: Anchor }\n", `  - id: anchor
+    name: Anchor
+    grants: &chat
+      - capability: team.message # talk
+      - capability: shell
+  - { id: coder, name: Coder, grants: *chat }
+`);
+    const x = await setup(shared, ({ policy }) => { policy.roles[1]!.grants = [{ capability: "team.message" }]; });
+    await x.reconcile();
+    await x.finish();
+    const { roles } = parseTeamConfig("swarm.yaml", x.native.text) as { roles: { grants: unknown }[] };
+    expect(roles.map(({ grants }) => grants)).toEqual([[{ capability: "team.message" }, { capability: "shell" }], [{ capability: "team.message" }]]);
+    for (const comment of ["# talk", "# spawn freely"]) expect(x.native.text).toContain(comment);
+  });
+
+  it("never archives a session that a remaining member uses, and still opens the Swarm", async () => {
+    const x = await setup(source, ({ intents }) => { intents[0]!.binding!.agent_id = "agent-lead"; });
+    const archive = vi.spyOn(x.writer, "archive");
+    await x.reconcile();
+    await expect(x.finish()).resolves.toMatchObject(opened);
+    expect(archive.mock.calls.map(([agentId]) => agentId)).not.toContain("agent-lead");
+    expect(liveSessions(x)).toEqual(["agent-lead"]);
+    const [name] = (await readdir(x.fence.directory)).filter(item => item.startsWith("native-mirror-"));
+    expect(JSON.parse(await readFile(join(x.fence.directory, name!), "utf8"))).toMatchObject({ done: true,
+      sessions: { inUse: [{ memberId: "one", agentId: "agent-lead", usedBy: "lead" }] } });
+  });
+
+  it("names a session that came back after the last change, and finishes once the user archived it", async () => {
+    const x = await setup();
+    await x.reconcile();
+    const { writeDefinition } = x.writer;
+    x.writer.writeDefinition = async (...args) => {
+      const result = await writeDefinition(...args);
+      x.native.sessions.set("agent-one", { state: "live", teamId: "team", memberId: "one" });
+      return result;
+    };
+    const refusal = { reason: "sessions_not_archived", members: [{ memberId: "one", agentId: "agent-one" }],
+      message: expect.stringContaining("one (agent-one)") };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(x.finish()).rejects.toMatchObject(refusal);
+      await x.closed();
+    }
+    expect(x.log).toEqual(everything);
+    x.native.sessions.set("agent-one", { state: "archived" });
+    await expect(x.finish()).resolves.toMatchObject(opened);
+    expect(x.log).toEqual(everything);
+    expectResult(x);
+  });
+
+  it("stops before the first change while the host cannot answer, and when the saved record is damaged", async () => {
+    const x = await setup();
+    await x.reconcile();
+    const { session } = x.reader;
+    x.reader.session = async () => { throw new Error("The host is offline."); };
+    await expect(x.finish()).rejects.toThrow("The host is offline.");
+    await x.closed();
+    expect(x.log).toEqual([]);
+    x.reader.session = session;
+
+    const [name] = (await readdir(x.fence.directory)).filter(item => item.startsWith("offline-record-"));
+    const path = join(x.fence.directory, name!);
+    const saved = await readFile(path, "utf8");
+    await writeFile(path, saved.replace('"auto_approve":false', '"auto_approve":true'));
+    await expect(x.finish()).rejects.toMatchObject({ reason: "saved_handback_invalid" });
+    expect(x.log).toEqual([]);
+    await writeFile(path, saved);
+    await expect(x.finish()).resolves.toMatchObject(opened);
+    expectResult(x);
+  });
+});

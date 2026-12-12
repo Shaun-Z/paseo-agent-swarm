@@ -52,12 +52,12 @@ async function registerFixture() {
     operatorId: operatorCredential.principalId, driverId: driverCredential.principalId };
 }
 
-export async function baselineFixture() {
+export async function baselineFixture(approved = policy, approvedDigest = digest) {
   const fixture = await registerFixture();
   const { operator, driver, registration } = fixture;
   const swarm = { swarm_id: registration.swarm_id };
   const baseline = await operator.request("policy.commit", {
-    ...swarm, expected_revision: 0, digest, policy, operation_id: "reset-fixture-baseline",
+    ...swarm, expected_revision: 0, digest: approvedDigest, policy: approved, operation_id: "reset-fixture-baseline",
   });
   expect(baseline.revision).toBe(1);
   const mode = await operator.request("swarm.mode.get", swarm);
@@ -72,7 +72,7 @@ export async function baselineFixture() {
     manifest_count: 0, manifest_digest: settlementManifestDigest([]), placement, import: [],
     parentless_generated: [], confirmed_differences: [], resulting_policy_digest: baseline.policy_digest, drivers: [fixture.driverId],
   };
-  return { ...fixture, swarm, begin, mode };
+  return { ...fixture, swarm, begin, mode, policy: approved, digest: approvedDigest };
 }
 
 export type Fixture = Awaited<ReturnType<typeof baselineFixture>>;

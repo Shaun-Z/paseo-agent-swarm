@@ -4,7 +4,7 @@ import { wireV03 } from "../kernel-client/wire-v03";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
 import { saveDefinitionCopy } from "./definition-copies";
-import { consumeOfflineDowngrade } from "./downgrade";
+import { consumeOfflineDowngrade, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
 import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
@@ -262,18 +262,25 @@ export class PrimaryTransition {
     verifyMirror: (record: Readonly<Extract<FenceRecord, { phase: "reconciling" }>>) => Promise<boolean>) {
     return this.#exclusive(connection, async () => {
       let local = await this.#local(connection, revision);
+      let verify = verifyMirror;
       if (local.phase === "reconciling") {
         if (local.plan.target !== "kernel_primary") {
-          this.#ports();
+          const { mirror, native } = this.#ports();
           // A retry repeats the same consume, so the mirror is never checked before consumption has succeeded.
-          if ("result" in local.receipt) await consumeOnlineHandback(this.fence, connection, local.revision);
-          if (!local.publication) local = await this.fence.declarePublication(local.revision, connection, verifyMirror);
+          const record = "result" in local.receipt ? await consumeOnlineHandback(this.fence, connection, local.revision)
+            : await readOfflineSavedRecord(this.fence, local.receipt.offline);
+          const { row } = await this.fence.enrolment();
+          const { policyDigest } = local.plan;
+          // The native path is still closed for everyone else. It opens only with `#release` below.
+          await native.exclusive(row, () => mirror.apply(this.fence, row, record, policyDigest));
+          verify = async current => await mirror.verify(this.fence, record) && await verifyMirror(current);
+          if (!local.publication) local = await this.fence.declarePublication(local.revision, connection, verify);
           if (local.publication?.select) await this.#publish(connection, local, local.publication.select);
         } else {
           await finishImportedMembers(this.fence, local.plan.operationId, local.plan.expected.policy,
             async () => (await connection.request("lineage.get", { swarm_id: this.fence.scope.swarmId })).members);
         }
-        local = await this.fence.finish(local.revision, connection, verifyMirror);
+        local = await this.fence.finish(local.revision, connection, verify);
       }
       return this.#release(connection, local);
     });
@@ -337,8 +344,10 @@ export class PrimaryTransition {
   /** Bind the consumed CLI record to the restarted kernel's authority. `finish` then publishes the row. */
   reconcileOffline(connection: KernelV03Connection, revision: number, request: unknown) {
     return this.#exclusive(connection, async () => {
-      const { handback: { header }, handback_digest, consumed } = await this.#consumeOffline(connection, revision, request);
+      const record = await this.#consumeOffline(connection, revision, request);
+      const { handback: { header }, handback_digest, consumed } = record;
       const { revisions } = header;
+      await saveOfflineRecord(this.fence, record);
       return this.fence.acceptOffline(revision, connection, {
         handbackId: header.handback_id, handbackDigest: handback_digest, consumerOperationId: consumed!.consumer_operation_id,
         revisions: { mode: revisions.mode_revision.after, driver: revisions.driver_epoch.after,

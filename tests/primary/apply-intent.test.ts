@@ -12,6 +12,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import { IntentExecutor, type Intent, type IntentTarget, type NativeIntentAdapter, type NativeIntentOutcome } from "../../server/primary/intent-executor";
 import { JournalRetention } from "../../server/primary/journal-retention";
 import { ManagedPrimary } from "../../server/primary/managed";
+import { saveMirrorRecord, type MirrorRecord } from "../../server/primary/mirror-record";
 import { requestReset } from "../../server/primary/reset";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
@@ -510,6 +511,26 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
     expect(x.adapter.execute.mock.calls[1][0]).toMatchObject({ requestKey: key, intent: { kind: "cleanup" } });
     await expect(retention.compact(x.fence, driver)).resolves.toMatchObject({ removedOutcomes: 2 });
     expect(await readdir(x.fence.directory)).not.toContain(receipt);
+  });
+
+  it("keeps the receipt of an unbound session until a finished hand-back has ended that session", async () => {
+    const x = await fixture();
+    x.adapter.execute.mockImplementationOnce(async () => { x.supersede(); return verified; });
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ reason: "intent_stale" });
+    const driver = await x.client.openV03();
+    await expect(x.executor().recover(driver)).resolves.toBe(true);
+    const digest = contentDigest("hand-back");
+    const mirrored = (done: boolean, agentId: string): MirrorRecord => ({ format: 1, handbackDigest: digest, done, lost: [],
+      definition: { file: "team.yaml", before: digest, after: digest, text: "", changes: [], spawningStopped: false, unpublishedApply: false, aliasesWrittenOut: false },
+      sessions: { archive: [{ agentId, replayKeys: [x.rows.get(intentId)!.replay_key] }], runtimeRemovals: [], receipts: [], mayStillRun: [],
+        unexplained: [], inUse: [], mislabelled: [], withoutReceipt: [] } });
+    const compact = () => new JournalRetention(x.gate, 0).compact(x.fence, driver);
+    for (const [done, agentId] of [[false, newBinding.agent_id], [true, "other-agent"]] as const) {
+      await saveMirrorRecord(x.fence, mirrored(done, agentId));
+      await expect(compact()).resolves.toMatchObject({ removedOutcomes: 0 });
+    }
+    await saveMirrorRecord(x.fence, mirrored(true, newBinding.agent_id));
+    await expect(compact()).resolves.toMatchObject({ removedOutcomes: 1 });
   });
 
   it("recovers a create whose lease lapsed only after a termination closed it", async () => {

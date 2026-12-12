@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { z } from "zod";
 import { decodeObject, FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { downgradeCliV03 } from "../kernel-client/wire-v03";
+import { privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
 import type { FenceScope, FenceStore } from "./fence-store";
@@ -79,6 +81,24 @@ async function readOfflineEvidence(cli: OfflineDowngradeCli, scope: Readonly<Fen
     throw new EffectsBlocked("handback_mismatch");
   }
   return { receipt, consumed: verifyOfflineRecord(output.record, receipt, scope, request).consumed };
+}
+
+const offlineRecordPath = (fence: FenceStore, handbackId: string) =>
+  join(fence.directory, `offline-record-${contentDigest(handbackId).slice(7)}.json`);
+
+/** Keep the verified record, so that the native mirror does not depend on the files of the CLI. */
+export async function saveOfflineRecord(fence: FenceStore, value: HandbackRecord) {
+  await privateWrite(offlineRecordPath(fence, value.handback.header.handback_id), JSON.stringify(value), true);
+}
+
+export async function readOfflineSavedRecord(fence: FenceStore, { handbackId, handbackDigest }: { handbackId: string; handbackDigest: string }) {
+  try {
+    const value = readBoundary(downgradeCliV03.handback_record,
+      Buffer.from(await privateRead(offlineRecordPath(fence, handbackId), offlineRecordLimit)), offlineRecordLimit);
+    if (value.handback.header.handback_id === handbackId && value.handback_digest === handbackDigest &&
+        digestHandback(value.handback) === handbackDigest) return value;
+  } catch { /* Reported below. */ }
+  throw new EffectsBlocked("saved_handback_invalid");
 }
 
 /** Collect verified hand-back evidence with admission closed. Publication remains a separate reconciliation step. */

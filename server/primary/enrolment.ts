@@ -7,6 +7,7 @@ import { identifier } from "../kernel-client/handshake";
 import type { ControlIndex, ControlStore, Enrolment } from "../shadow/control-store";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
+import type { HandbackRecord } from "./downgrade";
 import type { FenceStore } from "./fence-store";
 
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -100,6 +101,10 @@ export interface NativeReader {
 export interface HandbackMirror {
   /** Read-only, and run while the kernel is still in charge. Throw when the native side could not take the Swarm back. */
   check(fence: FenceStore, connection: KernelV03Connection, row: Readonly<Enrolment>): Promise<unknown>;
+  /** Write the verified, consumed record to the native side. A repeat continues where an earlier attempt stopped. */
+  apply(fence: FenceStore, row: Readonly<Enrolment>, record: HandbackRecord, policyDigest: string): Promise<unknown>;
+  /** Read-only proof that `apply` finished for this record. Throw when the user has to act first. */
+  verify(fence: FenceStore, record: HandbackRecord): Promise<boolean>;
 }
 export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader; mirror: HandbackMirror };
 
