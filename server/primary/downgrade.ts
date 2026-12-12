@@ -8,7 +8,8 @@ import type { FenceScope, FenceStore } from "./fence-store";
 
 export type DowngradeRequest = z.output<typeof downgradeCliV03.downgrade_request>;
 type Receipt = z.output<typeof downgradeCliV03.downgrade_receipt>;
-type Handback = z.output<typeof downgradeCliV03.handback_record>;
+/** One record shape for both hand-back paths. Their acceptance rules are separate. */
+export type HandbackRecord = z.output<typeof downgradeCliV03.handback_record>;
 export const offlineRecordLimit = 32 * FRAME_MAX;
 export const offlineReceiptLimit = 4 * 1024;
 
@@ -18,13 +19,13 @@ export interface OfflineDowngradeCli {
   consume(scope: Readonly<FenceScope>, receipt: Readonly<Receipt>, consumerOperationId: string): Promise<Uint8Array>;
 }
 
-function readBoundary<T>(codec: z.ZodType<T>, bytes: Uint8Array, limit: number): T {
+export function readBoundary<T>(codec: z.ZodType<T>, bytes: Uint8Array, limit: number): T {
   if (bytes.byteLength > limit) throw new EffectsBlocked("invalid_handback");
   try { return codec.parse(decodeObject(bytes)); }
   catch { throw new EffectsBlocked("invalid_handback"); }
 }
 
-export function digestHandback({ deliveries, header, intents, lineage, policy }: Handback["handback"]) {
+export function digestHandback({ deliveries, header, intents, lineage, policy }: HandbackRecord["handback"]) {
   const { handback_digest: _digest, consumed: _consumed, ...storedHeader } = header;
   const hash = createHash("sha256");
   const canonical = (value: Record<string, unknown>) => serializeObject(value, FRAME_MAX, true);

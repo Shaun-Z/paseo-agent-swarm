@@ -8,6 +8,7 @@ import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
 import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
 import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
+import { consumeOnlineHandback } from "./online-handback";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
 
@@ -201,6 +202,14 @@ export class PrimaryTransition {
     return this.#exclusive(connection, () => this.fence.recover(connection));
   }
 
+  /** Verify, save and consume the record of an online hand-back. The result is the source for the native mirror. */
+  consumeHandback(connection: KernelV03Connection, revision: number) {
+    return this.#exclusive(connection, async () => {
+      await this.#local(connection, revision);
+      return consumeOnlineHandback(this.fence, connection, revision);
+    });
+  }
+
   finish(connection: KernelV03Connection, revision: number,
     verifyMirror: (record: Readonly<Extract<FenceRecord, { phase: "reconciling" }>>) => Promise<boolean>) {
     return this.#exclusive(connection, async () => {
@@ -208,6 +217,8 @@ export class PrimaryTransition {
       if (local.phase === "reconciling") {
         if (local.plan.target !== "kernel_primary") {
           this.#ports();
+          // A retry repeats the same consume, so the mirror is never checked before consumption has succeeded.
+          if ("result" in local.receipt) await consumeOnlineHandback(this.fence, connection, local.revision);
           if (!local.publication) local = await this.fence.declarePublication(local.revision, connection, verifyMirror);
           if (local.publication?.select) await this.#publish(connection, local, local.publication.select);
         }

@@ -6,6 +6,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { contentDigest } from "../../server/primary/content-bundles";
+import { digestHandback, type HandbackRecord } from "../../server/primary/downgrade";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { enrolmentDigest, planRowWrite, type EnrolmentWriter } from "../../server/primary/enrolment";
 import { FenceStore, type FencePlan, type FenceRecord, type FenceRevisions } from "../../server/primary/fence-store";
@@ -22,7 +23,8 @@ const transitionId = "trn_" + suffix;
 const handbackId = "hbk_" + suffix;
 const placement = { project_ref: "project", workspace_ref: "workspace" };
 const swarm = { swarm_id: swarmId };
-const commit = { operation_id: operationId, bindings: [] };
+/** The kernel refuses `bindings` in a commit toward native, even an empty list. */
+const commit = (target: FencePlan["target"]) => ({ operation_id: operationId, ...(target === "kernel_primary" && { bindings: [] }) });
 const emptyManifest = settlementManifestDigest([]);
 const verified = async () => true;
 /** Another valid ID of the same kind. */
@@ -30,6 +32,11 @@ const other = (id: string) => id.slice(0, -1) + "1";
 const otherDigest = "sha256:" + "b".repeat(64);
 type Authority = KernelV03Result<"swarm.mode.get">;
 type HandbackPage = Extract<KernelV03Result<"swarm.handback.get">, { header: unknown }>;
+
+const policy: HandbackRecord["handback"]["policy"] = {
+  format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
+  members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
+};
 
 /** A kernel with one Swarm and real revision arithmetic for both directions. */
 async function kernel(primary: boolean) {
@@ -41,6 +48,7 @@ async function kernel(primary: boolean) {
   };
   const operations = new Map<string, { status: "committed"; params_digest: string; result: Record<string, unknown> }>();
   let header: HandbackPage["header"] | undefined;
+  let begun: Authority | undefined;
   let changeHandback: ((page: HandbackPage) => void) | undefined;
   let definitionDigest = digest;
   let policyDigest = digest;
@@ -75,13 +83,11 @@ async function kernel(primary: boolean) {
         case "operation.lookup": return connection.reply({ id: frame.id, result:
           operations.get(key(String(frame.params.method), frame.params.operation_id)) ?? { status: "absent" } });
         case "policy.get": return connection.reply({ id: frame.id, result: {
-          revision: state.policy_revision, digest: definitionDigest, policy_digest: policyDigest, committed_at_ms: 1, policy: {
-            format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
-            members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
-          } } });
+          revision: state.policy_revision, digest: definitionDigest, policy_digest: policyDigest, committed_at_ms: 1, policy } });
         case "swarm.mode.begin": {
           const params = frame.params as KernelV03Params<"swarm.mode.begin">;
           const phase = params.to === "kernel" ? "fencing_in" : "draining_out";
+          begun = structuredClone(state);
           record.transition = { transition_id: transitionId, operation_id: params.operation_id, from: record.authority, to: params.to,
             phase, started_at_ms: Date.now(), drain_deadline_ms: Date.now() + 60_000 };
           return committed({ transition_id: transitionId, phase, drain_deadline_ms: record.transition.drain_deadline_ms,
@@ -100,7 +106,11 @@ async function kernel(primary: boolean) {
           const { transition } = record;
           if (!transition) return refuse("transition_closed");
           const native = transition.to === "native";
-          const before = structuredClone(state);
+          if (native && "bindings" in frame.params) {
+            return connection.reply({ id: frame.id, error: { code: "invalid_params", message: "Fixture refusal" } });
+          }
+          // A hand-back reports every revision from begin, not from just before the commit.
+          const before = begun!;
           record.authority = transition.to;
           if (native) record.native_mode = "shadow";
           else {
@@ -114,19 +124,32 @@ async function kernel(primary: boolean) {
           delete record.transition;
           const change = (field: "mode_revision" | "placement_revision" | "driver_epoch") =>
             ({ before: before.record[field], after: record[field] });
-          if (native) header = { handback_id: handbackId, node_id: nodeId, kernel_version: "0.3.0", swarm_id: swarmId,
-            transition_id: transitionId, offline: false, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest,
-            revisions: { mode_revision: change("mode_revision"), placement_revision: change("placement_revision"),
-              driver_epoch: change("driver_epoch"), policy_revision: { before: before.policy_revision, after: state.policy_revision },
-              lineage_revision: { before: before.lineage_revision, after: state.lineage_revision } } };
+          if (native) {
+            header = { handback_id: handbackId, node_id: nodeId, kernel_version: "0.3.0", swarm_id: swarmId,
+              transition_id: transitionId, offline: false, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest,
+              revisions: { mode_revision: change("mode_revision"), placement_revision: change("placement_revision"),
+                driver_epoch: change("driver_epoch"), policy_revision: { before: before.policy_revision, after: state.policy_revision },
+                lineage_revision: { before: before.lineage_revision, after: state.lineage_revision } } };
+            header.handback_digest = digestHandback({ header, policy, lineage: [], intents: [], deliveries: [] });
+          }
           return committed({ mode_revision: record.mode_revision, policy_revision: state.policy_revision,
             lineage_revision: state.lineage_revision, driver_epoch: record.driver_epoch, sessions: [], settled: [],
-            ...(native && { handback_id: handbackId, handback_digest: digest }) });
+            ...(native && { handback_id: handbackId, handback_digest: header!.handback_digest }) });
         }
         case "swarm.handback.get": {
-          const page: HandbackPage = { handback_digest: digest, header: structuredClone(header!) };
+          const { part } = frame.params as KernelV03Params<"swarm.handback.get">;
+          const { handback_digest } = header!;
+          if (part !== "header") return connection.reply({ id: frame.id, result: { handback_digest, [part]: part === "policy" ? policy : [] } });
+          const page: HandbackPage = { handback_digest, header: structuredClone(header!) };
           changeHandback?.(page);
           return connection.reply({ id: frame.id, result: page });
+        }
+        case "swarm.handback.consume": {
+          const { consumer_operation_id } = frame.params as KernelV03Params<"swarm.handback.consume">;
+          if (header!.consumed && header!.consumed.consumer_operation_id !== consumer_operation_id) return refuse("already_consumed");
+          header!.consumed ??= { consumer_operation_id, consumed_at_ms: 1 };
+          if (lost) return connection.socket.destroy();
+          return connection.reply({ id: frame.id, result: { handback_id: handbackId, handback_digest: header!.handback_digest, ...header!.consumed } });
         }
         default: throw new Error(`Unexpected request ${frame.method}`);
       }
@@ -176,7 +199,7 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
 
   const plan = (target: FencePlan["target"] = primary ? "shadow" : "kernel_primary", operation = operationId): FencePlan => ({
     operationId: operation, target, expected: live(), approvalExpiresAt: barrier.deadline,
-    paramsDigest: transitionCommitPlanDigest(commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest });
+    paramsDigest: transitionCommitPlanDigest(commit(target)), policyDigest: digest, lineageDigest: digest, differencesDigest: digest });
   const begin = ({ expected, target }: FencePlan): KernelV03Params<"swarm.mode.begin"> => ({
     ...swarm, operation_id: operationId, expected_mode_revision: expected.mode, expected_policy_revision: expected.policy,
     expected_lineage_revision: expected.lineage, expected_placement_revision: expected.placement, expected_driver_epoch: expected.driver,
@@ -186,6 +209,8 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
       parentless_generated: [], placement, confirmed_differences: [], resulting_policy_digest: digest } : { to: "native", native_mode: target }),
   });
   const native = { lookup: async () => ({ state: "unknown" as const }), execute: async () => ({ state: "unknown" as const }) };
+
+  const commitParams = { ...commit(primary ? "shadow" : "kernel_primary"), transition_id: transitionId };
 
   /** Run the switch through one named step, calling `between` before every later step. */
   async function advance(until: "blocking" | "begun" | "settling" | "reconciling", between: (step: string) => void = () => {}) {
@@ -204,11 +229,11 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
       : await planner.settleNative(connection, record.revision, begun, sample, [], native, () => true, digest);
     if (until === "settling") return { connection, record };
     between("commit");
-    const result = await planner.commit(connection, record.revision, { ...commit, transition_id: transitionId });
+    const result = await planner.commit(connection, record.revision, commitParams);
     if (result.state !== "reconciling") throw new Error(`The fixture commit ended ${result.state}.`);
     return { connection, record: result.record };
   }
-  return { ...server, root, scope, enrolment, live, fence, planner, open, connect, plan, begin, advance, barrier, sample, native,
+  return { ...server, root, scope, enrolment, live, fence, planner, open, connect, plan, begin, commitParams, advance, barrier, sample, native,
     setWriter(next: EnrolmentWriter) { writer = next; } };
 }
 
@@ -289,7 +314,7 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
         } else if (phase === "reconciling") {
           await expect(x.planner.finish(connection, record.revision, verified)).rejects.toMatchObject(refused);
         } else if (phase === "settling") {
-          await expect(x.planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject(refused);
+          await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject(refused);
         }
         await expect(x.planner.cancel(connection, record.revision)).rejects.toMatchObject(refused);
         await expect(x.planner.recover(connection)).resolves.toEqual({ state: "blocked", reason: "fence_changed" });
@@ -303,7 +328,7 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     const old = x.enrolment.index();
     const { connection, record } = await x.advance("settling", () => { x.enrolment.bump(); });
     x.enrolment.replace(old);
-    await expect(x.planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject({ reason: "fence_changed" });
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ reason: "fence_changed" });
     await expect(x.open().fence.read()).rejects.toMatchObject({ reason: "fence_changed" });
   });
 
@@ -335,7 +360,7 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     const { fence, planner } = x.open();
     const before = await snapshot(fence);
     await expect(planner.recover(connection)).resolves.toEqual({ state: "blocked", reason: "binding_missing" });
-    await expect(planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject({ reason: "binding_missing" });
+    await expect(planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ reason: "binding_missing" });
     await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "binding_missing" });
     expect(await snapshot(fence)).toEqual(before);
 
@@ -464,7 +489,7 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     const x = await fixture(true);
     const { connection, record } = await x.advance("settling");
     x.lose("swarm.mode.commit", false);
-    await expect(x.planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject({ code: "protocol_error" });
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ code: "protocol_error" });
     const next = await x.connect();
     const recover = () => x.open().planner.recover(next);
     const { record: authority } = x.state;
@@ -492,7 +517,7 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
   it("recovers a drain across Stop All, before and after its commit lands", async () => {
     const x = await fixture(true);
     const { connection, record } = await x.advance("settling");
-    const params = { ...commit, transition_id: transitionId };
+    const params = x.commitParams;
     x.lose("swarm.mode.commit", false);
     await expect(x.planner.commit(connection, record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
     x.stopAll();
@@ -751,12 +776,16 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     ["the node", ({ header }) => { header.node_id = other(header.node_id); }],
     ["an offline record", ({ header }) => { header.offline = true; }],
     ["a missing transition", ({ header }) => { delete header.transition_id; }],
+    ["an offline operation", ({ header }) => { header.operation_id = operationId; }],
     ["the mode before", ({ header }) => { header.revisions.mode_revision.before++; }],
     ["the mode after", ({ header }) => { header.revisions.mode_revision.after++; }],
     ["the placement before", ({ header }) => { header.revisions.placement_revision.before++; }],
     ["the placement after", ({ header }) => { header.revisions.placement_revision.after++; }],
+    ["the policy before", ({ header }) => { header.revisions.policy_revision.before++; }],
     ["the policy after", ({ header }) => { header.revisions.policy_revision.after++; }],
+    ["the lineage before", ({ header }) => { header.revisions.lineage_revision.before++; }],
     ["the lineage after", ({ header }) => { header.revisions.lineage_revision.after++; }],
+    ["the Driver epoch before", ({ header }) => { header.revisions.driver_epoch.before++; }],
     ["the Driver epoch after", ({ header }) => { header.revisions.driver_epoch.after++; }],
   ] satisfies [string, (page: HandbackPage) => void][])("refuses an online hand-back record that differs in %s", async (_label, change) => {
     const x = await fixture(true);

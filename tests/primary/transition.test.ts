@@ -121,7 +121,7 @@ async function fixture(fromKernel = false) {
   const planner = new PrimaryTransition(fence, gate, () => quiet, enrolment.ports);
   const plan: FencePlan = {
     operationId, target: fromKernel ? "shadow" : "kernel_primary", expected: stableRevisions, approvalExpiresAt: barrier.deadline,
-    paramsDigest: transitionCommitPlanDigest(commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+    paramsDigest: transitionCommitPlanDigest(fromKernel ? { operation_id: operationId } : commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
   };
   return { enrolment, fence, gate, worker, peer, planner, plan, begin, barrier, sample, stable, requests, rows,
     operator: () => peer.client({ versions: ["0.3"], role: "operator" }).openV03(),

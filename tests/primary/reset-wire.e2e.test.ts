@@ -1,11 +1,11 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/reset-wire.e2e.test.ts
 import { execFile } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection, type KernelV03Method, type KernelV03Params } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
@@ -19,90 +19,11 @@ import { IntentExecutor, type NativeIntentAdapter } from "../../server/primary/i
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { requestReset } from "../../server/primary/reset";
 import { hostClock, settlementManifestDigest } from "../../server/primary/settlement";
-import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
 import { enrolmentFixture } from "./enrolment-fixture";
+import { approvalRequired, approve, baselineFixture, binary, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
 
 const exec = promisify(execFile);
-const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
-const policy: KernelV03Params<"policy.commit">["policy"] = {
-  format: 1,
-  orchestrator_member_id: "lead",
-  roles: [{ role_id: "member" }],
-  members: [
-    { member_id: "lead", role_id: "member", provider: "claude" },
-    { member_id: "worker", role_id: "member", provider: "claude" },
-  ],
-  concurrency: { per_provider: {}, expiry_minutes: 30 },
-};
-const digest = "sha256:" + createHash("sha256").update(JSON.stringify(policy)).digest("hex");
-const placement = { project_ref: "reset-wire-project", workspace_ref: "reset-wire-workspace" };
-const leaseTtlMs = 5_000;
-const approvalRequired = { code: "forbidden", reason: "approval_required" };
-
-async function registerFixture() {
-  if (!binary) throw new Error("Set SWARM_KERNEL_BIN to an executable swarm-kernel binary.");
-  const home = await mkdtemp(join(await realpath("/tmp"), "reset-wire-"));
-  const kernel = new KernelHarness(binary, home);
-  onTestFinished(() => kernel.dispose(), 15_000);
-  await kernel.prepare();
-  await writeFile(join(home, "config.json"), JSON.stringify({ format: 1, lease_ttl_ms: leaseTtlMs }),
-    { mode: 0o600, flag: "wx" });
-
-  const operatorCredential = await kernel.createOperator();
-  const driverCredential = await kernel.createDriver(operatorCredential);
-  await kernel.start();
-  const openOperator = () => kernel.client("operator", operatorCredential.token, { versions: ["0.3"] }).openV03();
-  const operator = await openOperator();
-  const registration = await operator.request("swarm.register", {
-    locator: "reset-wire-project", team_id: "reset-wire", operation_id: "reset-fixture-register",
-    registration: { ...placement, team_title: "Reset fixture" },
-  });
-  expect(registration.created).toBe(true);
-  const openDriver = () => kernel.client("driver", driverCredential.token, {
-    versions: ["0.3"], capabilities: ["lifecycle"],
-  });
-  const driver = await openDriver().openV03();
-  return { binary, home, kernel, registration, operator, driver, openDriver, openOperator,
-    operatorId: operatorCredential.principalId, driverId: driverCredential.principalId };
-}
-
-async function baselineFixture() {
-  const fixture = await registerFixture();
-  const { operator, driver, registration } = fixture;
-  const swarm = { swarm_id: registration.swarm_id };
-  const baseline = await operator.request("policy.commit", {
-    ...swarm, expected_revision: 0, digest, policy, operation_id: "reset-fixture-baseline",
-  });
-  expect(baseline.revision).toBe(1);
-  const mode = await operator.request("swarm.mode.get", swarm);
-  expect(mode).toMatchObject({ record: { authority: "native", mode_revision: 0 }, policy_revision: baseline.revision });
-  await expect(driver.request("swarm.mode.get", swarm)).resolves.toEqual(mode);
-  const begin: KernelV03Params<"swarm.mode.begin"> = {
-    ...swarm, operation_id: "reset-fixture-begin", to: "kernel",
-    expected_mode_revision: mode.record.mode_revision, expected_policy_revision: mode.policy_revision,
-    expected_lineage_revision: mode.lineage_revision, expected_placement_revision: mode.record.placement_revision,
-    expected_driver_epoch: mode.record.driver_epoch, drain_timeout_ms: 60_000,
-    host: { control_revision: 1, worker_ref: "reset-fixture", barrier: { closed_at_ms: Date.now(), workers_quiesced: true } },
-    manifest_count: 0, manifest_digest: settlementManifestDigest([]), placement, import: [],
-    parentless_generated: [], confirmed_differences: [], resulting_policy_digest: baseline.policy_digest, drivers: [fixture.driverId],
-  };
-  return { ...fixture, swarm, begin, mode };
-}
-
-type Fixture = Awaited<ReturnType<typeof baselineFixture>>;
-type GatedMethod = "swarm.mode.begin" | "policy.commit";
-
-async function approve<Method extends GatedMethod>(fixture: Fixture, method: Method,
-  params: KernelV03Params<NoInfer<Method>>, passphrase: string,
-) {
-  const id = randomUUID();
-  const request = join(fixture.home, `request-${id}.json`);
-  const receipt = join(fixture.home, `receipt-${id}.json`);
-  await writeFile(request, JSON.stringify({ format: 1, operator: fixture.operatorId, kind: "operation", method, params, receipt }),
-    { mode: 0o600, flag: "wx" });
-  await runKernelPty(fixture.binary, fixture.home, ["operator", "approve", "--request", request], ["Passphrase: "], passphrase);
-}
 
 const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : process.platform !== "linux" ? "requires Linux" : undefined;
 describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (skipped: ${skip})` : ""}`, () => {

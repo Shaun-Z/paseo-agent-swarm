@@ -10,6 +10,7 @@ import { missing, privateDirectory, privateRead, privateWrite, syncDirectory } f
 import { EffectsBlocked } from "./attachment";
 import { enrolmentBinding, enrolmentDigest, planRowWrite, rowWrite } from "./enrolment";
 import { initializeCompactedIndex } from "./journal-retention";
+import { onlineHandbackConsumed } from "./online-handback";
 
 const limit = 2 * 1024 * 1024;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -404,25 +405,8 @@ export class FenceStore {
     const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
     if (!matchesSaved(authority, current)) throw new Error("The kernel fence changed.");
     if (current.plan.target !== "kernel_primary" && "result" in current.receipt &&
-        !await this.#matchesHandback(connection, current, current.receipt.result)) throw new EffectsBlocked("handback_mismatch");
+        !await onlineHandbackConsumed(this.scope, connection, current)) throw new EffectsBlocked("handback_unconsumed");
     return { current, authority };
-  }
-
-  async #matchesHandback(connection: KernelV03Connection, { plan, commitRequest }: Reconciling, result: CommitResult) {
-    if (!result.handback_id) return false;
-    const page = await connection.request("swarm.handback.get", {
-      swarm_id: this.scope.swarmId, handback_id: result.handback_id, part: "header",
-    });
-    if (!("header" in page)) return false;
-    const { header } = page;
-    const { revisions } = header;
-    return page.handback_digest === result.handback_digest && header.handback_digest === result.handback_digest &&
-      header.handback_id === result.handback_id && header.swarm_id === this.scope.swarmId && header.node_id === this.scope.nodeId &&
-      !header.offline && header.transition_id === commitRequest?.transitionId &&
-      revisions.mode_revision.before === plan.expected.mode && revisions.mode_revision.after === result.mode_revision &&
-      revisions.placement_revision.before === plan.expected.placement && revisions.placement_revision.after === plan.expected.placement &&
-      revisions.policy_revision.after === result.policy_revision && revisions.lineage_revision.after === result.lineage_revision &&
-      revisions.driver_epoch.after === result.driver_epoch;
   }
 
   /** Declare every row write a hand-back will make before the first one. */
