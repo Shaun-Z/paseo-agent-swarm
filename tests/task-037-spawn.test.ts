@@ -22,7 +22,7 @@ import { SpawnPolicySchema, SpawnProviderSchema, spawnPolicyReasons } from "../s
 import { CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
-import { flush, hold } from "./fixtures/async";
+import { flush, hold, track } from "./fixtures/async";
 import { shadowRuntime, startShadowRuntime } from "../server/shadow/runtime";
 import { digest, livePolicyProjection, policyProjection } from "../server/shadow/policy";
 import { nodeId, suffix, swarmId } from "./kernel-client/fake-kernel";
@@ -776,19 +776,39 @@ describe("TASK-039 B. policy edit and cap races", () => {
     const gate = h.f.hold("agentsList");
     const held = runSpawn(h, { ...dedupeBase, memberId: "race-a", role: { ...dedupeBase.role, id: "role-race-a" } });
     await gate.reached;
-    const edit = setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] }) }, h.ctx);
+
+    // The edit lists Workspaces first once it holds the Project lock. Only its own context stops there.
+    const refused = async () => (await readGeneratedEvents(h.f.root, h.team.id))
+      .filter(event => event.kind === "generated-member-refused").map(event => event.memberId);
+    const editing = hold();
+    let refusedBeforeEdit: string[] | null = null;
+    const { workspaces } = h.ctx.paseo;
+    const editCtx = { ...h.ctx, paseo: { ...h.ctx.paseo, workspaces: { ...workspaces, list: async (...input: Parameters<typeof workspaces.list>) => {
+      refusedBeforeEdit ??= await refused();
+      editing.markReached();
+      await editing.wait;
+      return workspaces.list(...input);
+    } } } } as typeof h.ctx;
+    const edit = setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] }) }, editCtx);
     await flush();
-    const later = runSpawn(h, { ...dedupeBase, memberId: "race-b", role: { ...dedupeBase.role, id: "role-race-b" } });
-    await flush();
+    expect(refusedBeforeEdit).toBeNull(); // the edit waits for the held spawn
+
     gate.release();
-    const [heldResult, policy, laterResult] = await Promise.all([held, edit, later]);
+    await Promise.race([editing.reached, edit]);
+    expect(refusedBeforeEdit).toEqual(["race-a"]); // the held spawn finished before the edit got the lock
+
+    // The later spawn starts only now, while the edit holds the lock and has not written its policy.
+    const later = track(runSpawn(h, { ...dedupeBase, memberId: "race-b", role: { ...dedupeBase.role, id: "role-race-b" } }));
+    await flush();
+    expect(later.state.done).toBe(false);
+    editing.release();
+    const [heldResult, policy, laterResult] = await Promise.all([held, edit, later.promise]);
     expect(heldResult.isError).toBe(true);
     expect(heldResult.structuredContent).toMatchObject({ status: "refused", reason: expect.stringContaining("turned off") });
     expect(policy.autoApprove).toBe(true);
     expect(laterResult.isError, laterResult.text).toBeUndefined();
     expect(laterResult.structuredContent).toMatchObject({ status: "spawned", memberId: "race-b" });
-    expect((await readGeneratedEvents(h.f.root, h.team.id)).filter(event => event.kind === "generated-member-refused").map(event => event.memberId))
-      .toEqual(["race-a"]); // only the spawn that ran under the old policy
+    expect(await refused()).toEqual(["race-a"]); // only the spawn that ran under the old policy
     expect((await readResearch({ workspaceId: "wks" }, h.ctx)).team?.spawnPolicy?.autoApprove).toBe(true);
   });
 
