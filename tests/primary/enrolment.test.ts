@@ -11,6 +11,7 @@ import { digestHandback, type HandbackRecord } from "../../server/primary/downgr
 import { EffectGate } from "../../server/primary/effect-gate";
 import { enrolmentDigest, planRowWrite, type EnrolmentWriter } from "../../server/primary/enrolment";
 import { FenceStore, type FencePlan, type FenceRecord, type FenceRevisions } from "../../server/primary/fence-store";
+import { generatedSessions } from "../../server/primary/generated-sessions";
 import { settlementManifestDigest, hostClock } from "../../server/primary/settlement";
 import { nativeQuietMs, PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import type { Enrolment } from "../../server/shadow/control-store";
@@ -25,7 +26,8 @@ const handbackId = "hbk_" + suffix;
 const placement = { project_ref: "project", workspace_ref: "workspace" };
 const swarm = { swarm_id: swarmId };
 /** The kernel refuses `bindings` in a commit toward native, even an empty list. */
-const commit = (target: FencePlan["target"]) => ({ operation_id: operationId, ...(target === "kernel_primary" && { bindings: [] }) });
+type Bindings = NonNullable<KernelV03Params<"swarm.mode.commit">["bindings"]>;
+const commit = (target: FencePlan["target"], bindings: Bindings = []) => ({ operation_id: operationId, ...(target === "kernel_primary" && { bindings }) });
 const emptyManifest = settlementManifestDigest([]);
 const verified = async () => true;
 /** Another valid ID of the same kind. */
@@ -57,6 +59,7 @@ async function kernel(primary: boolean) {
   let instance = "inst_" + suffix;
   let lose: { method: string; committed: boolean } | undefined;
   let refuseNext: string | undefined;
+  let imported: string | undefined;
   const peer = await fakeKernel({
     discovery: { versions: ["0.3"] },
     hello(frame, connection) {
@@ -85,7 +88,13 @@ async function kernel(primary: boolean) {
         case "operation.lookup": return connection.reply({ id: frame.id, result:
           operations.get(key(String(frame.params.method), frame.params.operation_id)) ?? { status: "absent" } });
         case "policy.get": return connection.reply({ id: frame.id, result: {
-          revision: state.policy_revision, digest: definitionDigest, policy_digest: policyDigest, committed_at_ms: 1, policy } });
+          revision: state.policy_revision, digest: definitionDigest, policy_digest: policyDigest, committed_at_ms: 1, policy: imported
+            ? { ...policy, members: [...policy.members, { member_id: imported, role_id: "lead", provider: "codex", parent_member_id: "lead" }] } : policy } });
+        case "lineage.get": return connection.reply({ id: frame.id, result: { policy_revision: state.policy_revision, lineage_revision: state.lineage_revision,
+          members: imported ? [{ member_id: imported, generation: 2, parent_member_id: "lead", provider: "codex", depth: 1, state: "active",
+            origin_node: nodeId, admitted_at_ms: 1 }] : [],
+          as_of: { mode_revision: record.mode_revision, policy_revision: state.policy_revision, lineage_revision: state.lineage_revision,
+            placement_revision: record.placement_revision, driver_epoch: record.driver_epoch, read_at_ms: 1 } } });
         case "swarm.mode.begin": {
           const params = frame.params as KernelV03Params<"swarm.mode.begin">;
           const phase = params.to === "kernel" ? "fencing_in" : "draining_out";
@@ -163,6 +172,8 @@ async function kernel(primary: boolean) {
   });
   return { peer, state, operations, attached,
     lose(method: string, committed: boolean) { lose = { method, committed }; },
+    /** The native policy has this generated member, which a cutover imports. */
+    importMember(memberId: string) { imported = memberId; },
     refuseOnce(method: string) { refuseNext = method; },
     async restart() {
       instance = "inst_" + suffix.slice(0, -1) + "1";
@@ -179,7 +190,7 @@ async function kernel(primary: boolean) {
     readHandbackAs(change?: (page: HandbackPage) => void) { changeHandback = change; } };
 }
 
-async function fixture(primary = false, row: Partial<Enrolment> = {}) {
+async function fixture(primary = false, row: Partial<Enrolment> = {}, bindings: Bindings = []) {
   const root = await mkdtemp(join(tmpdir(), "primary-enrolment-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const server = await kernel(primary);
@@ -205,7 +216,7 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
 
   const plan = (target: FencePlan["target"] = primary ? "shadow" : "kernel_primary", operation = operationId): FencePlan => ({
     operationId: operation, target, expected: live(), approvalExpiresAt: barrier.deadline,
-    paramsDigest: transitionCommitPlanDigest(commit(target)), policyDigest: digest, lineageDigest: digest, differencesDigest: digest });
+    paramsDigest: transitionCommitPlanDigest(commit(target, bindings)), policyDigest: digest, lineageDigest: digest, differencesDigest: digest });
   const begin = ({ expected, target }: FencePlan): KernelV03Params<"swarm.mode.begin"> => ({
     ...swarm, operation_id: operationId, expected_mode_revision: expected.mode, expected_policy_revision: expected.policy,
     expected_lineage_revision: expected.lineage, expected_placement_revision: expected.placement, expected_driver_epoch: expected.driver,
@@ -216,7 +227,7 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
   });
   const native = { lookup: async () => ({ state: "unknown" as const }), execute: async () => ({ state: "unknown" as const }) };
 
-  const commitParams = { ...commit(primary ? "shadow" : "kernel_primary"), transition_id: transitionId };
+  const commitParams = { ...commit(primary ? "shadow" : "kernel_primary", bindings), transition_id: transitionId };
 
   /** Run the switch through one named step, calling `between` before every later step. */
   async function advance(until: "blocking" | "begun" | "settling" | "reconciling", between: (step: string) => void = () => {}) {
@@ -295,7 +306,9 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     const { connection, record } = await x.advance("reconciling", step => { steps.push(step); x.enrolment.bump(); });
     expect(steps).toEqual(["plan", "begin", "settle", "commit"]);
     x.enrolment.bump();
+    await expect(generatedSessions(x.fence)).resolves.toBeUndefined();
     const stable = await x.planner.finish(connection, record.revision, verified);
+    await expect(generatedSessions(x.fence)).resolves.toEqual([]);
     expect(stable).toMatchObject({ phase: "stable", mode: "kernel_primary", revisions: { mode: 1, placement: 1, control: x.enrolment.revision() },
       binding: { key: before.key } });
     expect(stable).not.toHaveProperty("release");
@@ -507,6 +520,45 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     // The switch can still be cancelled, because nothing records a commit.
     await expect(x.fence.read()).resolves.toEqual(record);
     expect(x.peer.received.flatMap(peer => peer.frames).filter(frame => frame.method === "swarm.mode.commit")).toEqual([]);
+  });
+
+  it("checks the native side before a hand-back begins, and only before the first begin", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const { check } = x.enrolment.ports.mirror;
+    const begin = (using = connection) => x.planner.begin(using, record.revision, x.begin(record.plan));
+    check.mockRejectedValueOnce(new Error("fixture conflict"));
+    await expect(begin()).rejects.toThrow("fixture conflict");
+    expect(x.state.record).not.toHaveProperty("transition");
+    expect((await readdir(x.fence.directory)).filter(name => name.startsWith("begin-"))).toEqual([]);
+
+    x.lose("swarm.mode.begin", false);
+    await expect(begin()).rejects.toMatchObject({ code: "protocol_error" });
+    expect(check).toHaveBeenCalledTimes(2);
+    // Only this retry can resolve the request that the kernel may hold.
+    check.mockRejectedValue(new Error("fixture conflict"));
+    await expect(begin(await x.connect())).resolves.toMatchObject({ transition_id: transitionId });
+    expect(check).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers the imported members when the plugin stops between the commit and the next finish", async () => {
+    const x = await fixture(false, {}, [{ member_id: "helper", driver_id: "drv_" + suffix, binding: { kind: "paseo", agent_id: "agent-helper" } }]);
+    x.importMember("helper");
+    const { connection, record } = await x.advance("settling");
+    x.lose("swarm.mode.commit", true);
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ code: "protocol_error" });
+    await expect(generatedSessions(x.fence)).resolves.toBeUndefined();
+
+    const next = await x.connect();
+    const recovered = await x.open().planner.recover(next);
+    if (recovered.state !== "reconciling") throw new Error(`The commit was not recovered: ${recovered.state}.`);
+    x.lose("lineage.get", false);
+    await expect(x.open().planner.finish(next, recovered.record.revision, verified)).rejects.toMatchObject({ code: "protocol_error" });
+    await expect(x.fence.read()).resolves.toMatchObject({ phase: "reconciling" });
+    const last = await x.connect();
+    await expect(x.open().planner.finish(last, recovered.record.revision, verified)).resolves.toMatchObject({ phase: "stable" });
+    await expect(generatedSessions(x.fence)).resolves.toEqual([{ memberId: "helper", agentId: "agent-helper", generation: 2 }]);
   });
 
   it("does not begin a cutover while the definition differs from the accepted one", async () => {

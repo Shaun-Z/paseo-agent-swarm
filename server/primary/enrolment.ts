@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { KernelV03Connection } from "../kernel-client";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { identifier } from "../kernel-client/handshake";
 import type { ControlIndex, ControlStore, Enrolment } from "../shadow/control-store";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
+import type { FenceStore } from "./fence-store";
 
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const number = z.int().min(0);
@@ -94,7 +96,12 @@ export interface NativeReader {
   /** Monotonic milliseconds. */
   now(): number;
 }
-export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader };
+/** Compare the kernel's state with the native side of a hand-back. */
+export interface HandbackMirror {
+  /** Read-only, and run while the kernel is still in charge. Throw when the native side could not take the Swarm back. */
+  check(fence: FenceStore, connection: KernelV03Connection, row: Readonly<Enrolment>): Promise<unknown>;
+}
+export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader; mirror: HandbackMirror };
 
 export class NativeNotReady extends EffectsBlocked {
   constructor(reason: "update_pending" | "settings_changed", readonly members: readonly string[]) {

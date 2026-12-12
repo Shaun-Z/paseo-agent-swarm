@@ -9,6 +9,7 @@ import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
 import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
 import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
+import { finishImportedMembers, saveImportedMembers } from "./generated-sessions";
 import { consumeOnlineHandback } from "./online-handback";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
@@ -96,23 +97,24 @@ export class PrimaryTransition {
           !params.host.barrier.workers_quiesced || Date.now() >= Math.min(barrier.deadline, plan.approvalExpiresAt) ||
           (plan.target === "kernel_primary" ? params.to !== "kernel" || params.resulting_policy_digest !== plan.policyDigest
             : params.to !== "native" || params.native_mode !== plan.target)) throw new EffectsBlocked("transition_changed");
-      if (plan.target === "kernel_primary") {
-        const row = await this.#assertPlacement();
-        if (params.placement?.project_ref !== row.projectId || params.placement.workspace_ref !== row.workspaceId) {
-          throw new EffectsBlocked("transition_changed");
-        }
-        // This process may still hold the request, or an earlier one may have committed it.
-        // Only the same begin can continue from there, whatever changed since.
-        if (!await this.fence.mayHaveBegun(plan.operationId, connection.session.instanceId) &&
-            !await this.#beginReceipt(connection, plan.operationId)) {
-          if (this.quietRemaining() > 0) throw new EffectsBlocked("quiet_period");
-          const { native } = this.#ports();
-          return native.exclusive(row, async () => {
+      const cutover = plan.target === "kernel_primary";
+      const row = cutover ? await this.#assertPlacement() : (await this.fence.enrolment()).row;
+      if (cutover && (params.placement?.project_ref !== row.projectId || params.placement.workspace_ref !== row.workspaceId)) {
+        throw new EffectsBlocked("transition_changed");
+      }
+      // This process may still hold the request, or an earlier one may have committed it.
+      // Only the same begin can continue from there, whatever changed since.
+      if (!await this.fence.mayHaveBegun(plan.operationId, connection.session.instanceId) &&
+          !await this.#beginReceipt(connection, plan.operationId)) {
+        if (cutover && this.quietRemaining() > 0) throw new EffectsBlocked("quiet_period");
+        const { native, mirror } = this.#ports();
+        return native.exclusive(row, async () => {
+          if (cutover) {
             await assertNativeReady(native, row, "pending and settings");
             await this.#acceptedDefinition(connection, row);
-            return this.#begin(connection, revision, params);
-          });
-        }
+          } else await mirror.check(this.fence, connection, row);
+          return this.#begin(connection, revision, params);
+        });
       }
       return this.#begin(connection, revision, params);
     });
@@ -120,10 +122,10 @@ export class PrimaryTransition {
 
   /** The definition file must still be the exact text whose policy the kernel holds. */
   async #acceptedDefinition(connection: KernelV03Connection, row: Readonly<Enrolment>) {
-    const { digest, revision } = await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId });
+    const { digest, policy, revision } = await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId });
     const text = await this.#definition(row);
     if (contentDigest(text) !== digest) throw new DefinitionChanged();
-    return { revision, text };
+    return { policy, revision, text };
   }
 
   async #definition(row: Readonly<Enrolment>) {
@@ -210,9 +212,15 @@ export class PrimaryTransition {
         // A later hand-back compares the file with this copy, so no cutover may commit without it.
         const { row } = await this.fence.enrolment();
         await this.#ports().native.exclusive(row, async () => {
-          const { revision: policyRevision, text } = await this.#acceptedDefinition(connection, row);
+          const { policy, revision: policyRevision, text } = await this.#acceptedDefinition(connection, row);
           await saveDefinitionCopy(this.fence, { revision: policyRevision, file: row.definition,
             origin: { kind: "cutover", operationId: params.operation_id } }, text);
+          // A member that is missing from a later record was terminated only if it is in this list.
+          await saveImportedMembers(this.fence, params.operation_id, policy.members.filter(member => member.parent_member_id)
+            .map(({ member_id }) => {
+              const agentId = params.bindings?.find(item => item.member_id === member_id)?.binding.agent_id;
+              return { memberId: member_id, ...(agentId && { agentId }) };
+            }));
           if (await this.#definition(row) !== text) throw new DefinitionChanged();
         });
       }
@@ -261,6 +269,9 @@ export class PrimaryTransition {
           if ("result" in local.receipt) await consumeOnlineHandback(this.fence, connection, local.revision);
           if (!local.publication) local = await this.fence.declarePublication(local.revision, connection, verifyMirror);
           if (local.publication?.select) await this.#publish(connection, local, local.publication.select);
+        } else {
+          await finishImportedMembers(this.fence, local.plan.operationId, local.plan.expected.policy,
+            async () => (await connection.request("lineage.get", { swarm_id: this.fence.scope.swarmId })).members);
         }
         local = await this.fence.finish(local.revision, connection, verifyMirror);
       }

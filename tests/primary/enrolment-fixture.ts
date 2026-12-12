@@ -56,6 +56,9 @@ export function enrolmentFixture(scope: Scope, patch: Partial<Enrolment> = {}) {
       read: vi.fn(async (): Promise<NativeMember[]> => []),
       definition: vi.fn(async () => fixtureDefinition),
     },
+    mirror: {
+      check: vi.fn(async (): Promise<unknown> => undefined),
+    },
   } satisfies EnrolmentPorts;
   const row = () => index.enrolments.find(item => item.key === enrolmentKey)!;
   return {

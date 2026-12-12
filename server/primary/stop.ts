@@ -87,7 +87,7 @@ export async function runningSessions(fence: FenceStore, operator: KernelV03Conn
 }
 
 /** A cleanup names no session. Only the receipt of the create or reset that started it holds the agent ID. */
-async function unboundSessions(fence: FenceStore) {
+export async function unboundSessions(fence: FenceStore) {
   const found = new Map<string, string>();
   const names = await readdir(fence.directory).catch(error => {
     if (missing(error)) return [];
