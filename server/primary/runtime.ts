@@ -4,21 +4,28 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Connection } from "../kernel-client";
+import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Connection, type KernelV03Result } from "../kernel-client";
 import { canonicalBytes } from "../kernel-client/handshake";
-import { ControlStore, type ControlSnapshot } from "../shadow/control-store";
+import { ControlStore, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
 import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
+import { EffectsBlocked } from "./attachment";
 import { EffectGate } from "./effect-gate";
 import { processIdentity } from "./effect-release";
-import { FenceInstallationMismatch, FenceStore } from "./fence-store";
+import { enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
+import { FenceInstallationMismatch, FenceStore, type FenceRecord } from "./fence-store";
 import { WorkerGeneration } from "./generation";
 import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
 import type { PrimaryTransition } from "./transition";
 
 type Api = PluginHandlerContext["paseo"];
+type Purpose = "reset" | "cutover" | "handback";
+type Target = { workspaceId: string } | { key: string };
+type Trusted = { connection: KernelV03Connection; fence: FenceStore; worker: WorkerGeneration;
+  values: PrimarySettingsValues; paths: ShadowPaths };
+type TransitionWork<T> = (planner: PrimaryTransition, connection: KernelV03Connection) => Promise<T>;
 type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => Promise<ResetHost | undefined>;
 
 // Activation requires a later change. There is no setting or environment override.
@@ -51,6 +58,8 @@ const unavailableMessages = {
   kernel_unavailable: "The kernel is unavailable.",
   unsupported_version: "Kernel-primary requires protocol 0.3.",
   reset_not_wired: "Kernel-primary Reset is unavailable.",
+  transition_not_wired: "Switching Swarm authority is unavailable.",
+  enrolment_missing: "The Swarm is not enrolled with the kernel.",
 } as const;
 
 export class PrimaryUnavailable extends Error {
@@ -100,20 +109,22 @@ async function readPrimaryToken(path: string, checkouts: readonly string[], chec
 /** Resolve Reset authority before the native handler can acquire the Project lock. */
 export class PrimaryRuntime {
   readonly #control?: ControlStore;
-  readonly #protectedWorkspaces = new Set<string>();
+  readonly #protectedWorkspaces = new Map<string, Pick<Enrolment, "key" | "modeRevision">>();
   readonly #fences = new Map<string, FenceStore>();
   #snapshot: ControlSnapshot = { state: "off" };
   #worker?: Promise<WorkerGeneration | undefined>;
   #gate?: EffectGate;
+  #paseo?: Api;
   readonly #managed = new Map<FenceStore, ManagedPrimary>();
 
   constructor(private readonly settings: Pick<Settings, "read">, private readonly paths = shadowPaths(process.env.PASEO_HOME),
-    private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost) {
+    private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost,
+    private readonly enrolment?: EnrolmentPorts) {
     if (paths) this.#control = new ControlStore(paths);
   }
 
   async beforeReset(workspaceId: string, paseo: Api, memberId?: string): Promise<{ agentId: string } | undefined> {
-    return this.#withFence(workspaceId, paseo, true, async ({ connection, fence, worker, values, paths }) => {
+    return this.#withFence({ workspaceId }, paseo, "reset", async ({ connection, fence, worker, values, paths }) => {
       if (!primaryActivationEnabled || !memberId || !this.resolveResetHost) throw new PrimaryUnavailable("reset_not_wired");
       const host = await this.resolveResetHost(paseo, workspaceId, memberId);
       if (!host || host.target.workspaceRef !== workspaceId) throw new PrimaryUnavailable("reset_not_wired");
@@ -128,44 +139,91 @@ export class PrimaryRuntime {
     });
   }
 
-  async withTransition<T>(workspaceId: string, paseo: Api,
-    work: (planner: PrimaryTransition, connection: KernelV03Connection) => Promise<T>) {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("reset_not_wired");
-    return this.#withFence(workspaceId, paseo, false,
+  /** Protect the enrolment, then create or reuse its fence. Nothing calls this before activation. */
+  async withCutover<T>(workspaceId: string, paseo: Api, work: TransitionWork<T>) {
+    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
+    return this.runTransition("cutover", { workspaceId }, paseo, work);
+  }
+
+  /** Address the enrolment by key because its Workspace may no longer exist. Nothing calls this before activation. */
+  async withHandback<T>(key: string, paseo: Api, work: TransitionWork<T>) {
+    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
+    return this.runTransition("handback", { key }, paseo, work);
+  }
+
+  private async runTransition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
+    return this.#withFence(target, paseo, purpose,
       ({ connection, fence, worker }) => work(this.#operations(fence, worker).transition, connection));
+  }
+
+  #gateFor(worker: WorkerGeneration) {
+    return this.#gate ??= new EffectGate(Date.now, worker);
   }
 
   #operations(fence: FenceStore, worker: WorkerGeneration) {
     let operations = this.#managed.get(fence);
     if (!operations) {
-      operations = new ManagedPrimary(fence, this.#gate ??= new EffectGate(Date.now, worker));
+      operations = new ManagedPrimary(fence, this.#gateFor(worker), this.enrolment);
       this.#managed.set(fence, operations);
     }
     return operations;
   }
 
-  async #withFence<T>(workspaceId: string, paseo: Api, stableReset: boolean,
-    work: (trusted: { connection: KernelV03Connection; fence: FenceStore; worker: WorkerGeneration;
-      values: PrimarySettingsValues; paths: ShadowPaths }) => Promise<T>) {
+  async #witness() {
+    if (!this.#paseo || !this.#control) return this.#snapshot;
+    return this.#snapshot = await this.#control.refresh(this.#paseo, { readOnly: true });
+  }
+
+  /** Find the protected row, or the unprotected row that a cutover may protect. */
+  #locate(rows: readonly Enrolment[], target: Target, purpose: Purpose) {
+    if ("key" in target) {
+      const row = rows.find(item => item.key === target.key && item.primaryFence);
+      if (!row) throw new PrimaryUnavailable("fence_missing");
+      if (row.retired) throw new PrimaryUnavailable("fence_untrusted");
+      return row;
+    }
+    const { workspaceId } = target;
+    const matches = rows.filter(item => item.workspaceId === workspaceId && (!item.retired || item.primaryFence));
+    const row = matches.find(item => item.primaryFence);
+    if (row) {
+      this.#protectedWorkspaces.set(workspaceId, { key: row.key, modeRevision: row.modeRevision });
+      if (matches.length !== 1 || row.retired) throw new PrimaryUnavailable("fence_untrusted");
+      return row;
+    }
+    const prior = this.#protectedWorkspaces.get(workspaceId);
+    if (prior) {
+      // Releasing the flag advances the same row. A missing row or one that did not advance is lost evidence.
+      const released = rows.find(item => item.key === prior.key);
+      if (!released || released.primaryFence || released.modeRevision <= prior.modeRevision) {
+        throw new PrimaryUnavailable("fence_missing");
+      }
+      this.#protectedWorkspaces.delete(workspaceId);
+    }
+    if (purpose === "reset") return;
+    if (!matches[0]) throw new PrimaryUnavailable("enrolment_missing");
+    return matches[0];
+  }
+
+  #ready() {
+    if (this.#snapshot.state !== "ready") throw new PrimaryUnavailable("fence_untrusted");
+    return this.#snapshot.index;
+  }
+
+  async #withFence<T>(target: Target, paseo: Api, purpose: Purpose, work: (trusted: Trusted) => Promise<T>) {
+    this.#paseo = paseo;
     const settings = await this.settings.read().catch(() => undefined);
     const values = settings?.status === "ready" ? settings.values : undefined;
     const provisioned = settings?.status === "invalid" || (values && Object.keys(values).length > 0);
-    const snapshot = this.#snapshot = await this.#control?.refresh(paseo, { readOnly: true }) ?? { state: "off" };
+    const snapshot = await this.#witness();
     if (snapshot.state !== "ready" || !this.paths) {
       const fencePresent = this.paths && await readdir(this.paths.control).then(
         names => names.some(name => name.startsWith("fence-")), error => !missing(error),
       );
-      if (!provisioned && !fencePresent && this.#protectedWorkspaces.size === 0) return;
+      if (purpose === "reset" && !provisioned && !fencePresent && this.#protectedWorkspaces.size === 0) return;
       throw new PrimaryUnavailable(snapshot.state === "off" ? "fence_missing" : "fence_untrusted");
     }
-    const rows = snapshot.index.enrolments.filter(row => row.workspaceId === workspaceId && (!row.retired || row.primaryFence));
-    const row = rows.find(item => item.primaryFence);
-    if (!row) {
-      if (this.#protectedWorkspaces.has(workspaceId)) throw new PrimaryUnavailable("fence_missing");
-      return;
-    }
-    this.#protectedWorkspaces.add(workspaceId);
-    if (rows.length !== 1 || row.retired) throw new PrimaryUnavailable("fence_untrusted");
+    const row = this.#locate(snapshot.index.enrolments, target, purpose);
+    if (!row) return;
     if (!values) throw new PrimaryUnavailable("kernel_configuration_invalid");
     const { kernelHome, binaryPath, binarySha256, operatorTokenPath } = values;
     if (!kernelHome) throw new PrimaryUnavailable("kernel_home_not_configured");
@@ -184,19 +242,24 @@ export class PrimaryRuntime {
     const scopeKey = JSON.stringify(scope);
     let fence = this.#fences.get(scopeKey);
     if (!fence) {
-      fence = new FenceStore(this.paths.control, scope, () => this.#snapshot);
+      fence = new FenceStore(this.paths.control, scope, () => this.#snapshot, Date.now, () => this.#witness());
       this.#fences.set(scopeKey, fence);
     }
-    const record = await lstat(fence.directory).then(() => fence.read().catch(error => {
-      throw new PrimaryUnavailable(error instanceof FenceInstallationMismatch ? "installation_mismatch" : "fence_untrusted");
-    }), error => {
+    const present = await lstat(fence.directory).then(() => true, error => {
+      if (missing(error) && purpose === "cutover") return false;
       throw new PrimaryUnavailable(missing(error) ? "fence_missing" : "fence_untrusted");
     });
-    if (stableReset && record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");
-    if ((stableReset && record.mode !== "kernel_primary") || record.revisions.control > snapshot.index.revision ||
-        record.revisions.mode < row.modeRevision || record.revisions.placement < row.placementRevision) {
-      throw new PrimaryUnavailable("revision_mismatch");
-    }
+    // A transition may need to repair an interrupted publication or inspect a changed row after it connects.
+    const record = purpose === "reset" ? await fence.read().catch(error => {
+      if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
+      if (error instanceof EffectsBlocked) {
+        throw new PrimaryUnavailable(error.reason === "binding_missing" ? "transition_in_progress" : "revision_mismatch");
+      }
+      throw new PrimaryUnavailable("fence_untrusted");
+    }) : undefined;
+    if (record && record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");
+    if (record && (record.mode !== "kernel_primary" || record.release)) throw new PrimaryUnavailable("revision_mismatch");
+
     const token = await this.#credentials({ ...this.paths, kernel: kernelHome }, paseo, binaryPath, binarySha256, operatorTokenPath);
     const client = new KernelClient({ kernelHome, role: "operator", token, versions: ["0.3"], expectedNodeId: scope.nodeId });
     try {
@@ -205,27 +268,91 @@ export class PrimaryRuntime {
       if (connection.session.nodeId !== scope.nodeId) throw new PrimaryUnavailable("node_mismatch");
       const authority = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId });
       const current = authority.record;
-      if (stableReset && current.transition) throw new PrimaryUnavailable("transition_in_progress");
-      if (current.worker_generation < record.revisions.worker) {
-        throw new PrimaryUnavailable("generation_mismatch");
+      if (record) {
+        if (current.transition) throw new PrimaryUnavailable("transition_in_progress");
+        if (current.worker_generation < record.revisions.worker) throw new PrimaryUnavailable("generation_mismatch");
+        // The fence records kernel counters. The enrolment's counters are local and are covered by its digest.
+        if (current.authority !== "kernel" || current.mode_revision !== record.revisions.mode ||
+            current.placement_revision !== record.revisions.placement || current.driver_epoch < record.revisions.driver ||
+            authority.policy_revision < record.revisions.policy || authority.lineage_revision < record.revisions.lineage) {
+          throw new PrimaryUnavailable("revision_mismatch");
+        }
       }
-      if (stableReset && (current.authority !== "kernel" || current.mode_revision !== record.revisions.mode ||
-          current.placement_revision !== record.revisions.placement || current.driver_epoch < record.revisions.driver ||
-          authority.policy_revision < record.revisions.policy || authority.lineage_revision < record.revisions.lineage ||
-          current.placement?.project_ref !== row.projectId || current.placement.workspace_ref !== row.workspaceId)) {
-        throw new PrimaryUnavailable("revision_mismatch");
-      }
+      if (current.authority === "kernel" && (current.placement?.project_ref !== row.projectId ||
+          current.placement.workspace_ref !== row.workspaceId)) throw new PrimaryUnavailable("revision_mismatch");
       if (connection.signal.aborted) throw new PrimaryUnavailable("kernel_unavailable");
-      if (this.#snapshot.state !== "ready" || this.#snapshot.index.installation !== snapshot.index.installation ||
-          this.#snapshot.index.revision !== snapshot.index.revision) throw new PrimaryUnavailable("revision_mismatch");
-      const worker = await this.#workerFor(this.paths.control, snapshot, current.worker_generation);
+      // Another Swarm may advance the index meanwhile. This row may not change.
+      const before = enrolmentDigest(scope.installation, row);
+      await this.#witness();
+      const index = this.#ready();
+      const latest = index.enrolments.find(item => item.key === row.key);
+      if (index.installation !== scope.installation || index.revision < snapshot.index.revision || !latest ||
+          enrolmentDigest(scope.installation, latest) !== before) throw new PrimaryUnavailable("revision_mismatch");
+
+      const worker = await this.#workerFor(this.paths.control, { state: "ready", index }, current.worker_generation);
+      if (purpose === "cutover") await this.#protect(fence, present, latest, connection, authority, worker);
       return await work({ connection, fence, worker, values, paths: this.paths });
     } catch (error) {
-      if (error instanceof PrimaryUnavailable) throw error;
+      if (error instanceof PrimaryUnavailable || (purpose !== "reset" && error instanceof EffectsBlocked)) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
       throw new PrimaryUnavailable(error instanceof KernelClientError && error.code === "unsupported_version"
         ? "unsupported_version" : "kernel_unavailable");
     } finally { client.close(); }
+  }
+
+  /** Witness the protection before any review, and bootstrap the fence from kernel counters only. */
+  async #protect(fence: FenceStore, present: boolean, row: Enrolment, connection: KernelV03Connection,
+    authority: KernelV03Result<"swarm.mode.get">, worker: WorkerGeneration) {
+    if (!this.enrolment) throw new PrimaryUnavailable("transition_not_wired");
+    const { writer } = this.enrolment;
+    const { installation } = fence.scope;
+    const native = authority.record.authority === "native" && !authority.record.transition;
+    await this.#gateFor(worker).withSwarms([fence.scope.swarmId], async () => {
+      let record: FenceRecord | undefined;
+      if (present) {
+        record = await this.#readOrRepair(fence, connection);
+        if (record?.phase === "stable" && record.release) {
+          const { binding, release, revision } = record;
+          if (!fence.released(record)) await writer.publish(binding!.key, release, connection.session.principal.id);
+          record = await fence.advance(revision, { phase: "released" });
+          await this.#witness();
+          row = this.#ready().enrolments.find(item => item.key === row.key) ?? row;
+        }
+      }
+      if (!row.primaryFence) {
+        if (!native || (record && (record.phase !== "stable" || record.mode === "kernel_primary"))) {
+          throw new PrimaryUnavailable("fence_untrusted");
+        }
+        // A switched Swarm without its fence lost local evidence. Never replace that with a fresh baseline.
+        if (!record && authority.record.mode_revision > 0) throw new PrimaryUnavailable("fence_missing");
+        const { write, next } = planRowWrite(installation, row, { primaryFence: true });
+        await writer.publish(row.key, write, connection.session.principal.id);
+        row = next;
+      }
+      await this.#witness();
+      const protectedRow = this.#ready().enrolments.find(item => item.key === row.key);
+      if (!protectedRow || enrolmentDigest(installation, protectedRow) !== enrolmentDigest(installation, row)) {
+        throw new PrimaryUnavailable("revision_mismatch");
+      }
+      this.#protectedWorkspaces.set(row.workspaceId, { key: row.key, modeRevision: row.modeRevision });
+      if (record) return;
+      if (!native || authority.record.mode_revision > 0) throw new PrimaryUnavailable("fence_missing");
+      await fence.initialize(row.mode, {
+        control: fence.controlRevision(), mode: authority.record.mode_revision, driver: authority.record.driver_epoch,
+        worker: authority.record.worker_generation, placement: authority.record.placement_revision,
+        policy: authority.policy_revision, lineage: authority.lineage_revision,
+      });
+    });
+  }
+
+  /** Returns undefined only when an interrupted bootstrap published no checkpoint. */
+  async #readOrRepair(fence: FenceStore, connection: KernelV03Connection) {
+    if (!(await readdir(fence.directory)).some(name => name.endsWith(".checkpoint") || name === "current.json")) return;
+    return fence.inspect().catch(async error => {
+      if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
+      await fence.recover(connection);
+      return fence.inspect().catch(() => { throw new PrimaryUnavailable("fence_untrusted"); });
+    });
   }
 
   async #workerFor(root: string, snapshot: Extract<ControlSnapshot, { state: "ready" }>, minimum: number) {

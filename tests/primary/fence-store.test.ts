@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FenceStore, type FencePlan, type FenceRevisions } from "../../server/primary/fence-store";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
+import { enrolmentFixture, operatorId } from "./enrolment-fixture";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
 
 const paths: string[] = [];
@@ -64,11 +65,9 @@ async function fixture(live: FenceRevisions = revisions) {
   });
   const scope = { installation: "88be64d9-e186-452b-a00f-983638e3c88e", projectRef: "project",
     swarmId, nodeId, kernelHome: peer.home };
-  let currentControl: ControlSnapshot = { state: "ready", index: {
-    format: 1, installation: scope.installation, operationId: scope.installation, revision: 1,
-    changedAt: 0, action: "fixture", enrolments: [],
-  } };
-  const control = () => currentControl;
+  const enrolment = enrolmentFixture(scope);
+  let lost = false;
+  const control = (): ControlSnapshot => lost ? { state: "off" } : enrolment.control();
   const store = () => new FenceStore(home, scope, control, () => time);
   const fence = store();
   const client = peer.client({ role: "operator", versions: ["0.3"] });
@@ -76,21 +75,21 @@ async function fixture(live: FenceRevisions = revisions) {
 
   async function awaitReceipt(fence: FenceStore, reviewed = plan) {
     await fence.initialize("shadow", revisions);
-    await fence.advance(1, { phase: "requested", plan: reviewed });
+    await fence.advance(1, { phase: "requested", operatorId, plan: reviewed });
     await fence.advance(2, { phase: "blocking", barrier });
     await fence.advance(3, { phase: "settling", settlement });
     return fence.advance(4, { phase: "awaiting_receipt" });
   }
 
   return {
-    peer, client, connection, scope, home, fence, store, control, awaitReceipt,
+    peer, client, connection, scope, home, enrolment, fence, store, control, awaitReceipt,
     commit(value = digest, patch: Partial<typeof result> = {}) {
       committed = true;
       paramsDigest = value;
       committedResult = { ...nextResult, ...patch };
     },
     expire() { time = 2001; },
-    loseControl() { currentControl = { state: "off" }; },
+    loseControl() { lost = true; },
   };
 }
 
@@ -101,10 +100,18 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
     await x.fence.initialize("shadow", revisions);
     expect(await x.fence.recover(x.connection)).toMatchObject({ state: "stable", record: { mode: "shadow" } });
     await expect(x.fence.advance(1, { phase: "blocking", barrier })).rejects.toThrow("cannot advance");
-    await x.fence.advance(1, { phase: "requested", plan });
-    await x.fence.advance(2, { phase: "cancel_preflight" });
-    await expect(x.fence.advance(3, { phase: "requested", plan })).rejects.toThrow("already used");
-    expect(await x.fence.read()).toMatchObject({ revision: 3, phase: "stable", mode: "shadow" });
+    await x.fence.advance(1, { phase: "requested", operatorId, plan });
+    const cancelled = await x.fence.advance(2, { phase: "cancel_preflight", operatorId });
+    await expect(x.fence.advance(3, { phase: "requested", operatorId, plan })).rejects.toThrow("cannot advance");
+    await expect(x.fence.advance(3, { phase: "released" })).rejects.toMatchObject({ reason: "release_pending" });
+    if (cancelled.phase !== "stable" || !cancelled.release) throw new Error("The cancelled fence declared no release.");
+    await x.enrolment.ports.writer.publish(cancelled.binding!.key, cancelled.release);
+    await x.fence.advance(3, { phase: "released" });
+    // The next attempt protects the row again, but it cannot reuse the operation.
+    x.enrolment.edit(row => { row.primaryFence = true; row.modeRevision++; });
+    const next = { ...plan, expected: { ...revisions, control: x.enrolment.revision() } };
+    await expect(x.fence.advance(4, { phase: "requested", operatorId, plan: next })).rejects.toThrow("already used");
+    expect(await x.fence.read()).toMatchObject({ revision: 4, phase: "stable", mode: "shadow" });
     expect((await stat(x.fence.directory)).mode & 0o777).toBe(0o700);
     for (const name of await readdir(x.fence.directory)) {
       expect((await stat(join(x.fence.directory, name))).mode & 0o777).toBe(0o600);
@@ -116,11 +123,11 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
   it("cancels an advanced plan without publishing its reviewed revisions", async () => {
     const x = await fixture(advanced);
     const stable = await x.fence.initialize("shadow", revisions);
-    const requested = await x.fence.advance(stable.revision, { phase: "requested", plan: { ...plan, expected: advanced } });
+    const requested = await x.fence.advance(stable.revision, { phase: "requested", operatorId, plan: { ...plan, expected: advanced } });
     expect(requested).toMatchObject({ revisions, plan: { expected: advanced } });
     await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "blocked", reason: "settlement_required" });
-    const cancelled = await x.fence.advance(requested.revision, { phase: "cancel_preflight" });
-    expect(cancelled).toEqual({ ...stable, revision: requested.revision + 1 });
+    const cancelled = await x.fence.advance(requested.revision, { phase: "cancel_preflight", operatorId });
+    expect(cancelled).toMatchObject({ ...stable, revision: requested.revision + 1 });
     await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "stable", record: cancelled });
   });
 
@@ -161,8 +168,8 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
     const x = await fixture();
     await x.fence.initialize("shadow", revisions);
     const changes = await Promise.allSettled([
-      x.fence.advance(1, { phase: "requested", plan }),
-      x.store().advance(1, { phase: "requested", plan: { ...plan, operationId: "another-operation" } }),
+      x.fence.advance(1, { phase: "requested", operatorId, plan }),
+      x.store().advance(1, { phase: "requested", operatorId, plan: { ...plan, operationId: "another-operation" } }),
     ]);
     expect(changes.map(item => item.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(await x.store().read()).toMatchObject({ revision: 2, phase: "requested" });
@@ -185,7 +192,7 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
   it("keeps the barrier closed when a worker restarts before settlement", async () => {
     const x = await fixture();
     await x.fence.initialize("shadow", revisions);
-    await x.fence.advance(1, { phase: "requested", plan });
+    await x.fence.advance(1, { phase: "requested", operatorId, plan });
     await x.fence.advance(2, { phase: "blocking", barrier });
     expect(await x.store().recover(x.connection)).toEqual({ state: "blocked", reason: "settlement_required" });
     expect(await x.store().read()).toMatchObject({ phase: "blocking", barrier });

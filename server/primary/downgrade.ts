@@ -91,7 +91,7 @@ export async function consumeOfflineDowngrade(fence: FenceStore, revision: numbe
     const record = await fence.read();
     if (record.revision !== revision || record.phase !== "awaiting_receipt" || record.mode !== "kernel_primary" ||
         record.plan.target !== request.native_mode || fence.scope.swarmId !== request.swarm_id ||
-        record.plan.operationId !== request.operation_id || record.plan.expected.control !== fence.controlRevision() ||
+        record.plan.operationId !== request.operation_id ||
         record.plan.expected.mode !== request.expected_mode_revision || record.plan.expected.policy !== request.expected_policy_revision ||
         record.plan.expected.lineage !== request.expected_lineage_revision || record.plan.expected.placement !== request.expected_placement_revision ||
         record.plan.expected.driver !== request.expected_driver_epoch ||

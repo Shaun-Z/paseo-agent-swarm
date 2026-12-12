@@ -22,6 +22,7 @@ import { ApprovalStore } from "../../server/shadow/approvals";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { privateWrite, syncDirectory } from "../../server/shadow/private-files";
 import { shadowPaths } from "../../server/shadow/paths";
+import { enrolmentRow, operatorId } from "./enrolment-fixture";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId, token } from "../kernel-client/fake-kernel";
 
 vi.mock("node:fs/promises", async importOriginal => {
@@ -39,8 +40,9 @@ const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const transitionId = "trn_" + suffix;
 const intentId = "int_" + suffix;
 const rootPaths: string[] = [];
+const row = enrolmentRow({ installation, projectRef: "project", swarmId, nodeId });
 const control = (): ControlSnapshot => ({
-  state: "ready", index: { format: 1, revision: 1, installation, changedAt: 0, operationId: installation, action: "fixture", enrolments: [] },
+  state: "ready", index: { format: 1, revision: 1, installation, changedAt: 0, operationId: installation, action: "fixture", enrolments: [row] },
 });
 const barrier = { closedAt: 1000, deadline: 120_000 };
 const revisions = { control: 1, mode: 1, driver: 0, worker: 0, placement: 2, policy: 1, lineage: 0 };
@@ -187,10 +189,12 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
       throw new Error(`Unexpected request ${request.method}`);
     },
   });
-  const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home }, control, () => 1000);
+  let snapshot = control();
+  const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home },
+    () => snapshot, () => 1000);
   await fence.initialize(overrides.initialMode ?? (primary ? "kernel_primary" : "shadow"), revisions);
   if (!primary) {
-    await fence.advance(1, { phase: "requested", plan: {
+    await fence.advance(1, { phase: "requested", operatorId, plan: {
       target: "kernel_primary", operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
       expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
     } });
@@ -221,7 +225,12 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
   }
 
   return { root, connection, operator, driver, fence, gate, lane, freeze, attach, submitted, settleRequests, manifestRequests, lookupRequests, operationProof, lifecycle,
-    clock, loseReply() { loseSettle = true; } };
+    clock, loseReply() { loseSettle = true; },
+    changeControl(patch: Partial<typeof row>) {
+      if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+      snapshot = { state: "ready", index: { ...snapshot.index, revision: snapshot.index.revision + 1,
+        enrolments: [{ ...snapshot.index.enrolments[0]!, ...patch }] } };
+    } };
 }
 
 function adapter() {
@@ -311,7 +320,7 @@ describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
   }
 
   async function requestCutover(fence: FenceStore, target: "shadow" | "kernel_primary" = "shadow") {
-    return fence.advance(1, { phase: "requested", plan: {
+    return fence.advance(1, { phase: "requested", operatorId, plan: {
       target, operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
       expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
     } });
@@ -341,7 +350,7 @@ describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
     "refuses a pending native transition at the local fence: %s", async failure => {
       const x = await pendingFixture([], failure === "native mode" ? { initialMode: "shadow" } : {});
       if (failure === "requested" || failure === "cancelled preflight" || failure === "blocking") await requestCutover(x.fence);
-      if (failure === "cancelled preflight") await x.fence.advance(2, { phase: "cancel_preflight" });
+      if (failure === "cancelled preflight") await x.fence.advance(2, { phase: "cancel_preflight", operatorId });
       if (failure === "blocking") await x.fence.advance(2, { phase: "blocking", barrier });
       if (failure === "stale revision" || failure === "native mode" || failure === "kernel target") {
         await settleCutover(x.fence, failure === "native mode" ? "kernel_primary" : "shadow");
@@ -403,19 +412,26 @@ describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
     },
   );
 
-  it("discards a partial set when the control revision changes after a page", async () => {
+  it.each([
+    ["keeps the manifest when another Swarm advances the control revision", {}, true],
+    ["discards a partial set when this Swarm's enrolment changes", { modeRevision: row.modeRevision + 1 }, false],
+  ] as const)("%s after a page", async (_label, patch, unrelated) => {
     const x = await pendingFixture();
     const record = await settleCutover(x.fence);
     const request = x.connection.request.bind(x.connection);
-    const originalRevision = x.fence.controlRevision.bind(x.fence);
     let changed = false;
-    vi.spyOn(x.fence, "controlRevision").mockImplementation(() => originalRevision() + Number(changed));
     const connection: KernelV03Connection = { ...x.connection, async request(method, params) {
       const reply = await request(method, params);
-      if (method === "swarm.mode.manifest") changed = true;
+      if (method === "swarm.mode.manifest" && !changed) {
+        changed = true;
+        x.changeControl(patch);
+      }
       return reply;
     } };
-    await expectRefusal({ ...x, connection }, record.revision, { reason: "manifest_mismatch" }, 1, 1);
+    if (unrelated) {
+      await expect(readPendingNativeTransition(x.fence, connection, record.revision)).resolves.toMatchObject({ items: [message, intent] });
+      expect(x.manifestRequests).toHaveLength(2);
+    } else await expectRefusal({ ...x, connection }, record.revision, { reason: "fence_changed" }, 1, 1);
   });
 
   it("discards the verified set if the durable fence advances during paging", async () => {

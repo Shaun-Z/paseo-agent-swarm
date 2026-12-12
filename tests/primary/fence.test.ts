@@ -8,12 +8,13 @@ import { AttachmentManager, sessionBindingKey } from "../../server/primary/attac
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
+import { enrolmentRow, operatorId } from "./enrolment-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const control = { state: "ready", index: {
   format: 1, installation, operationId: installation, revision: 1, changedAt: 0, action: "test", enrolments: [],
 } } as const;
-const controlSnapshot = () => ({ ...control, index: { ...control.index, enrolments: [] } });
+const controlSnapshot = () => ({ ...control, index: { ...control.index, enrolments: [enrolmentRow({ installation, projectRef: "project", swarmId, nodeId })] } });
 const sessionId = "sess_" + suffix;
 const now = () => 100;
 const baseline = { control: 1, mode: 1, driver: 0, worker: 0, placement: 1, policy: 1, lineage: 0 };
@@ -301,13 +302,13 @@ describe("primary attachment and effect fence", { timeout: 15_000 }, () => {
     expect(await x.gate.pending(x.fence)).toBeUndefined();
 
     await x.fence.advance(1, {
-      phase: "requested",
+      phase: "requested", operatorId,
       plan: { operationId: "switch-1", target: "shadow", approvalExpiresAt: Date.now() + 5000, expected: baseline,
         paramsDigest: "sha256:" + "a".repeat(64), policyDigest: "sha256:" + "a".repeat(64),
         lineageDigest: "sha256:" + "a".repeat(64), differencesDigest: "sha256:" + "a".repeat(64) },
     });
     await expect(x.gate.run({ ...x, isCurrent: () => true, invoke: never, report: never })).rejects.toMatchObject({ reason: "fence_changed" });
-    await x.fence.advance(2, { phase: "cancel_preflight" });
+    await x.fence.advance(2, { phase: "cancel_preflight", operatorId });
     x.client.close();
     await expect(x.gate.run({ ...x, isCurrent: () => true, invoke: never, report: never })).rejects.toMatchObject({ reason: "disconnected" });
   });

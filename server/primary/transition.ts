@@ -1,10 +1,12 @@
-import type { KernelV03Connection, KernelV03Params, KernelV03Result } from "../kernel-client";
+import { KernelClientError, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
+import { wireV03 } from "../kernel-client/wire-v03";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
 import { consumeOfflineDowngrade } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
+import { readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
 import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
@@ -14,40 +16,67 @@ export function transitionCommitPlanDigest(params: Omit<KernelV03Params<"swarm.m
   return contentDigest(serializeObject({ method: "swarm.mode.commit", params }, FRAME_MAX, true));
 }
 
+// These client-side failures do not show whether the kernel received or committed the request.
+const unanswered = new Set(["kernel_unavailable", "request_timeout", "client_closed", "protocol_error", "internal"]);
+const refused = (error: unknown) => error instanceof KernelClientError && !unanswered.has(error.code);
+
 /** Compose the host fence, manifest and hand-back checks on the same gate as the Driver. */
 export class PrimaryTransition {
   constructor(private readonly fence: FenceStore, private readonly gate: EffectGate,
-    private readonly driverQuiesced: () => boolean) {}
+    private readonly driverQuiesced: () => boolean, private readonly enrolment?: EnrolmentPorts) {}
 
   async plan(connection: KernelV03Connection, revision: number, plan: FencePlan, barrier: { closedAt: number; deadline: number }) {
     return this.#exclusive(connection, async () => {
-      const local = await this.fence.read();
-      if (local.revision !== revision || local.phase !== "stable") throw new EffectsBlocked("fence_changed");
+      const local = await this.#local(connection, revision);
+      if (local.phase !== "stable" || local.release) throw new EffectsBlocked("fence_changed");
+      const { row } = await this.fence.enrolment();
       const { record, policy_revision, lineage_revision } = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
-      const mode = record.authority === "kernel" ? "kernel_primary" : record.native_mode;
-      if (record.transition || mode !== local.mode || record.mode_revision !== plan.expected.mode ||
+      const primary = local.mode === "kernel_primary";
+      // `native_mode` is only the last recorded switch. The enrolment holds the local Off/Shadow selection.
+      if (record.transition || (record.authority === "kernel") !== primary ||
+          (primary && (record.placement?.project_ref !== row.projectId || record.placement.workspace_ref !== row.workspaceId)) ||
+          record.mode_revision !== plan.expected.mode ||
           policy_revision !== plan.expected.policy || lineage_revision !== plan.expected.lineage ||
           record.placement_revision !== plan.expected.placement || record.driver_epoch !== plan.expected.driver ||
           record.worker_generation !== plan.expected.worker) throw new EffectsBlocked("authority_changed");
-      const requested = await this.fence.advance(revision, { phase: "requested", plan });
+      if (primary) {
+        // The kernel holds this digest exact from begin to commit.
+        if ((await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId })).digest !== plan.policyDigest) {
+          throw new EffectsBlocked("authority_changed");
+        }
+      } else await this.#assertPlacement();
+      const requested = await this.fence.advance(revision, { phase: "requested", plan, operatorId: connection.session.principal.id });
       return this.fence.advance(requested.revision, { phase: "blocking", barrier });
     });
   }
 
   begin(connection: KernelV03Connection, revision: number, params: KernelV03Params<"swarm.mode.begin">) {
     return this.#exclusive(connection, async () => {
-      const local = await this.fence.read();
-      if (!this.driverQuiesced() || local.revision !== revision || local.phase !== "blocking") throw new EffectsBlocked("fence_changed");
+      const local = await this.#local(connection, revision);
+      if (!this.driverQuiesced() || local.phase !== "blocking") throw new EffectsBlocked("fence_changed");
       const { plan, barrier } = local;
       if (params.swarm_id !== this.fence.scope.swarmId || params.operation_id !== plan.operationId ||
           params.expected_mode_revision !== plan.expected.mode || params.expected_policy_revision !== plan.expected.policy ||
           params.expected_lineage_revision !== plan.expected.lineage || params.expected_placement_revision !== plan.expected.placement ||
-          params.expected_driver_epoch !== plan.expected.driver || params.host.control_revision !== this.fence.controlRevision() ||
-          params.host.control_revision !== plan.expected.control || params.host.barrier.closed_at_ms !== barrier.closedAt ||
+          params.expected_driver_epoch !== plan.expected.driver || params.host.control_revision !== plan.expected.control ||
+          params.host.barrier.closed_at_ms !== barrier.closedAt ||
           !params.host.barrier.workers_quiesced || Date.now() >= Math.min(barrier.deadline, plan.approvalExpiresAt) ||
           (plan.target === "kernel_primary" ? params.to !== "kernel" || params.resulting_policy_digest !== plan.policyDigest
             : params.to !== "native" || params.native_mode !== plan.target)) throw new EffectsBlocked("transition_changed");
-      return connection.request("swarm.mode.begin", params);
+      if (plan.target === "kernel_primary") {
+        const row = await this.#assertPlacement();
+        if (params.placement?.project_ref !== row.projectId || params.placement.workspace_ref !== row.workspaceId) {
+          throw new EffectsBlocked("transition_changed");
+        }
+      }
+      const { instanceId } = connection.session;
+      const first = await this.fence.recordBegin(plan.operationId, instanceId);
+      await this.#local(connection, revision);
+      try { return await connection.request("swarm.mode.begin", params); }
+      catch (error) {
+        if (first && refused(error)) await this.fence.forgetBegin(plan.operationId, instanceId);
+        throw error;
+      }
     });
   }
 
@@ -55,13 +84,14 @@ export class PrimaryTransition {
     barrier: SettlementTime, items: readonly SettlementItem[], adapter: NativeSettlementAdapter, stillFenced: () => boolean,
     quiescenceProof: string) {
     this.#assertOperator(connection);
-    const local = await this.fence.read();
-    if (local.revision !== revision || !stillFenced() || await this.gate.pending(this.fence)) throw new EffectsBlocked("fence_changed");
+    await this.#local(connection, revision);
+    if (!stillFenced() || await this.gate.pending(this.fence)) throw new EffectsBlocked("fence_changed");
     const lane = new SettlementLane(this.fence, begin.transition_id, this.gate);
     await lane.freeze(connection, begin, barrier, items);
     if (!(await lane.drain(connection, adapter, stillFenced)).complete) throw new EffectsBlocked("settlement_incomplete");
     const { manifestDigest, dispositions } = await lane.submit(connection, stillFenced);
     return this.#exclusive(connection, async () => {
+      await this.#local(connection, revision);
       if (!stillFenced()) throw new EffectsBlocked("fence_changed");
       return this.fence.advance(revision, { phase: "settling", settlement: { manifestDigest, quiescenceProof,
         dispositions: dispositions.map(({ item_ref, kind, disposition }) => ({ itemRef: item_ref, kind, disposition })),
@@ -71,8 +101,8 @@ export class PrimaryTransition {
 
   prepareHandback(connection: KernelV03Connection, revision: number, quiescenceProof: string) {
     return this.#exclusive(connection, async () => {
-      const local = await this.fence.read();
-      if (local.revision !== revision || local.phase !== "blocking" || local.mode !== "kernel_primary" ||
+      const local = await this.#local(connection, revision);
+      if (local.phase !== "blocking" || local.mode !== "kernel_primary" ||
           local.plan.target === "kernel_primary" || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
       const { begin } = await readPendingNativeTransition(this.fence, connection, revision, "blocking");
       if (!this.driverQuiesced()) throw new EffectsBlocked("driver_not_quiesced");
@@ -86,8 +116,8 @@ export class PrimaryTransition {
 
   awaitOfflineReceipt(connection: KernelV03Connection, revision: number) {
     return this.#exclusive(connection, async () => {
-      const local = await this.fence.read();
-      if (local.revision !== revision || local.phase !== "settling" || local.mode !== "kernel_primary" ||
+      const local = await this.#local(connection, revision);
+      if (local.phase !== "settling" || local.mode !== "kernel_primary" ||
           local.plan.target === "kernel_primary" || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
       await readPendingNativeTransition(this.fence, connection, revision);
       return this.fence.advance(revision, { phase: "awaiting_receipt" });
@@ -96,11 +126,11 @@ export class PrimaryTransition {
 
   commit(connection: KernelV03Connection, revision: number, params: KernelV03Params<"swarm.mode.commit">) {
     return this.#exclusive(connection, async () => {
-      const local = await this.fence.read();
+      const local = await this.#local(connection, revision);
       const { transition_id, ...reviewed } = params;
       const paramsDigest = contentDigest(serializeObject({ method: "swarm.mode.commit", params }, FRAME_MAX, true));
-      if (local.revision !== revision || (local.phase !== "settling" && local.phase !== "awaiting_receipt") ||
-          local.plan.operationId !== params.operation_id || local.plan.expected.control !== this.fence.controlRevision() ||
+      if ((local.phase !== "settling" && local.phase !== "awaiting_receipt") ||
+          local.plan.operationId !== params.operation_id ||
           local.plan.paramsDigest !== transitionCommitPlanDigest(reviewed) ||
           (local.phase === "awaiting_receipt" &&
             (local.commitRequest?.transitionId !== transition_id || local.commitRequest.paramsDigest !== paramsDigest))) {
@@ -119,6 +149,7 @@ export class PrimaryTransition {
       if (local.phase === "settling") {
         await this.fence.advance(revision, { phase: "awaiting_receipt", commitRequest: { transitionId: transition_id, paramsDigest } });
       }
+      await this.#local(connection, local.phase === "settling" ? revision + 1 : revision);
       await connection.request("swarm.mode.commit", params);
       return this.fence.recover(connection);
     });
@@ -134,14 +165,139 @@ export class PrimaryTransition {
 
   finish(connection: KernelV03Connection, revision: number,
     verifyMirror: (record: Readonly<Extract<FenceRecord, { phase: "reconciling" }>>) => Promise<boolean>) {
-    return this.#exclusive(connection, () => this.fence.finish(revision, connection, verifyMirror));
+    return this.#exclusive(connection, async () => {
+      let local = await this.#local(connection, revision);
+      if (local.phase === "reconciling") {
+        if (local.plan.target !== "kernel_primary") {
+          this.#ports();
+          if (!local.publication) local = await this.fence.declarePublication(local.revision, connection, verifyMirror);
+          if (local.publication?.select) await this.#publish(connection, local, local.publication.select);
+        }
+        local = await this.fence.finish(local.revision, connection, verifyMirror);
+      }
+      return this.#release(connection, local);
+    });
+  }
+
+  /** Close the kernel transition. Local admission stays closed until `cancel` verifies the result. */
+  abort(connection: KernelV03Connection, revision: number, reason: string) {
+    return this.#exclusive(connection, async () => {
+      // The row may have changed. Its Operator can still close the kernel side.
+      const local = await this.fence.inspect();
+      if (local.revision !== revision || !("plan" in local) || local.phase === "reconciling" ||
+          local.binding?.operatorId !== connection.session.principal.id) throw new EffectsBlocked("fence_changed");
+      const { operationId, expected } = local.plan;
+      const swarm = { swarm_id: this.fence.scope.swarmId };
+      const { record } = await connection.request("swarm.mode.get", swarm);
+      const begin = await this.#beginReceipt(connection, operationId);
+      if (record.mode_revision !== expected.mode || !begin) throw new EffectsBlocked("transition_changed");
+      if (record.transition) {
+        if (record.transition.transition_id !== begin.transition_id) throw new EffectsBlocked("transition_changed");
+        await connection.request("swarm.mode.abort", { transition_id: begin.transition_id,
+          operation_id: `abort:${contentDigest(operationId).slice(7)}`, reason });
+      }
+      const after = await connection.request("swarm.mode.get", swarm);
+      if (after.record.transition || after.record.mode_revision !== expected.mode ||
+          after.record.authority !== record.authority) throw new EffectsBlocked("transition_changed");
+    });
+  }
+
+  /** Reopen a switch only after proving that the kernel authority did not change and cannot change from this operation. */
+  cancel(connection: KernelV03Connection, revision: number) {
+    return this.#exclusive(connection, async () => {
+      const local = await this.#local(connection, revision);
+      if (local.phase === "reconciling") throw new EffectsBlocked("fence_changed");
+      if (local.phase === "stable" && local.release) return this.#release(connection, local);
+      const primary = local.mode === "kernel_primary";
+      if (local.phase === "stable" && primary) return local;
+      if (!primary) this.#ports();
+
+      const expected = "plan" in local ? local.plan.expected : local.revisions;
+      const swarm = { swarm_id: this.fence.scope.swarmId };
+      if ("plan" in local && local.phase !== "requested" && !await this.#beginReceipt(connection, local.plan.operationId) &&
+          await this.fence.mayHaveBegun(local.plan.operationId, connection.session.instanceId)) {
+        // This kernel process may still hold the request. Retry the same begin and then abort it.
+        throw new EffectsBlocked("begin_unresolved");
+      }
+      // Read authority after the receipt lookup so a late begin cannot fall between the two.
+      const { record } = await connection.request("swarm.mode.get", swarm);
+      if (record.transition || (record.authority === "kernel") !== primary || record.mode_revision !== expected.mode ||
+          record.placement_revision !== expected.placement) throw new EffectsBlocked("transition_changed");
+      const workspaceId = primary ? undefined : await this.#movedWorkspace();
+      const stable = await this.fence.advance(revision, { phase: "cancel_preflight", closed: true,
+        operatorId: connection.session.principal.id, ...(workspaceId && { workspaceId }) });
+      return this.#release(connection, stable);
+    });
   }
 
   offline(connection: KernelV03Connection, revision: number, request: unknown) {
+    return this.#exclusive(connection, () => this.#consumeOffline(connection, revision, request));
+  }
+
+  /** Bind the consumed CLI record to the restarted kernel's authority. `finish` then publishes the row. */
+  reconcileOffline(connection: KernelV03Connection, revision: number, request: unknown) {
+    return this.#exclusive(connection, async () => {
+      const { handback: { header }, handback_digest, consumed } = await this.#consumeOffline(connection, revision, request);
+      const { revisions } = header;
+      return this.fence.acceptOffline(revision, connection, {
+        handbackId: header.handback_id, handbackDigest: handback_digest, consumerOperationId: consumed!.consumer_operation_id,
+        revisions: { mode: revisions.mode_revision.after, driver: revisions.driver_epoch.after,
+          placement: revisions.placement_revision.after, policy: revisions.policy_revision.after, lineage: revisions.lineage_revision.after },
+      });
+    });
+  }
+
+  async #consumeOffline(connection: KernelV03Connection, revision: number, request: unknown) {
+    await this.#local(connection, revision);
     // The awaiting-receipt fence closes admission. This callback verifies our
     // own Driver path has no in-flight Reset. It makes no claim about Paseo sessions.
-    return this.#exclusive(connection, () => consumeOfflineDowngrade(this.fence, revision, request, async () => this.driverQuiesced(),
-      new OfflineDowngradeFiles(this.fence, connection.session.principal.id)));
+    return consumeOfflineDowngrade(this.fence, revision, request, async () => this.driverQuiesced(),
+      new OfflineDowngradeFiles(this.fence, connection.session.principal.id));
+  }
+
+  /** Re-read the bound row and checkpoint. Only the Operator that started a transition may continue it. */
+  async #local(connection: KernelV03Connection, revision: number) {
+    const local = await this.fence.read();
+    if (local.revision !== revision || (local.phase !== "stable" &&
+        local.binding?.operatorId !== connection.session.principal.id)) throw new EffectsBlocked("fence_changed");
+    return local;
+  }
+
+  #ports() {
+    if (!this.enrolment) throw new EffectsBlocked("enrolment_not_wired");
+    return this.enrolment;
+  }
+
+  async #movedWorkspace() {
+    const { index, row } = await this.fence.enrolment();
+    return readMovedWorkspace(this.#ports().placement, index, row);
+  }
+
+  async #assertPlacement() {
+    if (await this.#movedWorkspace()) throw new EffectsBlocked("placement_changed");
+    return (await this.fence.enrolment()).row;
+  }
+
+  async #beginReceipt(connection: KernelV03Connection, operationId: string) {
+    const found = await connection.request("operation.lookup", { method: "swarm.mode.begin", operation_id: operationId });
+    if (found.status === "absent") return;
+    const result = wireV03["swarm.mode.begin"].result.safeParse(found.result);
+    if (!result.success) throw new EffectsBlocked("transition_changed");
+    return result.data;
+  }
+
+  async #publish(connection: KernelV03Connection, local: FenceRecord, write: RowWrite) {
+    if (!local.binding) throw new EffectsBlocked("binding_missing");
+    await this.#ports().writer.publish(local.binding.key, write, connection.session.principal.id);
+    await this.fence.read();
+  }
+
+  /** The stable fence is already published. A crash before this write keeps admission closed until a retry. */
+  async #release(connection: KernelV03Connection, local: FenceRecord) {
+    if (local.phase !== "stable" || !local.release) return local;
+    await this.fence.read();
+    if (!this.fence.released(local)) await this.#publish(connection, local, local.release);
+    return this.fence.advance(local.revision, { phase: "released" });
   }
 
   #assertOperator(connection: KernelV03Connection) {

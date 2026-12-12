@@ -12,10 +12,11 @@ import { OfflineDowngradeFiles } from "../../server/primary/downgrade-files";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { PrimaryTransition } from "../../server/primary/transition";
 import { FenceStore } from "../../server/primary/fence-store";
-import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
+import { enrolmentFixture } from "./enrolment-fixture";
 
+const operatorId = "op_00000000000000000000000001";
 const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
 const digest = (value: Record<string, unknown>) => contentDigest(serializeObject(value, FRAME_MAX, true));
 
@@ -27,9 +28,6 @@ async function fixture(fill?: (handback: Handback) => void, existingKernelHome?:
   const kernelHome = existingKernelHome ?? join(root, "kernel");
   if (!existingKernelHome) await mkdir(kernelHome, { mode: 0o700 });
   const installation = randomUUID();
-  const control = (): ControlSnapshot => ({ state: "ready", index: {
-    format: 1, installation, revision: 1, changedAt: 0, operationId: installation, action: "fixture", enrolments: [],
-  } });
   const { transition_id: _transition, ...saved } = structuredClone(offlineFixtures.record.handback.header);
   const header: z.output<typeof downgradeCliV03.handback_record>["handback"]["header"] = saved;
   const request: DowngradeRequest = {
@@ -50,11 +48,12 @@ async function fixture(fill?: (handback: Handback) => void, existingKernelHome?:
   const record = { format: 1, handback, handback_digest: handbackDigest, consumed: null as null | {
     consumed_at_ms: number; consumer_operation_id: string;
   } };
-  const fence = new FenceStore(root, { installation, kernelHome, projectRef: "fixture", nodeId: header.node_id,
-    swarmId: header.swarm_id }, control, () => 100);
+  const scope = { installation, kernelHome, projectRef: "fixture", nodeId: header.node_id, swarmId: header.swarm_id };
+  const enrolment = enrolmentFixture(scope);
+  const fence = new FenceStore(root, scope, enrolment.control, () => 100);
   const revisions = { control: 1, mode: 1, driver: 1, worker: 1, placement: 1, policy: 1, lineage: 1 };
   await fence.initialize("kernel_primary", revisions);
-  await fence.advance(1, { phase: "requested", plan: {
+  await fence.advance(1, { phase: "requested", operatorId, plan: {
     operationId: request.operation_id, target: "shadow", expected: revisions, approvalExpiresAt: 1000,
     paramsDigest: digest({ method: "swarm.downgrade", params: request }), policyDigest: handbackDigest,
     lineageDigest: handbackDigest, differencesDigest: handbackDigest,
@@ -71,7 +70,7 @@ async function fixture(fill?: (handback: Handback) => void, existingKernelHome?:
     return bytes(record);
   });
   const run = (input: unknown = request) => consumeOfflineDowngrade(fence, 5, input, stopAndQuiesce, { downgrade, consume });
-  return { record, receipt, request, fence, stopAndQuiesce, downgrade, consume, run };
+  return { record, receipt, request, fence, enrolment, stopAndQuiesce, downgrade, consume, run };
 }
 
 it("quiesces the Driver, verifies the receipt and record, and reuses the consume ID after a lost reply", { timeout: 15_000 }, async () => {
@@ -118,7 +117,6 @@ it.each(["invalid receipt", "foreign receipt", "invalid record", "changed record
 );
 
 const allowTestStorage = async () => true;
-const operatorId = "op_00000000000000000000000001";
 
 async function fileFixture(fill?: (handback: Handback) => void, kernelHome?: string) {
   const x = await fixture(fill, kernelHome);
@@ -175,6 +173,44 @@ it("keeps the planner offline fence closed when the human CLI produces no verifi
     expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(["hello", "auth"]);
   },
 );
+
+it("reconciles an offline hand-back by its pinned row without reading the missing Workspace", { timeout: 15_000 }, async () => {
+  const record = { authority: "native", native_mode: "shadow", mode_revision: 2, driver_epoch: 2, worker_generation: 1, placement_revision: 1 };
+  const peer = await fakeKernel({
+    discovery: { versions: ["0.3"] },
+    hello(frame, connection) {
+      connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0], {
+        version: "0.3", node_id: offlineFixtures.record.handback.header.node_id,
+      }) });
+    },
+    auth(frame, connection) {
+      connection.reply({ id: frame.id, result: { principal: { kind: "operator", id: operatorId }, scopes: [] } });
+    },
+    request(frame, connection) {
+      if (frame.method !== "swarm.mode.get") throw new Error(`Unexpected request ${frame.method}`);
+      connection.reply({ id: frame.id, result: { record, policy_revision: 1, lineage_revision: 1 } });
+    },
+  });
+  const x = await fileFixture(undefined, peer.home);
+  x.enrolment.ports.placement.read.mockRejectedValue(new Error("The Workspace is missing."));
+  const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
+  const planner = new PrimaryTransition(x.fence, new EffectGate(), () => true, x.enrolment.ports);
+  await expect(planner.recover(operator)).resolves.toEqual({ state: "blocked", reason: "offline_receipt_required" });
+
+  // A driver that attached after the reviewed request makes the saved evidence insufficient.
+  record.driver_epoch = 3;
+  await expect(planner.reconcileOffline(operator, 5, x.request)).rejects.toMatchObject({ reason: "authority_changed" });
+  record.driver_epoch = 2;
+  const reconciling = await planner.reconcileOffline(operator, 5, x.request);
+  expect(reconciling).toMatchObject({ phase: "reconciling", receipt: { offline: {
+    handbackId: x.receipt.receipt_id, handbackDigest: x.receipt.handback_digest, consumerOperationId: x.consumed.consumer_operation_id,
+  } } });
+  await expect(planner.recover(operator)).resolves.toEqual({ state: "reconciling", record: reconciling });
+  await expect(planner.finish(operator, reconciling.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+  expect(x.enrolment.row()).toMatchObject({ workspaceId: "workspace", placementRevision: 4, modeRevision: 8 });
+  expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  expect(x.enrolment.ports.placement.read).not.toHaveBeenCalled();
+});
 
 it("refuses a foreign operator, a shared file, and a symlink at the offline boundary", { timeout: 15_000 }, async () => {
   const x = await fileFixture();

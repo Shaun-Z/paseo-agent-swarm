@@ -2,6 +2,7 @@ import type { KernelV03Connection } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, sessionBindingKey } from "./attachment";
 import { ContentBundles, contentDigest } from "./content-bundles";
 import type { EffectGate } from "./effect-gate";
+import type { EnrolmentPorts } from "./enrolment";
 import type { FenceStore } from "./fence-store";
 import type { WorkerGeneration } from "./generation";
 import { IntentExecutor, type IntentTarget, type NativeIntentAdapter } from "./intent-executor";
@@ -19,8 +20,8 @@ export class ManagedPrimary {
   readonly transition: PrimaryTransition;
   readonly #retention: JournalRetention;
 
-  constructor(private readonly fence: FenceStore, private readonly gate: EffectGate) {
-    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting);
+  constructor(private readonly fence: FenceStore, private readonly gate: EffectGate, enrolment?: EnrolmentPorts) {
+    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting, enrolment);
     this.#retention = new JournalRetention(gate);
   }
 

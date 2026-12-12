@@ -19,9 +19,9 @@ import { IntentExecutor, type NativeIntentAdapter } from "../../server/primary/i
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { requestReset } from "../../server/primary/reset";
 import { hostClock, settlementManifestDigest } from "../../server/primary/settlement";
-import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
+import { enrolmentFixture } from "./enrolment-fixture";
 
 const exec = promisify(execFile);
 const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
@@ -123,17 +123,14 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     const root = join(x.home, "plugin-control");
     await mkdir(root, { mode: 0o700 });
     const installation = randomUUID();
-    let controlRevision = 1;
-    const control = (): ControlSnapshot => ({ state: "ready", index: {
-      format: 1, installation, revision: controlRevision, changedAt: 0, operationId: installation, action: "fixture", enrolments: [],
-    } });
+    const scope = { installation, swarmId: x.swarm.swarm_id, projectRef: placement.project_ref,
+      nodeId: x.driver.session.nodeId, kernelHome: x.home };
+    const enrolment = enrolmentFixture(scope, { workspaceId: placement.workspace_ref, mode: "off" });
+    const { control } = enrolment;
     await initializeWorkerGenerations(root, installation);
     const worker = (await WorkerGeneration.start(root, control()))!;
     const gate = new EffectGate(Date.now, worker);
-    const fence = new FenceStore(root, {
-      installation, swarmId: x.swarm.swarm_id, projectRef: placement.project_ref,
-      nodeId: x.driver.session.nodeId, kernelHome: x.home,
-    }, control);
+    const fence = new FenceStore(root, scope, control);
     const baseline = await fence.initialize(x.mode.record.native_mode, {
       control: 1, mode: x.mode.record.mode_revision, driver: x.mode.record.driver_epoch,
       worker: x.mode.record.worker_generation, placement: x.mode.record.placement_revision,
@@ -141,7 +138,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     });
     const commit = { operation_id: begin.operation_id, bindings: [] };
     let driverSignal: AbortSignal | undefined;
-    const planner = new PrimaryTransition(fence, gate, () => !driverSignal || driverSignal.aborted);
+    const planner = new PrimaryTransition(fence, gate, () => !driverSignal || driverSignal.aborted, enrolment.ports);
     const blocking = await planner.plan(operator, baseline.revision, {
       operationId: begin.operation_id, target: "kernel_primary", expected: baseline.revisions,
       approvalExpiresAt: sample.wallMs + 60_000, paramsDigest: transitionCommitPlanDigest(commit),
@@ -341,7 +338,8 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
 
     const mode = await operator.request("swarm.mode.get", x.swarm);
     // Another Swarm updated the host-wide control index after this fence was published.
-    controlRevision++;
+    enrolment.bump();
+    const controlRevision = enrolment.revision();
     const stable = await fence.read();
     expect(stable).toEqual(activeFence);
     const reviewed = {
@@ -372,7 +370,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
       operationId: rollback.operation_id, target: "shadow", expected: reviewed,
       approvalExpiresAt: close + 60_000,
       paramsDigest: contentDigest(serializeObject({ method: "swarm.downgrade", params: offline }, FRAME_MAX, true)),
-      policyDigest: approved.policy_digest, lineageDigest: digest, differencesDigest: digest,
+      policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
     }, { closedAt: close, deadline: close + 60_000 });
     const drain = await planner.begin(operator, blocked.revision, rollback);
     expect(drain.manifest_count).toBe(2);
@@ -434,5 +432,14 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     expect(execute).toHaveBeenCalledTimes(1);
     expect(handback.consumed?.consumer_operation_id).toBe(consumer);
     await expect(fence.read()).resolves.toEqual(awaiting);
+
+    const reconciling = await planner.reconcileOffline(operator, awaiting.revision, offline);
+    expect(reconciling).toMatchObject({ phase: "reconciling", receipt: { offline: { handbackId: metadata.receipt_id } } });
+    const { modeRevision } = enrolment.row();
+    await expect(planner.finish(operator, reconciling.revision, async () => true)).resolves.toMatchObject({
+      phase: "stable", mode: "shadow", revisions: { mode: reviewed.mode + 1, driver: reviewed.driver + 1 },
+    });
+    expect(enrolment.row()).toMatchObject({ mode: "shadow", modeRevision: modeRevision + 2 });
+    expect(enrolment.row()).not.toHaveProperty("primaryFence");
   }, 100_000);
 });

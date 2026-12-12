@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
+import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { PrimaryRuntime } from "../../server/primary/runtime";
@@ -43,7 +44,8 @@ const input = { workspaceId: "wks", memberId: "lead" };
 const token = Buffer.alloc(32, 7).toString("base64url");
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 
-async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: boolean; foreign?: boolean; storage?: boolean } = {}) {
+async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: boolean; foreign?: boolean; storage?: boolean;
+  configured?: boolean } = {}) {
   const f = await createServerFixture();
   cleanups.push(f.cleanup);
   const home = await realpath(await mkdtemp(join(tmpdir(), "primary-reset-")));
@@ -70,16 +72,17 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
     signal: new AbortController().signal,
   } as KernelV03Connection));
 
+  const key = randomUUID();
   let fence: FenceStore | undefined;
   if (mode !== "off") {
     await store.initialize(paseo);
     const index = await store.update(paseo, 0, { id: randomUUID(), action: "test" }, draft => {
-      draft.enrolments.push({ key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: "team",
-        definition: ".agents/swarms/research.yaml", mode: "shadow", modeRevision: 0, placementRevision: 0, nodeId,
+      draft.enrolments.push({ key, projectId: "prj_1", workspaceId: "wks", teamId: "team",
+        definition: ".agents/swarms/research.yaml", mode: "shadow", modeRevision: 5, placementRevision: 3, nodeId,
         kernelProjectId: `proj_${suffix}`, swarmId, baselineRevision: 0, baselineTrusted: true,
         primaryFence: mode === "primary" ? true : undefined });
     });
-    if (mode === "primary") {
+    if (mode === "primary" || options.configured) {
       const kernelHome = join(home, "primary-kernel");
       const operatorTokenPath = join(home, "operator.token");
       const binaryPath = join(home, "kernel-bin");
@@ -88,6 +91,9 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
       await writeFile(operatorTokenPath, `${token}\n`, { mode: 0o600 });
       await writeFile(binaryPath, "fixture executable", { mode: 0o700 });
       await initializeWorkerGenerations(paths.control, index.installation);
+    }
+    if (mode === "primary") {
+      const kernelHome = values.kernelHome!;
       const installation = options.foreign ? randomUUID() : index.installation;
       fence = new FenceStore(paths.control, { installation, projectRef: "prj_1", swarmId, nodeId, kernelHome }, () => ({
         state: "ready", index: { ...index, installation },
@@ -97,7 +103,7 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
       });
     }
   }
-  return { f, paths, home, values, storage, runtime, open, request, session, authority, fence };
+  return { f, paths, home, values, storage, runtime, open, request, session, authority, fence, store, key };
 }
 
 describe("Reset authority preflight", { timeout: 15_000 }, () => {
@@ -109,7 +115,8 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     } }) }, x.paths, x.storage, resolveResetHost);
     await expect(resetResearchMember(input, x.f.ctx, runtime)).rejects.toMatchObject({ reason: "reset_not_wired" });
     const plan = vi.fn();
-    await expect(runtime.withTransition("wks", x.f.ctx.paseo, plan)).rejects.toMatchObject({ reason: "reset_not_wired" });
+    await expect(runtime.withCutover("wks", x.f.ctx.paseo, plan)).rejects.toMatchObject({ reason: "transition_not_wired" });
+    await expect(runtime.withHandback(x.key, x.f.ctx.paseo, plan)).rejects.toMatchObject({ reason: "transition_not_wired" });
     expect(resolveResetHost).not.toHaveBeenCalled();
     expect(plan).not.toHaveBeenCalled();
     expect(x.open).toHaveBeenCalledOnce();
@@ -163,7 +170,7 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     const x = await fixture("primary");
     const record = await x.fence!.read();
     const digest = `sha256:${hash("plan")}`;
-    await x.fence!.advance(record.revision, { phase: "requested", plan: { operationId: randomUUID(), paramsDigest: digest,
+    await x.fence!.advance(record.revision, { phase: "requested", operatorId: `op_${suffix}`, plan: { operationId: randomUUID(), paramsDigest: digest,
       target: "shadow", expected: record.revisions, approvalExpiresAt: Date.now() + 60_000, policyDigest: digest,
       lineageDigest: digest, differencesDigest: digest } });
     await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "transition_in_progress" });
@@ -384,5 +391,125 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     }
     expect(x.f.creates).toEqual([]);
     expect(x.f.sends).toEqual([]);
+  });
+});
+
+// The entry points stay disabled. These tests reach the private implementation behind their activation check.
+describe("authority transition entry points", { timeout: 20_000 }, () => {
+  async function transitionFixture(mode: "shadow" | "primary") {
+    const x = await fixture(mode, { configured: true });
+    const { paseo } = x.f.ctx;
+    const writer = controlEnrolmentWriter(x.store, paseo);
+    const publish = vi.fn<EnrolmentPorts["writer"]["publish"]>((...args) => writer.publish(...args));
+    const read = vi.fn<EnrolmentPorts["placement"]["read"]>(async ({ projectId, teamId, definition, workspaceId }) =>
+      ({ projectId, teamId, definition, workspaceId, claimed: false }));
+    if (mode === "shadow") {
+      const { placement: _placement, ...record } = x.authority.record;
+      x.authority.record = { ...record, authority: "native", native_mode: "off", mode_revision: 0, placement_revision: 0, driver_epoch: 0 };
+    }
+    const route = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
+      x.paths, x.storage, undefined, { writer: { publish }, placement: { read } });
+    const row = async () => {
+      const snapshot = await x.store.refresh(paseo);
+      if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+      return snapshot.index.enrolments.find(item => item.key === x.key)!;
+    };
+    return { ...x, paseo, publish, read, route, row };
+  }
+
+  it("protects the row first, bootstraps from kernel counters and reopens native Reset after a verified cancel", async () => {
+    const x = await transitionFixture("shadow");
+    const route = x.route();
+    const cutover = async () => {
+      const recovered = await route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo,
+        (planner, connection) => planner.recover(connection));
+      if (recovered?.state !== "stable") throw new Error("The fixture fence is not stable.");
+      return recovered;
+    };
+    const first = await cutover();
+    // The local counters are nonzero while the kernel has never switched this Swarm.
+    expect(first.record).toMatchObject({ revision: 1, mode: "shadow", revisions: { mode: 0, placement: 0, control: 2 } });
+    expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 6, placementRevision: 3 });
+    await expect(route.beforeReset("wks", x.paseo, "lead")).rejects.toMatchObject({ reason: "revision_mismatch" });
+
+    // Reusing the protected row creates no second fence or row write.
+    expect((await cutover()).record).toEqual(first.record);
+    expect(x.publish).toHaveBeenCalledOnce();
+
+    await route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, (planner, connection) => planner.cancel(connection, 1));
+    expect(await x.row()).toMatchObject({ modeRevision: 7, placementRevision: 3 });
+    expect(await x.row()).not.toHaveProperty("primaryFence");
+    await expect(route.beforeReset("wks", x.paseo, "lead")).resolves.toBeUndefined();
+    await expect(x.route().beforeReset("wks", x.paseo, "lead")).resolves.toBeUndefined();
+
+    expect((await cutover()).record).toMatchObject({ revision: 3, phase: "stable" });
+    expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 8 });
+  });
+
+  it.each(["before", "after"] as const)("recovers from a crash %s the protection write lands", async moment => {
+    const x = await transitionFixture("shadow");
+    const writer = controlEnrolmentWriter(x.store, x.paseo);
+    x.publish.mockImplementationOnce(async (...args) => {
+      if (moment === "after") await writer.publish(...args);
+      throw new Error("fixture crash");
+    });
+    const work = vi.fn(async () => "open");
+    const cutover = () => x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
+    await expect(cutover()).rejects.toMatchObject({ code: "primary_unavailable" });
+    expect(work).not.toHaveBeenCalled();
+    const names = () => readdir(x.paths.control).then(entries => entries.filter(name => name.startsWith("fence-")));
+    expect(await names()).toEqual([]);
+    expect((await x.row()).primaryFence).toBe(moment === "after" ? true : undefined);
+    if (moment === "after") {
+      await expect(x.route().beforeReset("wks", x.paseo, "lead")).rejects.toMatchObject({ reason: "fence_missing" });
+    }
+    await expect(cutover()).resolves.toBe("open");
+    expect(await names()).toHaveLength(1);
+    expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 6 });
+  });
+
+  it("refuses to bootstrap a managed Swarm whose fence is missing, and leaves its row unprotected", async () => {
+    const x = await transitionFixture("shadow");
+    x.authority.record.mode_revision = 2;
+    const work = vi.fn();
+    await expect(x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work)).rejects.toMatchObject({ reason: "fence_missing" });
+    expect(work).not.toHaveBeenCalled();
+    expect(x.publish).not.toHaveBeenCalled();
+    expect(await x.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("opens a hand-back by enrolment key without resolving a Workspace", async () => {
+    const x = await transitionFixture("primary");
+    x.read.mockRejectedValue(new Error("The Workspace is missing."));
+    // The inventory for path checks still runs, but the archived Workspace is no longer in it.
+    vi.spyOn(x.paseo.workspaces, "list").mockResolvedValue({ entries: [] } as never);
+    const open = (key: string) => x.route()["runTransition"]("handback", { key }, x.paseo,
+      (planner, connection) => planner.recover(connection));
+    await expect(open(x.key)).resolves.toMatchObject({ state: "stable", record: { mode: "kernel_primary" } });
+    await expect(open(randomUUID())).rejects.toMatchObject({ reason: "fence_missing" });
+    expect(x.read).not.toHaveBeenCalled();
+    expect(x.publish).not.toHaveBeenCalled();
+  });
+
+  it("keeps Reset open across another Swarm's edit during IPC and refuses a change to its own row", async () => {
+    const x = await transitionFixture("primary");
+    const bump = async (own: boolean) => {
+      const snapshot = await x.store.refresh(x.paseo);
+      if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+      await x.store.update(x.paseo, snapshot.index.revision, { id: randomUUID(), action: "test" }, index => {
+        if (own) index.enrolments[0]!.modeRevision++;
+      });
+    };
+    for (const [own, reason] of [[false, "reset_not_wired"], [true, "revision_mismatch"]] as const) {
+      x.request.mockImplementationOnce(async () => { await bump(own); return x.authority; });
+      await expect(x.route().beforeReset("wks", x.paseo, "lead")).rejects.toMatchObject({ reason });
+    }
+  });
+
+  it("checks kernel placement references against the enrolled Project and Workspace", async () => {
+    const x = await transitionFixture("primary");
+    x.authority.record.placement = { project_ref: "prj_1", workspace_ref: "elsewhere" };
+    await expect(x.route().beforeReset("wks", x.paseo, "lead")).rejects.toMatchObject({ reason: "revision_mismatch" });
+    await expect(x.route()["runTransition"]("handback", { key: x.key }, x.paseo, vi.fn())).rejects.toMatchObject({ reason: "revision_mismatch" });
   });
 });

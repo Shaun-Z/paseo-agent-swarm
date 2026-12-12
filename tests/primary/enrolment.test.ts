@@ -1,0 +1,661 @@
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
+import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
+import { contentDigest } from "../../server/primary/content-bundles";
+import { EffectGate } from "../../server/primary/effect-gate";
+import { enrolmentDigest, planRowWrite, type EnrolmentWriter } from "../../server/primary/enrolment";
+import { FenceStore, type FencePlan, type FenceRecord, type FenceRevisions } from "../../server/primary/fence-store";
+import { settlementManifestDigest, hostClock } from "../../server/primary/settlement";
+import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
+import type { Enrolment } from "../../server/shadow/control-store";
+import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
+import { enrolmentFixture, enrolmentRow } from "./enrolment-fixture";
+
+const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
+const digest = "sha256:" + "a".repeat(64);
+const operationId = "reviewed-switch";
+const transitionId = "trn_" + suffix;
+const handbackId = "hbk_" + suffix;
+const placement = { project_ref: "project", workspace_ref: "workspace" };
+const swarm = { swarm_id: swarmId };
+const commit = { operation_id: operationId, bindings: [] };
+const emptyManifest = settlementManifestDigest([]);
+const verified = async () => true;
+type Authority = KernelV03Result<"swarm.mode.get">;
+
+/** A kernel with one Swarm and real revision arithmetic for both directions. */
+async function kernel(primary: boolean) {
+  const state: Authority = {
+    record: primary
+      ? { authority: "kernel", native_mode: "off", mode_revision: 1, driver_epoch: 4, worker_generation: 2, placement_revision: 1, placement }
+      : { authority: "native", native_mode: "off", mode_revision: 0, driver_epoch: 0, worker_generation: 0, placement_revision: 0 },
+    policy_revision: 3, lineage_revision: 2,
+  };
+  const operations = new Map<string, { status: "committed"; params_digest: string; result: Record<string, unknown> }>();
+  let header: Record<string, unknown> | undefined;
+  let definitionDigest = digest;
+  let policyDigest = digest;
+  let instance = "inst_" + suffix;
+  let lose: { method: string; committed: boolean } | undefined;
+  let refuseNext: string | undefined;
+  const peer = await fakeKernel({
+    discovery: { versions: ["0.3"] },
+    hello(frame, connection) {
+      connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0],
+        { version: "0.3", kernel_instance_id: instance }) });
+    },
+    request(frame, connection) {
+      const refuse = (reason: string) => connection.reply({ id: frame.id, error: { code: "conflict", message: "Fixture refusal", data: { reason } } });
+      const key = (method: string, id: unknown) => `${method}:${String(id)}`;
+      const lost = lose?.method === frame.method ? lose : undefined;
+      if (lost) lose = undefined;
+      if (lost && !lost.committed) return connection.socket.destroy();
+      if (refuseNext === frame.method) {
+        refuseNext = undefined;
+        return refuse("revision_mismatch");
+      }
+      const committed = (result: Record<string, unknown>) => {
+        operations.set(key(frame.method, frame.params.operation_id), { status: "committed", result,
+          params_digest: contentDigest(serializeObject({ method: frame.method, params: frame.params }, FRAME_MAX, true)) });
+        if (lost) return connection.socket.destroy();
+        connection.reply({ id: frame.id, result });
+      };
+      const { record } = state;
+      switch (frame.method) {
+        case "swarm.mode.get": return connection.reply({ id: frame.id, result: state });
+        case "operation.lookup": return connection.reply({ id: frame.id, result:
+          operations.get(key(String(frame.params.method), frame.params.operation_id)) ?? { status: "absent" } });
+        case "policy.get": return connection.reply({ id: frame.id, result: {
+          revision: state.policy_revision, digest: definitionDigest, policy_digest: policyDigest, committed_at_ms: 1, policy: {
+            format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
+            members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
+          } } });
+        case "swarm.mode.begin": {
+          const params = frame.params as KernelV03Params<"swarm.mode.begin">;
+          const phase = params.to === "kernel" ? "fencing_in" : "draining_out";
+          record.transition = { transition_id: transitionId, operation_id: params.operation_id, from: record.authority, to: params.to,
+            phase, started_at_ms: Date.now(), drain_deadline_ms: Date.now() + 60_000 };
+          return committed({ transition_id: transitionId, phase, drain_deadline_ms: record.transition.drain_deadline_ms,
+            manifest_digest: emptyManifest, manifest_count: 0, driver_epoch: record.driver_epoch });
+        }
+        case "swarm.mode.manifest": return connection.reply({ id: frame.id, result: {
+          transition_id: transitionId, to: "native", phase: "draining_out", manifest_digest: emptyManifest, manifest_count: 0, items: [],
+          as_of: { mode_revision: record.mode_revision, policy_revision: state.policy_revision, lineage_revision: state.lineage_revision,
+            placement_revision: record.placement_revision, driver_epoch: record.driver_epoch, read_at_ms: 1 },
+        } });
+        case "swarm.mode.abort":
+          if (!record.transition) return refuse("transition_closed");
+          delete record.transition;
+          return committed({ mode_revision: record.mode_revision });
+        case "swarm.mode.commit": {
+          const { transition } = record;
+          if (!transition) return refuse("transition_closed");
+          const native = transition.to === "native";
+          const before = structuredClone(state);
+          record.authority = transition.to;
+          if (native) record.native_mode = "shadow";
+          else {
+            record.placement = placement;
+            record.placement_revision++;
+            state.policy_revision++;
+          }
+          record.mode_revision++;
+          record.driver_epoch++;
+          state.last_transition = { ...transition, phase: "committed", committed_at_ms: Date.now() };
+          delete record.transition;
+          const change = (field: "mode_revision" | "placement_revision" | "driver_epoch") =>
+            ({ before: before.record[field], after: record[field] });
+          if (native) header = { handback_id: handbackId, node_id: nodeId, kernel_version: "0.3.0", swarm_id: swarmId,
+            transition_id: transitionId, offline: false, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest,
+            revisions: { mode_revision: change("mode_revision"), placement_revision: change("placement_revision"),
+              driver_epoch: change("driver_epoch"), policy_revision: { before: before.policy_revision, after: state.policy_revision },
+              lineage_revision: { before: before.lineage_revision, after: state.lineage_revision } } };
+          return committed({ mode_revision: record.mode_revision, policy_revision: state.policy_revision,
+            lineage_revision: state.lineage_revision, driver_epoch: record.driver_epoch, sessions: [], settled: [],
+            ...(native && { handback_id: handbackId, handback_digest: digest }) });
+        }
+        case "swarm.handback.get": return connection.reply({ id: frame.id, result: { handback_digest: digest, header } });
+        default: throw new Error(`Unexpected request ${frame.method}`);
+      }
+    },
+  });
+  return { peer, state, operations,
+    lose(method: string, committed: boolean) { lose = { method, committed }; },
+    refuseOnce(method: string) { refuseNext = method; },
+    async restart() {
+      instance = "inst_" + suffix.slice(0, -1) + "1";
+      await writeFile(peer.file, JSON.stringify({ ...peer.discovery, kernel_instance_id: instance }), { mode: 0o600 });
+    },
+    changeDefinition() { definitionDigest = "sha256:" + "b".repeat(64); },
+    /** Stop All commits a narrower policy under the same plugin definition digest (SPEC 14.9). */
+    stopAll() {
+      policyDigest = "sha256:" + "c".repeat(64);
+      state.policy_revision++;
+      state.lineage_revision++;
+    },
+    patchHeader(patch: Record<string, unknown>) { header = { ...header, ...patch }; } };
+}
+
+async function fixture(primary = false, row: Partial<Enrolment> = {}) {
+  const root = await mkdtemp(join(tmpdir(), "primary-enrolment-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const server = await kernel(primary);
+  const scope = { installation, swarmId, nodeId, projectRef: "project", kernelHome: server.peer.home };
+  const enrolment = enrolmentFixture(scope, row);
+  const live = (): FenceRevisions => {
+    const { record, policy_revision, lineage_revision } = server.state;
+    return { control: enrolment.revision(), mode: record.mode_revision, driver: record.driver_epoch, worker: record.worker_generation,
+      placement: record.placement_revision, policy: policy_revision, lineage: lineage_revision };
+  };
+  let writer: EnrolmentWriter = enrolment.ports.writer;
+  // A fresh store and planner stand for a new plugin process.
+  const open = () => {
+    const fence = new FenceStore(root, scope, enrolment.control);
+    return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true,
+      { placement: enrolment.ports.placement, writer: { publish: (...args) => writer.publish(...args) } }) };
+  };
+  const { fence, planner } = open();
+  await fence.initialize(primary ? "kernel_primary" : enrolment.row().mode, live());
+  const sample = hostClock().sample();
+  const barrier = { closedAt: sample.wallMs, deadline: sample.wallMs + 60_000 };
+  const connect = () => server.peer.client({ versions: ["0.3"], role: "operator" }).openV03();
+
+  const plan = (target: FencePlan["target"] = primary ? "shadow" : "kernel_primary", operation = operationId): FencePlan => ({
+    operationId: operation, target, expected: live(), approvalExpiresAt: barrier.deadline,
+    paramsDigest: transitionCommitPlanDigest(commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest });
+  const begin = ({ expected, target }: FencePlan): KernelV03Params<"swarm.mode.begin"> => ({
+    ...swarm, operation_id: operationId, expected_mode_revision: expected.mode, expected_policy_revision: expected.policy,
+    expected_lineage_revision: expected.lineage, expected_placement_revision: expected.placement, expected_driver_epoch: expected.driver,
+    drain_timeout_ms: 60_000,
+    host: { control_revision: expected.control, worker_ref: "fixture", barrier: { closed_at_ms: barrier.closedAt, workers_quiesced: true } },
+    ...(target === "kernel_primary" ? { to: "kernel", manifest_count: 0, manifest_digest: emptyManifest, drivers: [], import: [],
+      parentless_generated: [], placement, confirmed_differences: [], resulting_policy_digest: digest } : { to: "native", native_mode: target }),
+  });
+  const native = { lookup: async () => ({ state: "unknown" as const }), execute: async () => ({ state: "unknown" as const }) };
+
+  /** Run the switch through one named step, calling `between` before every later step. */
+  async function advance(until: "blocking" | "begun" | "settling" | "reconciling", between: (step: string) => void = () => {}) {
+    const connection = await connect();
+    const reviewed = plan();
+    between("plan");
+    // The review itself must use the current host revision.
+    let record: FenceRecord = await planner.plan(connection, (await fence.read()).revision, { ...reviewed, expected: live() }, barrier);
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    if (until === "blocking") return { connection, record };
+    between("begin");
+    const begun = await planner.begin(connection, record.revision, begin(record.plan));
+    if (until === "begun") return { connection, record };
+    between("settle");
+    record = primary ? await planner.prepareHandback(connection, record.revision, digest)
+      : await planner.settleNative(connection, record.revision, begun, sample, [], native, () => true, digest);
+    if (until === "settling") return { connection, record };
+    between("commit");
+    const result = await planner.commit(connection, record.revision, { ...commit, transition_id: transitionId });
+    if (result.state !== "reconciling") throw new Error(`The fixture commit ended ${result.state}.`);
+    return { connection, record: result.record };
+  }
+  return { ...server, root, scope, enrolment, live, fence, planner, open, connect, plan, begin, advance, barrier,
+    setWriter(next: EnrolmentWriter) { writer = next; } };
+}
+
+const snapshot = async (fence: FenceStore) => Promise.all((await readdir(fence.directory)).sort()
+  .map(async name => [name, name.endsWith(".checkpoint") || name === "current.json" ? await readFile(join(fence.directory, name), "utf8") : ""]));
+
+// Every step writes real checkpoints with file and directory fsyncs.
+describe("primary enrolment binding", { timeout: 20_000 }, () => {
+  it("covers every authority field and ignores window and baseline bookkeeping", () => {
+    const scope = { installation, projectRef: "project", swarmId, nodeId };
+    const row = enrolmentRow(scope);
+    const original = enrolmentDigest(installation, row);
+    const ignored = { baselineRevision: 9, baselineTrusted: false, baselineDigest: digest, appliedSourceDigest: digest,
+      window: { id: "win_" + suffix, openedAt: 1, controlRevision: 1 } };
+    expect(enrolmentDigest(installation, { ...row, ...ignored })).toBe(original);
+    const changes: Partial<Enrolment>[] = [
+      { projectId: "other" }, { workspaceId: "other" }, { teamId: "other" }, { definition: "other" }, { mode: "off" },
+      { modeRevision: 8 }, { placementRevision: 5 }, { primaryFence: undefined }, { retired: true },
+      { swarmId: "swarm_1" + suffix.slice(1) }, { nodeId: "node_1" + suffix.slice(1) }, { kernelProjectId: "proj_1" + suffix.slice(1) },
+    ];
+    const digests = changes.map(change => enrolmentDigest(installation, { ...row, ...change }));
+    expect(new Set([original, ...digests, enrolmentDigest("e7e44a49-1e6d-4b3a-8c52-0f0b0f6f5f10", row)]).size).toBe(changes.length + 2);
+  });
+
+  it("publishes a predeclared row once, retries an unrelated edit and refuses any other predecessor", async () => {
+    const x = enrolmentFixture({ installation, projectRef: "project", swarmId, nodeId });
+    const { write } = planRowWrite(installation, x.row(), { mode: "off" });
+    // Another Swarm wins the first revision race.
+    x.store.refresh.mockImplementationOnce(async () => {
+      const stale = x.control();
+      x.bump();
+      return stale;
+    });
+    await x.ports.writer.publish(x.row().key, write);
+    expect(x.row()).toMatchObject({ mode: "off", modeRevision: 8 });
+    expect(x.store.update).toHaveBeenCalledTimes(2);
+    const revision = x.revision();
+    await x.ports.writer.publish(x.row().key, write);
+    expect(x.revision()).toBe(revision);
+
+    const { write: next } = planRowWrite(installation, x.row(), { mode: "shadow" });
+    x.edit(row => { row.modeRevision++; });
+    await expect(x.ports.writer.publish(x.row().key, next)).rejects.toMatchObject({ reason: "fence_changed" });
+    x.store.update.mockRejectedValue(new Error("fixture disk failure"));
+    const { write: failing } = planRowWrite(installation, x.row(), { mode: "shadow" });
+    await expect(x.ports.writer.publish(x.row().key, failing)).rejects.toThrow("fixture disk failure");
+  });
+
+  it("cuts over a Swarm with earlier local changes while other Swarms edit the index, without writing its row", async () => {
+    const x = await fixture();
+    const before = structuredClone(x.enrolment.row());
+    const steps: string[] = [];
+    const { connection, record } = await x.advance("reconciling", step => { steps.push(step); x.enrolment.bump(); });
+    expect(steps).toEqual(["plan", "begin", "settle", "commit"]);
+    x.enrolment.bump();
+    const stable = await x.planner.finish(connection, record.revision, verified);
+    expect(stable).toMatchObject({ phase: "stable", mode: "kernel_primary", revisions: { mode: 1, placement: 1, control: x.enrolment.revision() },
+      binding: { key: before.key } });
+    expect(stable).not.toHaveProperty("release");
+    expect(x.enrolment.row()).toEqual(before);
+    expect(x.enrolment.store.update).not.toHaveBeenCalled();
+    const sent = x.peer.received[0]!.frames.find(frame => frame.method === "swarm.mode.begin");
+    expect(sent?.params.host).toMatchObject({ control_revision: "plan" in record ? record.plan.expected.control : undefined });
+  });
+
+  describe.each([false, true])("from kernel authority: %s", primary => {
+    it.each(["blocking", "begun", "settling", "reconciling"] as const)(
+      "refuses the next step at %s after this Swarm's row changes, even when the change is reverted", async phase => {
+        const x = await fixture(primary);
+        const { connection, record } = await x.advance(phase);
+        x.enrolment.edit(row => { row.mode = "off"; row.modeRevision++; });
+        x.enrolment.edit(row => { row.mode = "shadow"; row.modeRevision++; });
+        const before = await snapshot(x.fence);
+        const sent = x.peer.received[0]!.frames.length;
+        const refused = { reason: "fence_changed" };
+        if (phase === "blocking" && "plan" in record) {
+          await expect(x.planner.begin(connection, record.revision, x.begin(record.plan))).rejects.toMatchObject(refused);
+        } else if (phase === "reconciling") {
+          await expect(x.planner.finish(connection, record.revision, verified)).rejects.toMatchObject(refused);
+        } else if (phase === "settling") {
+          await expect(x.planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject(refused);
+        }
+        await expect(x.planner.cancel(connection, record.revision)).rejects.toMatchObject(refused);
+        await expect(x.planner.recover(connection)).resolves.toEqual({ state: "blocked", reason: "fence_changed" });
+        expect(await snapshot(x.fence)).toEqual(before);
+        expect(x.peer.received[0]!.frames).toHaveLength(sent);
+      });
+  });
+
+  it("refuses a lower host revision than one it has already witnessed", async () => {
+    const x = await fixture();
+    const old = x.enrolment.index();
+    const { connection, record } = await x.advance("settling", () => { x.enrolment.bump(); });
+    x.enrolment.replace(old);
+    await expect(x.planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject({ reason: "fence_changed" });
+    await expect(x.open().fence.read()).rejects.toMatchObject({ reason: "fence_changed" });
+  });
+
+  it("refuses another Operator and a review without the protection flag", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("begun");
+    const foreign = { ...connection, session: { ...connection.session, principal: { kind: "operator" as const, id: "op_1" + suffix.slice(1) } } };
+    await expect(x.planner.cancel(foreign, record.revision)).rejects.toMatchObject({ reason: "fence_changed" });
+    await expect(x.planner.recover(foreign)).resolves.toEqual({ state: "blocked", reason: "foreign_operator" });
+
+    const unprotected = await fixture(false, { primaryFence: undefined });
+    await expect(unprotected.advance("blocking")).rejects.toMatchObject({ reason: "fence_changed" });
+    await expect(unprotected.fence.read()).resolves.toMatchObject({ phase: "stable", revision: 1 });
+  });
+
+  it("keeps an older in-flight checkpoint without a binding closed, and binds an older stable one at review", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("settling");
+    const names = Array.from({ length: record.revision }, (_, index) => `${index + 1}.checkpoint`);
+    let previous: string | null = null;
+    for (const name of names) {
+      const value = JSON.parse(await readFile(join(x.fence.directory, name), "utf8"));
+      delete value.record.binding;
+      const bytes: string = JSON.stringify({ previous, record: value.record });
+      await writeFile(join(x.fence.directory, name), bytes, { mode: 0o600 });
+      await writeFile(join(x.fence.directory, "current.json"), bytes, { mode: 0o600 });
+      previous = createHash("sha256").update(bytes).digest("hex");
+    }
+    const { fence, planner } = x.open();
+    const before = await snapshot(fence);
+    await expect(planner.recover(connection)).resolves.toEqual({ state: "blocked", reason: "binding_missing" });
+    await expect(planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject({ reason: "binding_missing" });
+    await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "binding_missing" });
+    expect(await snapshot(fence)).toEqual(before);
+
+    const legacy = await fixture(true);
+    expect(await legacy.fence.read()).not.toHaveProperty("binding");
+    expect((await legacy.advance("blocking")).record).toMatchObject({ binding: { version: 1, key: legacy.enrolment.row().key } });
+  });
+
+  it.each([
+    ["the selected mode and the release", "off" as const, 2],
+    ["only the release", "shadow" as const, 1],
+  ])("hands back through a drain that advanced its floors and writes %s", async (_label, mode, writes) => {
+    const window = { id: "win_" + suffix, openedAt: 1, controlRevision: 1 };
+    const x = await fixture(true, { mode, window });
+    const { connection, record } = await x.advance("reconciling", step => {
+      x.enrolment.bump();
+      if (step !== "settle") return;
+      x.state.record.driver_epoch += 2;
+      x.state.record.worker_generation++;
+      x.state.policy_revision++;
+      x.state.lineage_revision++;
+    });
+    const before = x.enrolment.revision();
+    const stable = await x.planner.finish(connection, record.revision, verified);
+    expect(stable).toMatchObject({ phase: "stable", mode: "shadow", revisions: { mode: 2, driver: 7, worker: 3, placement: 1, policy: 4, lineage: 3 } });
+    expect(stable).not.toHaveProperty("release");
+    expect(x.enrolment.revision()).toBe(before + writes);
+    expect(x.enrolment.row()).toMatchObject({ mode: "shadow", modeRevision: 7 + writes, placementRevision: 4 });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+    expect(x.enrolment.row()).not.toHaveProperty("window");
+  });
+
+  it.each([
+    [1, "before"], [1, "after"], [2, "before"], [2, "after"],
+  ] as const)("finishes a hand-back after a crash at row write %d, %s it lands", async (target, moment) => {
+    const x = await fixture(true, { mode: "off" });
+    const { connection, record } = await x.advance("reconciling");
+    let calls = 0;
+    x.setWriter({ async publish(...args) {
+      const crash = ++calls === target;
+      if (crash && moment === "before") throw new Error("fixture crash");
+      await x.enrolment.ports.writer.publish(...args);
+      if (crash) throw new Error("fixture crash");
+    } });
+    await expect(x.planner.finish(connection, record.revision, verified)).rejects.toThrow("fixture crash");
+    // The flag may clear only after the stable fence is durable.
+    const interrupted = await x.open().fence.read();
+    expect(interrupted.phase).toBe(target === 1 ? "reconciling" : "stable");
+    expect(x.enrolment.row().primaryFence).toBe(target === 2 && moment === "after" ? undefined : true);
+    x.setWriter(x.enrolment.ports.writer);
+    x.enrolment.bump();
+    const { planner } = x.open();
+    await expect(planner.recover(connection)).resolves.toMatchObject({ state: target === 1 ? "reconciling" : "stable" });
+    await expect(planner.finish(connection, interrupted.revision, verified)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).toMatchObject({ mode: "shadow", modeRevision: 9 });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("refuses a foreign row between the two hand-back writes and completes a release already followed by a local change", async () => {
+    const x = await fixture(true, { mode: "off" });
+    const { connection, record } = await x.advance("reconciling");
+    const crashAfter = (release: boolean) => x.setWriter({ async publish(...args) {
+      await x.enrolment.ports.writer.publish(...args);
+      if ((args[1].change.primaryFence === false) === release) throw new Error("fixture crash");
+    } });
+    crashAfter(false);
+    await expect(x.planner.finish(connection, record.revision, verified)).rejects.toThrow("fixture crash");
+    const landed = x.enrolment.index();
+    x.enrolment.edit(row => { row.workspaceId = "elsewhere"; row.placementRevision++; });
+    await expect(x.open().planner.finish(connection, record.revision + 1, verified)).rejects.toMatchObject({ reason: "fence_changed" });
+
+    x.enrolment.replace({ ...landed, revision: landed.revision + 2 });
+    const { fence, planner } = x.open();
+    crashAfter(true);
+    await expect(planner.finish(connection, record.revision + 1, verified)).rejects.toThrow("fixture crash");
+    x.enrolment.edit(row => { row.mode = "off"; row.modeRevision++; });
+    x.setWriter({ publish: async () => { throw new Error("The landed release was written again."); } });
+    await expect(planner.finish(connection, (await fence.read()).revision, verified)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).toMatchObject({ mode: "off", modeRevision: 10 });
+  });
+
+  it("rolls an interrupted snapshot forward but leaves an older rollback blocked", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("reconciling");
+    const stable = await x.planner.finish(connection, record.revision, verified);
+    const current = join(x.fence.directory, "current.json");
+    const checkpoint = (revision: number) => readFile(join(x.fence.directory, `${revision}.checkpoint`));
+    await writeFile(current, await checkpoint(stable.revision - 1));
+    await expect(x.open().fence.read()).rejects.toThrow("rolled back");
+    await expect(x.open().planner.recover(connection)).resolves.toEqual({ state: "stable", record: stable });
+    await expect(x.open().fence.read()).resolves.toEqual(stable);
+    const blocked = { state: "blocked", reason: "conflict" };
+    await writeFile(current, await checkpoint(stable.revision - 2));
+    await expect(x.open().planner.recover(connection)).resolves.toEqual(blocked);
+    await expect(readFile(current)).resolves.toEqual(await checkpoint(stable.revision - 2));
+    await unlink(current);
+    await expect(x.open().planner.recover(connection)).resolves.toEqual(blocked);
+    await expect(readFile(current)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("finishes a missing snapshot only after the first checkpoint", async () => {
+    const x = await fixture();
+    const connection = await x.connect();
+    const first = await x.fence.read();
+    const current = join(x.fence.directory, "current.json");
+    await unlink(current);
+    await expect(x.open().planner.recover(connection)).resolves.toEqual({ state: "stable", record: first });
+    await x.fence.advance(1, { phase: "requested", plan: x.plan(), operatorId: connection.session.principal.id });
+    await unlink(current);
+    await expect(x.open().planner.recover(connection)).resolves.toMatchObject({ state: "blocked" });
+    await expect(x.open().fence.read()).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses a hand-back whose record does not match its receipt, and requires the row writer", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("reconciling");
+    const unwired = new PrimaryTransition(x.fence, new EffectGate(), () => true);
+    await expect(unwired.finish(connection, record.revision, verified)).rejects.toMatchObject({ reason: "enrolment_not_wired" });
+    x.patchHeader({ transition_id: "trn_" + suffix.slice(0, -1) + "1" });
+    await expect(x.planner.finish(connection, record.revision, verified)).rejects.toMatchObject({ reason: "handback_mismatch" });
+    await expect(x.fence.read()).resolves.toEqual(record);
+    expect(x.enrolment.store.update).not.toHaveBeenCalled();
+  });
+
+  it("resumes an unanswered drain commit only for the same transition, policy and floors", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("settling");
+    x.lose("swarm.mode.commit", false);
+    await expect(x.planner.commit(connection, record.revision, { ...commit, transition_id: transitionId })).rejects.toMatchObject({ code: "protocol_error" });
+    const next = await x.connect();
+    const recover = () => x.open().planner.recover(next);
+    const { record: authority } = x.state;
+    authority.driver_epoch++;
+    authority.worker_generation++;
+    x.state.policy_revision++;
+    x.state.lineage_revision++;
+    await expect(recover()).resolves.toEqual({ state: "resume", operationId });
+
+    const conflict = { state: "blocked", reason: "conflict" };
+    for (const [field, value] of [["driver_epoch", 3], ["worker_generation", 1], ["mode_revision", 2], ["placement_revision", 2]] as const) {
+      const saved = authority[field];
+      authority[field] = value;
+      await expect(recover(), field).resolves.toEqual(conflict);
+      authority[field] = saved;
+    }
+    const open = authority.transition!;
+    authority.transition = { ...open, transition_id: "trn_" + suffix.slice(0, -1) + "1" };
+    await expect(recover()).resolves.toEqual(conflict);
+    authority.transition = open;
+    x.changeDefinition();
+    await expect(recover()).resolves.toEqual(conflict);
+  });
+
+  it("recovers a drain across Stop All, before and after its commit lands", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("settling");
+    const params = { ...commit, transition_id: transitionId };
+    x.lose("swarm.mode.commit", false);
+    await expect(x.planner.commit(connection, record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
+    x.stopAll();
+    const second = await x.connect();
+    await expect(x.open().planner.recover(second)).resolves.toEqual({ state: "resume", operationId });
+
+    x.lose("swarm.mode.commit", true);
+    await expect(x.open().planner.commit(second, record.revision + 1, params)).rejects.toMatchObject({ code: "protocol_error" });
+    const third = await x.connect();
+    const { planner } = x.open();
+    const recovered = await planner.recover(third);
+    if (recovered.state !== "reconciling") throw new Error(`The landed commit was not recovered: ${recovered.state}.`);
+    await expect(planner.finish(third, recovered.record.revision, verified)).resolves.toMatchObject({
+      phase: "stable", mode: "shadow", revisions: { policy: 4, lineage: 3 },
+    });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it.each(["stable", "blocking"] as const)("cancels from %s and corrects an unclaimed Workspace move in one write", async phase => {
+    const x = await fixture();
+    const connection = await x.connect();
+    if (phase === "blocking") await x.advance("blocking");
+    x.enrolment.saved.workspaceId = "moved";
+    const record = await x.fence.read();
+    if ("plan" in record) {
+      await expect(x.planner.begin(connection, record.revision, x.begin(record.plan))).rejects.toMatchObject({ reason: "placement_changed" });
+    } else {
+      await expect(x.planner.plan(connection, record.revision, x.plan(), x.barrier)).rejects.toMatchObject({ reason: "placement_changed" });
+    }
+    await expect(x.planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).toMatchObject({ workspaceId: "moved", placementRevision: 5, modeRevision: 8, mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+    expect(x.peer.received.flatMap(item => item.frames).some(frame => frame.method === "swarm.mode.begin")).toBe(false);
+  });
+
+  it.each([
+    ["another enrolment", "placement_claimed"], ["another live binding", "placement_claimed"],
+    ["a changed definition", "placement_changed"], ["a failed read", "placement_unverified"],
+  ] as const)("keeps the fence closed when a move conflicts with %s", async (conflict, reason) => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    x.enrolment.saved.workspaceId = "moved";
+    if (conflict === "another enrolment") {
+      x.enrolment.editIndex(index => { index.enrolments.push({ ...enrolmentRow({ ...x.scope, swarmId: "swarm_1" + suffix.slice(1) }),
+        key: "5c1f4f0a-0a52-4b27-9f2e-2f6a51a1d1a1", projectId: "other", workspaceId: "moved", primaryFence: undefined }); });
+    }
+    if (conflict === "another live binding") x.enrolment.saved.claimed = true;
+    if (conflict === "a changed definition") x.enrolment.saved.definition = "other.yaml";
+    if (conflict === "a failed read") x.enrolment.ports.placement.read.mockRejectedValue(new Error("fixture read failure"));
+    await expect(x.planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason });
+    await expect(x.fence.read()).resolves.toEqual(record);
+    expect(x.enrolment.row()).toMatchObject({ primaryFence: true, workspaceId: "workspace" });
+  });
+
+  it("refuses to cancel an open transition until its Operator aborts it", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("settling");
+    await expect(x.planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "transition_changed" });
+    await x.planner.abort(connection, record.revision, "fixture cancelled");
+    await x.planner.abort(connection, record.revision, "fixture cancelled");
+    expect(x.peer.received[0]!.frames.filter(frame => frame.method === "swarm.mode.abort")).toHaveLength(1);
+    await expect(x.planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).toMatchObject({ modeRevision: 8, placementRevision: 4 });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("keeps the flag and writes nothing when an aborted hand-back stays kernel-primary", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("settling");
+    await x.planner.abort(connection, record.revision, "fixture cancelled");
+    const stable = await x.planner.cancel(connection, record.revision);
+    expect(stable).toMatchObject({ phase: "stable", mode: "kernel_primary", binding: { key: x.enrolment.row().key } });
+    expect(x.enrolment.row()).toMatchObject({ primaryFence: true, modeRevision: 7 });
+    expect(x.enrolment.store.update).not.toHaveBeenCalled();
+    // The saved binding now also protects the stable kernel-primary fence.
+    x.enrolment.edit(row => { row.modeRevision++; });
+    await expect(x.fence.read()).rejects.toMatchObject({ reason: "fence_changed" });
+  });
+
+  it("lets the Operator close the kernel transition after its row changes without reopening locally", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("settling");
+    x.enrolment.edit(row => { row.modeRevision++; });
+    const before = await snapshot(x.fence);
+    await x.planner.abort(connection, record.revision, "fixture row change");
+    expect(x.state.record.transition).toBeUndefined();
+    await expect(x.planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "fence_changed" });
+    expect(await snapshot(x.fence)).toEqual(before);
+    expect(x.enrolment.row().primaryFence).toBe(true);
+  });
+
+  it("does not cancel an unanswered begin while the same kernel process may still hold it", async () => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const connection = await x.connect();
+    x.lose("swarm.mode.begin", false);
+    await expect(x.planner.begin(connection, record.revision, x.begin(record.plan))).rejects.toMatchObject({ code: "protocol_error" });
+    await expect(x.open().planner.cancel(await x.connect(), record.revision)).rejects.toMatchObject({ reason: "begin_unresolved" });
+    expect(x.enrolment.row().primaryFence).toBe(true);
+    await x.restart();
+    await expect(x.open().planner.cancel(await x.connect(), record.revision)).resolves.toMatchObject({ phase: "stable" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("leaves a kernel restart as the only way to cancel an unanswered begin after its deadline", async () => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const params = x.begin(record.plan);
+    x.lose("swarm.mode.begin", false);
+    await expect(x.planner.begin(await x.connect(), record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(x.barrier.deadline + 1);
+    onTestFinished(() => clock.mockRestore());
+    const connection = await x.connect();
+    const { planner } = x.open();
+    await expect(planner.begin(connection, record.revision, params)).rejects.toMatchObject({ reason: "transition_changed" });
+    await expect(planner.abort(connection, record.revision, "fixture deadline")).rejects.toMatchObject({ reason: "transition_changed" });
+    await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "begin_unresolved" });
+    await x.restart();
+    await expect(x.open().planner.cancel(await x.connect(), record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it.each(["cancel", "retry"] as const)("drops the attempt after a definite refusal and allows a %s in the same kernel process", async next => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const params = x.begin(record.plan);
+    x.refuseOnce("swarm.mode.begin");
+    await expect(x.planner.begin(connection, record.revision, params)).rejects.toMatchObject({ code: "conflict" });
+    expect((await readdir(x.fence.directory)).filter(name => name.startsWith("begin-"))).toEqual([]);
+    if (next === "cancel") {
+      await expect(x.planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+      expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+    } else {
+      await expect(x.planner.begin(connection, record.revision, params)).resolves.toMatchObject({ transition_id: transitionId });
+    }
+  });
+
+  it("aborts and cancels a begin that committed without an answer", async () => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    x.lose("swarm.mode.begin", true);
+    await expect(x.planner.begin(await x.connect(), record.revision, x.begin(record.plan))).rejects.toMatchObject({ code: "protocol_error" });
+    const connection = await x.connect();
+    const { planner } = x.open();
+    await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "transition_changed" });
+    await planner.abort(connection, record.revision, "fixture lost reply");
+    await expect(planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("completes an online hand-back by its pinned row when the Workspace is missing", async () => {
+    const x = await fixture(true);
+    x.enrolment.ports.placement.read.mockRejectedValue(new Error("The Workspace is missing."));
+    const { connection, record } = await x.advance("reconciling");
+    await expect(x.open().planner.finish(connection, record.revision, verified)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.ports.placement.read).not.toHaveBeenCalled();
+    expect(x.enrolment.row()).toMatchObject({ workspaceId: "workspace", placementRevision: 4, modeRevision: 8 });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("pins the plugin definition digest, not the policy digest, before a hand-back writes anything", async () => {
+    const x = await fixture(true);
+    x.stopAll();
+    const connection = await x.connect();
+    const before = await snapshot(x.fence);
+    for (const policyDigest of ["sha256:" + "c".repeat(64), "sha256:" + "d".repeat(64)]) {
+      await expect(x.planner.plan(connection, 1, { ...x.plan(), policyDigest }, x.barrier)).rejects.toMatchObject({ reason: "authority_changed" });
+    }
+    expect(await snapshot(x.fence)).toEqual(before);
+    await expect(x.planner.plan(connection, 1, x.plan(), x.barrier)).resolves.toMatchObject({ phase: "blocking" });
+  });
+});

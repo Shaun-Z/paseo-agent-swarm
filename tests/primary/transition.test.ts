@@ -11,8 +11,8 @@ import { FenceStore, type FencePlan, type FenceRevisions } from "../../server/pr
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { hostClock, readPendingNativeTransition, settlementManifestDigest, type SettlementItem } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
-import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
+import { enrolmentFixture } from "./enrolment-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const transitionId = "trn_" + suffix;
@@ -23,6 +23,8 @@ const revisions = { control: 1, mode: 0, driver: 0, worker: 0, placement: 0, pol
 const commit = { operation_id: operationId, bindings: [] };
 const nativeItem: SettlementItem = { item_ref: deliveryId, kind: "message", state: "accepted", originalId: "old-accepted",
   requestKey: "old-key", workspaceRef: "workspace", sourceRevision: 1, evidence: "native-handoff" };
+
+const placement = { project_ref: "project", workspace_ref: "workspace" };
 
 async function fixture(fromKernel = false) {
   const stableRevisions = fromKernel ? { control: 1, mode: 3, placement: 2, driver: 4, worker: 1, policy: 5, lineage: 6 } : revisions;
@@ -36,7 +38,7 @@ async function fixture(fromKernel = false) {
     expected_placement_revision: 0, expected_lineage_revision: 0, expected_driver_epoch: 0, drain_timeout_ms: 60_000,
     host: { control_revision: 1, worker_ref: "test-driver", barrier: { closed_at_ms: sample.wallMs, workers_quiesced: true } },
     manifest_count: 1, manifest_digest: settlementManifestDigest([nativeItem]), drivers: [], import: [],
-    parentless_generated: [], placement: { project_ref: "project", workspace_ref: "workspace" },
+    parentless_generated: [], placement,
     confirmed_differences: [], resulting_policy_digest: digest,
   };
   const owner = {
@@ -67,6 +69,7 @@ async function fixture(fromKernel = false) {
           return reply({
             record: { authority: committed || fromKernel ? "kernel" : "native", native_mode: "shadow", mode_revision: committed ? 1 : live.mode,
               driver_epoch: committed ? 1 : live.driver, worker_generation: live.worker, placement_revision: committed ? 1 : live.placement,
+              ...((committed || fromKernel) && { placement }),
               ...(state === "fencing_in" && { transition: { ...owner, phase: "fencing_in" } }) },
             policy_revision: committed ? 2 : live.policy, lineage_revision: committed ? 1 : live.lineage,
             ...(committed && { last_transition: { ...owner, phase: "committed", committed_at_ms: sample.wallMs + 1 } }),
@@ -91,6 +94,11 @@ async function fixture(fromKernel = false) {
           return reply(result);
         case "operation.lookup":
           return reply(failure === "receipt" ? { ...receipt, params_digest: digest } : receipt);
+        case "policy.get":
+          return reply({ revision: live.policy, digest, policy_digest: digest, committed_at_ms: 1, policy: {
+            format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
+            members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
+          } });
         case "driver.attach":
           if (fromKernel) {
             live.driver++;
@@ -101,23 +109,23 @@ async function fixture(fromKernel = false) {
       }
     },
   });
-  const control = (): ControlSnapshot => ({ state: "ready", index: {
-    format: 1, installation, revision: live.control, changedAt: 0, operationId: installation, action: "fixture", enrolments: [],
-  } });
+  const scope = { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home };
+  const enrolment = enrolmentFixture(scope);
+  const { control } = enrolment;
   await initializeWorkerGenerations(root, installation);
   const worker = (await WorkerGeneration.start(root, control()))!;
-  const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home }, control);
+  const fence = new FenceStore(root, scope, control);
   const stable = await fence.initialize(fromKernel ? "kernel_primary" : "shadow", stableRevisions);
   const gate = new EffectGate(Date.now, worker);
   let quiet = true;
-  const planner = new PrimaryTransition(fence, gate, () => quiet);
+  const planner = new PrimaryTransition(fence, gate, () => quiet, enrolment.ports);
   const plan: FencePlan = {
     operationId, target: fromKernel ? "shadow" : "kernel_primary", expected: stableRevisions, approvalExpiresAt: barrier.deadline,
     paramsDigest: transitionCommitPlanDigest(commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
   };
-  return { fence, gate, worker, peer, planner, plan, begin, barrier, sample, stable, requests, rows,
+  return { enrolment, fence, gate, worker, peer, planner, plan, begin, barrier, sample, stable, requests, rows,
     operator: () => peer.client({ versions: ["0.3"], role: "operator" }).openV03(),
-    setLive(patch: Partial<FenceRevisions>) { live = { ...live, ...patch }; },
+    setLive(patch: Partial<Omit<FenceRevisions, "control">>) { live = { ...live, ...patch }; },
     fail(next: typeof failure) { failure = next; },
     setQuiet(next: boolean) { quiet = next; } };
 }
@@ -242,7 +250,7 @@ it("plans against a newer live host control revision and refuses stale or future
   const x = await fixture(true);
   const operator = await x.operator();
   const current = x.stable.revisions.control + 1;
-  x.setLive({ control: current });
+  x.enrolment.bump();
   await expect(x.planner.plan(operator, x.stable.revision, x.plan, x.barrier))
     .rejects.toThrow("The fence plan does not match the stable record.");
   await expect(x.planner.plan(operator, x.stable.revision, {
@@ -256,8 +264,8 @@ it("plans against a newer live host control revision and refuses stale or future
 
 it.each([
   ["driver", -1], ["worker", -1], ["policy", -1], ["lineage", -1],
-  ["control", -1], ["mode", -1], ["mode", 1], ["placement", -1], ["placement", 1],
-] satisfies [keyof FenceRevisions, number][])(
+  ["mode", -1], ["mode", 1], ["placement", -1], ["placement", 1],
+] satisfies [Exclude<keyof FenceRevisions, "control">, number][])(
   "refuses a plan with %s revision delta %d against the stable fence", { timeout: 15_000 }, async (field, delta) => {
     const x = await fixture(true);
     const expected = { ...x.stable.revisions, [field]: x.stable.revisions[field] + delta };
@@ -267,6 +275,24 @@ it.each([
     await expect(x.planner.plan(operator, x.stable.revision, { ...x.plan, expected }, x.barrier))
       .rejects.toThrow("The fence plan does not match the stable record.");
     await expect(x.fence.read()).resolves.toEqual(x.stable);
-    expect(x.requests.map(frame => frame.method)).toEqual(["swarm.mode.get"]);
+    expect(x.requests.map(frame => frame.method)).toEqual(["swarm.mode.get", "policy.get"]);
   },
 );
+
+it("refuses a review one host revision below the stable fence because of the floor", { timeout: 15_000 }, async () => {
+  const x = await fixture(true);
+  const operator = await x.operator();
+  const expected = { ...x.stable.revisions, control: x.stable.revisions.control - 1 };
+  const plan = () => x.planner.plan(operator, x.stable.revision, { ...x.plan, expected }, x.barrier);
+  // At the current revision the same plan fails the review comparison.
+  await expect(plan()).rejects.toThrow("The fence plan does not match the stable record.");
+  const sent = x.requests.length;
+  const index = x.enrolment.index();
+  x.enrolment.replace({ ...index, revision: expected.control });
+  // The row is identical, so only the rolled-back host revision can refuse, also without in-memory evidence.
+  await expect(plan()).rejects.toMatchObject({ reason: "fence_changed" });
+  await expect(new FenceStore(x.fence.root, x.fence.scope, x.enrolment.control).read()).rejects.toMatchObject({ reason: "fence_changed" });
+  expect(x.requests).toHaveLength(sent);
+  x.enrolment.replace(index);
+  await expect(x.fence.read()).resolves.toEqual(x.stable);
+});

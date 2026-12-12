@@ -108,7 +108,7 @@ const maximumNativeManifest = 4_096 + 1_791;
 export async function readNativeTransitionManifest(fence: FenceStore, connection: KernelV03Connection, begin: BeginResult) {
   connection.signal.throwIfAborted();
   pinnedOperator(fence, connection);
-  const revision = fence.controlRevision();
+  const { revision } = await fence.read();
   const { transition_id, manifest_digest, manifest_count } = begin;
   if (begin.phase !== "draining_out" || manifest_count > maximumNativeManifest) throw new EffectsBlocked("manifest_mismatch");
 
@@ -130,7 +130,8 @@ export async function readNativeTransitionManifest(fence: FenceStore, connection
       cursors.clear();
       continue;
     }
-    if (connection.signal.aborted || fence.controlRevision() !== revision ||
+    if ((await fence.read()).revision !== revision) throw new EffectsBlocked("fence_changed");
+    if (connection.signal.aborted ||
         page.transition_id !== transition_id || page.to !== "native" || page.phase !== "draining_out" ||
         page.manifest_digest !== manifest_digest || page.manifest_count !== manifest_count || page.recorded !== undefined ||
         items.length + page.items.length > manifest_count) throw new EffectsBlocked("manifest_mismatch");
@@ -270,7 +271,7 @@ export class SettlementLane {
   async #checkFence(value: Manifest, connection: KernelV03Connection) {
     const local = await this.fence.read();
     if ((local.phase !== "blocking" && local.phase !== "settling") || local.plan.operationId !== value.operationId ||
-        local.revision < value.fenceRevision || this.fence.controlRevision() !== value.controlRevision ||
+        local.revision < value.fenceRevision || this.fence.controlRevision() < value.controlRevision ||
         local.barrier.closedAt !== value.sample.wallMs || local.barrier.deadline < value.cutoffMs ||
         local.plan.approvalExpiresAt < value.cutoffMs) throw new Error("The settlement fence changed.");
     const { record: kernel } = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
