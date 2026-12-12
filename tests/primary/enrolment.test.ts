@@ -25,7 +25,11 @@ const swarm = { swarm_id: swarmId };
 const commit = { operation_id: operationId, bindings: [] };
 const emptyManifest = settlementManifestDigest([]);
 const verified = async () => true;
+/** Another valid ID of the same kind. */
+const other = (id: string) => id.slice(0, -1) + "1";
+const otherDigest = "sha256:" + "b".repeat(64);
 type Authority = KernelV03Result<"swarm.mode.get">;
+type HandbackPage = Extract<KernelV03Result<"swarm.handback.get">, { header: unknown }>;
 
 /** A kernel with one Swarm and real revision arithmetic for both directions. */
 async function kernel(primary: boolean) {
@@ -36,7 +40,8 @@ async function kernel(primary: boolean) {
     policy_revision: 3, lineage_revision: 2,
   };
   const operations = new Map<string, { status: "committed"; params_digest: string; result: Record<string, unknown> }>();
-  let header: Record<string, unknown> | undefined;
+  let header: HandbackPage["header"] | undefined;
+  let changeHandback: ((page: HandbackPage) => void) | undefined;
   let definitionDigest = digest;
   let policyDigest = digest;
   let instance = "inst_" + suffix;
@@ -118,7 +123,11 @@ async function kernel(primary: boolean) {
             lineage_revision: state.lineage_revision, driver_epoch: record.driver_epoch, sessions: [], settled: [],
             ...(native && { handback_id: handbackId, handback_digest: digest }) });
         }
-        case "swarm.handback.get": return connection.reply({ id: frame.id, result: { handback_digest: digest, header } });
+        case "swarm.handback.get": {
+          const page: HandbackPage = { handback_digest: digest, header: structuredClone(header!) };
+          changeHandback?.(page);
+          return connection.reply({ id: frame.id, result: page });
+        }
         default: throw new Error(`Unexpected request ${frame.method}`);
       }
     },
@@ -137,7 +146,8 @@ async function kernel(primary: boolean) {
       state.policy_revision++;
       state.lineage_revision++;
     },
-    patchHeader(patch: Record<string, unknown>) { header = { ...header, ...patch }; } };
+    /** Change the saved hand-back as the host reads it, without changing the commit receipt. */
+    readHandbackAs(change?: (page: HandbackPage) => void) { changeHandback = change; } };
 }
 
 async function fixture(primary = false, row: Partial<Enrolment> = {}) {
@@ -198,7 +208,7 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
     if (result.state !== "reconciling") throw new Error(`The fixture commit ended ${result.state}.`);
     return { connection, record: result.record };
   }
-  return { ...server, root, scope, enrolment, live, fence, planner, open, connect, plan, begin, advance, barrier,
+  return { ...server, root, scope, enrolment, live, fence, planner, open, connect, plan, begin, advance, barrier, sample, native,
     setWriter(next: EnrolmentWriter) { writer = next; } };
 }
 
@@ -444,7 +454,7 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     const { connection, record } = await x.advance("reconciling");
     const unwired = new PrimaryTransition(x.fence, new EffectGate(), () => true);
     await expect(unwired.finish(connection, record.revision, verified)).rejects.toMatchObject({ reason: "enrolment_not_wired" });
-    x.patchHeader({ transition_id: "trn_" + suffix.slice(0, -1) + "1" });
+    x.readHandbackAs(({ header }) => { header.transition_id = other(transitionId); });
     await expect(x.planner.finish(connection, record.revision, verified)).rejects.toMatchObject({ reason: "handback_mismatch" });
     await expect(x.fence.read()).resolves.toEqual(record);
     expect(x.enrolment.store.update).not.toHaveBeenCalled();
@@ -657,5 +667,161 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     }
     expect(await snapshot(x.fence)).toEqual(before);
     await expect(x.planner.plan(connection, 1, x.plan(), x.barrier)).resolves.toMatchObject({ phase: "blocking" });
+  });
+
+  it.each([
+    ["the page digest", page => { page.handback_digest = otherDigest; }],
+    ["the header digest", ({ header }) => { header.handback_digest = otherDigest; }],
+    ["the hand-back ID", ({ header }) => { header.handback_id = other(header.handback_id); }],
+    ["the Swarm", ({ header }) => { header.swarm_id = other(header.swarm_id); }],
+    ["the node", ({ header }) => { header.node_id = other(header.node_id); }],
+    ["an offline record", ({ header }) => { header.offline = true; }],
+    ["a missing transition", ({ header }) => { delete header.transition_id; }],
+    ["the mode before", ({ header }) => { header.revisions.mode_revision.before++; }],
+    ["the mode after", ({ header }) => { header.revisions.mode_revision.after++; }],
+    ["the placement before", ({ header }) => { header.revisions.placement_revision.before++; }],
+    ["the placement after", ({ header }) => { header.revisions.placement_revision.after++; }],
+    ["the policy after", ({ header }) => { header.revisions.policy_revision.after++; }],
+    ["the lineage after", ({ header }) => { header.revisions.lineage_revision.after++; }],
+    ["the Driver epoch after", ({ header }) => { header.revisions.driver_epoch.after++; }],
+  ] satisfies [string, (page: HandbackPage) => void][])("refuses an online hand-back record that differs in %s", async (_label, change) => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("reconciling");
+    const row = structuredClone(x.enrolment.row());
+    const before = await snapshot(x.fence);
+    x.readHandbackAs(change);
+    await expect(x.planner.finish(connection, record.revision, verified)).rejects.toMatchObject({ reason: "handback_mismatch" });
+    expect(await snapshot(x.fence)).toEqual(before);
+    expect(x.enrolment.row()).toEqual(row);
+    expect(x.enrolment.store.update).not.toHaveBeenCalled();
+    // The unchanged record is accepted, so only this field caused the refusal.
+    x.readHandbackAs();
+    await expect(x.planner.finish(connection, record.revision, verified)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+  });
+
+  it.each([
+    ["before", false], ["after", false], ["before", true], ["after", true],
+  ] as const)("finishes a cancelled cutover after a crash %s its release lands (Workspace moved: %s)", async (moment, moved) => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    const { primaryFence: _flag, ...original } = structuredClone(x.enrolment.row());
+    const released = { ...original, modeRevision: 8, ...(moved && { workspaceId: "moved", placementRevision: 5 }) };
+    if (moved) x.enrolment.saved.workspaceId = "moved";
+    x.setWriter({ async publish(...args) {
+      if (moment === "after") await x.enrolment.ports.writer.publish(...args);
+      throw new Error("fixture crash");
+    } });
+    await expect(x.planner.cancel(connection, record.revision)).rejects.toThrow("fixture crash");
+
+    // The local fence is stable, but it stays closed for a new switch until the release is confirmed.
+    const { fence, planner } = x.open();
+    const interrupted = await fence.read();
+    expect(interrupted).toMatchObject({ phase: "stable", mode: "shadow", revision: record.revision + 1, release: { modeRevision: 8 } });
+    expect(x.enrolment.row()).toEqual(moment === "after" ? released : { ...original, primaryFence: true });
+    await expect(planner.plan(connection, interrupted.revision, x.plan("kernel_primary", "next-switch"), x.barrier))
+      .rejects.toMatchObject({ reason: "fence_changed" });
+
+    x.setWriter(x.enrolment.ports.writer);
+    x.enrolment.bump();
+    await expect(planner.recover(connection)).resolves.toEqual({ state: "stable", record: interrupted });
+    const stable = await planner.cancel(connection, interrupted.revision);
+    expect(stable).toMatchObject({ phase: "stable", mode: "shadow", revision: interrupted.revision + 1 });
+    expect(stable).not.toHaveProperty("release");
+    expect(x.enrolment.row()).toEqual(released);
+    expect(x.enrolment.store.update).toHaveBeenCalledOnce();
+  });
+
+  it("does not release a cancelled cutover over a row that changed after the crash", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    x.setWriter({ publish: async () => { throw new Error("fixture crash"); } });
+    await expect(x.planner.cancel(connection, record.revision)).rejects.toThrow("fixture crash");
+    x.setWriter(x.enrolment.ports.writer);
+    x.enrolment.edit(row => { row.workspaceId = "elsewhere"; row.placementRevision++; });
+    const row = structuredClone(x.enrolment.row());
+    const before = await snapshot(x.fence);
+    const { planner } = x.open();
+    await expect(planner.cancel(connection, record.revision + 1)).rejects.toMatchObject({ reason: "fence_changed" });
+    await expect(planner.recover(connection)).resolves.toEqual({ state: "blocked", reason: "fence_changed" });
+    expect(x.enrolment.row()).toEqual(row);
+    expect(await snapshot(x.fence)).toEqual(before);
+    expect(x.enrolment.store.update).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("refuses to settle an open transition after this Swarm's row changes (hand-back: %s)", async primary => {
+    const x = await fixture(primary);
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const begun = await x.planner.begin(connection, record.revision, x.begin(record.plan));
+    x.enrolment.edit(row => { row.modeRevision++; });
+    const before = await snapshot(x.fence);
+    const sent = x.peer.received[0]!.frames.length;
+    await expect(primary ? x.planner.prepareHandback(connection, record.revision, digest)
+      : x.planner.settleNative(connection, record.revision, begun, x.sample, [], x.native, () => true, digest))
+      .rejects.toMatchObject({ reason: "fence_changed" });
+    expect(await snapshot(x.fence)).toEqual(before);
+    expect(x.peer.received[0]!.frames).toHaveLength(sent);
+    expect(x.state.record.transition).toMatchObject({ transition_id: transitionId });
+  });
+
+  const begins = (x: Awaited<ReturnType<typeof fixture>>) =>
+    x.peer.received.flatMap(item => item.frames).filter(frame => frame.method === "swarm.mode.begin");
+  const attempts = async (x: Awaited<ReturnType<typeof fixture>>) =>
+    (await readdir(x.fence.directory)).filter(name => name.startsWith("begin-"));
+
+  it.each(["accepted", "refused"] as const)("sends a fresh begin after a kernel restart despite a stale attempt: %s", async outcome => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const params = x.begin(record.plan);
+    x.lose("swarm.mode.begin", false);
+    await expect(x.planner.begin(await x.connect(), record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
+    const stale = await attempts(x);
+    expect(stale).toHaveLength(1);
+
+    await x.restart();
+    const connection = await x.connect();
+    const { planner } = x.open();
+    if (outcome === "refused") {
+      x.refuseOnce("swarm.mode.begin");
+      await expect(planner.begin(connection, record.revision, params)).rejects.toMatchObject({ code: "conflict" });
+      // Only the new process's attempt is dropped. The stale one names a process that no longer runs.
+      expect(await attempts(x)).toEqual(stale);
+    } else {
+      await expect(planner.begin(connection, record.revision, params)).resolves.toMatchObject({ transition_id: transitionId });
+      expect(await attempts(x)).toHaveLength(2);
+      await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "transition_changed" });
+      await planner.abort(connection, record.revision, "fixture cancelled");
+    }
+    expect(begins(x)).toHaveLength(2);
+    await expect(planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it.each(["accepted", "refused"] as const)("retries the same begin from a new plugin process before the deadline: %s", async outcome => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const params = x.begin(record.plan);
+    x.lose("swarm.mode.begin", false);
+    await expect(x.planner.begin(await x.connect(), record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
+
+    const connection = await x.connect();
+    const { planner } = x.open();
+    if (outcome === "refused") {
+      x.refuseOnce("swarm.mode.begin");
+      await expect(planner.begin(connection, record.revision, params)).rejects.toMatchObject({ code: "conflict" });
+      // A refused retry says nothing about the first request, which this kernel process may still hold.
+      await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "begin_unresolved" });
+      expect(x.enrolment.row().primaryFence).toBe(true);
+    } else {
+      const begun = await planner.begin(connection, record.revision, params);
+      await expect(planner.settleNative(connection, record.revision, begun, x.sample, [], x.native, () => true, digest))
+        .resolves.toMatchObject({ phase: "settling" });
+    }
+    expect(await attempts(x)).toHaveLength(1);
+    const [first, second, ...rest] = begins(x);
+    expect(second?.params).toEqual(first?.params);
+    expect(rest).toEqual([]);
   });
 });

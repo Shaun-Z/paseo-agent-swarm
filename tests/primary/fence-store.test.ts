@@ -2,6 +2,7 @@ import { mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { enrolmentDigest } from "../../server/primary/enrolment";
 import { FenceStore, type FencePlan, type FenceRevisions } from "../../server/primary/fence-store";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { enrolmentFixture, operatorId } from "./enrolment-fixture";
@@ -127,7 +128,14 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
     expect(requested).toMatchObject({ revisions, plan: { expected: advanced } });
     await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "blocked", reason: "settlement_required" });
     const cancelled = await x.fence.advance(requested.revision, { phase: "cancel_preflight", operatorId });
-    expect(cancelled).toMatchObject({ ...stable, revision: requested.revision + 1 });
+    const row = x.enrolment.row();
+    const { primaryFence: _flag, ...released } = row;
+    const reviewed = enrolmentDigest(x.scope.installation, row);
+    expect(cancelled).toEqual({ ...stable, revision: requested.revision + 1,
+      binding: { version: 1, key: row.key, operatorId, digest: reviewed },
+      release: { operationId: expect.any(String), change: { primaryFence: false }, modeRevision: row.modeRevision + 1,
+        from: reviewed, to: enrolmentDigest(x.scope.installation, { ...released, modeRevision: row.modeRevision + 1 }) },
+    });
     await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "stable", record: cancelled });
   });
 

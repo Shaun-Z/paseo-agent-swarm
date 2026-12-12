@@ -468,6 +468,30 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 6 });
   });
 
+  it.each(["before", "after"] as const)("completes a cancelled cutover's release after a crash %s it lands, then protects the row again", async moment => {
+    const x = await transitionFixture("shadow");
+    const writer = controlEnrolmentWriter(x.store, x.paseo);
+    const route = x.route();
+    await route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => "open");
+    x.publish.mockImplementationOnce(async (...args) => {
+      if (moment === "after") await writer.publish(...args);
+      throw new Error("fixture crash");
+    });
+    await expect(route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo,
+      (planner, connection) => planner.cancel(connection, 1))).rejects.toMatchObject({ code: "primary_unavailable" });
+    expect(await x.row()).toMatchObject({ modeRevision: moment === "after" ? 7 : 6 });
+    const reset = x.route().beforeReset("wks", x.paseo, "lead");
+    // Native Reset reopens only once the row itself shows the release.
+    if (moment === "after") await expect(reset).resolves.toBeUndefined();
+    else await expect(reset).rejects.toMatchObject({ reason: "revision_mismatch" });
+
+    await expect(x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo,
+      (planner, connection) => planner.recover(connection))).resolves.toMatchObject({ state: "stable", record: { revision: 3 } });
+    expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 8, placementRevision: 3 });
+    // One protection, the interrupted release, its retry only if it never landed, and the new protection.
+    expect(x.publish).toHaveBeenCalledTimes(moment === "after" ? 3 : 4);
+  });
+
   it("refuses to bootstrap a managed Swarm whose fence is missing, and leaves its row unprotected", async () => {
     const x = await transitionFixture("shadow");
     x.authority.record.mode_revision = 2;
