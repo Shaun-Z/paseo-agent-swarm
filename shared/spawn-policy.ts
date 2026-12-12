@@ -10,22 +10,27 @@ export const SpawnRateStatusSchema = SpawnRateSchema.extend({
   nextAvailableAt: z.iso.datetime().nullable(),
 });
 export type SpawnRateStatus = z.infer<typeof SpawnRateStatusSchema>;
+/**
+ * Spawning never waits for the user: a request within these limits starts at once and shows in the
+ * dashboard feed; any other request is refused with its reasons. `autoApprove` keeps its saved name
+ * and now means "members with swarm.spawn may spawn". A Role still needs an explicit swarm.spawn grant.
+ */
 export const SpawnPolicySchema = z.strictObject({
-  autoApprove: z.boolean().default(false),
+  autoApprove: z.boolean().default(true),
   maxGeneratedMembers: z.number().int().nonnegative().default(6),
   maxDepth: z.number().int().nonnegative().default(2),
-  allowedProviders: z.array(SpawnProviderSchema).default([]),
+  allowedProviders: z.array(SpawnProviderSchema).default(() => [...SpawnProviderSchema.options]),
   rate: SpawnRateSchema.optional(),
 });
 export type SpawnPolicy = z.infer<typeof SpawnPolicySchema>;
 
 export const SpawnPolicyReasonSchema = z.enum(["disabled", "count", "depth", "provider", "rate"]);
 export const spawnPolicyReasonText = {
-  disabled: "Automatic spawning is disabled.",
-  count: "The active generated member limit has been reached.",
+  disabled: "Spawning is turned off for this swarm.",
+  count: "The active generated member limit has been reached. Terminate a generated member you no longer need, or continue with existing members.",
   depth: "The generated member would exceed the spawn depth limit.",
-  provider: "This provider is not enabled for automatic spawning.",
-  rate: "The automatic spawn rate limit has been reached.",
+  provider: "This provider is not allowed for spawning in this swarm.",
+  rate: "The spawn rate limit has been reached.",
 } satisfies Record<z.infer<typeof SpawnPolicyReasonSchema>, string>;
 
 export function spawnPolicyReasons(policy: SpawnPolicy, provider: string, depth: number, activeCount: number, rateUsed = 0): z.infer<typeof SpawnPolicyReasonSchema>[] {

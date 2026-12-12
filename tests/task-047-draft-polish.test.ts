@@ -59,8 +59,9 @@ function makeDraftFixture(
     setCreateError(err: Error | null) {
       createError = err;
     },
+    /** The Steward session stopped with this provider error. */
     setWaitError(agentId: string, error: string) {
-      waitResults.set(agentId, { status: "error", error });
+      Object.assign(fixture.agents.find(agent => agent.id === agentId)!, { status: "error", lastError: error });
     },
   };
 }

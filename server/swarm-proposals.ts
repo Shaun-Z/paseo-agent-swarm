@@ -9,7 +9,6 @@ import { proposalSecretIssues } from "../shared/swarm-proposal";
 import { projectFileInfo, projectImportText } from "./project-files";
 import { researchContext } from "./research-team";
 import { teamFileErrors } from "./team-directory";
-import { generatedEntries, generatedHash, generatedStore } from "./generated-layer";
 import { modelGuideProposalStatus, readProjectModelGuideSnapshot } from "./model-guide";
 import { proposalDirectory } from "./swarm-proposal-store";
 
@@ -27,18 +26,15 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     if (error.code === "ENOENT") return [];
     throw error;
   });
-  const guides = [], spawns = [];
+  const guides = [];
   for (const file of files) {
     if (!file.isFile() || !/^[\da-f-]{36}\.json$/i.test(file.name)) continue;
     const text = await projectImportText(root, `${directory}/${file.name}`);
     if (text === null) continue;
     try {
       const value: unknown = JSON.parse(text);
-      const spawn = SpawnProposalSchema.safeParse(value);
-      if (spawn.success && spawn.data.workspaceId === input.workspaceId && `${spawn.data.proposalId}.json` === file.name && !proposalSecretIssues(value).length) {
-        spawns.push(spawn.data);
-        continue;
-      }
+      // Spawning no longer asks for approval; earlier spawn requests stay on disk but are not listed.
+      if (SpawnProposalSchema.safeParse(value).success) continue;
       const guide = ModelGuideRecordSchema.safeParse(value);
       if (guide.success) {
         const { id, proposal, changes } = guide.data;
@@ -48,8 +44,6 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
     } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   }
   const validDefinition = !teamFileErrors(listing, own.file).length;
-  const store = spawns.length ? await generatedStore(root, project.id, own.team.id).catch(() => null) : null;
-  const approvals = store ? await generatedEntries(store).catch(() => []) : [];
   const guideSnapshot = validDefinition ? await readProjectModelGuideSnapshot(root).catch(() => undefined) : undefined;
   const knowledge = guideSnapshot?.guide;
   const proposals: RpcOutput<typeof researchProposalsRpc>["proposals"] = [];
@@ -58,15 +52,6 @@ export async function readSwarmProposals(input: RpcInput<typeof researchProposal
       ...record, status: await modelGuideProposalStatus(root, directory, record, validDefinition ? guideSnapshot : undefined), issues: [],
     })));
     proposals.push(...guideViews);
-  }
-  const spawnApprovals = approvals.filter(entry => entry.status === "approved" && entry.intent.workspaceId === input.workspaceId);
-  for (const record of spawns) {
-    const proposalHash = generatedHash(record);
-    const approved = spawnApprovals.some(entry => entry.intent.proposalId === record.proposalId);
-    const superseded = spawnApprovals.some(entry => entry.intent.supersededSpawnProposals?.[record.proposalId] === proposalHash);
-    proposals.push({ ...record, id: record.proposalId, issues: [], proposalHash,
-      status: !validDefinition ? "unavailable" : approved ? "approved" : superseded ? "superseded" : "pending",
-    });
   }
   proposals.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   const conflicts = validDefinition && knowledge ? modelGuideMigrationConflicts(knowledge) : [];

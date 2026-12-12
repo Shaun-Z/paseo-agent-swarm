@@ -33,7 +33,9 @@ import {
   writeCreateDraft,
 } from "../server/create-drafts";
 import { applyResearch } from "../server/research-team";
-import { startSwarmDraft, swarmDraftContext, swarmDraftStatus } from "../server/swarm-draft";
+import { cancelSwarmDraft, startSwarmDraft, swarmDraftContext, swarmDraftStatus } from "../server/swarm-draft";
+import { createStewardTools } from "../server/steward";
+import { STEWARD_SUBMIT_DRAFT_TOOL, stewardDraftFile } from "../shared/steward";
 import { en, ja, ko, zh } from "../shared/messages";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
@@ -428,41 +430,10 @@ describe("TASK-045 Server create-draft store, RPC handlers, and listing", () => 
     expect(await listCreateDrafts({}, f.ctx)).toEqual({ drafts: [], staleDrafts: [], warnings: [] });
   });
 
-  it("persists completed drafterResult inside create-draft across unmount/retry and clears it on clearCreateDraft", async () => {
+  it("keeps a submitted Steward draft across unmount, outside the public create draft, until cancel", async () => {
     const f = await createServerFixture();
     cleanups.push(f.cleanup);
     f.addWorkspace({ id: "wks-1", title: "Alpha" });
-
-    const baseAgents = f.ctx.paseo.agents;
-    const baseWorkspaces = f.ctx.paseo.workspaces;
-    let createCount = 0;
-    const waitQueue = new Map<string, Array<Record<string, unknown>>>();
-
-    (f.ctx.paseo as unknown as Record<string, unknown>).workspaces = {
-      ...baseWorkspaces,
-      ref: (wsId: string) => {
-        const ref = baseWorkspaces.ref(wsId);
-        return {
-          ...ref,
-          agents: {
-            create: async (opts: Parameters<typeof ref.agents.create>[0]) => {
-              createCount += 1;
-              const created = await ref.agents.create(opts);
-              const agent = f.agents.find(a => a.id === created.id)!;
-              if (opts.metadata) (agent as unknown as { metadata?: Record<string, unknown> }).metadata = { ...opts.metadata };
-              return created;
-            },
-          },
-        };
-      },
-    };
-    (f.ctx.paseo as unknown as Record<string, unknown>).agents = {
-      ...baseAgents,
-      ref: (id: string) => ({
-        ...baseAgents.ref(id),
-        waitForFinish: async () => waitQueue.get(id)?.shift() ?? { status: "timeout" },
-      }),
-    };
 
     const started = await startSwarmDraft(
       { workspaceId: "wks-1", goal: "Unmount replay", launch: { provider: "test", model: "m" } },
@@ -472,48 +443,35 @@ describe("TASK-045 Server create-draft store, RPC handlers, and listing", () => 
     const savedState = CreateDraftStateSchema.parse({ draft: initialDraft, step: "team", pendingDrafter: started.agentId });
     await writeCreateDraft({ workspaceId: "wks-1", state: savedState }, f.ctx);
 
-    // 1. Original session fails with unsupported output_schema -> transparently retries once -> successor finishes cleanly.
     const validOutput = {
       roles: [{ id: "anchor", name: "Anchor", promptText: "Lead." }],
       members: [{ id: "anchor-1", roleId: "anchor", launch: { provider: "test", model: "m" } }],
       orchestratorMemberId: "anchor-1",
       rationale: "Recovered after unmount.",
     };
-    waitQueue.set(started.agentId, [{ status: "error", error: "Provider does not support prompt.output_schema" }]);
-    const retryPoll = await swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, f.ctx);
-    expect(retryPoll.status).toBe("running");
-    expect(createCount).toBe(2);
-    const replacementId = retryPoll.agentId!;
+    const tool = createStewardTools({ paseo: f.ctx.paseo, agentId: started.agentId, workspaceId: "wks-1", targetKey: "workspace:wks-1" })
+      .find(entry => entry.name === STEWARD_SUBMIT_DRAFT_TOOL)!;
+    expect((await tool.execute(validOutput, { agent: { id: started.agentId, workspaceId: "wks-1" } } as never)).isError).toBeFalsy();
 
-    waitQueue.set(replacementId, [{ status: "finished", lastMessage: JSON.stringify(validOutput) }]);
-    const donePoll = await swarmDraftStatus({ workspaceId: "wks-1", agentId: replacementId }, f.ctx);
-    expect(donePoll.status).toBe("done");
-    expect(donePoll.draft).toEqual(validOutput);
-
-    // Public readCreateDraft returns clean state without exposing drafterResult; writeCreateDraft retains drafterResult.
-    const publicRead = await readCreateDraft({ workspaceId: "wks-1" }, f.ctx);
-    expect(publicRead).toEqual({ state: savedState });
-    await writeCreateDraft({
-      workspaceId: "wks-1",
-      state: { ...savedState, draft: { ...savedState.draft, goal: "Edited while unmounted" } },
-    }, f.ctx);
-
+    // The panel was closed meanwhile; the restored create draft still points at the Steward and replays its draft.
+    expect(await readCreateDraft({ workspaceId: "wks-1" }, f.ctx)).toEqual({ state: savedState });
+    const replay = await swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, f.ctx);
+    expect(replay).toMatchObject({ status: "done", revision: 1, draft: validOutput, goal: "Unmount replay" });
+    const onDisk = JSON.parse(await readFile(join(f.root, stewardDraftFile(started.agentId)), "utf8")) as { revision: number };
+    expect(onDisk.revision).toBe(1);
+    // The create draft record itself holds no Steward output.
     const diskRecord = CreateDraftRecordSchema.parse(JSON.parse(await readFile(join(f.root, createDraftFile({ workspaceId: "wks-1" })), "utf8")));
-    expect(diskRecord.drafterResult?.agentId).toBe(replacementId);
-    expect(diskRecord.drafterResult?.predecessor).toBe(started.agentId);
+    expect(diskRecord.drafterResult).toBeUndefined();
 
-    // Explicit reopened status poll against EITHER replacementId OR archived predecessor replays done result!
-    const replaySuccessor = await swarmDraftStatus({ workspaceId: "wks-1", agentId: replacementId }, f.ctx);
-    expect(replaySuccessor.status).toBe("done");
-    expect(replaySuccessor.draft).toEqual(validOutput);
-    const replayPredecessor = await swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, f.ctx);
-    expect(replayPredecessor.status).toBe("done");
-    expect(replayPredecessor.draft).toEqual(validOutput);
-    expect(f.agents.find(a => a.labels[DRAFTER_LABEL] === "workspace:wks-1" && !a.archivedAt)).toBeUndefined();
-
-    // Unrelated archived session does not replay someone else's result; clearing removes drafterResult completely.
+    // A session that is not this target's Steward is refused.
     expect(await swarmDraftStatus({ workspaceId: "wks-1", agentId: "other-agent" }, f.ctx).catch(e => String(e))).toMatch(/does not belong/i);
+
+    // Clearing the create draft leaves the Steward conversation; cancel ends it and its submitted draft.
     await clearCreateDraft({ workspaceId: "wks-1" }, f.ctx);
-    expect(await swarmDraftStatus({ workspaceId: "wks-1", agentId: replacementId }, f.ctx)).toEqual({ status: "idle" });
+    expect((await swarmDraftStatus({ workspaceId: "wks-1" }, f.ctx)).status).toBe("done");
+    await cancelSwarmDraft({ workspaceId: "wks-1" }, f.ctx);
+    expect(f.agents.find(a => a.labels[DRAFTER_LABEL] === "workspace:wks-1" && !a.archivedAt)).toBeUndefined();
+    expect(existsSync(join(f.root, stewardDraftFile(started.agentId)))).toBe(false);
+    expect(await swarmDraftStatus({ workspaceId: "wks-1" }, f.ctx)).toEqual({ status: "idle" });
   });
 });

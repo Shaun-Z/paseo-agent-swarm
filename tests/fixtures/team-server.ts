@@ -18,6 +18,8 @@ export type FixtureAgent = {
   status: string;
   archivedAt: string | null;
   requiresAttention: boolean;
+  /** Provider options the session runs with (`agent.options`); `setOptions` patches this. */
+  options: Record<string, unknown>;
 };
 export type FixtureProject = { id: string; name: string; root: string };
 export type FixtureWorkspace = {
@@ -34,6 +36,7 @@ export type FixtureSend = { agentId: string; text: string; options?: unknown };
 /** Host API calls that a concurrency test may hold mid-flight with a deferred promise. */
 export type GateName = "providersSnapshot" | "projectsList" | "workspacesList" | "workspaceRefresh" | "agentsList" | "archive";
 export type FixtureCreate = { labels: Record<string, string>; config: Record<string, unknown>; workspaceId: string };
+export type FixtureOptionCall = { agentId: string; patch: Record<string, unknown> };
 
 /**
  * Stateful stand-in for the Paseo host API behind the v2 team RPCs and the
@@ -47,8 +50,11 @@ export interface ServerFixture {
   agents: FixtureAgent[];
   sends: FixtureSend[];
   creates: FixtureCreate[];
+  /** `agents.ref(id).setOptions` calls in order, with the patch the server pushed. */
+  optionCalls: FixtureOptionCall[];
   /** Workspace ids archived through the host API, in call order. */
   workspaceArchives: string[];
+  reloads: string[];
   ctx: PluginHandlerContext & { signal: AbortSignal };
   addProject(id: string): Promise<string>;
   addWorkspace(input: { id: string; projectId?: string; title: string; rootPath?: string; directory?: string; archivingAt?: string | null }): FixtureWorkspace;
@@ -61,6 +67,8 @@ export interface ServerFixture {
   setProvidersSnapshot(payload: unknown): void;
   /** Make the next archive of this agent fail, like a busy or offline session. */
   failArchiveFor(agentId: string | null): void;
+  /** Make `setOptions` reject for this agent until cleared with `null`, like a provider that cannot apply it live. */
+  failSetOptionsFor(agentId: string | null, error?: string): void;
   /**
    * Hold one host API call: the code under test parks inside the call and `reached` resolves
    * when it arrived, so a test can start contenders knowing the Project lock is held.
@@ -79,8 +87,10 @@ export async function createServerFixture(): Promise<ServerFixture> {
   const agents: FixtureAgent[] = [];
   const sends: FixtureSend[] = [];
   const creates: FixtureCreate[] = [];
+  const optionCalls: FixtureOptionCall[] = [];
   const workspaceArchives: string[] = [];
   let archiveFailure: string | null = null, workspaceArchiveFailure: string | null = null;
+  let optionFailure: { id: string; error: string } | null = null;
   let providersSnapshot: unknown;
   let workspaceArchiveResult: { id: string; error: string } | null = null;
   const gates: Partial<Record<GateName, Hold>> = {};
@@ -108,7 +118,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
   const addAgent = ({ id, workspaceId, labels = {}, archivedAt = null }: { id: string; workspaceId: string | null; labels?: Record<string, string>; archivedAt?: string | null }): FixtureAgent => {
     const agent: FixtureAgent = {
       id, workspaceId, labels: { ...labels }, provider: "test", model: "m", currentModeId: null,
-      thinkingOptionId: null, effectiveThinkingOptionId: null, status: "idle", archivedAt, requiresAttention: false,
+      thinkingOptionId: null, effectiveThinkingOptionId: null, status: "idle", archivedAt, requiresAttention: false, options: {},
     };
     agents.push(agent);
     return agent;
@@ -121,15 +131,24 @@ export async function createServerFixture(): Promise<ServerFixture> {
     agent.archivedAt = "now";
     return { archivedAt: "now" };
   };
-  const create = async (workspaceId: string, options: { config: { provider: string }; labels?: Record<string, string>; agentId?: string }) => {
+  const create = async (workspaceId: string, options: { config: { provider: string }; labels?: Record<string, string>; agentId?: string; metadata?: Record<string, unknown> }) => {
     const selected = options.config.provider, slash = selected.indexOf("/");
     const agent = addAgent({ id: options.agentId ?? `agent-${agents.length + 1}`, workspaceId, labels: options.labels ?? {} });
+    if (options.metadata) (agent as FixtureAgent & { metadata?: Record<string, unknown> }).metadata = { ...options.metadata };
     agent.provider = selected.slice(0, slash);
     agent.model = selected.slice(slash + 1);
-    creates.push({ labels: { ...(options.labels ?? {}) }, config: options.config as unknown as Record<string, unknown>, workspaceId });
+    const config = options.config as unknown as Record<string, unknown>;
+    if (config.modeId !== undefined) agent.currentModeId = String(config.modeId);
+    if (config.thinkingOptionId !== undefined) agent.thinkingOptionId = agent.effectiveThinkingOptionId = String(config.thinkingOptionId);
+    // The host folds the deprecated `featureValues` into `options` (C4 spike), so a created session already runs them.
+    const featureValues = config.featureValues && typeof config.featureValues === "object" ? config.featureValues as Record<string, unknown> : {};
+    const ownOptions = config.options && typeof config.options === "object" ? config.options as Record<string, unknown> : {};
+    agent.options = { ...featureValues, ...ownOptions };
+    creates.push({ labels: { ...(options.labels ?? {}) }, config, workspaceId });
     return { id: agent.id };
   };
 
+  const reloads: string[] = [];
   const paseo = {
     projects: { list: async () => { await wait("projectsList"); return { projects: projects.map(project => ({ projectId: project.id, projectRootPath: project.root, projectDisplayName: project.name, projectCustomName: null })) }; } },
     workspaces: {
@@ -140,7 +159,19 @@ export async function createServerFixture(): Promise<ServerFixture> {
       },
       ref: (id: string) => ({
         refresh: async () => { await wait("workspaceRefresh"); return workspaces.find(entry => entry.id === id) ?? null; },
-        agents: { create: (options: { config: { provider: string }; labels?: Record<string, string>; agentId?: string }) => create(id, options) },
+        agents: { create: (options: { config: { provider: string }; labels?: Record<string, string>; agentId?: string; metadata?: Record<string, unknown> }) => create(id, options) },
+        setTitle: async (title: string) => {
+          const workspace = workspaces.find(entry => entry.id === id);
+          if (workspace) { workspace.title = title; workspace.name = title; }
+          return { title };
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          const workspace = workspaces.find(entry => entry.id === id) as (FixtureWorkspace & { metadata?: Record<string, unknown> }) | undefined;
+          if (!workspace) return;
+          const metadata = { ...workspace.metadata };
+          for (const [key, value] of Object.entries(patch)) { if (value === null) delete metadata[key]; else metadata[key] = value; }
+          workspace.metadata = metadata;
+        },
         archive: async () => {
           await wait("archive");
           if (workspaceArchiveFailure === id) { workspaceArchiveFailure = null; throw new Error("workspace is busy"); }
@@ -159,6 +190,20 @@ export async function createServerFixture(): Promise<ServerFixture> {
         refresh: async () => { const agent = agents.find(entry => entry.id === id); return agent ? { agent } : null; },
         commands: async () => ({ commands: [], error: null }),
         archive: () => archive(id),
+        reload: async () => { reloads.push(id); return null; },
+        /** Top-level keys replace; `null` removes the key, like the host composer. */
+        setOptions: async (patch: Record<string, unknown>) => {
+          if (optionFailure?.id === id) throw new Error(optionFailure.error);
+          const agent = agents.find(entry => entry.id === id);
+          if (!agent) throw new Error(`Unknown agent ${id}`);
+          optionCalls.push({ agentId: id, patch: { ...patch } });
+          for (const [key, value] of Object.entries(patch)) { if (value === null) delete agent.options[key]; else agent.options[key] = value; }
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          const agent = agents.find(entry => entry.id === id) as (FixtureAgent & { metadata?: Record<string, unknown> }) | undefined;
+          if (agent) agent.metadata = { ...agent.metadata, ...patch };
+        },
+        timeline: { refetch: async () => ({ entries: [] }) },
         send: async (text: string, options?: unknown) => { sends.push({ agentId: id, text, options }); },
       }),
     },
@@ -178,7 +223,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
   };
 
   return {
-    root: owner, projects, workspaces, agents, sends, creates, workspaceArchives,
+    root: owner, projects, workspaces, agents, sends, creates, optionCalls, workspaceArchives, reloads,
     ctx: { paseo, signal: new AbortController().signal } as unknown as PluginHandlerContext & { signal: AbortSignal },
     async addProject(id: string) {
       const root = await realpath(await mkdtemp(join(tmpdir(), `paseo-${id}-`)));
@@ -189,6 +234,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
     addWorkspace,
     addAgent,
     failArchiveFor(agentId) { archiveFailure = agentId; },
+    failSetOptionsFor(agentId, error = "the provider cannot apply options to a running session") { optionFailure = agentId ? { id: agentId, error } : null; },
     setProvidersSnapshot(payload) { providersSnapshot = payload; },
     failWorkspaceArchive(id) { workspaceArchiveFailure = id; },
     failWorkspaceArchiveResult(id, error = "native archive refused") { workspaceArchiveResult = id ? { id, error } : null; },

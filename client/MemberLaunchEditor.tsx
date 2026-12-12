@@ -2,9 +2,10 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { changeLaunchProvider, type Member } from "../shared/research-team";
+import { continuousLaunchGaps, CONTINUOUS_FEATURE_DEFAULTS, isAgyProvider, withContinuousDefaults } from "../shared/continuous-launch";
 import { messages } from "./i18n";
 import { launchCatalogChoices, launchDropdown, type CatalogStatus, type LaunchOption } from "./launch-dropdown";
 import { TeamAction } from "./TeamControls";
@@ -67,10 +68,30 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnl
     queryFn: () => paseo.providers.listFeatures({ ...value, provider: `${value.provider}/${value.model}`, cwd }),
     enabled: showFeatures && !!provider && !!model, retry: false, staleTime: 30_000 });
   const featureError = features.error ?? features.data?.error;
+  // Exception to the rule above: agy members cannot run unattended without these controls, so a newly
+  // chosen agy route starts with them on. Existing values, including explicit opt-outs, are kept.
+  const agy = isAgyProvider(value.provider) && !!value.model.trim();
+  const continuous = useQuery({ queryKey: ["research-launch-continuous", cwd, value.provider, value.model, value.modeId ?? "", value.thinkingOptionId ?? ""],
+    queryFn: () => paseo.providers.listFeatures({ provider: `${value.provider}/${value.model}`, modeId: value.modeId, thinkingOptionId: value.thinkingOptionId, cwd }),
+    enabled: agy && !!provider && !!model, retry: false, staleTime: 30_000 });
+  const fillFor = useRef<string | null>(null), latest = useRef(value);
+  latest.current = value;
+  const routeKey = (launch: Launch) => `${launch.provider.trim()}/${launch.model.trim()}`;
+  useEffect(() => {
+    if (!agy || !continuous.data || continuous.data.error || fillFor.current !== routeKey(latest.current)) return;
+    fillFor.current = null;
+    const next = withContinuousDefaults(latest.current, continuous.data.features, modes);
+    if (JSON.stringify(next) !== JSON.stringify(latest.current)) onChange(next);
+  }, [agy, continuous.data]);
+  const changeRoute = (next: Launch) => {
+    if (isAgyProvider(next.provider) && next.model.trim() && routeKey(next) !== routeKey(value)) fillFor.current = routeKey(next);
+    onChange(next);
+  };
+  const gaps = agy && !continuous.data?.error ? continuousLaunchGaps(value, continuous.data?.features) : [];
   const setField = (key: "model" | "modeId" | "thinkingOptionId", text: string) => {
     const next = { ...value, [key]: text };
     if (!text && (key === "modeId" || key === "thinkingOptionId")) delete next[key];
-    onChange(next);
+    if (key === "model") changeRoute(next); else onChange(next);
   };
   const setFeature = (id: string, selected: unknown) => {
     const featureValues = { ...value.featureValues };
@@ -81,9 +102,9 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnl
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("role.provider")} description={description} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => onChange(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} colors={c} {...catalogField} />
+      <LaunchField label={t("role.provider")} description={description} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => changeRoute(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} colors={c} {...catalogField} />
       <LaunchField label={t("role.model")} value={value.model} options={models} selectionOnly={catalogOnly} onChange={text => {
-        if (catalogOnly && text !== value.model) onChange({ provider: value.provider, model: text, modeId: value.modeId });
+        if (catalogOnly && text !== value.model) changeRoute({ provider: value.provider, model: text, modeId: value.modeId });
         else setField("model", text);
       }} colors={c} {...catalogField} />
     </View>
@@ -91,6 +112,15 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnl
       <LaunchField label={t("research.launch.mode")} value={value.modeId ?? ""} options={modes} optional selectionOnly={catalogOnly} onChange={text => setField("modeId", text)} colors={c} />
       <LaunchField label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={thinkingOptions} optional selectionOnly={catalogOnly} onChange={text => setField("thinkingOptionId", text)} colors={c} />
     </View>
+    {gaps.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+      <Text style={{ color: c.statusWarning, fontSize: 12, flexGrow: 1, flexBasis: 220 }}>{t("research.launch.agyContinuousWarning")}</Text>
+      <TeamAction label={t("research.launch.agyContinuousEnable")} icon="Zap" colors={c} onPress={() => {
+        const featureValues = Object.fromEntries(Object.entries(value.featureValues ?? {}).filter(([id]) => !gaps.includes(id) || !(id in CONTINUOUS_FEATURE_DEFAULTS)));
+        const cleared: Launch = { ...value, featureValues };
+        if (!Object.keys(featureValues).length) delete cleared.featureValues;
+        onChange(withContinuousDefaults(cleared, continuous.data?.features, modes));
+      }} />
+    </View>}
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: showFeatures }} onPress={() => setShowFeatures(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}><Icon name={showFeatures ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.launch.features")}</Text></Pressable>
     {showFeatures && <View style={{ gap: 10 }}>
       {features.isFetching && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("loading")}</Text>}

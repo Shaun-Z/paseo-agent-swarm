@@ -23,7 +23,6 @@ import { confirmMemberPromotion, previewMemberPromotion } from "../server/member
 import { reviewModelGuideProposal } from "../server/model-guide";
 import { applyResearch, readResearch } from "../server/research-team";
 import { readSwarmProposals, swarmProposalPrompt } from "../server/swarm-proposals";
-import { approveSpawnProposal } from "../server/swarm-spawn";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { MODEL_GUIDE_FILE } from "../shared/model-guide";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
@@ -213,11 +212,12 @@ describe("TASK-042 step 1: removed Orchestrator member-proposal entry points", (
       expect(handled.has("research.member-proposal.select")).toBe(false);
       expect(handled.has("research.member-proposal.preview")).toBe(false);
       expect(handled.has("research.member-proposal.approve")).toBe(false);
+      // Spawning no longer waits for user approval, so its approval RPC is gone too.
+      expect(handled.has("research.spawn-proposal.approve")).toBe(false);
 
       for (const retained of [
         "research.proposals",
         "research.model-guide.review",
-        "research.spawn-proposal.approve",
         "research.spawn-policy.set",
         "research.generated.stop-all",
         "research.generated-member.remove",
@@ -275,7 +275,7 @@ describe("TASK-042 step 1: removed Orchestrator member-proposal entry points", (
 });
 
 describe("TASK-042 step 1: historical records untouched and retained spawn/guide/promotion/migration", () => {
-  it("reads spawn and model-guide proposals without crashing and leaves legacy/v2 member-proposal files untouched on disk", async () => {
+  it("spawns directly, lists only model-guide proposals without crashing and leaves legacy/v2 member-proposal files untouched on disk", async () => {
     const h = await setupHarness({
       anchorGrants: [{ capability: "swarm.spawn" }, { capability: "swarm.propose" }],
     });
@@ -343,7 +343,7 @@ describe("TASK-042 step 1: historical records untouched and retained spawn/guide
     await writeFile(v2Path, v2Text, "utf8");
     await writeFile(selectionPath, selectionText, "utf8");
 
-    // Create a real spawn proposal and a real model-guide proposal via the retained tools.
+    // Spawn a member directly and create a real model-guide proposal via the retained tools.
     const leadSession = await h.openMember(h.lead.id, "lead");
     const spawnTool = leadSession!.tools.find(tool => tool.name === "swarm_spawn_member")!;
     const guideProposeTool = leadSession!.tools.find(tool => tool.name === "swarm_propose_model_guide")!;
@@ -355,6 +355,7 @@ describe("TASK-042 step 1: historical records untouched and retained spawn/guide
       launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" },
     }, toolCtx);
     expect(spawnRes).not.toMatchObject({ isError: true });
+    expect(spawnRes.structuredContent).toMatchObject({ status: "spawned", memberId: "spawned-1" });
 
     const guideRes = await guideProposeTool.execute({
       upserts: [{
@@ -373,9 +374,8 @@ describe("TASK-042 step 1: historical records untouched and retained spawn/guide
     expect(guideRes).not.toMatchObject({ isError: true });
 
     const listed = await readSwarmProposals({ workspaceId: "wks" }, h.ctx);
-    const spawnRecord = listed.proposals.find(record => record.kind === "spawn");
     const guideRecord = listed.proposals.find(record => record.kind === "model-guide");
-    expect(spawnRecord).toBeDefined();
+    expect(listed.proposals).toHaveLength(1);
     expect(guideRecord).toBeDefined();
 
     // Member-proposal files on disk remain completely untouched.
@@ -391,16 +391,6 @@ describe("TASK-042 step 1: historical records untouched and retained spawn/guide
     }, h.ctx);
     expect(guideReview.status).toBe("approved");
     expect(await readFile(join(h.f.root, MODEL_GUIDE_FILE), "utf8")).toContain("modelId: sonnet");
-
-    // Approve the manual spawn proposal via retained RPC handler.
-    if (spawnRecord?.kind !== "spawn") throw new Error("Expected spawn proposal");
-    const spawned = await approveSpawnProposal({
-      workspaceId: "wks",
-      proposalId: spawnRecord.proposalId,
-      proposalHash: spawnRecord.proposalHash,
-    }, h.ctx);
-    expect(spawned.status).toBe("spawned");
-    expect(spawned.memberId).toBe("spawned-1");
 
     // Terminate the spawned member cleanly.
     const terminateTool = leadSession!.tools.find(tool => tool.name === "swarm_terminate_member")!;

@@ -4,10 +4,13 @@ import { startSwarmDraft, swarmDraftStatus, swarmDraftContext, cancelSwarmDraft 
 import { drafterPreferences, researchDraftContextRpc, researchDraftStartRpc, researchDraftStatusRpc, researchDraftCancelRpc } from "./shared/swarm-draft";
 import { memberMigrationTargets, previewMemberMigration, confirmMemberMigration, cancelLegacyMemberMigration } from "./server/member-migration";
 import { researchMigrationTargetsRpc, researchMigrationPreviewRpc, researchMigrationConfirmRpc, researchMigrationCancelRpc } from "./shared/research-rpc";
-import { approveSpawnProposal, setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
-import { researchSpawnApprovalRpc, researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
+import { setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
+import { researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { applyResearch, dismissResearchHint, exportResearch, loadResearch, readResearch, resetResearchMember } from "./server/research-team";
+import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
+import { researchLiveSyncRpc } from "./shared/research-rpc";
+import { approveStewardChange, discardStewardChange, editStewardChange, readSteward, startSteward, stopSteward } from "./server/steward";
+import { researchStewardApproveRpc, researchStewardDiscardRpc, researchStewardEditRpc, researchStewardReadRpc, researchStewardStartRpc, researchStewardStopRpc } from "./shared/steward";
 import { deleteTeam, previewTeamDelete, projectTeamsList, reconnectTeam, restoreTeam } from "./server/team-directory";
 import { promptFiles } from "./server/prompt-files";
 import { browseHost } from "./server/host-files";
@@ -46,7 +49,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
-  const stopConcurrency = registerConcurrencyHooks(server);
+  const stopConcurrency = registerConcurrencyHooks(server, reloadAfterTurn);
   server.addHook("agent.open.before", (input, context) => {
     shadowRuntime(context.paseo);
     void resumeConcurrencyOnOpen(input.request, context.paseo).catch(() => {});
@@ -63,13 +66,19 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMigrationPreviewRpc, previewMemberMigration);
   server.handle(researchMigrationConfirmRpc, confirmMemberMigration);
   server.handle(researchMigrationCancelRpc, cancelLegacyMemberMigration);
-  server.handle(researchSpawnApprovalRpc, approveSpawnProposal);
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
   server.handle(researchConcurrencySetRpc, setTeamConcurrency);
   server.handle(researchStopGeneratedRpc, stopGenerated);
   server.handle(researchFeedRpc, readTeamFeed);
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, (input, context) => resetResearchMember(input, context, primary));
+  server.handle(researchLiveSyncRpc, confirmLiveSync);
+  server.handle(researchStewardReadRpc, readSteward);
+  server.handle(researchStewardStartRpc, startSteward);
+  server.handle(researchStewardStopRpc, stopSteward);
+  server.handle(researchStewardEditRpc, editStewardChange);
+  server.handle(researchStewardDiscardRpc, discardStewardChange);
+  server.handle(researchStewardApproveRpc, approveStewardChange);
   server.handle(researchLoadRpc, loadResearch);
   server.handle(researchExportRpc, exportResearch);
   server.handle(researchBrowseHostRpc, browseHost);

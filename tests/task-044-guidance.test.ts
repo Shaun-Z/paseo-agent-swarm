@@ -18,7 +18,9 @@ describe("TASK-044 contextual guidance", () => {
   it("explains an empty Proposals list only when neither proposals nor migration conflicts exist", () => {
     const proposals = source("SwarmProposals.tsx");
     expect(proposals).toContain("!proposals.length && !conflicts.length");
-    expect(proposals).toContain("guidance.proposalsEmpty");
+    // Always visible: how each kind of proposal arises, and where configuration changes go instead.
+    for (const key of ["emptyHow", "emptyGuide", "emptySpawn", "emptySteward"]) expect(proposals).toContain(`"${key}"`);
+    expect(proposals).not.toContain("GuidanceTip ");
     expect(proposals).toContain("query.data.migrationConflicts ?? []");
   });
 

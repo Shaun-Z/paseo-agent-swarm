@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { resolveTeamStorageRoot } from "../server/swarm-paths";
 import { teamEnvironment } from "../server/team-environment";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "../server/team-messenger";
 import { en, ja, ko, zh } from "../shared/messages";
-import { canonical, CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL, memberPrompt, ResearchTeamSchema } from "../shared/research-team";
+import { canonical, CONFIG_LABEL, MEMBER_LABEL, TEAM_LABEL, memberPrompt, ResearchTeamSchema, runtimeFile } from "../shared/research-team";
 import { LEGACY_RUNTIME_ROOT } from "../shared/swarm-paths";
 import { LEGACY_TEAM_STORAGE_ROOT } from "../shared/team-storage";
 import { createServerFixture } from "./fixtures/team-server";
@@ -124,7 +124,7 @@ describe("TASK-068 prompt fingerprint transition", () => {
   const cleanups: (() => Promise<void>)[] = [];
   afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 
-  it("marks sessions with pre-rename prompt fingerprints pending without auto-resetting on Apply", async () => {
+  it("marks sessions with pre-rename prompt fingerprints pending and updates them in place on Apply", async () => {
     const f = await createServerFixture();
     cleanups.push(f.cleanup);
     f.addWorkspace({ id: "demo-wks", title: "demo" });
@@ -163,6 +163,10 @@ describe("TASK-068 prompt fingerprint transition", () => {
 
     // Simulate an existing session created before TASK-068's prompt wording update.
     live.labels[CONFIG_LABEL] = preRenameFingerprint;
+    const runtimePath = resolve(f.root, runtimeFile(team.id));
+    const runtime = JSON.parse(readFileSync(runtimePath, "utf8")) as { members: { fingerprint: string }[] };
+    runtime.members[0]!.fingerprint = preRenameFingerprint;
+    writeFileSync(runtimePath, JSON.stringify(runtime));
     const createsBefore = f.creates.length;
 
     const beforeApply = await readResearch({ workspaceId: "demo-wks" }, f.ctx);
@@ -171,6 +175,6 @@ describe("TASK-068 prompt fingerprint transition", () => {
     await applyResearch({ workspaceId: "demo-wks", team, bindings: {} }, f.ctx);
     expect(f.creates).toHaveLength(createsBefore);
     expect(live.archivedAt).toBeNull();
-    expect((await readResearch({ workspaceId: "demo-wks" }, f.ctx)).members[0]?.pending).toBe(true);
+    expect((await readResearch({ workspaceId: "demo-wks" }, f.ctx)).members[0]?.pending).toBe(false);
   });
 });

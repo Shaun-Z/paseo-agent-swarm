@@ -14,7 +14,7 @@ type Atom = string | number | boolean | undefined;
 type Value = Atom | Value[] | { [key: string]: Value };
 export type ObservationData = { [key: string]: Value };
 type Fact = "session_bound" | "session_epoch" | "turn" | "archive" | "occupancy" | "snapshot" | "definition_drift" | "placement_retired";
-type Body = { kind: "stage"; attempt_id: string; operation: Operation; stage: Stage; policy_revision: number; native: { outcome: Outcome }; data: ObservationData } |
+type Body = { kind: "stage"; attempt_id: string; operation: Operation; stage: Stage; policy_revision: number; native: { outcome: Outcome; cause?: string }; data: ObservationData } |
   { kind: "fact"; fact: Fact; data: ObservationData };
 type Observation = Body & { observation_id: string; observed_at: number; capture: { run_id: string; ordinal: number } };
 type Window = NonNullable<Enrolment["window"]>;
@@ -142,8 +142,8 @@ export class ObserverQueue {
     const enrolled = this.store.enrolled(scope);
     if (!enrolled || enrolled.mode !== "shadow" || this.#closed) return;
     const id = randomUUID();
-    return (stage: Stage, outcome: Outcome, data: ObservationData = {}, observedAt = this.now()) => this.#offer(enrolled, {
-      kind: "stage", attempt_id: id, operation, stage, policy_revision: enrolled.baselineRevision, native: { outcome }, data,
+    return (stage: Stage, outcome: Outcome, data: ObservationData = {}, observedAt = this.now(), cause?: string) => this.#offer(enrolled, {
+      kind: "stage", attempt_id: id, operation, stage, policy_revision: enrolled.baselineRevision, native: { outcome, ...(cause === undefined ? {} : { cause }) }, data,
     }, observedAt);
   }
 

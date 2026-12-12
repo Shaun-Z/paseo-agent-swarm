@@ -402,8 +402,9 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
       paseo: api as unknown as AgentToolContext["paseo"],
       signal: new AbortController().signal,
     });
-    if (result.isError) throw new Error(result.text ?? "spawn failed");
-    return result.structuredContent as { status: string; memberId: string; agentId: string };
+    const outcome = result.structuredContent as { status: string; memberId: string; agentId: string } | undefined;
+    if (!outcome || (result.isError && outcome.status !== "refused")) throw new Error(result.text ?? "spawn failed");
+    return outcome;
   }
 
   it.skipIf(!ATK_041)(
@@ -492,7 +493,7 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
     }, 180_000,
   );
 
-  it("spawns two members, sends an over-rate request to review, then stops generated members", async () => {
+  it("spawns two members, refuses an over-rate request, then stops generated members", async () => {
     const spawn = async (suffix: string) => {
       const outcome = await requestSpawn(suffix);
       expect(outcome.status).toBe("spawned");
@@ -517,11 +518,11 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
     expect(existsSync(absolute(join(generatedDirectory, firstRecord!.file)))).toBe(true);
 
     const second = await spawn("two");
-    const pending = await requestSpawn("three");
-    expect(pending).toMatchObject({
-      status: "pending", reason: expect.stringContaining("rate limit"), nextAvailableAt: expect.any(String),
+    const refused = await requestSpawn("three");
+    expect(refused).toMatchObject({
+      status: "refused", reasons: ["rate"], reason: expect.stringContaining("rate limit"), nextAvailableAt: expect.any(String),
     });
-    expect(await requestSpawn("three")).toEqual(pending);
+    expect(await requestSpawn("three")).toEqual(refused);
     const atCapacity = await readResearch({ workspaceId }, context());
     expect(atCapacity.spawnRateStatus).toMatchObject({ used: 2, maxSpawns: 2, windowMinutes: 60 });
     expect(atCapacity.generatedMembers?.map(member => member.id)).toEqual([second.memberId]);

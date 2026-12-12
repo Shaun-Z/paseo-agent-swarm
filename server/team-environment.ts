@@ -18,9 +18,22 @@ import { codexLaunchWrap, codexSandbox } from "./codex-startup";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedCodexStartupFile, generatedStore, pendingGeneratedOpen, promotedSession } from "./generated-layer";
 
 import { SWARM_PROPOSAL_TOOL, swarmProposalPrompt } from "./swarm-proposals";
+import { readResearchRuntime } from "./team-runtime";
+import { createStewardTools } from "./steward";
+import { STEWARD_TOOLS } from "../shared/steward";
+import { updatedInstructionsPrompt } from "./session-sync";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL } from "./model-guide";
 import { nativeOutcome, shadowRuntime } from "./shadow/runtime";
 
+/** Appended on open for Roles with swarm.spawn; not part of the prompt fingerprint. */
+export const SPAWN_GUIDANCE = [
+  "## Spawning generated members",
+  "Your Role grants swarm.spawn, so you can start generated Swarm members with swarm_spawn_member. No user approval is needed; the user follows each spawn in the Agent dashboard.",
+  "Prefer configured members first: delegate to an idle member whose Role fits. Spawn when it helps the work: it splits into independent parts that can run in parallel, every suitable member is busy, or it needs a specialty no configured member has.",
+  "Give each generated member a focused Role prompt and only the grants it needs, and choose a selectable provider/model route. It starts idle: send it a concrete task with the relevant files and the result you expect, then coordinate with it like any member.",
+  "A request outside the Swarm's spawn limits is refused with its reason; adjust the request or continue with existing members. Call swarm_terminate_member when a generated member's work is done.",
+  "Choose swarm_spawn_member over your provider's own subagents when the helper should keep working across turns, be reachable by other members, or be terminated through the Swarm.",
+].join("\n\n");
 const emptyState = "# Project State\n\n## Current objective\n\n## Decisions\n\n## Progress and evidence\n\n## Blockers\n\n## Next actions\n";
 export function teamEnvironment(root: string, teamId: string, store: TeamStorageRoot) {
   return { [TEAM_STATE_ENV]: resolve(root, teamStateDirectory(teamId, store)), [TEAM_PROMPTS_ENV]: resolve(root, teamPromptsDirectory(teamId, store)) };
@@ -43,14 +56,19 @@ export async function ensureTeamStorage(projectRoot: string, teamId: string) {
 
 /** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */
 export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext) {
-  if (request.labels?.[DRAFTER_LABEL] || request.purpose !== "interactive" || !request.workspaceId) return;
+  if (request.purpose !== "interactive" || !request.workspaceId) return;
   let generatedCodex = false;
   try {
     const agent = (await paseo.agents.ref(request.agentId).refresh())?.agent;
     if (agent && (agent.archivedAt || agent.workspaceId !== request.workspaceId)) return;
     // Paseo opens newly created agents before registration and passes their create labels here.
     const labels = agent?.labels ?? (request.reason === "create" ? request.labels : undefined);
-    if (labels?.[DRAFTER_LABEL]) return;
+    const stewardKey = labels?.[DRAFTER_LABEL];
+    if (stewardKey) {
+      // The Steward is never a member: it gets only its own configuration tools, no messaging or member env.
+      const tools = createStewardTools({ paseo, agentId: request.agentId, workspaceId: request.workspaceId, targetKey: stewardKey });
+      return { ...request, tools: [...request.tools.filter(existing => !(STEWARD_TOOLS as readonly string[]).includes(existing.name)), ...tools] };
+    }
     const teamId = labels?.[TEAM_LABEL], memberId = labels?.[MEMBER_LABEL];
     if (!teamId || !memberId) return;
     generatedCodex = request.provider === "codex" && Boolean(labels?.[GENERATED_LABEL]);
@@ -134,6 +152,10 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       wrap = codexLaunchWrap(codexSandbox(providerProfile.options.sandbox_mode), observation, enabled.length ? request.agentId : undefined,
         enabled.length ? enabled : undefined);
     }
+    // Apply may have updated this conversation's prompt in place; the creation prompt stays saved on the agent.
+    const runtime = await readResearchRuntime(project.root, team.id).catch(() => null);
+    const applied = runtime?.workspaceId === request.workspaceId
+      ? runtime.members.find(entry => entry.id === memberId && entry.agentId === request.agentId)?.appliedPrompt : undefined;
     const custody = { projectId: project.id, workspaceId: request.workspaceId, teamId: team.id };
     const shadow = shadowRuntime(paseo);
     const placement = shadow?.control.enrolled(custody);
@@ -146,9 +168,9 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...guideTools, ...lifecycleTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(applied ? [updatedInstructionsPrompt(applied)] : []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
         ...(mayProposeGuide ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
-        ...(maySpawn ? ["To add a Swarm member, call swarm_spawn_member. Use swarm_terminate_member to stop a generated descendant. Native Agent and Task run in the provider’s own subagent system. For a member the Swarm can message or terminate, call swarm_spawn_member directly."] : [])],
+        ...(maySpawn ? [SPAWN_GUIDANCE] : [])],
     };
   } catch (error) {
     if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");

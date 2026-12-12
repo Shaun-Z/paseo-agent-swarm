@@ -1,11 +1,11 @@
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { generatedApprovalState } from "../server/generated-layer";
 import { applyResearch, readResearch } from "../server/research-team";
-import { readSwarmProposals } from "../server/swarm-proposals";
-import { approveSpawnProposal, createSpawnMemberTool, removeGeneratedMember, stopGenerated } from "../server/swarm-spawn";
+import { readGeneratedEvents } from "../server/generated-events";
+import { createSpawnMemberTool, removeGeneratedMember, stopGenerated } from "../server/swarm-spawn";
 import { MEMBER_LABEL } from "../shared/research-team";
 import { SpawnPolicySchema } from "../shared/spawn-policy";
 import { teamFixture } from "./fixtures/research";
@@ -70,6 +70,8 @@ async function setup(policyValue: unknown, options: { id?: string; workspace?: s
   return { f, team, lead, tool, workspaceId, applied, run, setNow(value: number) { now = value; }, getNow() { return now; } };
 }
 
+const proposalFileCount = async (h: { f: ServerFixture; team: { id: string } }) =>
+  (await readdir(join(h.f.root, `.agents/paseo-agent-swarm/${h.team.id}/proposals`)).catch(() => [])).length;
 const status = async (f: ServerFixture, workspaceId = "wks") => (await readResearch({ workspaceId }, f.ctx)).spawnRateStatus;
 
 describe("TASK-058 spawn rate tool path", () => {
@@ -85,48 +87,37 @@ describe("TASK-058 spawn rate tool path", () => {
     expect(await status(h.f)).toMatchObject({ used: 1 });
   });
 
-  it("turns an over-limit request into one deduped pending proposal with nextAvailableAt", async () => {
+  it("refuses an over-limit request with nextAvailableAt and records each refusal", async () => {
     const h = await setup(policy(true, 2));
     await h.run("gen-a");
     await h.run("gen-b");
-    const pending = await h.run("gen-c");
-    expect(pending.structuredContent).toMatchObject({ status: "pending", reason: expect.stringContaining("rate limit") });
-    const first = pending.structuredContent as { proposalId: string; nextAvailableAt: string };
+    const refused = await h.run("gen-c");
+    expect(refused.isError).toBe(true);
+    expect(refused.structuredContent).toMatchObject({ status: "refused", reasons: ["rate"], reason: expect.stringContaining("rate limit") });
+    const first = refused.structuredContent as { nextAvailableAt: string };
     expect(Date.parse(first.nextAvailableAt)).toBe(h.getNow() + 60 * 60_000);
-    const view = (await readSwarmProposals({ workspaceId: h.workspaceId }, h.f.ctx)).proposals.find(proposal => proposal.id === first.proposalId);
-    expect(view?.kind).toBe("spawn");
-    if (view?.kind === "spawn") expect(view.reasons).toContain("rate");
-    expect((await h.run("gen-c")).structuredContent).toEqual(pending.structuredContent);
-    expect((await readSwarmProposals({ workspaceId: h.workspaceId }, h.f.ctx)).proposals.filter(proposal => proposal.kind === "spawn")).toHaveLength(1);
+    expect(refused.text).toContain(`The next rate slot opens at ${first.nextAvailableAt}.`);
+    expect((await h.run("gen-c")).structuredContent).toEqual(refused.structuredContent);
+    expect((await proposalFileCount(h))).toBe(0);
+    expect((await readGeneratedEvents(h.f.root, h.team.id)).filter(event => event.kind === "generated-member-refused")).toHaveLength(2);
     expect((await readResearch({ workspaceId: h.workspaceId }, h.f.ctx)).generatedMembers).toHaveLength(2);
     expect(await status(h.f)).toMatchObject({ used: 2, nextAvailableAt: new Date(h.getNow() + 60 * 60_000).toISOString() });
   });
 
-  it("sends every request to pending with null nextAvailableAt when maxSpawns is zero", async () => {
+  it("refuses every request without nextAvailableAt when maxSpawns is zero", async () => {
     const h = await setup(policy(true, 0));
-    const pending = await h.run("gen-a");
-    expect(pending.structuredContent).toMatchObject({ status: "pending", nextAvailableAt: null });
-    expect((await h.run("gen-a")).structuredContent).toEqual(pending.structuredContent);
+    const refused = await h.run("gen-a");
+    expect(refused.structuredContent).toMatchObject({ status: "refused", reasons: ["rate"] });
+    expect(refused.structuredContent).not.toHaveProperty("nextAvailableAt");
+    expect(refused.text).toContain("The rate limit allows zero spawns.");
     expect(await status(h.f)).toMatchObject({ used: 0, maxSpawns: 0, nextAvailableAt: null });
-  });
-
-  it("does not count a manually approved pending proposal", async () => {
-    const h = await setup(policy(false, 2));
-    const pending = await h.run("gen-a");
-    const proposalId = (pending.structuredContent as { proposalId: string }).proposalId;
-    const view = (await readSwarmProposals({ workspaceId: h.workspaceId }, h.f.ctx)).proposals.find(proposal => proposal.id === proposalId);
-    if (view?.kind !== "spawn") throw new Error("expected a spawn proposal");
-    await approveSpawnProposal({ workspaceId: h.workspaceId, proposalId, proposalHash: view.proposalHash, acknowledgements: {} }, h.f.ctx);
-    expect(await status(h.f)).toMatchObject({ used: 0 });
-    const { history } = await generatedApprovalState(h.f.root, h.f.projects[0]!.id, h.team, h.workspaceId);
-    expect(history.find(entry => entry.intent.proposalId === proposalId)?.intent.automaticSpawn).toBeUndefined();
   });
 
   it("lets only one concurrent request win the last slot", async () => {
     const h = await setup(policy(true, 1));
     const results = await Promise.all([h.run("gen-a"), h.run("gen-b")]);
     const states = results.map(result => (result.structuredContent as { status: string }).status).sort();
-    expect(states).toEqual(["pending", "spawned"]);
+    expect(states).toEqual(["refused", "spawned"]);
     expect((await readResearch({ workspaceId: h.workspaceId }, h.f.ctx)).generatedMembers).toHaveLength(1);
     expect(await status(h.f)).toMatchObject({ used: 1 });
   });

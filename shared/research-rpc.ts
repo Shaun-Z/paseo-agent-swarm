@@ -1,7 +1,7 @@
 import { MemberMigrationRequestSchema, MigrationConfirmSchema, MigrationPreviewSchema, MigrationResultSchema, MigrationTargetSchema } from "./member-migration";
 import { ConcurrencyPolicySchema, ConcurrencyStatusSchema } from "./concurrency-policy";
 import { SpawnPolicySchema, SpawnRateStatusSchema } from "./spawn-policy";
-import { GeneratedFeedEventSchema, SpawnProposalViewSchema } from "./swarm-spawn";
+import { GeneratedFeedEventSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
@@ -26,14 +26,20 @@ export const researchBrowseHostRpc = defineRpc({ name: "research.browse-host", i
   directory: z.string(), parent: z.string().nullable(), projectRoot: z.string(), home: z.string(), truncated: z.boolean(),
   entries: z.array(z.object({ name: z.string(), path: z.string(), kind: z.enum(["file", "directory"]) })),
 }) });
+/** Model, mode and thinking the client pushes through a running member's composer. Options are applied by the server. */
+export const LiveSettingsSchema = z.object({ model: z.string().optional(), modeId: z.string().optional(), thinkingOptionId: z.string().optional() });
+export const LiveUpdateSchema = z.object({ memberId: z.string(), agentId: z.string(), fingerprint: z.string(), settings: LiveSettingsSchema });
+export type LiveUpdate = z.infer<typeof LiveUpdateSchema>;
 export const MemberStateSchema = z.object({
   id: z.string(), agentId: z.string().nullable(), status: z.string(), pending: z.boolean(), error: z.string().nullable(),
   sessionSettings: SessionSettingsSchema.nullable(), settingsChanged: z.boolean(),
   staleSessionIds: z.array(z.string()).optional(),
   spawnParentMemberId: ResearchIdSchema.optional(),
+  /** A model, mode or thinking change that was not confirmed yet; the panel and dashboard retry it on mount. */
+  liveUpdate: LiveUpdateSchema.optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
-  proposals: z.array(z.union([ModelGuideViewSchema, SpawnProposalViewSchema])),
+  proposals: z.array(ModelGuideViewSchema),
   migrationConflicts: ModelGuideMigrationConflictsSchema.optional(),
 }) });
 export const researchSpawnPolicyRpc = defineRpc({ name: "research.spawn-policy.set", input: z.object({
@@ -45,10 +51,6 @@ export const researchConcurrencySetRpc = defineRpc({ name: "research.concurrency
 export const researchStopGeneratedRpc = defineRpc({ name: "research.generated.stop-all", input: z.object({
   workspaceId: z.string(),
 }), output: z.object({ terminated: z.array(ResearchIdSchema), failed: z.array(ResearchIdSchema) }) });
-export const researchSpawnApprovalRpc = defineRpc({ name: "research.spawn-proposal.approve", input: z.object({
-  workspaceId: z.string(), proposalId: z.uuid(), proposalHash: z.hash("sha256"),
-  acknowledgements: z.record(ResearchIdSchema, z.literal(true)).optional(),
-}), output: z.object({ status: z.literal("spawned"), memberId: ResearchIdSchema, agentId: z.string() }) });
 const promotionSelection = z.array(z.strictObject({
   memberId: ResearchIdSchema, specMemberId: ResearchIdSchema.optional(), specRoleId: ResearchIdSchema.optional(),
 })).min(1).max(32);
@@ -100,14 +102,26 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
   identities: z.record(z.string(), z.string()), members: z.array(MemberStateSchema), errors: z.array(z.string()),
 }) });
-export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed"]);
+export const ApplyWarningSchema = z.enum(["model-guide-invalid", "model-guide-seed-failed", "create-draft-cleanup-failed", "steward-not-adopted"]);
 export const researchApplyRpc = defineRpc({ name: "research.apply", input: target.and(z.object({
   team: PackageResearchTeamSchema, bindings: z.record(z.string(), z.string()).default({}), storageOriginId: ResearchIdSchema.optional(),
   promptWrites: z.array(z.object({ path: z.string().min(1), text: z.string().refine(text => utf8Bytes(text) <= 512 * 1024, "Prompt text exceeds 512 KiB; shorten it before Apply") })).optional(),
+  /** While creating: the drafting session that becomes this swarm's Steward. */
+  stewardAgentId: z.string().optional(),
 })), output: z.object({
   workspaceId: z.string(), workspace: z.string().optional(), orchestratorAgentId: z.string(), file: z.string(),
   warnings: z.array(ApplyWarningSchema).optional(), emptyPromptRoles: z.array(z.string()).optional(), staleSessionsArchived: z.array(z.string()).optional(),
+  /** Existing sessions whose model, mode or thinking the client must change through their composer. */
+  liveUpdates: z.array(LiveUpdateSchema).optional(),
+  /** Members whose provider rejected the changed options. They stay pending until a later Apply or a Reset. */
+  optionFailures: z.array(z.object({ memberId: z.string(), error: z.string() })).optional(),
+  /** Members moved to a new session because their provider or Orchestrator status changed. */
+  handoffs: z.array(z.object({ memberId: z.string(), agentId: z.string(), path: z.string() })).optional(),
+  /** Members whose updated prompt could not be reloaded now; it applies on their next reopen. */
+  reloadFailures: z.array(z.string()).optional(),
 }) });
+export const researchLiveSyncRpc = defineRpc({ name: "research.live-sync", input: z.object({ workspaceId: z.string(), memberId: z.string(), agentId: z.string(), fingerprint: z.string() }),
+  output: z.object({ synced: z.boolean() }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });
 export const researchLoadRpc = defineRpc({ name: "research.load", input: target.and(z.object({ path: z.string().trim().min(1) })), output: z.object({ file: z.string(), team: PackageResearchTeamSchema }) });
 export const researchExportRpc = defineRpc({ name: "research.export", input: z.object({ workspaceId: z.string(), path: z.string().trim().min(1), overwrite: z.boolean().default(false) }), output: z.object({ file: z.string() }) });

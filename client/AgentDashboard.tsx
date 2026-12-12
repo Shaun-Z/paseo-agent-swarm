@@ -1,4 +1,5 @@
 import { ResearchGraph, useResearch } from "./ResearchTeam";
+import { PendingLiveSync } from "./LiveSettingsSync";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
@@ -1184,7 +1185,10 @@ export function AgentDashboard(props: AgentDashboardProps) {
 function AgentDashboardContent(props: AgentDashboardProps) {
   const { t } = useTranslation(messages);
   const query = useResearch({ workspaceId: props.workspaceId });
-  if (query.data?.team) return <ResearchGraph {...props} data={query.data} />;
+  if (query.data?.team) return <>
+    <PendingLiveSync workspaceId={props.workspaceId} updates={query.data.members.flatMap(member => member.liveUpdate ? [member.liveUpdate] : [])} />
+    <ResearchGraph {...props} data={query.data} />
+  </>;
   const c = props.theme.colors;
   return <View style={{ flex: 1, padding: props.layout.compact ? 16 : 24, gap: 12, backgroundColor: c.surface0 }}>
     <Text style={{ color: c.foreground, fontSize: 18, fontWeight: "700" }}>{t("research.ui.activity")}</Text>

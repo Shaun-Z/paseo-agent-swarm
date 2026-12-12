@@ -19,8 +19,7 @@ import {
 } from "../server/generated-layer";
 import { applyResearch, loadResearch, readResearch, readResearchRuntime, researchContext, resetResearchMember } from "../server/research-team";
 import { deleteTeam } from "../server/team-directory";
-import { readSwarmProposals } from "../server/swarm-proposals";
-import { approveSpawnProposal, createSpawnMemberTool, removeGeneratedMember } from "../server/swarm-spawn";
+import { createSpawnMemberTool, removeGeneratedMember } from "../server/swarm-spawn";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { MemberSelectionSchema, type MemberSelectionEdits } from "../shared/generated-receipt";
@@ -263,16 +262,6 @@ async function setupPhase1Harness(teamOverride?: (team: ResearchTeam) => Researc
   });
   const toolCtx = (agentId = lead.id) => ({ agent: { id: agentId, workspaceId: "wks" } }) as never;
 
-  const submitSpawn = async (overrides: Record<string, unknown> = {}) => {
-    const submit = await spawnTool.execute(singleClaudeSpawnRequest(overrides), toolCtx(lead.id));
-    expect(submit.isError, submit.text).toBeUndefined();
-    const proposalId = (submit.structuredContent as { proposalId: string }).proposalId;
-    const listed = await readSwarmProposals({ workspaceId: "wks" }, ctx);
-    const match = listed.proposals.find(item => item.kind === "spawn" && item.proposalId === proposalId);
-    if (!match || match.kind !== "spawn") throw new Error("spawn proposal missing");
-    return { proposalId, proposalHash: match.proposalHash };
-  };
-
   const approveDirect = async (opts: {
     proposalId?: string;
     sequence?: number;
@@ -349,45 +338,39 @@ async function setupPhase1Harness(teamOverride?: (team: ResearchTeam) => Researc
     f, ctx, hookCtx, paseoHome, team, lead, reloads, createHookResults, createEnvs,
     setFailReloadFor: (target: string | null) => { failReloadFor = target; },
     setFailCreateAtCount: (count: number | null) => { failCreateAtCount = count; },
-    openSession, spawnTool, toolCtx, submitSpawn, approveDirect,
+    openSession, spawnTool, toolCtx, approveDirect,
   };
 }
 
-describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, additive generated layer, and Claude limits", () => {
-  it("refuses approval when PASEO_HOME is missing, symlinked, or inside the Project checkout", async () => {
-    const { f, ctx, paseoHome, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
-    const selected = await submitSpawn();
+describe("TASK-020 1-3. Phase-1 spawn validation, host PASEO_HOME bounds, additive generated layer, and Claude limits", () => {
+  it("refuses a spawn when PASEO_HOME is missing, symlinked, or inside the Project checkout", async () => {
+    const { f, paseoHome, spawnTool, toolCtx, lead } = await setupPhase1Harness(withSpawnGrants);
+    const run = () => spawnTool.execute(singleClaudeSpawnRequest(), toolCtx(lead.id));
 
     delete process.env.PASEO_HOME;
-    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/daemon home/i);
+    expect((await run()).text).toMatch(/daemon home/i);
 
     process.env.PASEO_HOME = join(f.root, ".agents");
-    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/outside the Project checkout/i);
+    expect((await run()).text).toMatch(/outside the Project checkout/i);
 
     const symHome = join(f.root, "daemon-home-link");
     await symlink(paseoHome, symHome);
     process.env.PASEO_HOME = symHome;
-    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(/real daemon home/i);
+    expect((await run()).text).toMatch(/real daemon home/i);
+    expect(f.agents.some(agent => agent.labels[MEMBER_LABEL] === "rev-1")).toBe(false);
   });
 
   it.each([
-    { name: "an unavailable provider", launch: { provider: "test", model: "m", modeId: "plan", thinkingOptionId: "low" },
-      error: /provider is unavailable for generated members/i },
+    { name: "an unavailable provider", launch: { provider: "pi", model: "m" },
+      error: /Choose available launch settings/i },
     { name: "bypassPermissions", launch: { provider: "claude", model: "claude-sonnet-4-5", modeId: "bypassPermissions", thinkingOptionId: "low" }, error: /bypass or dontAsk/i },
     { name: "dontAsk", launch: { provider: "claude", model: "claude-sonnet-4-5", modeId: "dontAsk", thinkingOptionId: "low" }, error: /bypass or dontAsk/i },
-  ])("refuses approval for $name", async ({ launch, error }) => {
-    const { ctx, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
-    const selected = await submitSpawn({ launchSnapshot: launch });
-    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx)).rejects.toThrow(error);
-  });
-
-  it("refuses approval when the stored spawn proposal is corrupt", async () => {
-    const { f, ctx, team, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
-    const selected = await submitSpawn();
-    const propDir = join(f.root, `.agents/paseo-agent-swarm/${team.id}/proposals`);
-    await writeFile(join(propDir, `${selected.proposalId}.json`), "{corrupt");
-    await expect(approveSpawnProposal({ workspaceId: "wks", ...selected }, ctx))
-      .rejects.toThrow(/invalid stored spawn proposal/i);
+  ])("refuses a spawn for $name", async ({ launch, error }) => {
+    const { f, spawnTool, toolCtx, lead } = await setupPhase1Harness(withSpawnGrants);
+    const result = await spawnTool.execute(singleClaudeSpawnRequest({ launchSnapshot: launch }), toolCtx(lead.id));
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(error);
+    expect(f.agents.some(agent => agent.labels[MEMBER_LABEL] === "rev-1")).toBe(false);
   });
 
   it("still parses historical selection receipts that predate proposalHash via MemberSelectionSchema", () => {
@@ -399,14 +382,6 @@ describe("TASK-020 1-3. Phase-1 approval validation, host PASEO_HOME bounds, add
       createdAt: "2026-12-01T00:00:00.000Z",
     };
     expect(MemberSelectionSchema.safeParse(oldJson).success).toBe(true);
-  });
-
-  it("refuses approval when the proposal hash mismatches", async () => {
-    const { ctx, submitSpawn } = await setupPhase1Harness(withSpawnGrants);
-    const forHash = await submitSpawn();
-    await expect(approveSpawnProposal({
-      workspaceId: "wks", proposalId: forHash.proposalId, proposalHash: "0".repeat(64),
-    }, ctx)).rejects.toThrow(/proposal changed/i);
   });
 
   it("refuses a proposed Role ID that collides with a spec Role", async () => {
@@ -599,8 +574,8 @@ describe("TASK-020 4-7. Partial failure rollback & retry, removal keeping histor
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
 
-    expect(spawnUi).toContain("researchSpawnApprovalRpc");
-    expect(spawnUi).toContain("requiresGeneratedAcknowledgement");
+    expect(spawnUi).toContain("researchSpawnPolicyRpc");
+    expect(spawnUi).not.toContain("researchSpawnApprovalRpc");
     expect(teamUi).toContain("researchGeneratedRemoveRpc");
     expect(teamUi).toContain("generatedMembers");
     expect(overview).toMatch(/best effort/i);
@@ -623,7 +598,7 @@ describe("TASK-050 entry-point mode validation", () => {
     }), h.toolCtx(h.lead.id));
     expect(submitted.isError).toBe(true);
     expect(submitted.text).toMatch(/Accepted modeId: auto\./);
-    expect((await readSwarmProposals({ workspaceId: "wks" }, h.ctx)).proposals).toEqual([]);
+    expect(h.f.agents.some(agent => agent.labels[MEMBER_LABEL] === "rev-1")).toBe(false);
 
     const issues = launchIssues({ provider: "codex", model: "gpt-codex", modeId: "auto-review" }, claudeAndOtherCatalog(), "launchSnapshot", true);
     expect(issues.some(issue => issue.path === "launchSnapshot.modeId" && /Accepted modeId: auto\./.test(issue.message))).toBe(true);

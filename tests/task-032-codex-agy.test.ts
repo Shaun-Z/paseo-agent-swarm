@@ -613,12 +613,13 @@ describe("TASK-032 2. agy unrestricted-acknowledged flow, ACP sessionId gate, re
 });
 
 describe("TASK-032 3 & 4. UI limit badges, docs, and 4-locale parity for Codex and agy", () => {
-  it("renders limitCodex/limitAgy and acknowledgement checkboxes in UI, updates docs, and keeps all 4 locales complete", () => {
+  it("renders limitCodex/limitAgy with the provider acknowledgement in UI, updates docs, and keeps all 4 locales complete", () => {
     const view = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
     expect(view).toContain("limitCodex");
     expect(view).toContain("limitAgy");
-    expect(view).toContain("requiresGeneratedAcknowledgement");
-    expect(view).toContain("acknowledgements");
+    // Enabling a provider in the spawn policy is the acknowledgement; there is no per-spawn approval.
+    expect(view).toContain('t("spawn.warning")');
+    expect(view).not.toContain("acknowledgements");
 
     const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");

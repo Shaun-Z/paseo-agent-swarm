@@ -6,7 +6,8 @@ import { readFileSync as readSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyResearch, readResearch } from "../server/research-team";
-import { approveSpawnProposal, createSpawnMemberTool } from "../server/swarm-spawn";
+import { createSpawnMemberTool } from "../server/swarm-spawn";
+import { readGeneratedEvents } from "../server/generated-events";
 import { readSwarmProposals } from "../server/swarm-proposals";
 import { serializeTeamConfig } from "../server/team-config";
 import { teamSessionEnvironment } from "../server/team-environment";
@@ -267,7 +268,8 @@ describe("TASK-012 2. Input limits", () => {
     const within = await tool.execute(validSpawnRequest({
       role: { id: "qa", name: "QA", promptBody: "a".repeat(64_000), grants: [] },
     }), toolCtx(f, lead.id));
-    expect(within.isError).toBeUndefined();
+    // Within the size limit, so only the spawn policy refuses the fixture's "test" provider.
+    expect(within.structuredContent).toMatchObject({ status: "refused", reasons: ["provider"] });
 
     const over64 = await tool.execute(validSpawnRequest({
       role: { id: "qa", name: "QA", promptBody: "中".repeat(21_846), grants: [] },
@@ -387,7 +389,8 @@ describe("TASK-012 3. Validation, expanded/compact catalogs, and secret detectio
         grants: [{ capability: "files.read", scope: ["src/**"] }],
       },
     }), toolCtx(f, lead.id));
-    expect(proseAndCommitOk.isError).toBeUndefined();
+    // Past the secret scan; the fixture's "test" provider is then refused by the spawn policy.
+    expect(proseAndCommitOk.structuredContent).toMatchObject({ status: "refused", reasons: ["provider"] });
     expect(proposalSecretIssues({
       url: "https://github.com/org/repo/commit/4e6c89d1234567890abcdef1234567890abcdef12",
     })).toEqual([]);
@@ -398,7 +401,7 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
   it.each([
     [".agents/paseo-agent-swarm", undefined],
     [".agents/paseo-agent-team", ".agents/paseo-agent-team" as const],
-  ])("stores spawn proposal create-only under %s without modifying definition, prompts, runtime, or sessions", async (storageRoot, seedLegacy) => {
+  ])("refuses an out-of-policy spawn under %s without a proposal file or changes to definition, prompts, runtime or sessions", async (storageRoot, seedLegacy) => {
     const { f, team, lead, tool } = await setupOrchestrator(expandedCatalog(), seedLegacy);
     const defBefore = await readFile(join(f.root, ".agents/swarms/research.yaml"), "utf8");
     const rtBefore = await readFile(join(f.root, runtimeFile(team.id)), "utf8");
@@ -406,15 +409,13 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
     const createsBefore = f.creates.length;
 
     const result = await tool.execute(validSpawnRequest(), toolCtx(f, lead.id));
-    expect(result.isError).toBeUndefined();
-    const proposalId = (result.structuredContent as { proposalId: string }).proposalId;
-
-    const storedPath = join(f.root, `${storageRoot}/${team.id}/proposals/${proposalId}.json`);
-    expect(existsSync(storedPath)).toBe(true);
-    const stored = SpawnProposalSchema.parse(JSON.parse(await readFile(storedPath, "utf8")));
-    expect(stored.parent.memberId).toBe("lead");
-    expect(stored.parent.agentId).toBe(lead.id);
-    expect(stored.request.role.grants).toEqual([{ capability: "files.read", scope: ["src/**"] }, { capability: "team.message", scope: "*" }]);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ status: "refused", memberId: "qa-1", reasons: ["provider"] });
+    expect(existsSync(join(f.root, `${storageRoot}/${team.id}/proposals`))).toBe(false);
+    expect(await readdir(join(f.root, `${storageRoot}/${team.id}/generated-events`))).toHaveLength(1);
+    expect(await readGeneratedEvents(f.root, team.id)).toEqual([expect.objectContaining({
+      kind: "generated-member-refused", memberId: "qa-1", agentId: lead.id, byMemberId: "lead", reasons: ["provider"],
+    })]);
 
     // Non-mutation invariants.
     expect(await readFile(join(f.root, ".agents/swarms/research.yaml"), "utf8")).toBe(defBefore);
@@ -422,7 +423,6 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
     expect(await readFile(join(f.root, "prompts/common.md"), "utf8")).toBe(promptBefore);
     expect(f.creates).toHaveLength(createsBefore);
     expect(f.agents.every(agent => !agent.archivedAt)).toBe(true);
-    expect(approveSpawnProposal).toBeDefined();
 
     // Grant revocation after open rejects execution too.
     await put(f.root, ".agents/swarms/research.yaml", serializeTeamConfig("research.yaml", {
@@ -435,7 +435,8 @@ describe("TASK-012 4. Proposal storage and non-mutation across swarm and legacy 
       role: { id: "qa-2", name: "QA2", promptBody: "Prompt", grants: [] },
     }), toolCtx(f, lead.id));
     expect(denied.isError).toBe(true);
-    expect(await readdir(join(f.root, `${storageRoot}/${team.id}/proposals`))).toEqual([`${proposalId}.json`]);
+    expect(denied.text).toMatch(/swarm\.spawn grant/);
+    expect(await readdir(join(f.root, `${storageRoot}/${team.id}/generated-events`))).toHaveLength(1);
   });
 });
 
@@ -480,8 +481,8 @@ describe("TASK-012 5. Proposal view sorting, read-time re-validation, read-only 
     // explicitly requested host-local hint preference control (TASK-054).
     expect(viewSource).not.toMatch(/\b(apply|delete|reset)\b/i);
     expect(viewSource).not.toMatch(/research(?:Apply|Reset|Delete|MemberApproval|SpawnApproval|GeneratedRemove|SpawnPolicy|ConcurrencySet)Rpc/);
-    expect(viewSource).toContain("GuidanceTip");
-    expect(viewSource).toContain('"proposals-empty"');
+    // The empty-state explanation is always visible, not a dismissable tip.
+    expect(viewSource).toContain('"emptyHow"');
     expect(viewSource).toContain("colors.");
     expect(viewSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
 

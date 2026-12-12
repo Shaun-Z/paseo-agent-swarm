@@ -39,7 +39,7 @@ describe("TASK-058 spawn rate UI", () => {
   it("defaults to 60/6 when enabling and saves the rate", async () => {
     render(withoutRate, undefined);
     expect(screen.queryByLabelText("Window (minutes)")).toBeNull();
-    fireEvent.click(screen.getByLabelText("Limit automatic spawns"));
+    fireEvent.click(screen.getByLabelText("Limit spawns"));
     expect((screen.getByLabelText("Window (minutes)") as unknown as { value: string }).value).toBe("60");
     expect((screen.getByLabelText("Maximum spawns") as unknown as { value: string }).value).toBe("6");
     fireEvent.click(screen.getByRole("button", { name: "Save spawn policy" }));
@@ -48,7 +48,7 @@ describe("TASK-058 spawn rate UI", () => {
 
   it("removes the rate when disabled and saves without it", async () => {
     render();
-    fireEvent.click(screen.getByLabelText("Limit automatic spawns"));
+    fireEvent.click(screen.getByLabelText("Limit spawns"));
     expect(screen.queryByLabelText("Window (minutes)")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Save spawn policy" }));
     await waitFor(() => expect(saveInput()).toBeDefined());

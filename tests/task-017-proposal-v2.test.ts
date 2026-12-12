@@ -19,6 +19,11 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map(fn => fn()));
 });
 
+/** The request passed validation and grant checks; the default spawn policy then refuses the fixture's non-spawn provider. */
+function expectPolicyRefusal(result: { text?: string; structuredContent?: unknown }) {
+  expect(result.structuredContent, result.text).toMatchObject({ status: "refused", reasons: ["provider"] });
+}
+
 function catalogSnapshot() {
   return {
     entries: [
@@ -217,7 +222,7 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
     }
 
     // Native capabilities (files.read, shell) stay advisory for withinSwarmGrant alongside Swarm subset grants;
-    // spawnTool delegates a subset of parent grants cleanly -> queued without creating a session yet.
+    // spawnTool delegates a subset of parent grants cleanly; the spawn policy then refuses the fixture provider without a session.
     expect(withinSwarmGrant({ capability: "files.read", scope: ["tests/**"] }, parentGrants)).toBe(true);
     expect(withinSwarmGrant({ capability: "shell" }, parentGrants)).toBe(true);
     const ok = await spawnTool.execute(makeSpawnRequest({
@@ -231,7 +236,7 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
         ],
       },
     }), toolCtx(lead.id));
-    expect(ok.isError).toBeUndefined();
+    expectPolicyRefusal(ok);
     expect(f.agents.some(a => a.labels[MEMBER_LABEL] === "qa-1")).toBe(false);
   });
 
@@ -256,12 +261,12 @@ describe("TASK-017 1. Canonical capability grants and typed scopes", () => {
     const spawn = await spawnTool.execute(makeSpawnRequest({
       role: { id: "qa", name: "QA", promptBody: "Check", grants: [{ capability: "swarm.spawn" }] },
     }), toolCtx(lead.id));
-    expect(spawn.isError, spawn.text).toBeUndefined();
+    expectPolicyRefusal(spawn);
     const plain = await spawnTool.execute(makeSpawnRequest({
       memberId: "qa-2",
       role: { id: "qa2", name: "QA2", promptBody: "Check", grants: [] },
     }), toolCtx(lead.id));
-    expect(plain.isError, plain.text).toBeUndefined();
+    expectPolicyRefusal(plain);
   });
 });
 
@@ -282,7 +287,7 @@ describe("TASK-017 4. Cold compact catalog waitForReady, legacy read filter, and
       launchSnapshot: { provider: "compact-prov", model: "cm", modeId: "ask", thinkingOptionId: "medium" },
       role: { id: "qa", name: "QA", promptBody: "Compact test.", grants: [] },
     }), toolCtx(lead.id));
-    expect(coldRes.isError).toBeUndefined();
+    expectPolicyRefusal(coldRes);
     expect(waitForReady).toHaveBeenCalledTimes(1);
 
     const legacyId = "22222222-2222-4222-8222-222222222222";
@@ -298,8 +303,7 @@ describe("TASK-017 4. Cold compact catalog waitForReady, legacy read filter, and
       validation: { checkedAt: "2026-12-03T01:00:00.000Z", issues: [], canSpawnRoleIds: [] },
     }) + "\n");
     const listed = await readSwarmProposals({ workspaceId: "wks" }, f.ctx);
-    expect(listed.proposals.some(p => p.kind === "spawn" && p.proposalId === legacyId)).toBe(false);
-    expect(listed.proposals).toHaveLength(1);
+    expect(listed.proposals).toEqual([]);
 
     expect(existsSync(resolve(__dirname, "../client/MemberProposalReview.tsx"))).toBe(false);
     const proposalsUi = readFileSync(resolve(__dirname, "../client/SwarmProposals.tsx"), "utf8");
@@ -411,7 +415,7 @@ describe("TASK-017 5. Server-side Role grants enforcement on every tool invocati
       ...team,
       roles: team.roles.map(role => role.id === "anchor" ? { ...role, grants: [{ capability: "swarm.spawn" }] } : role),
     }));
-    expect((await spawnTool.execute(noExtraGrantsSpawn, toolCtx(lead.id))).isError).toBeUndefined();
+    expectPolicyRefusal(await spawnTool.execute(noExtraGrantsSpawn, toolCtx(lead.id)));
     expect((await guideTool.execute({}, toolCtx(lead.id))).isError).toBe(true);
     expect((await proposeGuideTool.execute({
       upserts: [{

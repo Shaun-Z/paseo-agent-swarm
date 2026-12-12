@@ -21,11 +21,6 @@ export const SpawnProposalSchema = z.strictObject({
   kind: z.literal("spawn"), proposalId: z.uuid(), workspaceId: z.string(), createdAt: z.iso.datetime(),
   parent: SpawnParentSchema, request: SpawnMemberInputSchema, reasons: z.array(SpawnPolicyReasonSchema).min(1),
 });
-export const SpawnProposalViewSchema = SpawnProposalSchema.extend({
-  id: z.uuid(), issues: z.array(z.object({ path: z.string(), message: z.string() })),
-  status: z.enum(["pending", "approved", "superseded", "unavailable"]),
-  proposalHash: z.hash("sha256"),
-});
 
 export const GeneratedFeedEventSchema = z.object({
   eventId: z.string(), at: z.iso.datetime(), memberId: ResearchIdSchema, agentId: z.string(),
@@ -33,6 +28,8 @@ export const GeneratedFeedEventSchema = z.object({
 }).and(z.discriminatedUnion("kind", [
   z.object({ kind: z.literal(["generated-member-spawned", "generated-member-restored"]), parentMemberId: ResearchIdSchema, parentAgentId: z.string(), depth: z.number().int().positive() }),
   z.object({ kind: z.literal("generated-member-terminated"), cause: z.enum(["tool", "stop-all"]) }),
+  // A spawn outside the policy limits: no member exists; agentId is the requesting session.
+  z.object({ kind: z.literal("generated-member-refused"), reasons: z.array(SpawnPolicyReasonSchema).min(1) }),
 ]));
 export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;
 

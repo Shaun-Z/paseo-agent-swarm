@@ -682,7 +682,8 @@ function wakeTeamQueue(scope: QueueScope, paseo: Api) {
   schedule(0);
 }
 
-export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addHook" | "notifications">) {
+export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addHook" | "notifications">,
+  afterTurn?: (agent: { id: string; workspaceId: string | null }, paseo: Api) => Promise<void>) {
   const wake = async (agent: { id: string; workspaceId: string | null }, paseo: Api, source: "turn" | "archive",
     turn?: { event: "finished" | "failed"; id: string | null }) => {
     const workspaceId = agent.workspaceId;
@@ -705,6 +706,7 @@ export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addH
   try {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       void wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId }).catch(logQueueError);
+      void afterTurn?.(agent, paseo).catch(error => console.warn(`Could not reload updated swarm member ${agent.id}: ${String(error)}`));
     });
     server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void wake(agent, paseo, "archive").catch(logQueueError); });
     hooksAvailable = true;

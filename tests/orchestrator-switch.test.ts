@@ -10,7 +10,7 @@ afterEach(async () => { await Promise.all(fixtures.splice(0).map(fixture => fixt
 const marked = (f: ServerFixture) => f.agents.filter(agent => !agent.archivedAt && agent.labels[LABEL] === "orchestrator");
 
 describe("#5 switching the Orchestrator", () => {
-  it("reuses existing sessions and moves the orchestrator label to the new member", async () => {
+  it("hands both affected members to new sessions and moves the orchestrator label on Apply", async () => {
     const f = await createServerFixture();
     fixtures.push(f);
     const team = teamFixture();
@@ -21,26 +21,11 @@ describe("#5 switching the Orchestrator", () => {
     expect(before.members.every(member => !member.pending)).toBe(true);
 
     team.orchestratorMemberId = "coder-a";
-    await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
-    // Both members keep their session: Apply never archives or recreates a running agent.
-    expect(f.creates).toHaveLength(3);
-    expect(f.agents.filter(agent => agent.archivedAt)).toEqual([]);
-
-    const switched = await readResearch({ workspaceId: "wks" }, f.ctx);
-    const affected = switched.members.filter(member => member.id === "lead" || member.id === "coder-a");
-    expect(affected.map(member => member.id)).toEqual(["lead", "coder-a"]);
-    const live = marked(f);
-    if (live.length === 1 && switched.identities[live[0]!.id] === "coder-a") {
-      // The host can rewrite labels on an existing session, so the new Orchestrator is already marked.
-    } else {
-      // Label sync is unavailable: the old label survives on the reused session until that member is reset,
-      // and both affected members are reported as needing a reset.
-      expect(live.map(agent => switched.identities[agent.id])).toEqual(["lead"]);
-      expect(affected.map(member => member.pending)).toEqual([true, true]);
-    }
-
-    await resetResearchMember({ workspaceId: "wks", memberId: "lead" }, f.ctx);
-    await resetResearchMember({ workspaceId: "wks", memberId: "coder-a" }, f.ctx);
+    // Session labels cannot change, so Apply moves both affected members to new sessions with a handoff.
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    expect(applied.handoffs?.map(handoff => handoff.memberId)).toEqual(["lead", "coder-a"]);
+    expect(f.creates).toHaveLength(5);
+    expect(f.agents.filter(agent => agent.archivedAt)).toHaveLength(2);
 
     const reset = await readResearch({ workspaceId: "wks" }, f.ctx);
     const after = marked(f);
