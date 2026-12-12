@@ -13,6 +13,7 @@ import { reviewModelGuideProposal } from "../server/model-guide";
 import { removeGeneratedMember, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
 import { readSwarmProposals } from "../server/swarm-proposals";
+import { existingRuntimeFile } from "../server/swarm-paths";
 import { teamSessionEnvironment } from "../server/team-environment";
 import { allowsSwarmTool } from "../shared/swarm-grants";
 import { SpawnMemberInputSchema, generatedCodexPaseoTools } from "../shared/swarm-spawn";
@@ -1168,6 +1169,17 @@ describe("hand-back from the kernel", () => {
     expect(before.receipts.find(receipt => receipt.key === key)!.sessions.get(agentId)).toBe("ended");
     await expect(reader.session(agentId)).resolves.toEqual({ state: "live", teamId: h.team.id, memberId: "ended" });
     await expect(reader.labelled(row, "ended")).resolves.toEqual([agentId]);
+
+    // A stop between the two removals leaves a runtime entry without an approval, never the other way round.
+    const runtimeFile = join(h.f.root, (await existingRuntimeFile(h.f.root, h.team.id))!);
+    const runtimeText = await readFile(runtimeFile, "utf8");
+    await writeFile(runtimeFile, "{");
+    await expect(writer.removeMembers(row, { receipts: [{ key, memberId: "ended" }], runtimeRemovals: [{ memberId: "ended", agentId }] }))
+      .rejects.toThrow();
+    await writeFile(runtimeFile, runtimeText);
+    const stopped = await reader.members(row, text);
+    expect(stopped.receipts.flatMap(receipt => receipt.members)).toEqual(["kept"]);
+    expect(stopped.runtime).toEqual(before.runtime);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       await writer.archive(agentId);

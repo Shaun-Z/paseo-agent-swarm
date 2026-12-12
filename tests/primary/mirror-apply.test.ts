@@ -70,6 +70,26 @@ describe("native mirror", () => {
     expectResult(x);
   });
 
+  it("saves the decision before the first archive, and a repeat keeps it although the native side changed", async () => {
+    const x = await setup();
+    const { archive } = x.writer;
+    const atArchive: unknown[] = [];
+    x.writer.archive = async agentId => { atArchive.push(await readMirrorRecord(x.fence, handback_digest)); return archive(agentId); };
+    x.crash.at = 0;
+    await expect(x.apply()).rejects.toMatchObject({ reason: "sessions_not_archived" });
+    const saved = (await readMirrorRecord(x.fence, handback_digest))!;
+    expect(saved).toMatchObject({ done: false,
+      sessions: { archive: [{ agentId: "agent-one" }, { agentId: "agent-left" }, { agentId: "agent-two" }] } });
+    expect(atArchive[0]).toEqual(saved);
+
+    // A new decision would no longer find the member `two`.
+    x.native.receipts = ["one"];
+    x.native.runtime = ["lead", "one"];
+    x.crash.at = Infinity;
+    await expect(x.apply()).resolves.toMatchObject({ done: true, sessions: saved.sessions });
+    expectResult(x);
+  });
+
   it("compares again when the user edits the file between the decision and the write", async () => {
     const x = await setup();
     const { removeMembers } = x.writer;
