@@ -42,6 +42,19 @@ The Steward also receives the host catalog and the Project model guide, and retu
 
 The **Steward** tab of a saved swarm holds the Steward: a configuration assistant that watches the swarm from outside. It is not a member and does not message members. Ask it in its conversation to add or remove members, change launch settings or update Role prompts, for example after a membership change that affects who talks to whom. It proposes a complete change; the tab shows a summary, an outline, and diffs of the definition and each prompt file. Edit the change by hand or keep talking to the Steward (it sees your edits), then **Approve and apply** or **Discard**. Nothing is written before approval. A change goes stale if the definition or a changed prompt file is edited meanwhile. Start a Steward from the tab if the swarm was not drafted with one; deleting the swarm archives it.
 
+A newer proposal replaces the pending one. A proposed change waits as pending until you approve or discard it, and a stale one cannot be approved.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: Steward proposes
+    Pending --> Pending: You edit, or Steward proposes again
+    Pending --> Stale: Saved definition or changed prompt file is edited
+    Stale --> Pending: Steward proposes again
+    Pending --> [*]: Approve and apply
+    Pending --> [*]: Discard
+    Stale --> [*]: Discard
+```
+
 Approval rejects stale or invalid changes and applies the change through the normal Apply path, keeping the spawn policy and concurrency limits.
 
 ## Ways to build a swarm
@@ -76,11 +89,29 @@ The member editor shows **Current session** settings alongside the saved launch 
 
 ## Apply, reset and rebind
 
-Reapplying reuses member sessions by swarm and member identity and updates them in place. Changed prompts are added to the conversation as updated swarm instructions; an idle session reloads immediately and a busy one after its turn. Apply compares with what each session runs, so a launch change made by Load, a hand edit or Git import still reaches the open conversation.
+For each configured member, Apply keeps, updates or replaces the session, and it refuses to replace one that is running a turn.
+
+```mermaid
+flowchart TD
+    start["Apply, for one configured member"] --> has{"Has a session here?"}
+    has -->|No| create["Start a new session"]
+    has -->|Yes| same{"Already up to date?"}
+    same -->|Yes| keep["Keep it as it is"]
+    same -->|No| moved{"Provider or Orchestrator<br/>choice changed?"}
+    moved -->|"No"| update["Keep the conversation"]
+    moved -->|"Yes, idle"| handoff["Hand off to a new session"]
+    moved -->|"Yes, running a turn"| refuse["Apply is refused"]
+    update --> now["Apply options, model,<br/>mode and thinking"]
+    update --> prompt{"Prompt changed?"}
+    prompt -->|"Yes, idle"| reload["Reload now"]
+    prompt -->|"Yes, running a turn"| later["Reload after the turn ends"]
+```
+
+Reapplying reuses member sessions by swarm and member identity and updates them in place. Changed prompts are added to the conversation as updated swarm instructions. Apply compares with what each session runs, so a launch change made by Load, a hand edit or Git import still reaches the open conversation.
 
 Feature options are applied by the server; if the provider rejects them, the member stays pending and Apply names it, and **Reset member session** starts it with the saved settings. Model, mode and thinking change through the open conversation, as if changed there; the member stays pending until its session shows them, and an interrupted change is retried the next time the swarm panel or dashboard opens.
 
-Approving a Steward change writes its prompt files only after Apply's checks pass, so a refused approve leaves every file unchanged and the same change can be approved later. Changing a member's provider, or which member is the Orchestrator, hands off: Apply writes the previous conversation to a handoff file under the swarm state directory, archives the old session and starts a new one that reads the file.
+Approving a Steward change writes its prompt files only after Apply's checks pass, so a refused approve leaves every file unchanged and the same change can be approved later. Changing a member's provider, or which member is the Orchestrator, hands off: the new session reads the previous conversation from a handoff file under the swarm state directory, and the old session is archived.
 
 Apply refuses a handoff while that member is running a turn. **Reset member session** still archives that member's session and creates a fresh one; other members keep their sessions. Removing a member and applying archives its session.
 

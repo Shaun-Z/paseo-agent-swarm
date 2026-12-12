@@ -30,6 +30,41 @@ The Agent dashboard and Swarm feed panels link to each other in the same Workspa
 
 The tool appends the message with `status: "pending"` before sending. Its result is `accepted` once Paseo accepts the message for the recipient, or `queued` while the message waits in the Swarm outbox for a provider slot. An accepted message may wait for the recipient’s current turn. If the recipient’s last snapshot was running, the result includes a best-effort busy hint. The feed labels accepted outbox messages **Accepted by Paseo**. The persisted `delivered` status records acceptance and provides no read receipt. Failed attempts still reserve their message numbers. Replies can cite accepted, legacy, and pending numbers.
 
+A `team_send_message` call ends as accepted, queued or an error, and accepted means only that Paseo took the prompt.
+
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant T as team_send_message
+    participant F as Swarm feed
+    participant P as Paseo
+    S->>T: Send a message
+    alt A sender, recipient or reference check fails
+        T-->>S: Error, nothing sent
+    else No limit for the recipient's provider
+        T->>F: Record as pending
+        T->>P: Hand over the prompt
+        alt Paseo takes it
+            T->>F: Record as delivered
+            T-->>S: accepted
+        else Paseo returns an error
+            T->>F: Record as failed
+            T-->>S: Error, not delivered
+        end
+    else The provider has a limit
+        T->>F: Record as pending
+        alt A slot is free, or the recipient is running
+            T->>P: Hand over from the outbox
+            T-->>S: accepted, or could not be confirmed
+        else No free slot
+            T-->>S: queued
+            Note over T,P: Sent when a slot frees up, or expired
+        end
+    end
+```
+
+When the provider has a limit and Paseo rejects the prompt outright, the message stays queued and is tried again. A queued message expires after 30 minutes by default, or when its recipient can no longer receive it; if a delivery was already attempted, it is marked uncertain instead. Native `send_agent_prompt` calls do not take this path.
+
 ## Message delivery limits
 
 In **General**, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue.

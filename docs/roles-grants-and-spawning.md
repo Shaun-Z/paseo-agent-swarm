@@ -16,11 +16,26 @@ Unknown message recipients and invalid scopes block Apply. Workspace grants set 
 
 ## Spawn policy
 
+A spawn request is started or turned down at once; nothing waits for your approval.
+
+```mermaid
+flowchart TD
+    req["A member asks to spawn"] --> retry{"Same request this session<br/>already made?"}
+    retry -->|Yes| existing["Return the existing member"]
+    retry -->|No| valid{"Grant, new IDs and launch<br/>settings are valid?"}
+    valid -->|No| error["Error to the requesting member"]
+    valid -->|Yes| policy{"Within the spawn policy?<br/>enabled, provider, count, depth, rate"}
+    policy -->|No| refused["Refused with reasons,<br/>recorded in the feed"]
+    policy -->|Yes| check{"Session starts and passes<br/>the idle check?"}
+    check -->|No| failed["Archive it and keep<br/>a failed record"]
+    check -->|Yes| done["New member is ready for its task"]
+```
+
 In **General**, configure the Swarm’s spawn policy. Spawning is allowed by default on every provider, with at most six active generated members and depth two; turn it off or narrow the providers and limits there.
 
 Existing host-local hint dismissals still apply to their swarm. The spawn-role guidance reappears when the set of Roles with `swarm.spawn` changes. The spawn warning stays visible while spawning is allowed and no Role has that grant.
 
-A Role with `swarm.spawn` starts a child within its grants immediately, with no user approval, and its prompt encourages spawning when work splits into independent parallel parts, every suitable member is busy, or a specialty is missing. Requests outside the limits or the provider allowlist are refused with the reason. An identical retry from the same parent session returns the existing member.
+A Role with `swarm.spawn` starts a child within its grants immediately, with no user approval, and its prompt encourages spawning when work splits into independent parallel parts, every suitable member is busy, or a specialty is missing. Requests outside the limits or the provider allowlist are refused with the reason.
 
 The Orchestrator and authorized ancestors can terminate generated descendants. **Stop all generated members** turns spawning off first, then archives the generated sessions deepest first. The Agent dashboard feed records spawning, refused requests and termination.
 

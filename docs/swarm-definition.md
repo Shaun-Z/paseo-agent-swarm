@@ -71,6 +71,25 @@ Common prompts and each Role's prompt paths include a **Choose prompt files** dr
 
 ## Storage and environment
 
+Swarm files are spread over git-tracked files, two ignored folders in the Project and the daemon home outside it.
+
+```mermaid
+flowchart TD
+    subgraph git["Project, meant for git"]
+        def[".agents/swarms/#lt;workspace#gt;.yaml"]
+        guide[".agents/swarm-knowledge/models.yaml"]
+    end
+    subgraph ignored["Project, ignored by git"]
+        store[".agents/paseo-agent-swarm/#lt;teamId#gt;/"]
+    end
+    subgraph runtime["Project, host-local and ignored"]
+        run[".agents/.runtime/paseo-agent-swarm/"]
+    end
+    subgraph home["Daemon home, outside the Project"]
+        data["plugin-data/paseo-agent-swarm/"]
+    end
+```
+
 All configured members receive absolute paths on the current agent host:
 
 | Environment variable | Default directory |

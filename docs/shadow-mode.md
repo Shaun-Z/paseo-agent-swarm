@@ -1,5 +1,17 @@
 # Observe a Swarm in shadow mode
 
+Shadow mode is opt-in and Linux only: Paseo keeps delivering messages while a local kernel records and compares the plugin's decisions.
+
+```mermaid
+flowchart TD
+    subgraph native["Native path, unchanged"]
+        plugin["Swarm plugin"] -->|"Prompt"| paseo["Paseo"]
+        paseo --> member["Member session"]
+    end
+    plugin -.->|"Decision metadata"| kernel["Local swarm-kernel:<br/>records and compares"]
+    kernel -.->|"Open diagnostics"| report["Comparison windows"]
+```
+
 On a Linux Paseo host, open the **Shadow mode** Workspace panel. Configure the absolute path to a protocol 0.2 `swarm-kernel` executable with scoped comparison windows and stage queries, outside the host's Project checkouts. Confirm the path using the panel's host-local approval command. Each privileged action has its own approval.
 
 On that host, use `<daemon home>/swarm-kernel` for every `swarm-kernel --home` command. Use `principal create --kind operator --token-file <file>` for the Operator, then `principal create --kind observer --operator <operator ID> --token-file <file>` for its Observer. Stage the files as `operator.staged` and `observer.staged` in `<daemon home>/plugin-data/paseo-agent-swarm/kernel-control/credentials/`. Use **Start kernel** and **Activate or rotate credentials** in the panel. For rotation, run `principal rotate --id <principal ID> --token-file <staging file>` and activate the staged credential. The CLI requires a new staging filename.
