@@ -7,7 +7,7 @@ import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { AttachmentManager } from "../../server/primary/attachment";
 import { contentDigest } from "../../server/primary/content-bundles";
 import { EffectGate } from "../../server/primary/effect-gate";
-import { FenceStore, type FencePlan } from "../../server/primary/fence-store";
+import { FenceStore, type FencePlan, type FenceRevisions } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { hostClock, readPendingNativeTransition, settlementManifestDigest, type SettlementItem } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
@@ -24,7 +24,9 @@ const commit = { operation_id: operationId, bindings: [] };
 const nativeItem: SettlementItem = { item_ref: deliveryId, kind: "message", state: "accepted", originalId: "old-accepted",
   requestKey: "old-key", workspaceRef: "workspace", sourceRevision: 1, evidence: "native-handoff" };
 
-async function fixture() {
+async function fixture(fromKernel = false) {
+  const stableRevisions = fromKernel ? { control: 1, mode: 3, placement: 2, driver: 4, worker: 1, policy: 5, lineage: 6 } : revisions;
+  let live = { ...stableRevisions };
   const root = await mkdtemp(join(tmpdir(), "primary-planner-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const sample = hostClock().sample();
@@ -63,10 +65,10 @@ async function fixture() {
           if (failure === "plan") return connection.socket.destroy();
           const committed = state === "committed";
           return reply({
-            record: { authority: committed ? "kernel" : "native", native_mode: "shadow", mode_revision: committed ? 1 : 0,
-              driver_epoch: committed ? 1 : 0, worker_generation: 0, placement_revision: committed ? 1 : 0,
+            record: { authority: committed || fromKernel ? "kernel" : "native", native_mode: "shadow", mode_revision: committed ? 1 : live.mode,
+              driver_epoch: committed ? 1 : live.driver, worker_generation: live.worker, placement_revision: committed ? 1 : live.placement,
               ...(state === "fencing_in" && { transition: { ...owner, phase: "fencing_in" } }) },
-            policy_revision: committed ? 2 : 1, lineage_revision: committed ? 1 : 0,
+            policy_revision: committed ? 2 : live.policy, lineage_revision: committed ? 1 : live.lineage,
             ...(committed && { last_transition: { ...owner, phase: "committed", committed_at_ms: sample.wallMs + 1 } }),
           });
         }
@@ -89,27 +91,33 @@ async function fixture() {
           return reply(result);
         case "operation.lookup":
           return reply(failure === "receipt" ? { ...receipt, params_digest: digest } : receipt);
-        case "driver.attach": return reply({ mode_revision: 0, driver_epoch: 0 });
+        case "driver.attach":
+          if (fromKernel) {
+            live.driver++;
+            live.worker = Number(frame.params.worker_generation);
+          }
+          return reply({ mode_revision: live.mode, driver_epoch: live.driver });
         default: throw new Error(`Unexpected request ${frame.method}`);
       }
     },
   });
   const control = (): ControlSnapshot => ({ state: "ready", index: {
-    format: 1, installation, revision: 1, changedAt: 0, operationId: installation, action: "fixture", enrolments: [],
+    format: 1, installation, revision: live.control, changedAt: 0, operationId: installation, action: "fixture", enrolments: [],
   } });
   await initializeWorkerGenerations(root, installation);
   const worker = (await WorkerGeneration.start(root, control()))!;
   const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home }, control);
-  const stable = await fence.initialize("shadow", revisions);
+  const stable = await fence.initialize(fromKernel ? "kernel_primary" : "shadow", stableRevisions);
   const gate = new EffectGate(Date.now, worker);
   let quiet = true;
   const planner = new PrimaryTransition(fence, gate, () => quiet);
   const plan: FencePlan = {
-    operationId, target: "kernel_primary", expected: revisions, approvalExpiresAt: barrier.deadline,
+    operationId, target: fromKernel ? "shadow" : "kernel_primary", expected: stableRevisions, approvalExpiresAt: barrier.deadline,
     paramsDigest: transitionCommitPlanDigest(commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
   };
   return { fence, gate, worker, peer, planner, plan, begin, barrier, sample, stable, requests, rows,
     operator: () => peer.client({ versions: ["0.3"], role: "operator" }).openV03(),
+    setLive(patch: Partial<FenceRevisions>) { live = { ...live, ...patch }; },
     fail(next: typeof failure) { failure = next; },
     setQuiet(next: boolean) { quiet = next; } };
 }
@@ -205,3 +213,60 @@ it("keeps admission closed across failed planning, begin, settlement and a lost 
   );
   expect(x.rows).toHaveLength(1);
 });
+
+it("plans a hand-back on the original fence after reattach advances the Driver epoch", { timeout: 15_000 }, async () => {
+  const x = await fixture(true);
+  const driver = new AttachmentManager(x.worker, nodeId, () => x.peer.client({ versions: ["0.3"] }).openV03());
+  const attached = await driver.attach(swarmId, x.stable.revisions.mode);
+  const reattached = await driver.attach(swarmId, x.stable.revisions.mode);
+  expect(reattached.driverEpoch).toBeGreaterThan(attached.driverEpoch);
+  const expected = { ...x.stable.revisions, driver: reattached.driverEpoch };
+  await expect(x.planner.plan(await x.operator(), x.stable.revision, { ...x.plan, expected }, x.barrier))
+    .resolves.toMatchObject({ phase: "blocking", revisions: x.stable.revisions, plan: { expected } });
+});
+
+it.each(["worker", "policy", "lineage"] as const)(
+  "plans with a higher reviewed %s revision only when the live authority matches", { timeout: 15_000 }, async field => {
+    const x = await fixture(true);
+    const operator = await x.operator();
+    const expected = { ...x.stable.revisions, [field]: x.stable.revisions[field] + 1 };
+    await expect(x.planner.plan(operator, x.stable.revision, { ...x.plan, expected }, x.barrier))
+      .rejects.toMatchObject({ reason: "authority_changed" });
+    x.setLive({ [field]: expected[field] });
+    await expect(x.planner.plan(operator, x.stable.revision, { ...x.plan, expected }, x.barrier))
+      .resolves.toMatchObject({ phase: "blocking", revisions: x.stable.revisions, plan: { expected } });
+  },
+);
+
+it("plans against a newer live host control revision and refuses stale or future reviews", { timeout: 15_000 }, async () => {
+  const x = await fixture(true);
+  const operator = await x.operator();
+  const current = x.stable.revisions.control + 1;
+  x.setLive({ control: current });
+  await expect(x.planner.plan(operator, x.stable.revision, x.plan, x.barrier))
+    .rejects.toThrow("The fence plan does not match the stable record.");
+  await expect(x.planner.plan(operator, x.stable.revision, {
+    ...x.plan, expected: { ...x.stable.revisions, control: current + 1 },
+  }, x.barrier)).rejects.toThrow("The fence plan does not match the stable record.");
+  await expect(x.fence.read()).resolves.toEqual(x.stable);
+  const expected = { ...x.stable.revisions, control: current };
+  await expect(x.planner.plan(operator, x.stable.revision, { ...x.plan, expected }, x.barrier))
+    .resolves.toMatchObject({ phase: "blocking", revisions: x.stable.revisions, plan: { expected } });
+});
+
+it.each([
+  ["driver", -1], ["worker", -1], ["policy", -1], ["lineage", -1],
+  ["control", -1], ["mode", -1], ["mode", 1], ["placement", -1], ["placement", 1],
+] satisfies [keyof FenceRevisions, number][])(
+  "refuses a plan with %s revision delta %d against the stable fence", { timeout: 15_000 }, async (field, delta) => {
+    const x = await fixture(true);
+    const expected = { ...x.stable.revisions, [field]: x.stable.revisions[field] + delta };
+    // Keep live authority aligned with the review so only the durable fence can refuse it.
+    x.setLive({ [field]: expected[field] });
+    const operator = await x.operator();
+    await expect(x.planner.plan(operator, x.stable.revision, { ...x.plan, expected }, x.barrier))
+      .rejects.toThrow("The fence plan does not match the stable record.");
+    await expect(x.fence.read()).resolves.toEqual(x.stable);
+    expect(x.requests.map(frame => frame.method)).toEqual(["swarm.mode.get"]);
+  },
+);

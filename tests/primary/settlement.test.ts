@@ -436,6 +436,25 @@ describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
     await expect(x.gate.pending(x.fence)).resolves.toBeUndefined();
   });
 
+  it("surfaces client_closed when the Operator connection aborts before the first page", async () => {
+    const x = await pendingFixture();
+    const record = await settleCutover(x.fence);
+    const checkpoint = join(x.fence.directory, "current.json");
+    const before = await readFile(checkpoint);
+    const request = x.connection.request.bind(x.connection);
+    const connection: KernelV03Connection = { ...x.connection, async request(method, params) {
+      const reply = await request(method, params);
+      if (method === "operation.lookup") x.operator.close();
+      return reply;
+    } };
+    await expect(readPendingNativeTransition(x.fence, connection, record.revision)).rejects.toMatchObject({ code: "client_closed" });
+    expect(connection.signal.aborted).toBe(true);
+    expect(x.lookupRequests).toEqual([{ method: "swarm.mode.begin", operation_id: "switch-operation" }]);
+    expect(x.manifestRequests).toEqual([]);
+    expect(await readFile(checkpoint)).toEqual(before);
+    await expect(x.gate.pending(x.fence)).resolves.toBeUndefined();
+  });
+
   it("surfaces protocol_error when the peer closes with the second page unanswered", async () => {
     const x = await pendingFixture([page, "abort"]);
     const record = await settleCutover(x.fence);

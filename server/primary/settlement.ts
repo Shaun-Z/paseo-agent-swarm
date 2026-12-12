@@ -106,6 +106,7 @@ const maximumNativeManifest = 4_096 + 1_791;
 
 /** Verify the full frozen item set. Current states are observations from separate reads. */
 export async function readNativeTransitionManifest(fence: FenceStore, connection: KernelV03Connection, begin: BeginResult) {
+  connection.signal.throwIfAborted();
   pinnedOperator(fence, connection);
   const revision = fence.controlRevision();
   const { transition_id, manifest_digest, manifest_count } = begin;

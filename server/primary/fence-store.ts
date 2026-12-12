@@ -94,8 +94,10 @@ function matchesReceipt(current: ModeResult, pending: PendingReceipt, result: Co
     transition.to === (pending.plan.target === "kernel_primary" ? "kernel" : "native") &&
     current.record.mode_revision === pending.plan.expected.mode + 1 &&
     current.record.mode_revision === result.mode_revision && current.record.driver_epoch === result.driver_epoch &&
+    current.record.driver_epoch > pending.plan.expected.driver &&
     current.record.worker_generation === pending.plan.expected.worker &&
-    current.policy_revision === result.policy_revision && current.lineage_revision === result.lineage_revision &&
+    current.policy_revision === result.policy_revision && current.policy_revision >= pending.plan.expected.policy &&
+    current.lineage_revision === result.lineage_revision && current.lineage_revision >= pending.plan.expected.lineage &&
     current.record.placement_revision >= pending.plan.expected.placement && actualMode(current) === pending.plan.target;
 }
 
@@ -143,10 +145,16 @@ export class FenceStore {
     this.#expectRevision(current, expected);
     const base = this.scopeRecord(expected + 1, current.mode, current.revisions);
     if (update.phase === "requested" && current.phase === "stable") {
-      if (update.plan.expected.control !== this.controlRevision() ||
-          update.plan.target === current.mode || update.plan.approvalExpiresAt <= this.now() ||
-          Object.keys(current.revisions).some(key =>
-            current.revisions[key as keyof FenceRevisions] !== update.plan.expected[key as keyof FenceRevisions])) {
+      const reviewed = update.plan.expected;
+      const stable = current.revisions;
+      // The control revision can advance for another Swarm. Attach and lifecycle work
+      // can advance this Swarm's counters. A plan must match the live revisions and
+      // preserve the stable fence's floors.
+      if (reviewed.control !== this.controlRevision() || reviewed.control < stable.control ||
+          reviewed.mode !== stable.mode || reviewed.placement !== stable.placement ||
+          reviewed.driver < stable.driver || reviewed.worker < stable.worker ||
+          reviewed.policy < stable.policy || reviewed.lineage < stable.lineage ||
+          update.plan.target === current.mode || update.plan.approvalExpiresAt <= this.now()) {
         throw new Error("The fence plan does not match the stable record.");
       }
       const { entries } = await this.#history();

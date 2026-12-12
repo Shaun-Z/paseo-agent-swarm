@@ -76,6 +76,8 @@ export class PrimaryTransition {
           local.plan.target === "kernel_primary" || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
       const { begin } = await readPendingNativeTransition(this.fence, connection, revision, "blocking");
       if (!this.driverQuiesced()) throw new EffectsBlocked("driver_not_quiesced");
+      // Local dispositions are only the host's native-to-kernel settlement submissions.
+      // For a downgrade, the kernel decides outcomes and records them in the hand-back.
       return this.fence.advance(revision, { phase: "settling", settlement: {
         manifestDigest: begin.manifest_digest, quiescenceProof, dispositions: [],
       } });

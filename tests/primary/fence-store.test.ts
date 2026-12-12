@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { FenceStore, type FencePlan } from "../../server/primary/fence-store";
+import { FenceStore, type FencePlan, type FenceRevisions } from "../../server/primary/fence-store";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
 
@@ -23,11 +23,14 @@ const barrier = { closedAt: 100, deadline: 500 };
 const settlement = { manifestDigest: digest, quiescenceProof: digest, dispositions: [] };
 const result = { mode_revision: 1, policy_revision: 2, lineage_revision: 1, driver_epoch: 1, sessions: [], settled: [] };
 
-async function fixture() {
+async function fixture(live: FenceRevisions = revisions) {
   const home = await mkdtemp(join(tmpdir(), "primary-fence-"));
   paths.push(home);
   let committed = false;
   let paramsDigest = digest;
+  const nextResult = { ...result, mode_revision: live.mode + 1, driver_epoch: live.driver + 1,
+    lineage_revision: live.lineage + 1, policy_revision: live.policy + 1 };
+  let committedResult = nextResult;
   let time = 101;
   const peer = await fakeKernel({
     discovery: { versions: ["0.3"] },
@@ -37,16 +40,18 @@ async function fixture() {
     request(request, connection) {
       if (request.method === "operation.lookup") {
         connection.reply({ id: request.id, result: committed ?
-          { status: "committed", params_digest: paramsDigest, result } : { status: "absent" } });
+          { status: "committed", params_digest: paramsDigest, result: committedResult } : { status: "absent" } });
         return;
       }
       if (request.method === "swarm.mode.get") {
         connection.reply({ id: request.id, result: {
           record: {
-            authority: committed ? "kernel" : "native", native_mode: "off", mode_revision: committed ? 1 : 0,
-            driver_epoch: committed ? 1 : 0, worker_generation: 0, placement_revision: committed ? 1 : 0,
+            authority: committed ? "kernel" : "native", native_mode: "off", mode_revision: committed ? committedResult.mode_revision : live.mode,
+            driver_epoch: committed ? committedResult.driver_epoch : live.driver,
+            worker_generation: live.worker, placement_revision: committed ? live.placement + 1 : live.placement,
           },
-          policy_revision: committed ? 2 : 1, lineage_revision: committed ? 1 : 0,
+          policy_revision: committed ? committedResult.policy_revision : live.policy,
+          lineage_revision: committed ? committedResult.lineage_revision : live.lineage,
           ...(committed && { last_transition: {
             transition_id: transitionId, operation_id: operationId, from: "native", to: "kernel",
             phase: "committed", started_at_ms: 100, drain_deadline_ms: 500, committed_at_ms: 102,
@@ -69,9 +74,9 @@ async function fixture() {
   const client = peer.client({ role: "operator", versions: ["0.3"] });
   const connection = await client.openV03();
 
-  async function awaitReceipt(fence: FenceStore) {
+  async function awaitReceipt(fence: FenceStore, reviewed = plan) {
     await fence.initialize("shadow", revisions);
-    await fence.advance(1, { phase: "requested", plan });
+    await fence.advance(1, { phase: "requested", plan: reviewed });
     await fence.advance(2, { phase: "blocking", barrier });
     await fence.advance(3, { phase: "settling", settlement });
     return fence.advance(4, { phase: "awaiting_receipt" });
@@ -79,7 +84,11 @@ async function fixture() {
 
   return {
     peer, client, connection, scope, home, fence, store, control, awaitReceipt,
-    commit(value = digest) { committed = true; paramsDigest = value; },
+    commit(value = digest, patch: Partial<typeof result> = {}) {
+      committed = true;
+      paramsDigest = value;
+      committedResult = { ...nextResult, ...patch };
+    },
     expire() { time = 2001; },
     loseControl() { currentControl = { state: "off" }; },
   };
@@ -101,6 +110,52 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
       expect((await stat(join(x.fence.directory, name))).mode & 0o777).toBe(0o600);
     }
   });
+
+  const advanced = { ...revisions, driver: 3, worker: 2, policy: 4, lineage: 5 };
+
+  it("cancels an advanced plan without publishing its reviewed revisions", async () => {
+    const x = await fixture(advanced);
+    const stable = await x.fence.initialize("shadow", revisions);
+    const requested = await x.fence.advance(stable.revision, { phase: "requested", plan: { ...plan, expected: advanced } });
+    expect(requested).toMatchObject({ revisions, plan: { expected: advanced } });
+    await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "blocked", reason: "settlement_required" });
+    const cancelled = await x.fence.advance(requested.revision, { phase: "cancel_preflight" });
+    expect(cancelled).toEqual({ ...stable, revision: requested.revision + 1 });
+    await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "stable", record: cancelled });
+  });
+
+  it("recovers against the advanced review and publishes only the reconciled receipt revisions", async () => {
+    const x = await fixture(advanced);
+    const awaiting = await x.awaitReceipt(x.fence, { ...plan, expected: advanced });
+    expect(awaiting).toMatchObject({ revisions, plan: { expected: advanced } });
+    await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "resume", operationId });
+    await expect(x.store().read()).resolves.toEqual(awaiting);
+    x.commit();
+    const verified = await x.store().recover(x.connection);
+    expect(verified.state).toBe("reconciling");
+    if (verified.state !== "reconciling") throw new Error("The stored receipt was not verified.");
+    await expect(x.store().finish(verified.record.revision, x.connection, async () => false))
+      .rejects.toThrow("has not been reconciled");
+    await expect(x.store().read()).resolves.toEqual(verified.record);
+    await expect(x.store().finish(verified.record.revision, x.connection, async () => true)).resolves.toMatchObject({
+      mode: "kernel_primary", phase: "stable",
+      revisions: { ...advanced, mode: 1, placement: 1, driver: 4, policy: 5, lineage: 6 },
+    });
+  });
+
+  it.each([
+    ["driver epoch", { driver_epoch: advanced.driver }],
+    ["policy revision", { policy_revision: advanced.policy - 1 }],
+    ["lineage revision", { lineage_revision: advanced.lineage - 1 }],
+  ] satisfies [string, Partial<typeof result>][])(
+    "refuses a commit receipt that does not advance or preserve the reviewed %s", async (_label, patch) => {
+      const x = await fixture(advanced);
+      const awaiting = await x.awaitReceipt(x.fence, { ...plan, expected: advanced });
+      x.commit(digest, patch);
+      await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "blocked", reason: "conflict" });
+      await expect(x.store().read()).resolves.toEqual(awaiting);
+    },
+  );
 
   it("uses CAS across independent store instances", async () => {
     const x = await fixture();
@@ -135,6 +190,26 @@ describe("durable local primary fence", { timeout: 15_000 }, () => {
     expect(await x.store().recover(x.connection)).toEqual({ state: "blocked", reason: "settlement_required" });
     expect(await x.store().read()).toMatchObject({ phase: "blocking", barrier });
     expect(x.peer.received[0].frames.slice(2).map(frame => frame.method)).toEqual(["swarm.mode.get"]);
+  });
+
+  it("requires the exact saved plan digest to recover a legacy awaiting checkpoint without commitRequest", async () => {
+    const x = await fixture();
+    const awaiting = await x.awaitReceipt(x.fence);
+    expect(awaiting).not.toHaveProperty("commitRequest");
+    const current = join(x.fence.directory, "current.json");
+    const original = await readFile(current);
+
+    x.commit(differentDigest);
+    await expect(x.store().recover(x.connection)).resolves.toEqual({ state: "blocked", reason: "conflict" });
+    expect(await readFile(current)).toEqual(original);
+
+    x.commit(plan.paramsDigest);
+    await expect(x.store().recover(x.connection)).resolves.toMatchObject({
+      state: "reconciling", record: { revision: awaiting.revision + 1, receipt: { result } },
+    });
+    expect(x.peer.received[0].frames.slice(2).map(frame => frame.method)).toEqual([
+      "swarm.mode.get", "operation.lookup", "swarm.mode.get", "operation.lookup",
+    ]);
   });
 
   it("recovers the original receipt, preserves reconciliation progress and publishes only after verification", async () => {
