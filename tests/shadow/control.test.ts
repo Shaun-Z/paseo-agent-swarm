@@ -149,22 +149,27 @@ describe.skipIf(process.platform !== "linux")("shadow control and host file boun
     const paseo = typed(api());
     const store = new ControlStore(shadowPaths(directory)!);
     const base = await store.initialize(paseo);
-    const original = await fs.readFile(store.paths.index);
+    const revisions = join(store.paths.control, "revisions"), copy = join(directory, "copy");
+    await fs.cp(revisions, join(copy, "original"), { recursive: true });
     const node = "0".repeat(26);
     const newMode = await store.update(paseo, base.revision, { id: randomUUID(), action: "enrol" }, index => {
       index.enrolments.push({ key: randomUUID(), projectId: "p", workspaceId: "w", teamId: "t", definition: "definition.yaml",
         placementRevision: 0, mode: "shadow", modeRevision: 1, nodeId: `node_${node}`, kernelProjectId: `proj_${node}`,
         swarmId: `swarm_${node}`, baselineRevision: 0, baselineTrusted: false });
     });
-    const latest = await fs.readFile(store.paths.index);
+    await fs.cp(revisions, join(copy, "latest"), { recursive: true });
+    const restore = async (name: string) => {
+      await fs.rm(revisions, { recursive: true });
+      await fs.cp(join(copy, name), revisions, { recursive: true });
+    };
     expect(newMode.revision).toBe(1);
     expect(store.enrolled({ projectId: "p", workspaceId: "w", teamId: "t" })?.mode).toBe("shadow");
     expect(store.enrolled({ projectId: "foreign", workspaceId: "w" })).toBeUndefined();
     await expect(store.update(paseo, 0, { id: randomUUID(), action: "stale" }, () => {})).rejects.toThrow("changed");
-    await fs.writeFile(store.paths.index, original);
+    await restore("original");
     expect(await store.refresh(paseo)).toEqual({ state: "unavailable" });
     expect(store.enrolled({ projectId: "p", workspaceId: "w" })).toBeUndefined();
-    await fs.writeFile(store.paths.index, latest);
+    await restore("latest");
     expect((await store.refresh(paseo)).state).toBe("ready");
     await fs.unlink(store.paths.index);
     expect(await new ControlStore(store.paths).refresh(paseo)).toEqual({ state: "unavailable" });

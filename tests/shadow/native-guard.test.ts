@@ -11,7 +11,7 @@ import { prepareShadow } from "../../server/shadow/operator";
 import { shadowPaths } from "../../server/shadow/paths";
 import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
 import { ensureTeamStorage } from "../../server/team-environment";
-import { createTeamSendMessageTool, drainTeamQueue, registerConcurrencyHooks } from "../../server/team-messenger";
+import { createTeamSendMessageTool, drainTeamQueue, registerConcurrencyHooks, withMessagingStopped } from "../../server/team-messenger";
 import { deleteTeam, reconnectTeam, restoreTeam } from "../../server/team-directory";
 import { serializeTeamConfig } from "../../server/team-config";
 import { runtimeFile, type ResearchTeam } from "../../shared/research-team";
@@ -281,7 +281,13 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
   /** A swarm whose provider limit holds a message back while its lead is running. */
   async function queued() {
     const x = await setup({ ...teamFixture(), concurrency: { perProvider: { test: 1 }, expiryMinutes: 1 } });
-    onTestFinished(registerConcurrencyHooks({ addHook: () => () => {} } as never));
+    const scope = { root: x.f.root, projectId: "prj_1", workspaceId: "wks", teamId: x.team.id };
+    const stop = registerConcurrencyHooks({ addHook: () => () => {} } as never);
+    onTestFinished(async () => {
+      stop();
+      // A drain that already started still writes below PASEO_HOME.
+      await withMessagingStopped(scope, async () => {});
+    });
     const lead = x.f.agents.find(item => item.id === x.agentId)!;
     const tool = createTeamSendMessageTool({ projectRoot: x.f.root, projectId: "prj_1", projectName: "Demo", workspaceId: "wks",
       teamId: x.team.id, teamFile: x.file, senderMemberId: "lead", senderAgentId: lead.id, paseo: x.f.ctx.paseo, ensureStorage: ensureTeamStorage });
@@ -291,7 +297,6 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
     expect((await send()).structuredContent).toMatchObject({ deliveryStatus: "queued" });
     // The plugin's own timer also drains. Keep the slot busy until the test frees it.
     const free = () => { lead.status = "idle"; };
-    const scope = { root: x.f.root, projectId: "prj_1", workspaceId: "wks", teamId: x.team.id };
     return { ...x, send, free, drain: () => drainTeamQueue(scope, x.f.ctx.paseo), items: async () => (await openMessageOutbox(scope)).items };
   }
 

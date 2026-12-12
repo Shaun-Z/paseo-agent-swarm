@@ -1,8 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import { z } from "zod";
 import { shadowScope } from "../../shared/shadow-rpc";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { identifier } from "../kernel-client/handshake";
+import { ControlSlots, hash, indexLimit, RevisionTaken, revisionRecord, type Head, type RevisionRecord } from "./control-slots";
 import { createControlDirectories, validateHomes, type ShadowPaths } from "./paths";
 import { missing, privateDirectory, privateRead, privateWrite } from "./private-files";
 
@@ -10,10 +12,8 @@ type Api = PluginHandlerContext["paseo"];
 const revision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const ref = z.string().min(1).max(512);
 const kernelId = (prefix: string) => z.string().refine(value => identifier(value, prefix));
-const indexLimit = 2 * 1024 * 1024;
-const watermark = z.strictObject({ installation: z.uuid(), revision, sha256: z.string().regex(/^[a-f0-9]{64}$/) });
-type Watermark = z.infer<typeof watermark>;
-const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+// Replaces the index file once the revision slots are the authority. Builds that still write the file refuse it.
+const converted = `${JSON.stringify({ format: 2, revisions: "revisions" })}\n`;
 
 const enrolmentSchema = z.strictObject({
   key: z.uuid(), projectId: ref, workspaceId: ref, teamId: ref, definition: ref,
@@ -73,10 +73,13 @@ function freeze(value: unknown) {
 export class ControlStore {
   #snapshot: ControlSnapshot = { state: "off" };
   #workspaceMoves = new Map<string, { workspaceId: string; write: Promise<void> }>();
-  #last?: Watermark;
+  #last?: RevisionRecord;
+  readonly #slots: ControlSlots;
   #pending: Promise<unknown> = Promise.resolve();
 
-  constructor(readonly paths: ShadowPaths, private readonly protect?: () => Promise<void>) {}
+  constructor(readonly paths: ShadowPaths, private readonly protect?: () => Promise<void>) {
+    this.#slots = new ControlSlots(paths.control);
+  }
 
   snapshot(): ControlSnapshot { return this.#snapshot; }
 
@@ -121,9 +124,10 @@ export class ControlStore {
         action: "initialize", changedAt: Date.now(), enrolments: [] };
       // An interrupted first provisioning stays unavailable until explicitly repaired on the host.
       await privateWrite(this.paths.marker, `${index.installation}\n`, false);
-      const bytes = `${JSON.stringify(index)}\n`;
-      await privateWrite(this.paths.index, bytes, false);
-      return this.#commitWatermark(index, bytes, false);
+      await mkdir(this.#slots.directory, { mode: 0o700 });
+      await this.#commit(index, null);
+      await privateWrite(this.paths.index, converted, false);
+      return index;
     });
   }
 
@@ -131,7 +135,8 @@ export class ControlStore {
     edit: (index: ControlIndex) => void): Promise<ControlIndex> {
     return this.#serial(async () => {
       const snapshot = await this.#load(paseo);
-      if (snapshot.state !== "ready" || snapshot.index.revision !== expected) throw new Error("The kernel control revision changed.");
+      if (snapshot.state !== "ready" || snapshot.index.revision !== expected) throw new RevisionTaken();
+      await this.#convert();
       const next = structuredClone(snapshot.index);
       edit(next);
       next.revision++;
@@ -140,10 +145,10 @@ export class ControlStore {
       next.changedAt = Date.now();
       next.actor = operation.actor;
       const index = indexSchema.parse(next);
-      const bytes = `${JSON.stringify(index)}\n`;
-      if (Buffer.byteLength(bytes) > indexLimit) throw new Error("The kernel control index is full.");
-      await privateWrite(this.paths.index, bytes, true);
-      return this.#commitWatermark(index, bytes, true);
+      await this.#commit(index, this.#last!.sha256);
+      // The new revision is already published. The next write retries an interrupted cleanup.
+      await this.#slots.shrink(index.revision).catch(() => {});
+      return index;
     });
   }
 
@@ -170,32 +175,70 @@ export class ControlStore {
     await this.protect?.();
     await validateHomes(this.paths, paseo);
     await privateDirectory(this.paths.control);
-    const bytes = await privateRead(this.paths.index, indexLimit);
+    const { slot, bytes } = await this.#read();
     const index = indexSchema.parse(JSON.parse(bytes));
-    const durable = watermark.parse(JSON.parse(await privateRead(this.paths.highWater, 1024)));
     const sha256 = hash(bytes);
+    const durable = slot ? this.#floor(slot, index) : revisionRecord.parse(JSON.parse(await privateRead(this.paths.highWater, 1024)));
     if (marker !== `${index.installation}\n` || [durable, this.#last].some(last => last && (index.installation !== last.installation ||
       index.revision < last.revision || (index.revision === last.revision && sha256 !== last.sha256)))) {
       throw new Error("The kernel control index was rolled back or replaced.");
     }
     if (index.revision > durable.revision) {
       if (readOnly) throw new Error("The kernel control revision is not yet witnessed.");
-      await this.#commitWatermark(index, bytes, true);
+      const record = { installation: index.installation, revision: index.revision, sha256 };
+      if (slot) await this.#slots.witness(record);
+      else await privateWrite(this.paths.highWater, JSON.stringify(record), true);
     }
-    else this.#publish(index, sha256);
+    this.#publish(index, sha256);
     return this.#snapshot;
   }
 
-  async #commitWatermark(index: ControlIndex, bytes: string, overwrite: boolean) {
-    const sha256 = hash(bytes);
-    await privateWrite(this.paths.highWater, JSON.stringify({ installation: index.installation, revision: index.revision, sha256 }), overwrite);
-    return this.#publish(index, sha256);
+  async #read() {
+    for (let attempt = 0; ; attempt++) {
+      const slot = await this.#slots.head();
+      const file = await privateRead(this.paths.index, indexLimit);
+      // A conversion that stopped halfway leaves the index file beside its only slot. Any other content is a second history.
+      if (file === converted ? slot : !slot || (slot.only && hash(file) === slot.sha256)) return { slot, bytes: slot?.bytes ?? file };
+      // Another process may have converted the file between the two reads.
+      if (attempt === 2) throw new Error("The kernel control index was changed outside its revisions.");
+    }
+  }
+
+  /** An unwitnessed slot counts as one revision above the floor, so a loader that may write finishes it. */
+  #floor({ installation, revision: number, sha256, witnessed }: Head, index: ControlIndex): RevisionRecord {
+    if (index.installation !== installation || index.revision !== number) throw new Error("A kernel control revision is damaged.");
+    return { installation, revision: witnessed ? number : number - 1, sha256 };
+  }
+
+  /** Publish one revision. A crash after the slot leaves it for the next loader to witness. */
+  async #commit(index: ControlIndex, previous: string | null) {
+    const bytes = `${JSON.stringify(index)}\n`;
+    if (Buffer.byteLength(bytes) > indexLimit) throw new Error("The kernel control index is full.");
+    const record = { installation: index.installation, revision: index.revision, sha256: hash(bytes) };
+    await this.#slots.reserve(record.installation, record.revision, previous, bytes);
+    await this.#slots.witness(record);
+    this.#publish(index, record.sha256);
+  }
+
+  /** Move a verified single index file into the first slot. Every step can be repeated by any process. */
+  async #convert() {
+    const file = await privateRead(this.paths.index, indexLimit);
+    if (file === converted) return;
+    const last = this.#last!;
+    if (hash(file) !== last.sha256) throw new RevisionTaken();
+    await privateDirectory(this.#slots.directory, true);
+    await this.#slots.reserve(last.installation, last.revision, null, file).catch(error => {
+      if (!(error instanceof RevisionTaken)) throw error;
+    });
+    const head = await this.#slots.head();
+    if (head?.revision !== last.revision || head.sha256 !== last.sha256) throw new RevisionTaken();
+    await this.#slots.witness(last);
+    await privateWrite(this.paths.index, converted, true);
   }
 
   #publish(index: ControlIndex, sha256: string) {
     this.#last = { installation: index.installation, revision: index.revision, sha256 };
     freeze(index);
     this.#snapshot = { state: "ready", index };
-    return index;
   }
 }

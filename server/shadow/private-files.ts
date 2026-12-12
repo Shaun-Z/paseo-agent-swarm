@@ -22,9 +22,11 @@ export async function privateRead(path: string, limit: number): Promise<string> 
   try {
     const info = await handle.stat();
     if (!info.isFile() || !privateOwner(info) || info.size > limit) throw new Error("A kernel control file is unsafe.");
-    const buffer = Buffer.alloc(limit + 1);
+    let buffer = Buffer.alloc(info.size + 1);
     let length = 0;
-    while (length < buffer.length) {
+    while (length <= limit) {
+      // The file grew since the check. Continue up to the limit.
+      if (length === buffer.length) buffer = Buffer.concat([buffer], limit + 1);
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
       if (bytesRead === 0) break;
       length += bytesRead;

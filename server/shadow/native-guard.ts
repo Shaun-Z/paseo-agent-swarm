@@ -1,6 +1,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { ControlSlots } from "./control-slots";
 import { ControlStore, type ControlSnapshot, type Enrolment } from "./control-store";
 import { shadowPaths, type ShadowPaths } from "./paths";
 import { missing, privateRead } from "./private-files";
@@ -27,7 +28,8 @@ export function protectedEnrolment(rows: readonly Enrolment[], target: NativeTar
 /** Records that only a switch creates. The flag is written before the fence directory, so look for both. */
 async function switchStarted(paths: ShadowPaths) {
   const fenced = await readdir(paths.control).then(names => names.some(name => name.startsWith("fence-")), error => !missing(error));
-  return fenced || await privateRead(paths.index, 2 * 1024 * 1024).then(bytes => bytes.includes("primaryFence"), () => false);
+  return fenced || await new ControlSlots(paths.control).mentions("primaryFence") ||
+    await privateRead(paths.index, 2 * 1024 * 1024).then(bytes => bytes.includes("primaryFence"), () => false);
 }
 
 async function witness(paths: ShadowPaths, paseo: Api): Promise<ControlSnapshot> {

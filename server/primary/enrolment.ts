@@ -129,8 +129,8 @@ export async function readMovedWorkspace(reader: PlacementReader, index: Readonl
 }
 
 /**
- * The row writer over the current control index. Nothing constructs this in production: two ControlStore
- * instances can claim the same revision until the index CAS lands.
+ * The row writer over the current control index. A lost revision is read again before the next attempt.
+ * Nothing constructs this in production before activation.
  */
 export function controlEnrolmentWriter(control: Pick<ControlStore, "refresh" | "update">,
   paseo: PluginHandlerContext["paseo"]): EnrolmentWriter {
