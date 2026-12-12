@@ -1,4 +1,4 @@
-import { isMap, isScalar, isSeq, parseDocument, stringify, type Document, type Node } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument, stringify, visit, type Document, type Node } from "yaml";
 import { canonical, type ResearchTeam } from "../shared/research-team";
 
 export const isTeamConfigFile = (file: string) => /\.(json|ya?ml)$/i.test(file);
@@ -21,6 +21,13 @@ function yamlDocument(source: string) {
 
 export function parseTeamConfig(file: string, source: string): unknown {
   return isJson(file) ? JSON.parse(source, requireFiniteNumber) : yamlDocument(source).value;
+}
+
+/** How many YAML aliases a definition uses. JSON has none. */
+export function countConfigAliases(file: string, source: string) {
+  let count = 0;
+  if (!isJson(file)) visit(yamlDocument(source).doc, { Alias() { count++; } });
+  return count;
 }
 
 /** Update existing nodes so comments on unchanged fields survive an editor save. */

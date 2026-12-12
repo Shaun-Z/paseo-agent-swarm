@@ -3,6 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { sessionSettingsDiffer } from "../../shared/member-settings";
 import { activeGenerated, effectiveGenerated } from "../generated-layer";
 import { assertNoPendingMigration } from "../migration-guard";
+import { projectImportText } from "../project-files";
 import { readResearchRuntime, researchContext, withProjectWriteLock } from "../research-team";
 import { liveSettingsMatch } from "../session-sync";
 import { projectOf, teamFileErrors } from "../team-directory";
@@ -41,6 +42,12 @@ export function paseoNativeReader(paseo: PluginHandlerContext["paseo"]): NativeR
             liveSettingsMatch(launch, agent) && !sessionSettingsDiffer(launch, agent) };
       }));
       return [...sessions, ...missing];
+    },
+    async definition({ projectId, definition }) {
+      const root = await realpath((await projectOf(paseo, { projectId })).root);
+      const text = await projectImportText(root, definition);
+      if (text === null) throw new Error(`The saved Swarm definition is missing: ${definition}`);
+      return text;
     },
   };
 }

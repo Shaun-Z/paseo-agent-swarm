@@ -58,11 +58,11 @@ export class ContentBundles {
     return JSON.parse(await privateRead(this.#path(namespace, digest), limit));
   }
 
-  put(kind: "launch" | "prompt", content: string) {
+  put(kind: "launch" | "prompt" | "definition", content: string) {
     return this.#store(kind, contentDigest(encode(content)), JSON.stringify(content));
   }
 
-  async read(kind: "launch" | "prompt", digest: string) {
+  async read(kind: "launch" | "prompt" | "definition", digest: string) {
     const bytes = encode(z.string().parse(await this.#read(kind, digest)));
     if (contentDigest(bytes) !== digest) throw new Error("Bundle content differs from its approved digest.");
     return bytes;

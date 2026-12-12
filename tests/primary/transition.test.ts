@@ -12,7 +12,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import { hostClock, readPendingNativeTransition, settlementManifestDigest, type SettlementItem } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
-import { enrolmentFixture } from "./enrolment-fixture";
+import { enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const transitionId = "trn_" + suffix;
@@ -95,7 +95,7 @@ async function fixture(fromKernel = false) {
         case "operation.lookup":
           return reply(failure === "receipt" ? { ...receipt, params_digest: digest } : receipt);
         case "policy.get":
-          return reply({ revision: live.policy, digest, policy_digest: digest, committed_at_ms: 1, policy: {
+          return reply({ revision: live.policy, digest: fromKernel ? digest : contentDigest(fixtureDefinition), policy_digest: digest, committed_at_ms: 1, policy: {
             format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
             members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
           } });

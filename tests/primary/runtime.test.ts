@@ -16,6 +16,7 @@ import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import type { Hello } from "../../server/kernel-client/handshake";
+import { fixtureDefinition } from "./enrolment-fixture";
 
 const processMethods = vi.hoisted(() => ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const);
 vi.mock("node:child_process", async importOriginal => {
@@ -411,6 +412,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
         try { return await work(); } finally { held.now = false; }
       },
       read: vi.fn<EnrolmentPorts["native"]["read"]>(async () => [{ memberId: "lead", pending: false, matches: true }]),
+      definition: async () => fixtureDefinition,
     };
     if (mode === "shadow") {
       const { placement: _placement, ...record } = x.authority.record;

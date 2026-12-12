@@ -5,6 +5,8 @@ import { nativeQuietMs } from "../../server/primary/transition";
 import type { ControlIndex, ControlSnapshot, Enrolment } from "../../server/shadow/control-store";
 import { suffix } from "../kernel-client/fake-kernel";
 
+/** The definition file behind the policy that a fixture kernel holds. */
+export const fixtureDefinition = "version: 2\nid: team\n";
 export const operatorId = "op_" + suffix;
 const enrolmentKey = "0f1ddc6e-3f0c-4f57-9d7a-5d8d2a0f1c11";
 type Scope = { installation: string; projectRef: string; swarmId: string; nodeId: string };
@@ -52,6 +54,7 @@ export function enrolmentFixture(scope: Scope, patch: Partial<Enrolment> = {}) {
       now: () => clock.now += clock.step,
       exclusive: async <T>(_row: Readonly<Enrolment>, work: () => Promise<T>) => work(),
       read: vi.fn(async (): Promise<NativeMember[]> => []),
+      definition: vi.fn(async () => fixtureDefinition),
     },
   } satisfies EnrolmentPorts;
   const row = () => index.enrolments.find(item => item.key === enrolmentKey)!;

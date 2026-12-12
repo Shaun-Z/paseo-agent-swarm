@@ -1,11 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, onTestFinished } from "vitest";
 import type { KernelV03Params } from "../../server/kernel-client";
+import { contentDigest } from "../../server/primary/content-bundles";
 import { settlementManifestDigest } from "../../server/primary/settlement";
 import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { runKernelPty } from "../kernel-client/operator-pty";
+import { fixtureDefinition } from "./enrolment-fixture";
 
 export const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
 export const policy: KernelV03Params<"policy.commit">["policy"] = {
@@ -18,7 +20,7 @@ export const policy: KernelV03Params<"policy.commit">["policy"] = {
   ],
   concurrency: { per_provider: {}, expiry_minutes: 30 },
 };
-export const digest = "sha256:" + createHash("sha256").update(JSON.stringify(policy)).digest("hex");
+export const digest = contentDigest(fixtureDefinition);
 export const placement = { project_ref: "reset-wire-project", workspace_ref: "reset-wire-workspace" };
 export const leaseTtlMs = 5_000;
 export const approvalRequired = { code: "forbidden", reason: "approval_required" };

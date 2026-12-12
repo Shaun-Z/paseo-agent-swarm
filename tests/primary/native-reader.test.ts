@@ -102,6 +102,16 @@ it("refuses a definition or binding that does not match the enrolment", async ()
   }
 });
 
+it("reads the exact definition text and refuses a missing file", async () => {
+  const x = await setup();
+  const path = join(x.f.root, x.row.definition);
+  const text = await readFile(path, "utf8") + "# exact\r\n";
+  await writeFile(path, text);
+  await expect(x.reader.definition(x.row)).resolves.toBe(text);
+  await rm(path);
+  await expect(x.reader.definition(x.row)).rejects.toThrow(x.row.definition);
+});
+
 it("waits for a send and a native writer in progress, and holds back later ones", async () => {
   const x = await setup();
   const { paseo } = x.f.ctx;

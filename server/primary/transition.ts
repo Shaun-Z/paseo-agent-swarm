@@ -3,6 +3,7 @@ import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { wireV03 } from "../kernel-client/wire-v03";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
+import { saveDefinitionCopy } from "./definition-copies";
 import { consumeOfflineDowngrade } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
@@ -11,6 +12,7 @@ import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
 import { consumeOnlineHandback } from "./online-handback";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
+import type { Enrolment } from "../shadow/control-store";
 
 /** The reviewed binding set and operation ID are known before the kernel allocates a transition ID. */
 export function transitionCommitPlanDigest(params: Omit<KernelV03Params<"swarm.mode.commit">, "transition_id">) {
@@ -26,6 +28,13 @@ const refused = (error: unknown) => error instanceof KernelClientError && !unans
  * Nothing new can start once the row is protected, so begin waits this long after that.
  */
 export const nativeQuietMs = 30_000;
+
+class DefinitionChanged extends EffectsBlocked {
+  constructor() {
+    super("definition_changed");
+    this.message = "The definition changed since the accepted baseline. Accept a new baseline, then start the switch again.";
+  }
+}
 
 /** Compose the host fence, manifest and hand-back checks on the same gate as the Driver. */
 export class PrimaryTransition {
@@ -100,12 +109,26 @@ export class PrimaryTransition {
           const { native } = this.#ports();
           return native.exclusive(row, async () => {
             await assertNativeReady(native, row, "pending and settings");
+            await this.#acceptedDefinition(connection, row);
             return this.#begin(connection, revision, params);
           });
         }
       }
       return this.#begin(connection, revision, params);
     });
+  }
+
+  /** The definition file must still be the exact text whose policy the kernel holds. */
+  async #acceptedDefinition(connection: KernelV03Connection, row: Readonly<Enrolment>) {
+    const { digest, revision } = await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId });
+    const text = await this.#definition(row);
+    if (contentDigest(text) !== digest) throw new DefinitionChanged();
+    return { revision, text };
+  }
+
+  async #definition(row: Readonly<Enrolment>) {
+    try { return await this.#ports().native.definition(row); }
+    catch { throw new EffectsBlocked("native_unverified"); }
   }
 
   async #begin(connection: KernelV03Connection, revision: number, params: KernelV03Params<"swarm.mode.begin">) {
@@ -184,6 +207,14 @@ export class PrimaryTransition {
         const { record } = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
         if (record.transition?.phase !== "fencing_in" || record.transition.transition_id !== params.transition_id ||
             record.transition.operation_id !== local.plan.operationId) throw new EffectsBlocked("transition_changed");
+        // A later hand-back compares the file with this copy, so no cutover may commit without it.
+        const { row } = await this.fence.enrolment();
+        await this.#ports().native.exclusive(row, async () => {
+          const { revision: policyRevision, text } = await this.#acceptedDefinition(connection, row);
+          await saveDefinitionCopy(this.fence, { revision: policyRevision, file: row.definition,
+            origin: { kind: "cutover", operationId: params.operation_id } }, text);
+          if (await this.#definition(row) !== text) throw new DefinitionChanged();
+        });
       }
       // Persist the original operation before asking the kernel. Read its committed receipt
       // on a later connection if the reply is lost.

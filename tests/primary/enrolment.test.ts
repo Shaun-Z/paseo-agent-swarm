@@ -6,6 +6,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { contentDigest } from "../../server/primary/content-bundles";
+import { publishedDefinition } from "../../server/primary/definition-copies";
 import { digestHandback, type HandbackRecord } from "../../server/primary/downgrade";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { enrolmentDigest, planRowWrite, type EnrolmentWriter } from "../../server/primary/enrolment";
@@ -14,7 +15,7 @@ import { settlementManifestDigest, hostClock } from "../../server/primary/settle
 import { nativeQuietMs, PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import type { Enrolment } from "../../server/shadow/control-store";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
-import { enrolmentFixture, enrolmentRow } from "./enrolment-fixture";
+import { enrolmentFixture, enrolmentRow, fixtureDefinition } from "./enrolment-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const digest = "sha256:" + "a".repeat(64);
@@ -51,7 +52,7 @@ async function kernel(primary: boolean) {
   let begun: Authority | undefined;
   const attached = { value: false };
   let changeHandback: ((page: HandbackPage) => void) | undefined;
-  let definitionDigest = digest;
+  let definitionDigest = primary ? digest : contentDigest(fixtureDefinition);
   let policyDigest = digest;
   let instance = "inst_" + suffix;
   let lose: { method: string; committed: boolean } | undefined;
@@ -194,7 +195,7 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
   const open = () => {
     const fence = new FenceStore(root, scope, enrolment.control);
     return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true,
-      { placement: enrolment.ports.placement, native: enrolment.ports.native, writer: { publish: (...args) => writer.publish(...args) } }) };
+      { ...enrolment.ports, writer: { publish: (...args) => writer.publish(...args) } }) };
   };
   const { fence, planner } = open();
   await fence.initialize(primary ? "kernel_primary" : enrolment.row().mode, live());
@@ -477,6 +478,43 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     await unlink(current);
     await expect(x.open().planner.recover(connection)).resolves.toMatchObject({ state: "blocked" });
     await expect(x.open().fence.read()).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("saves the accepted definition before the cutover commit", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("settling");
+    await expect(publishedDefinition(x.fence, () => false)).resolves.toBeUndefined();
+    x.lose("swarm.mode.commit", false);
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ code: "protocol_error" });
+    await expect(publishedDefinition(x.fence, () => false)).resolves.toEqual({ text: fixtureDefinition,
+      digest: contentDigest(fixtureDefinition), file: x.enrolment.row().definition });
+    await expect(x.open().planner.commit(await x.connect(), record.revision + 1, x.commitParams)).resolves.toMatchObject({ state: "reconciling" });
+  });
+
+  it.each([
+    ["the file changed", "definition_changed"], ["the file cannot be read", "native_unverified"], ["the copy cannot be saved", undefined],
+    ["the file changed while it was saved", "definition_changed"],
+  ])("sends no cutover commit when %s", async (cause, reason) => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("settling");
+    const { definition } = x.enrolment.ports.native;
+    if (cause === "the file changed") definition.mockResolvedValue("edited");
+    if (cause === "the file cannot be read") definition.mockRejectedValue(new Error("missing"));
+    if (cause === "the copy cannot be saved") await writeFile(join(x.root, "intent-bundles"), "not a directory");
+    if (cause === "the file changed while it was saved") definition.mockResolvedValueOnce(fixtureDefinition).mockResolvedValueOnce("edited");
+    const commit = x.planner.commit(connection, record.revision, x.commitParams);
+    await (reason ? expect(commit).rejects.toMatchObject({ reason }) : expect(commit).rejects.toThrow());
+    // The switch can still be cancelled, because nothing records a commit.
+    await expect(x.fence.read()).resolves.toEqual(record);
+    expect(x.peer.received.flatMap(peer => peer.frames).filter(frame => frame.method === "swarm.mode.commit")).toEqual([]);
+  });
+
+  it("does not begin a cutover while the definition differs from the accepted one", async () => {
+    const x = await fixture();
+    x.enrolment.ports.native.definition.mockResolvedValue("edited");
+    await expect(x.advance("begun")).rejects.toMatchObject({ reason: "definition_changed",
+      message: expect.stringContaining("Accept a new baseline") });
+    expect(x.state.record).not.toHaveProperty("transition");
   });
 
   it("refuses a hand-back whose record does not match its receipt, and requires the row writer", async () => {

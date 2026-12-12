@@ -89,6 +89,8 @@ export interface NativeReader {
   exclusive<T>(row: Readonly<Enrolment>, work: () => Promise<T>): Promise<T>;
   /** Every bound member. Throw when they cannot be verified. */
   read(row: Readonly<Enrolment>): Promise<NativeMember[]>;
+  /** The exact text of the saved definition file. Throw when it is missing or unreadable. */
+  definition(row: Readonly<Enrolment>): Promise<string>;
   /** Monotonic milliseconds. */
   now(): number;
 }
