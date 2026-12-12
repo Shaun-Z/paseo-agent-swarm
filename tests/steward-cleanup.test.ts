@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -55,10 +55,10 @@ async function savedSwarm() {
   const fixture = await emptyFixture();
   const applied = await applyResearch({ workspaceId: "wks", team: team(), bindings: {} }, fixture.ctx);
   const steward = await startSteward({ workspaceId: "wks", launch: { provider: "test", model: "m" } }, fixture.ctx);
-  const propose = async () => {
+  const propose = async (files = [{ path: "prompts/extra.md", text: "Extra." }]) => {
     const tool = createStewardTools({ paseo: fixture.ctx.paseo, agentId: steward.agentId, workspaceId: "wks", targetKey: "workspace:wks" })
       .find(entry => entry.name === STEWARD_PROPOSE_CHANGE_TOOL)!;
-    const result = await tool.execute(tool.input.parse({ summary: "Move coder-a", definition: changed(), files: [{ path: "prompts/extra.md", text: "Extra." }] }),
+    const result = await tool.execute(tool.input.parse({ summary: "Move coder-a", definition: changed(), files }),
       { agent: { id: steward.agentId, workspaceId: "wks" } } as never);
     expect(result.isError, result.text).toBeFalsy();
   };
@@ -81,6 +81,33 @@ describe("P3-22: Steward cleanup stays inside the Project", () => {
     const before = await readFile(join(outside, "research.json"), "utf8");
     await expect(discardStewardChange({ workspaceId: "wks", revision: 1 }, fixture.ctx)).rejects.toThrow(REFUSED);
     expect(await readFile(join(outside, "research.json"), "utf8")).toBe(before);
+  });
+
+  it("refuses to discard a record that is a symlink and leaves both files", async () => {
+    const { fixture, propose } = await savedSwarm();
+    await propose();
+    const record = join(fixture.root, CHANGE), outside = join(await outsideDirectory(), "record.json");
+    await rename(record, outside);
+    await symlink(outside, record);
+    const before = await readFile(outside, "utf8");
+    await expect(discardStewardChange({ workspaceId: "wks", revision: 1 }, fixture.ctx)).rejects.toThrow(REFUSED);
+    expect(await readFile(outside, "utf8")).toBe(before);
+    expect((await lstat(record)).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses to discard through a symlink inside the Project, and works again once it is removed", async () => {
+    const { fixture, propose } = await savedSwarm();
+    await propose();
+    const directory = join(fixture.root, dirname(CHANGE)), elsewhere = join(fixture.root, "elsewhere");
+    await rename(directory, elsewhere);
+    await symlink(elsewhere, directory);
+    const discard = () => discardStewardChange({ workspaceId: "wks", revision: 1 }, fixture.ctx);
+    await expect(discard()).rejects.toThrow(REFUSED);
+    expect(existsSync(join(elsewhere, "research.json"))).toBe(true);
+    await rm(directory);
+    await rename(elsewhere, directory);
+    expect(await discard()).toEqual({});
+    expect(existsSync(join(fixture.root, CHANGE))).toBe(false);
   });
 
   it("discards a pending change, and discarding a missing one still succeeds", async () => {
@@ -140,6 +167,25 @@ describe("P3-22: Steward cleanup stays inside the Project", () => {
       if (outside) expect(await readFile(join(outside, "extra.md"), "utf8")).toBe("Extra.");
       else expect(existsSync(join(fixture.root, "prompts/extra.md"))).toBe(false);
     }
+  });
+
+  it("restores an existing prompt when the approval fails after writing it", async () => {
+    const { fixture, file, propose } = await savedSwarm();
+    const prompt = join(fixture.root, "prompts/programmer.md");
+    const [before, definition] = [await readFile(prompt, "utf8"), await readFile(file, "utf8")];
+    await propose([{ path: "prompts/extra.md", text: "Extra." }, { path: "prompts/programmer.md", text: "Changed." }]);
+    fixture.addAgent({ id: "duplicate", workspaceId: "wks", labels: { [TEAM_LABEL]: "research", [MEMBER_LABEL]: "coder-a" } });
+    fixture.failArchiveFor("duplicate");
+    const gate = fixture.hold("archive");
+    const approving = approveStewardChange({ workspaceId: "wks", revision: 1 }, fixture.ctx);
+    approving.catch(() => {});
+    await Promise.race([gate.reached, approving]);
+    expect(await readFile(prompt, "utf8")).toBe("Changed.");
+    gate.release();
+    await expect(approving).rejects.toThrow("agent is busy");
+    expect(await readFile(prompt, "utf8")).toBe(before);
+    expect(await readFile(file, "utf8")).toBe(definition);
+    expect(existsSync(join(fixture.root, "prompts/extra.md"))).toBe(false);
   });
 
   it("cancels a draft but warns when its file sits behind a symlink", async () => {

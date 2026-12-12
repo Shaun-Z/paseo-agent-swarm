@@ -14,6 +14,7 @@ import { KernelClientError, type KernelClient } from "../kernel-client";
 import { ApprovalStore } from "./approvals";
 import type { ControlIndex, Enrolment, NativeScope } from "./control-store";
 import { checkKernelBinary, startKernel } from "./kernel";
+import { NativeFenced, protectedEnrolment } from "./native-guard";
 import { validateHomes } from "./paths";
 import { digest, livePolicyProjection, policyProjection } from "./policy";
 import { shadowRuntime, type ShadowRuntime } from "./runtime";
@@ -43,6 +44,14 @@ function checkedEnrolment(runtime: ShadowRuntime, scope: NativeScope, file: stri
   return enrolment;
 }
 
+/** The kernel owns a protected Swarm. Refuse its mode, baseline and any second enrolment, including a stale approval. */
+function assertNotProtected(index: ControlIndex, request: ShadowAction, saved?: Saved) {
+  if (!saved || (request.action !== "enrol" && request.action !== "mode" && request.action !== "apply")) return;
+  if (protectedEnrolment(index.enrolments, { projectId: saved.projectId, workspaceId: saved.workspaceId, teamId: saved.teamId, definition: saved.file })) {
+    throw new NativeFenced("primary_fence");
+  }
+}
+
 function requireCredentials(index: ControlIndex) {
   if (!index.credentials) throw new Error("Activate the Operator and Observer credentials first.");
   return index.credentials;
@@ -63,6 +72,7 @@ class OperatorActions {
     // Control initialization protects private paths. Preparation never connects to the kernel.
     const index = await this.runtime.control.initialize(paseo);
     const saved = "workspaceId" in request ? await resolveSaved(paseo, request.workspaceId, usesLivePolicy(request)) : undefined;
+    assertNotProtected(index, request, saved);
     const enrolment = saved && checkedEnrolment(this.runtime, saved, saved.file);
     if (request.action === "enrol" && enrolment) throw new Error("The Swarm is already enrolled.");
     if (request.action === "mode" || request.action === "apply" || request.action === "diagnostics") requireEnrolment(enrolment);
@@ -109,6 +119,7 @@ class OperatorActions {
     if (current.state !== "ready" || current.index.installation !== index.installation || current.index.revision !== index.revision) {
       throw new Error("The kernel control revision changed after the host approved this action.");
     }
+    assertNotProtected(current.index, request, saved);
     const write = (action: string, edit: (next: ControlIndex) => void) => store.update(paseo, index.revision,
       { id: operationId, action, actor: index.credentials?.operator }, edit);
     if (request.action === "configure") {
@@ -302,7 +313,7 @@ class OperatorActions {
     const { snapshot, credentials, item } = await this.#diagnosticsContext(input, paseo);
     return this.runtime.kernel.operator(credentials, async client => {
       await this.#scope(client, item);
-      const current = item.pendingWindow ? await this.#recoverWindow(paseo, client, snapshot.index, item) : snapshot.index;
+      const current = item.pendingWindow && !item.primaryFence ? await this.#recoverWindow(paseo, client, snapshot.index, item) : snapshot.index;
       const windows = shadowWindowPage.parse(await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 10,
         ...(input.cursor && { cursor: input.cursor }) }));
       const windowId = input.windowId ?? current.enrolments.find(row => row.key === item.key)?.window?.id;
@@ -330,7 +341,7 @@ class OperatorActions {
       const snapshot = this.runtime.control.snapshot();
       if (snapshot.state !== "ready" || !snapshot.index.credentials) return;
       const index = snapshot.index;
-      const item = index.enrolments.find(row => !row.retired && (row.pendingBaseline || row.pendingWindow));
+      const item = index.enrolments.find(row => !row.retired && !row.primaryFence && (row.pendingBaseline || row.pendingWindow));
       if (!item) return;
       const credentials = requireCredentials(index);
       await this.runtime.kernel.operator(credentials, async client => {
@@ -381,7 +392,7 @@ function actions(paseo: Api) {
 
 export async function recoverShadow(runtime: ShadowRuntime, paseo: Api) {
   const snapshot = runtime.control.snapshot();
-  if (snapshot.state === "ready" && snapshot.index.enrolments.some(row => !row.retired && (row.pendingBaseline || row.pendingWindow))) {
+  if (snapshot.state === "ready" && snapshot.index.enrolments.some(row => !row.retired && !row.primaryFence && (row.pendingBaseline || row.pendingWindow))) {
     await operatorFor(runtime).recover(paseo);
   }
 }

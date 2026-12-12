@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTeamSendMessageTool, registerConcurrencyHooks, setTeamConcurrency } from "../../server/team-messenger";
+import { createTeamSendMessageTool, registerConcurrencyHooks, setTeamConcurrency, withMessagingStopped } from "../../server/team-messenger";
 import { ensureTeamStorage } from "../../server/team-environment";
 import { applyResearch } from "../../server/research-team";
 import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
@@ -120,7 +120,11 @@ describe.skipIf(process.platform !== "linux")("native delivery with 0.2 shadow o
     }
     // Dispose this fixture before starting another daemon in the same process.
     await system();
-    if (capped) cleanup.at(-2)!();
+    if (capped) {
+      cleanup.at(-2)!();
+      // Removing the hooks stops the timer, but not a drain that already started. It still writes below PASEO_HOME.
+      await withMessagingStopped({ ...scope, root: await realpath(projectRoot) }, async () => {});
+    }
     vi.mocked(randomUUID).mockRestore();
     return { result, ledger, queue, sends: fixture.sends, creates: fixture.creates.slice(createsBefore), notifications: notifications.mock.calls };
   }

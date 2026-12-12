@@ -27,7 +27,7 @@ const exec = promisify(execFile);
 const READ_ONLY = "only reads the swarm";
 const DRAFT = "changes an unsaved draft, never a saved swarm or a member";
 const STEWARD = "changes the Steward or its pending proposal; approval is guarded";
-const SHADOW = "changes only Shadow records; its refusals for a protected row come with D1d-2b";
+const SHADOW = "changes only Shadow records; it refuses a protected row itself (native-guard.test.ts)";
 const unguardedRpcs: Record<string, string> = {
   "research.read": READ_ONLY,
   "research.feed": READ_ONLY,
@@ -67,7 +67,6 @@ const unguardedRpcs: Record<string, string> = {
   "shadow.operator.stages": READ_ONLY,
 };
 const unguardedTools: Record<string, string> = {
-  team_send_message: "guarded with the outbox in D1d-2b",
   swarm_model_guide: READ_ONLY,
   swarm_propose_model_guide: "stores a proposal for the Project model guide",
   swarm_steward_context: READ_ONLY,
@@ -76,8 +75,8 @@ const unguardedTools: Record<string, string> = {
 };
 const hooksReviewed: Record<string, string> = {
   "agent.open.before": "adds env and tools to a session that is opening; each tool is classified above",
-  "agent.turn.after": "runs the guarded delayed reload (native-guard.test.ts) and the outbox (D1d-2b)",
-  "agent.archive.after": "runs the outbox (D1d-2b)",
+  "agent.turn.after": "runs the guarded delayed reload and outbox (native-guard.test.ts)",
+  "agent.archive.after": "runs the guarded outbox (native-guard.test.ts)",
 };
 
 async function tree(root: string) {
@@ -234,6 +233,7 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     "team.delete": async x => () => x.call("team.delete", { projectId: "prj_1", file: x.file, keepRecords: false, archiveWorkspace: true }),
   };
   const guardedTools: Record<string, Case> = {
+    team_send_message: async x => () => x.leadTools.get("team_send_message")!({ toMemberId: "coder-a", threadId: "thread", summary: "Hello", body: "Hello." }),
     swarm_spawn_member: async x => () => x.spawn("second"),
     swarm_terminate_member: async x => () => x.leadTools.get("swarm_terminate_member")!({ memberId: "helper" }),
   };

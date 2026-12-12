@@ -24,7 +24,7 @@ import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession }
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { assertNoPendingMigration } from "./migration-guard";
-import { assertNativeOwned } from "./shadow/native-guard";
+import { assertNativeOwned, nativeFence } from "./shadow/native-guard";
 import { serializeTeamConfig } from "./team-config";
 import { nativeOutcome, observedDefinitionChange, shadowRuntime } from "./shadow/runtime";
 
@@ -254,6 +254,11 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const team = generated.team;
         const senderError = await checkSender(params, root, own, generated, input.toMemberId, context.agent);
         if (senderError) return { isError: true, text: senderError };
+        // A switch takes the feed and outbox locks before it protects the swarm, so this holds until the send ends.
+        const fenced = await nativeFence(params.paseo, { projectId: params.projectId, workspaceId: params.workspaceId, teamId: params.teamId, definition: own.file });
+        if (fenced) {
+          return { isError: true, text: `${fenced.message} This message was not sent. Send it again later with team_send_message. Do not use send_agent_prompt instead.` };
+        }
 
         const validRecipients = team.members.filter(member => member.id !== params.senderMemberId).map(member => member.id);
         if (input.toMemberId === params.senderMemberId) {
@@ -481,6 +486,11 @@ let notify: PluginServerContext["notifications"] | undefined;
 
 const queueKey = (scope: QueueScope) => JSON.stringify([scope.root, scope.projectId, scope.workspaceId, scope.teamId]);
 const outboxLock = (scope: QueueScope) => `provider-outbox:${queueKey(scope)}`;
+
+/** Run `work` after every send and drain in progress has ended. Callers that need the Project lock take it first. */
+export function withMessagingStopped<T>(scope: QueueScope, work: () => Promise<T>) {
+  return exclusive(outboxLock(scope), () => exclusive(`${scope.root}:${scope.teamId}:feed`, work));
+}
 const logQueueError = () => console.warn("Could not reconcile the Swarm message outbox. It will be retried.");
 
 function isSwarmSession(scope: QueueScope, effective: Effective, agent: Agent) {
@@ -589,6 +599,8 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
     async authorized(item) {
       const { fromAgentId, fromMemberId, toAgentId, toMemberId } = item.message;
       await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
+      // Throwing keeps the item queued. Another worker may have protected the swarm since this drain started.
+      await assertNativeOwned(paseo, scope);
       const resolution = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
       const { own: current, errors } = resolveProjectTeam(resolution.listing, scope.teamId);
       if (errors.length) throw new Error("The Swarm definition is changing.");
@@ -621,6 +633,8 @@ export async function drainTeamQueue(scope: QueueScope, paseo: Api) {
   return exclusive(outboxLock(scope), async () => {
     const outbox = await openMessageOutbox(scope);
     if (!outbox.items.some(needsOutboxWork)) return false;
+    // Settlement owns these items now. Do not send, expire or report them, and look again after a hand-back.
+    if (await nativeFence(paseo, scope)) return "fenced";
     const observer = shadowRuntime(paseo)?.observer;
     const capture = observer?.active(scope) ? ((operation: "drain" | "expiry") => observer.attempt(scope, operation)) : undefined;
     await expireOverdueMessages(outbox, Date.now(), capture, count => observer?.gap(scope, "plugin_expiry_batch_limit", count));
@@ -672,7 +686,7 @@ function wakeTeamQueue(scope: QueueScope, paseo: Api) {
       const pending = await drainTeamQueue(scope, paseo).catch(() => { logQueueError(); return true; });
       if (timers.get(key) !== state) return;
       if (!pending && !state.wake) { timers.delete(key); return; }
-      const next = state.wake ? 0 : 5_000;
+      const next = state.wake ? 0 : pending === "fenced" ? 60_000 : 5_000;
       state.wake = false;
       schedule(next);
     }, delay);

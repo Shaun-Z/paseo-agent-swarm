@@ -403,18 +403,27 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     const publish = vi.fn<EnrolmentPorts["writer"]["publish"]>((...args) => writer.publish(...args));
     const read = vi.fn<EnrolmentPorts["placement"]["read"]>(async ({ projectId, teamId, definition, workspaceId }) =>
       ({ projectId, teamId, definition, workspaceId, claimed: false }));
+    const held = { now: false };
+    const native = {
+      now: () => 0,
+      exclusive: async <T>(_row: unknown, work: () => Promise<T>) => {
+        held.now = true;
+        try { return await work(); } finally { held.now = false; }
+      },
+      read: vi.fn<EnrolmentPorts["native"]["read"]>(async () => [{ memberId: "lead", pending: false, matches: true }]),
+    };
     if (mode === "shadow") {
       const { placement: _placement, ...record } = x.authority.record;
       x.authority.record = { ...record, authority: "native", native_mode: "off", mode_revision: 0, placement_revision: 0, driver_epoch: 0 };
     }
     const route = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
-      x.paths, x.storage, undefined, { writer: { publish }, placement: { read } });
+      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native });
     const row = async () => {
       const snapshot = await x.store.refresh(paseo);
       if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
       return snapshot.index.enrolments.find(item => item.key === x.key)!;
     };
-    return { ...x, paseo, publish, read, route, row };
+    return { ...x, paseo, publish, read, native, held, route, row };
   }
 
   it("protects the row first, bootstraps from kernel counters and reopens native Reset after a verified cancel", async () => {
@@ -444,6 +453,50 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
 
     expect((await cutover()).record).toMatchObject({ revision: 3, phase: "stable" });
     expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 8 });
+  });
+
+  it("leaves the row alone while an update is pending, and checks and protects it in one exclusive section", async () => {
+    const x = await transitionFixture("shadow");
+    const before = await x.row();
+    const work = vi.fn(async () => {});
+    const cutover = () => x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
+    x.native.read.mockImplementation(async () => {
+      expect(x.held.now).toBe(true);
+      return [{ memberId: "lead", pending: true, matches: true }];
+    });
+    await expect(cutover()).rejects.toMatchObject({ reason: "update_pending", members: ["lead"] });
+    expect(x.publish).not.toHaveBeenCalled();
+    expect(await x.row()).toEqual(before);
+
+    // Drift does not matter before the flag. It is checked once nothing new can start.
+    const states: [boolean, boolean][] = [];
+    x.native.read.mockImplementation(async () => {
+      states.push([x.held.now, (await x.row()).primaryFence === true]);
+      return [{ memberId: "lead", pending: false, matches: true }];
+    });
+    await cutover();
+    expect(states).toEqual([[true, false], [true, true]]);
+    expect(work).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["an update that became pending", { pending: true, matches: true }, "update_pending"],
+    ["settings that were changed by hand", { pending: false, matches: false }, "settings_changed"],
+  ] as const)("returns the Swarm to native after finding %s", async (_label, member, reason) => {
+    const x = await transitionFixture("shadow");
+    const work = vi.fn(async () => {});
+    const route = x.route();
+    x.native.read.mockResolvedValueOnce([]).mockResolvedValue([{ memberId: "lead", ...member }]);
+    const cutover = () => route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
+    await expect(cutover()).rejects.toMatchObject({ reason, members: ["lead"] });
+    expect(work).not.toHaveBeenCalled();
+    expect(await x.row()).not.toHaveProperty("primaryFence");
+    await expect(route.beforeReset("wks", x.paseo, "lead")).resolves.toBeUndefined();
+
+    x.native.read.mockResolvedValue([]);
+    await cutover();
+    expect(work).toHaveBeenCalledOnce();
+    expect(await x.row()).toMatchObject({ primaryFence: true });
   });
 
   it.each(["before", "after"] as const)("recovers from a crash %s the protection write lands", async moment => {

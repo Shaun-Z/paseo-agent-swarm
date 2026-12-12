@@ -3,7 +3,7 @@ import { clearTimeout, setTimeout } from "node:timers";
 import { randomUUID } from "node:crypto";
 import { projectImportText } from "../project-files";
 import { createProtectedPaths, type DescriptorPaths } from "../guarded-files";
-import { ControlStore } from "./control-store";
+import { ControlStore, isShadowed } from "./control-store";
 import { KernelAccess } from "./kernel";
 import { ObserverQueue } from "./observer";
 import type { Enrolment, NativeScope } from "./control-store";
@@ -156,7 +156,7 @@ export function updateObservedPlacement(paseo: Api, projectId: string, file: str
 export function observedDefinitionChange(paseo: Api, scope: NativeScope, source: "load" | "git_import" | "promotion" | "migration" | "destroy" | "other",
   policyDigest?: string) {
   const shadow = shadowRuntime(paseo), item = shadow?.control.enrolled(scope);
-  if (!shadow || !item || item.mode !== "shadow" || !item.baselineTrusted || (policyDigest !== undefined && item.baselineDigest === policyDigest)) return;
+  if (!shadow || !item || !isShadowed(item) || !item.baselineTrusted || (policyDigest !== undefined && item.baselineDigest === policyDigest)) return;
   shadow.observer.fact(scope, "definition_drift", { source, provenance: "observed", policy_revision: item.baselineRevision });
   shadow.observer.distrust(item);
   (setTimeout(() => {

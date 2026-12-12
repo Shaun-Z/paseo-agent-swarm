@@ -6,7 +6,12 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { applyResearch, confirmLiveSync, readResearch, readResearchRuntime, reloadAfterTurn, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
 import { ControlStore, type Enrolment } from "../../server/shadow/control-store";
 import { nativeFence, NativeFenced } from "../../server/shadow/native-guard";
+import { openMessageOutbox } from "../../server/provider-queue";
+import { prepareShadow } from "../../server/shadow/operator";
 import { shadowPaths } from "../../server/shadow/paths";
+import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
+import { ensureTeamStorage } from "../../server/team-environment";
+import { createTeamSendMessageTool, drainTeamQueue, registerConcurrencyHooks } from "../../server/team-messenger";
 import { deleteTeam, reconnectTeam, restoreTeam } from "../../server/team-directory";
 import { serializeTeamConfig } from "../../server/team-config";
 import { runtimeFile, type ResearchTeam } from "../../shared/research-team";
@@ -24,7 +29,7 @@ async function tree(root: string) {
 }
 
 describe.skipIf(process.platform !== "linux")("native changes to a swarm under kernel control", { timeout: 20_000 }, () => {
-  async function setup() {
+  async function setup(team = teamFixture()) {
     const home = await realpath(await mkdtemp(join(tmpdir(), "paseo-native-guard-")));
     vi.stubEnv("PASEO_HOME", home);
     const f = await createServerFixture();
@@ -33,7 +38,6 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
       await f.cleanup();
       await rm(home, { recursive: true, force: true });
     });
-    const team = teamFixture();
     const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
     const file = relative(f.root, applied.file);
     const paths = shadowPaths(home)!;
@@ -248,5 +252,94 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
     const paseo = new Proxy({}, { get: (_target, key) => { throw new Error(`Unexpected host request: ${String(key)}`); } });
     await expect(nativeFence(paseo as never, { projectId: "prj_1", workspaceId: "wks" })).resolves.toBeUndefined();
     expect(await readdir(home)).toEqual([]);
+  });
+
+  it("refuses the Shadow Operator's mode, baseline and second enrolment, and stops the observer", async () => {
+    const x = await setup();
+    onTestFinished(startShadowRuntime());
+    const { paseo } = x.f.ctx;
+    const shadow = shadowRuntime(paseo)!;
+    await shadow.control.refresh(paseo);
+    const scope = { projectId: "prj_1", workspaceId: "wks", teamId: x.team.id };
+    const prepare = (action: Parameters<typeof prepareShadow>[0]["action"]) => prepareShadow({ action, commitment: "a".repeat(64) }, x.f.ctx);
+    expect(shadow.observer.active(scope)).toBe(true);
+    await expect(prepare({ action: "mode", workspaceId: "wks", mode: "off", host: "mixed", membersSandboxed: false })).resolves.toBeDefined();
+
+    await x.protect();
+    await shadow.control.refresh(paseo);
+    expect(shadow.observer.active(scope)).toBe(false);
+    expect(shadow.observer.attempt(scope, "feed")).toBeUndefined();
+    const refused = { reason: "primary_fence" };
+    await expect(prepare({ action: "mode", workspaceId: "wks", mode: "off", host: "mixed", membersSandboxed: false })).rejects.toMatchObject(refused);
+    await expect(prepare({ action: "apply", workspaceId: "wks" })).rejects.toMatchObject(refused);
+    await expect(prepare({ action: "enrol", workspaceId: "wks" })).rejects.toMatchObject(refused);
+    // The same definition cannot be enrolled a second time through another Workspace either.
+    await x.edit(([row]) => { row!.workspaceId = "archived"; });
+    await expect(prepare({ action: "enrol", workspaceId: "wks" })).rejects.toMatchObject(refused);
+  });
+
+  /** A swarm whose provider limit holds a message back while its lead is running. */
+  async function queued() {
+    const x = await setup({ ...teamFixture(), concurrency: { perProvider: { test: 1 }, expiryMinutes: 1 } });
+    onTestFinished(registerConcurrencyHooks({ addHook: () => () => {} } as never));
+    const lead = x.f.agents.find(item => item.id === x.agentId)!;
+    const tool = createTeamSendMessageTool({ projectRoot: x.f.root, projectId: "prj_1", projectName: "Demo", workspaceId: "wks",
+      teamId: x.team.id, teamFile: x.file, senderMemberId: "lead", senderAgentId: lead.id, paseo: x.f.ctx.paseo, ensureStorage: ensureTeamStorage });
+    const send = () => tool.execute({ toMemberId: "coder-a", threadId: "wait", summary: "Wait", body: "Wait for a slot." },
+      { agent: { id: lead.id, workspaceId: "wks" } } as never);
+    lead.status = "running";
+    expect((await send()).structuredContent).toMatchObject({ deliveryStatus: "queued" });
+    // The plugin's own timer also drains. Keep the slot busy until the test frees it.
+    const free = () => { lead.status = "idle"; };
+    const scope = { root: x.f.root, projectId: "prj_1", workspaceId: "wks", teamId: x.team.id };
+    return { ...x, send, free, drain: () => drainTeamQueue(scope, x.f.ctx.paseo), items: async () => (await openMessageOutbox(scope)).items };
+  }
+
+  it("neither sends nor expires queued messages while protected, refuses new ones, and drains after a hand-back", async () => {
+    const x = await queued();
+    await x.protect();
+    x.free();
+    const [items, before] = [await x.items(), await x.effects()];
+    expect(await x.drain()).toBe("fenced");
+    expect(await x.send()).toMatchObject({ isError: true, text: expect.stringMatching(
+      /managed by the swarm kernel.*This message was not sent\. Send it again later with team_send_message\. Do not use send_agent_prompt instead\.$/) });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(items[0]!.expiresAt + 60_000);
+    try { expect(await x.drain()).toBe("fenced"); }
+    finally { clock.mockRestore(); }
+    expect(await x.items()).toEqual(items);
+    expect(await x.effects()).toEqual(before);
+
+    await x.protect(false);
+    await x.drain();
+    expect(x.f.sends).toMatchObject([{ text: expect.stringContaining("Wait for a slot.") }]);
+    expect((await x.items())[0]).toMatchObject({ status: "delivered" });
+  });
+
+  it("expires an overdue message only after the hand-back", async () => {
+    const x = await queued();
+    await x.protect();
+    x.free();
+    const late = (await x.items())[0]!.expiresAt + 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(late);
+    onTestFinished(() => clock.mockRestore());
+    await x.drain();
+    expect((await x.items())[0]).toMatchObject({ status: "queued" });
+    await x.protect(false);
+    await x.drain();
+    expect((await x.items())[0]).toMatchObject({ status: "expired", expiryReason: "timeout" });
+    expect(x.f.sends).toEqual([]);
+  });
+
+  it("stops a drain that started before another worker protected the swarm", async () => {
+    const x = await queued();
+    const listed = x.f.hold("agentsList");
+    x.free();
+    const draining = x.drain();
+    await listed.reached;
+    await x.protect();
+    listed.release();
+    await draining;
+    expect(x.f.sends).toEqual([]);
+    expect((await x.items())[0]).toMatchObject({ status: "queued" });
   });
 });

@@ -10,7 +10,7 @@ import { EffectGate } from "../../server/primary/effect-gate";
 import { enrolmentDigest, planRowWrite, type EnrolmentWriter } from "../../server/primary/enrolment";
 import { FenceStore, type FencePlan, type FenceRecord, type FenceRevisions } from "../../server/primary/fence-store";
 import { settlementManifestDigest, hostClock } from "../../server/primary/settlement";
-import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
+import { nativeQuietMs, PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import type { Enrolment } from "../../server/shadow/control-store";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
 import { enrolmentFixture, enrolmentRow } from "./enrolment-fixture";
@@ -166,7 +166,7 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}) {
   const open = () => {
     const fence = new FenceStore(root, scope, enrolment.control);
     return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true,
-      { placement: enrolment.ports.placement, writer: { publish: (...args) => writer.publish(...args) } }) };
+      { placement: enrolment.ports.placement, native: enrolment.ports.native, writer: { publish: (...args) => writer.publish(...args) } }) };
   };
   const { fence, planner } = open();
   await fence.initialize(primary ? "kernel_primary" : enrolment.row().mode, live());
@@ -582,6 +582,80 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     await expect(x.planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "fence_changed" });
     expect(await snapshot(x.fence)).toEqual(before);
     expect(x.enrolment.row().primaryFence).toBe(true);
+  });
+
+  const beginCount = (x: Awaited<ReturnType<typeof fixture>>) => x.peer.received.flatMap(item => item.frames).filter(frame => frame.method === "swarm.mode.begin").length;
+
+  it("begins only after the quiet period, waits in full again after a restart, and can be cancelled meanwhile", async () => {
+    const x = await fixture();
+    const { clock } = x.enrolment;
+    clock.step = 0;
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const begin = (planner: PrimaryTransition) => planner.begin(connection, record.revision, x.begin(record.plan));
+    clock.now += nativeQuietMs - 1;
+    const restarted = x.open().planner;
+    for (const planner of [x.planner, restarted]) await expect(begin(planner)).rejects.toMatchObject({ reason: "quiet_period" });
+    expect([x.planner.quietRemaining(), restarted.quietRemaining()]).toEqual([1, nativeQuietMs]);
+    clock.now++;
+    await expect(begin(restarted)).rejects.toMatchObject({ reason: "quiet_period" });
+    expect(beginCount(x)).toBe(0);
+    await expect(begin(x.planner)).resolves.toMatchObject({ transition_id: transitionId });
+
+    const y = await fixture();
+    y.enrolment.clock.step = 0;
+    const waiting = await y.advance("blocking");
+    await expect(y.planner.cancel(waiting.connection, waiting.record.revision)).resolves.toMatchObject({ phase: "stable" });
+    expect(y.enrolment.row()).not.toHaveProperty("primaryFence");
+    expect(beginCount(y)).toBe(0);
+  });
+
+  it.each([
+    ["a pending update", { pending: true, matches: true }, "update_pending"],
+    ["changed settings", { pending: false, matches: false }, "settings_changed"],
+    ["sessions that cannot be read", undefined, "native_unverified"],
+  ] as const)("does not begin with %s after the wait", async (_label, member, reason) => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    if (member) x.enrolment.ports.native.read.mockResolvedValue([{ memberId: "lead", pending: false, matches: true }, { memberId: "coder", ...member }]);
+    else x.enrolment.ports.native.read.mockRejectedValue(new Error("fixture read failure"));
+    await expect(x.planner.begin(connection, record.revision, x.begin(record.plan))).rejects.toMatchObject({ reason,
+      ...(member && { members: ["coder"], message: expect.stringContaining("coder") }) });
+    expect(beginCount(x)).toBe(0);
+    expect((await readdir(x.fence.directory)).filter(name => name.startsWith("begin-"))).toEqual([]);
+    await expect(x.planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it("retries an unanswered begin after a plugin restart without repeating the checks", async () => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const params = x.begin(record.plan);
+    x.lose("swarm.mode.begin", false);
+    await expect(x.planner.begin(await x.connect(), record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
+    // Only this retry can resolve the request that the kernel may hold, so a later change must not block it.
+    x.enrolment.clock.step = 0;
+    x.enrolment.ports.native.read.mockResolvedValue([{ memberId: "coder", pending: true, matches: false }]);
+    await expect(x.open().planner.begin(await x.connect(), record.revision, params)).resolves.toMatchObject({ transition_id: transitionId });
+  });
+
+  it("continues a committed begin after the kernel and the plugin restarted, without the wait or the checks", async () => {
+    const x = await fixture();
+    const { record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    const params = x.begin(record.plan);
+    x.lose("swarm.mode.begin", true);
+    await expect(x.planner.begin(await x.connect(), record.revision, params)).rejects.toMatchObject({ code: "protocol_error" });
+    await x.restart();
+    const { planner, fence } = x.open();
+    const connection = await x.connect();
+    expect(await fence.mayHaveBegun(operationId, connection.session.instanceId)).toBe(false);
+    x.enrolment.clock.step = 0;
+    x.enrolment.ports.native.read.mockClear().mockResolvedValue([{ memberId: "coder", pending: true, matches: false }]);
+    await expect(planner.begin(connection, record.revision, params)).resolves.toMatchObject({ transition_id: transitionId });
+    expect(x.enrolment.ports.native.read).not.toHaveBeenCalled();
   });
 
   it("does not cancel an unanswered begin while the same kernel process may still hold it", async () => {

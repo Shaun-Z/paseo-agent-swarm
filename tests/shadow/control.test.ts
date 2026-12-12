@@ -190,6 +190,22 @@ describe.skipIf(process.platform !== "linux")("shadow control and host file boun
     } finally { protection.close(); }
   });
 
+  it("refuses to unlink control files directly or through an alias while the guard is active", async () => {
+    const store = new ControlStore(shadowPaths(directory)!);
+    await store.initialize(typed(api()));
+    const protection = guarded.createProtectedPaths(store.paths);
+    try {
+      await protection.activate();
+      const alias = join(directory, "alias"), external = join(directory, "external");
+      await fs.symlink(store.paths.control, alias);
+      await fs.writeFile(external, "public");
+      for (const path of [store.paths.index, join(alias, "index.json")]) await expect(guarded.unlink(path)).rejects.toThrow("reserved");
+      expect((await fs.lstat(store.paths.index)).isFile()).toBe(true);
+      await guarded.unlink(external);
+      await expect(fs.lstat(external)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { protection.close(); }
+  });
+
   it("keeps a write bound to its opened parent during a post-validation path swap", async () => {
     const paths = shadowPaths(directory)!;
     await new ControlStore(paths).initialize(typed(api()));

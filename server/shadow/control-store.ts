@@ -58,6 +58,8 @@ const indexSchema = z.strictObject({
 
 export type ControlIndex = z.infer<typeof indexSchema>;
 export type Enrolment = z.infer<typeof enrolmentSchema>;
+/** The kernel refuses Shadow evidence for a Swarm it owns, so a protected row is no longer shadowed. */
+export const isShadowed = (row: Readonly<Enrolment> | undefined) => row?.mode === "shadow" && !row.primaryFence;
 export type NativeScope = { projectId: string; workspaceId: string; teamId?: string };
 export type ControlSnapshot = { state: "off" | "unavailable" } | { state: "ready"; index: ControlIndex };
 

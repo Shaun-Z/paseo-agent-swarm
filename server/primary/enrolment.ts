@@ -76,7 +76,43 @@ export type SavedPlacement = {
 export interface PlacementReader {
   read(row: Readonly<Enrolment>): Promise<SavedPlacement>;
 }
-export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader };
+export type NativeMember = {
+  memberId: string;
+  /** A live settings update or a prompt reload still waits to reach this session. */
+  pending: boolean;
+  /** The session exists and runs the saved provider, model, mode and thinking. */
+  matches: boolean;
+};
+/** Read what the native side still has to finish. It never changes a session. */
+export interface NativeReader {
+  /** Run `work` while no native writer or message delivery of this Swarm can act. */
+  exclusive<T>(row: Readonly<Enrolment>, work: () => Promise<T>): Promise<T>;
+  /** Every bound member. Throw when they cannot be verified. */
+  read(row: Readonly<Enrolment>): Promise<NativeMember[]>;
+  /** Monotonic milliseconds. */
+  now(): number;
+}
+export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader };
+
+export class NativeNotReady extends EffectsBlocked {
+  constructor(reason: "update_pending" | "settings_changed", readonly members: readonly string[]) {
+    super(reason);
+    this.message = reason === "update_pending"
+      ? `Wait until pending updates have reached these members, then try again: ${members.join(", ")}.`
+      : `These members do not run their saved settings. Restore the settings or Apply them, then try again: ${members.join(", ")}.`;
+  }
+}
+
+/** Call this inside `exclusive`. Drift is checked only once the row is protected. */
+export async function assertNativeReady(native: NativeReader, row: Readonly<Enrolment>, checks: "pending" | "pending and settings") {
+  let members: NativeMember[];
+  try { members = await native.read(row); }
+  catch { throw new EffectsBlocked("native_unverified"); }
+  const pending = members.filter(member => member.pending);
+  if (pending.length) throw new NativeNotReady("update_pending", pending.map(member => member.memberId));
+  const changed = checks === "pending" ? [] : members.filter(member => !member.matches);
+  if (changed.length) throw new NativeNotReady("settings_changed", changed.map(member => member.memberId));
+}
 
 /** Resolve the Workspace recorded by the native side, or refuse when the row cannot be reconciled with it. */
 export async function readMovedWorkspace(reader: PlacementReader, index: Readonly<ControlIndex>, row: Readonly<Enrolment>) {

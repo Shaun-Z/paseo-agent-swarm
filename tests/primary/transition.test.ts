@@ -216,8 +216,9 @@ it("keeps admission closed across failed planning, begin, settlement and a lost 
     phase: "stable", mode: "kernel_primary",
   });
   expect(methods("swarm.mode.commit")).toHaveLength(1);
+  // Each begin first looks for its own receipt. The commit is looked up once per recovery.
   expect(methods("operation.lookup").map(frame => frame.params)).toEqual(
-    Array.from({ length: 2 }, () => ({ method: "swarm.mode.commit", operation_id: operationId })),
+    ["swarm.mode.begin", "swarm.mode.begin", "swarm.mode.commit", "swarm.mode.commit"].map(method => ({ method, operation_id: operationId })),
   );
   expect(x.rows).toHaveLength(1);
 });

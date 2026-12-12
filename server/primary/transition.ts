@@ -6,7 +6,7 @@ import { contentDigest } from "./content-bundles";
 import { consumeOfflineDowngrade } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
-import { readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
+import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
 import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
@@ -20,10 +20,30 @@ export function transitionCommitPlanDigest(params: Omit<KernelV03Params<"swarm.m
 const unanswered = new Set(["kernel_unavailable", "request_timeout", "client_closed", "protocol_error", "internal"]);
 const refused = (error: unknown) => error instanceof KernelClientError && !unanswered.has(error.code);
 
+/**
+ * A window that already confirmed a live settings update may still push it, and gives up after 15 seconds.
+ * Nothing new can start once the row is protected, so begin waits this long after that.
+ */
+export const nativeQuietMs = 30_000;
+
 /** Compose the host fence, manifest and hand-back checks on the same gate as the Driver. */
 export class PrimaryTransition {
+  // Only this process knows when it witnessed the protection. A restart waits in full again.
+  #quietFrom?: number;
+
   constructor(private readonly fence: FenceStore, private readonly gate: EffectGate,
     private readonly driverQuiesced: () => boolean, private readonly enrolment?: EnrolmentPorts) {}
+
+  /** Call this once the protected row is witnessed. `restart` is for a row that was protected just now. */
+  startQuietPeriod(restart = false) {
+    const now = this.#ports().native.now();
+    return this.#quietFrom = restart ? now : this.#quietFrom ?? now;
+  }
+
+  /** How long begin would still refuse. No lock is held meanwhile, and the local preflight can be cancelled. */
+  quietRemaining() {
+    return Math.max(0, this.startQuietPeriod() + nativeQuietMs - this.#ports().native.now());
+  }
 
   async plan(connection: KernelV03Connection, revision: number, plan: FencePlan, barrier: { closedAt: number; deadline: number }) {
     return this.#exclusive(connection, async () => {
@@ -44,7 +64,10 @@ export class PrimaryTransition {
         if ((await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId })).digest !== plan.policyDigest) {
           throw new EffectsBlocked("authority_changed");
         }
-      } else await this.#assertPlacement();
+      } else {
+        await this.#assertPlacement();
+        this.startQuietPeriod();
+      }
       const requested = await this.fence.advance(revision, { phase: "requested", plan, operatorId: connection.session.principal.id });
       return this.fence.advance(requested.revision, { phase: "blocking", barrier });
     });
@@ -68,16 +91,31 @@ export class PrimaryTransition {
         if (params.placement?.project_ref !== row.projectId || params.placement.workspace_ref !== row.workspaceId) {
           throw new EffectsBlocked("transition_changed");
         }
+        // This process may still hold the request, or an earlier one may have committed it.
+        // Only the same begin can continue from there, whatever changed since.
+        if (!await this.fence.mayHaveBegun(plan.operationId, connection.session.instanceId) &&
+            !await this.#beginReceipt(connection, plan.operationId)) {
+          if (this.quietRemaining() > 0) throw new EffectsBlocked("quiet_period");
+          const { native } = this.#ports();
+          return native.exclusive(row, async () => {
+            await assertNativeReady(native, row, "pending and settings");
+            return this.#begin(connection, revision, params);
+          });
+        }
       }
-      const { instanceId } = connection.session;
-      const first = await this.fence.recordBegin(plan.operationId, instanceId);
-      await this.#local(connection, revision);
-      try { return await connection.request("swarm.mode.begin", params); }
-      catch (error) {
-        if (first && refused(error)) await this.fence.forgetBegin(plan.operationId, instanceId);
-        throw error;
-      }
+      return this.#begin(connection, revision, params);
     });
+  }
+
+  async #begin(connection: KernelV03Connection, revision: number, params: KernelV03Params<"swarm.mode.begin">) {
+    const { instanceId } = connection.session;
+    const first = await this.fence.recordBegin(params.operation_id, instanceId);
+    await this.#local(connection, revision);
+    try { return await connection.request("swarm.mode.begin", params); }
+    catch (error) {
+      if (first && refused(error)) await this.fence.forgetBegin(params.operation_id, instanceId);
+      throw error;
+    }
   }
 
   async settleNative(connection: KernelV03Connection, revision: number, begin: KernelV03Result<"swarm.mode.begin">,
@@ -297,6 +335,7 @@ export class PrimaryTransition {
     if (local.phase !== "stable" || !local.release) return local;
     await this.fence.read();
     if (!this.fence.released(local)) await this.#publish(connection, local, local.release);
+    this.#quietFrom = undefined;
     return this.fence.advance(local.revision, { phase: "released" });
   }
 

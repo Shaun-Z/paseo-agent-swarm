@@ -13,7 +13,7 @@ import { missing, privateDirectory } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
 import { EffectGate } from "./effect-gate";
 import { processIdentity } from "./effect-release";
-import { enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
+import { assertNativeReady, enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
 import { FenceInstallationMismatch, FenceStore, type FenceRecord } from "./fence-store";
 import { WorkerGeneration } from "./generation";
 import { hostLocalStorage } from "./local-storage";
@@ -290,7 +290,10 @@ export class PrimaryRuntime {
           enrolmentDigest(scope.installation, latest) !== before) throw new PrimaryUnavailable("revision_mismatch");
 
       const worker = await this.#workerFor(this.paths.control, { state: "ready", index }, current.worker_generation);
-      if (purpose === "cutover") await this.#protect(fence, present, latest, connection, authority, worker);
+      if (purpose === "cutover") {
+        await this.#protect(fence, present, latest, connection, authority, worker);
+        await this.#checkProtected(fence, latest.key, connection, worker);
+      }
       return await work({ connection, fence, worker, values, paths: this.paths });
     } catch (error) {
       if (error instanceof PrimaryUnavailable || (purpose !== "reset" && error instanceof EffectsBlocked)) throw error;
@@ -304,7 +307,7 @@ export class PrimaryRuntime {
   async #protect(fence: FenceStore, present: boolean, row: Enrolment, connection: KernelV03Connection,
     authority: KernelV03Result<"swarm.mode.get">, worker: WorkerGeneration) {
     if (!this.enrolment) throw new PrimaryUnavailable("transition_not_wired");
-    const { writer } = this.enrolment;
+    const { writer, native: nativeSide } = this.enrolment;
     const { installation } = fence.scope;
     const native = authority.record.authority === "native" && !authority.record.transition;
     await this.#gateFor(worker).withSwarms([fence.scope.swarmId], async () => {
@@ -319,14 +322,19 @@ export class PrimaryRuntime {
           row = this.#ready().enrolments.find(item => item.key === row.key) ?? row;
         }
       }
-      if (!row.primaryFence) {
+      const unprotected = !row.primaryFence;
+      if (unprotected) {
         if (!native || (record && (record.phase !== "stable" || record.mode === "kernel_primary"))) {
           throw new PrimaryUnavailable("fence_untrusted");
         }
         // A switched Swarm without its fence lost local evidence. Never replace that with a fresh baseline.
         if (!record && authority.record.mode_revision > 0) throw new PrimaryUnavailable("fence_missing");
-        const { write, next } = planRowWrite(installation, row, { primaryFence: true });
-        await writer.publish(row.key, write, connection.session.principal.id);
+        const before = row, { write, next } = planRowWrite(installation, row, { primaryFence: true });
+        // One exclusive section, so no update can become pending between the check and the flag.
+        await nativeSide.exclusive(before, async () => {
+          await assertNativeReady(nativeSide, before, "pending");
+          await writer.publish(before.key, write, connection.session.principal.id);
+        });
         row = next;
       }
       await this.#witness();
@@ -335,6 +343,7 @@ export class PrimaryRuntime {
         throw new PrimaryUnavailable("revision_mismatch");
       }
       this.#protectedWorkspaces.set(row.workspaceId, { key: row.key, modeRevision: row.modeRevision });
+      this.#operations(fence, worker).transition.startQuietPeriod(unprotected);
       if (record) return;
       if (!native || authority.record.mode_revision > 0) throw new PrimaryUnavailable("fence_missing");
       await fence.initialize(row.mode, {
@@ -343,6 +352,20 @@ export class PrimaryRuntime {
         policy: authority.policy_revision, lineage: authority.lineage_revision,
       });
     });
+  }
+
+  /** Check again now that nothing new can start. A Swarm that is not ready goes back to the native side at once. */
+  async #checkProtected(fence: FenceStore, key: string, connection: KernelV03Connection, worker: WorkerGeneration) {
+    const record = await fence.inspect();
+    if (record.phase !== "stable" || record.mode === "kernel_primary") return;
+    const { native } = this.enrolment!;
+    const row = this.#ready().enrolments.find(item => item.key === key)!;
+    try { await native.exclusive(row, () => assertNativeReady(native, row, "pending and settings")); }
+    catch (error) {
+      // If this fails, the Swarm is still protected. That refusal matters more than the first one.
+      await this.#operations(fence, worker).transition.cancel(connection, record.revision);
+      throw error;
+    }
   }
 
   /** Returns undefined only when an interrupted bootstrap published no checkpoint. */

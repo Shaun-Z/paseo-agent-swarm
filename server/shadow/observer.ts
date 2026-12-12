@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout, clearTimeout } from "node:timers";
 import { KernelClientError } from "../kernel-client";
-import type { ControlStore, Enrolment, NativeScope } from "./control-store";
+import { isShadowed, type ControlStore, type Enrolment, type NativeScope } from "./control-store";
 import type { KernelAccess } from "./kernel";
 import { missing, privateRead, privateWrite } from "./private-files";
 
@@ -78,7 +78,7 @@ export class ObserverQueue {
 
   health() { return { connection: this.#health, lastReceipt: this.#lastReceipt }; }
   counters(key: string) { return Object.fromEntries(this.#counters.get(key) ?? []); }
-  active(scope: NativeScope) { return !this.#closed && this.store.enrolled(scope)?.mode === "shadow"; }
+  active(scope: NativeScope) { return !this.#closed && isShadowed(this.store.enrolled(scope)); }
   instrumented(item: Enrolment, windowId: string) {
     const value = this.#admissions.get(item.key);
     return value?.windowId === windowId ? value.count : undefined;
@@ -89,7 +89,7 @@ export class ObserverQueue {
     if (this.#closed) return;
     if (this.#restoration) return this.#restoration;
     const snapshot = this.store.snapshot();
-    if (snapshot.state !== "ready" || !snapshot.index.enrolments.some(item => item.mode === "shadow" && !item.retired)) return;
+    if (snapshot.state !== "ready" || !snapshot.index.enrolments.some(item => isShadowed(item) && !item.retired)) return;
     this.#restoration = this.#readCheckpoint(snapshot.index.enrolments);
     await this.#restoration;
     // A flush before the first eligible restore may have left a dirty checkpoint pending.
@@ -112,10 +112,10 @@ export class ObserverQueue {
         this.#counters.set(item.key, current);
       }
       if (!("clean" in prior) || prior.clean !== true) {
-        for (const item of enrolments) if (item.mode === "shadow" && !item.retired) this.#drop(item, item.window?.id, "restart_unknown_tail", this.now());
+        for (const item of enrolments) if (isShadowed(item) && !item.retired) this.#drop(item, item.window?.id, "restart_unknown_tail", this.now());
       }
     } catch (error) {
-      if (!missing(error)) for (const item of enrolments) if (item.mode === "shadow" && !item.retired) this.#drop(item, item.window?.id, "checkpoint_unavailable", this.now());
+      if (!missing(error)) for (const item of enrolments) if (isShadowed(item) && !item.retired) this.#drop(item, item.window?.id, "checkpoint_unavailable", this.now());
     }
   }
 
@@ -140,7 +140,7 @@ export class ObserverQueue {
 
   attempt(scope: NativeScope, operation: Operation) {
     const enrolled = this.store.enrolled(scope);
-    if (!enrolled || enrolled.mode !== "shadow" || this.#closed) return;
+    if (!enrolled || !isShadowed(enrolled) || this.#closed) return;
     const id = randomUUID();
     return (stage: Stage, outcome: Outcome, data: ObservationData = {}, observedAt = this.now(), cause?: string) => this.#offer(enrolled, {
       kind: "stage", attempt_id: id, operation, stage, policy_revision: enrolled.baselineRevision, native: { outcome, ...(cause === undefined ? {} : { cause }) }, data,
@@ -149,7 +149,7 @@ export class ObserverQueue {
 
   fact(scope: NativeScope, fact: Fact, data: ObservationData) {
     const enrolled = this.store.enrolled(scope);
-    if (enrolled?.mode === "shadow") this.#offer(enrolled, { kind: "fact", fact, data });
+    if (enrolled && isShadowed(enrolled)) this.#offer(enrolled, { kind: "fact", fact, data });
   }
 
   captureFact(enrolled: Enrolment, fact: Fact) {
@@ -158,14 +158,14 @@ export class ObserverQueue {
 
   gap(scope: NativeScope, reason: string, count = 1) {
     const enrolled = this.store.enrolled(scope);
-    if (enrolled?.mode === "shadow") this.#drop(enrolled, enrolled.window?.id, reason, this.now(), count);
+    if (enrolled && isShadowed(enrolled)) this.#drop(enrolled, enrolled.window?.id, reason, this.now(), count);
   }
 
   #offer(enrolled: Enrolment, body: Body, at = this.now()) {
     if (this.#closed) return;
     const current = this.store.enrolment(enrolled.key);
     const window = enrolled.window;
-    if (!window || !enrolled.baselineTrusted || this.#untrusted.get(enrolled.key) === enrolled.baselineRevision || !current || current.mode !== "shadow" ||
+    if (!window || !enrolled.baselineTrusted || this.#untrusted.get(enrolled.key) === enrolled.baselineRevision || !current || !isShadowed(current) ||
         current.pendingBaseline || current.pendingWindow ||
         current.window?.id !== window.id || current.modeRevision !== enrolled.modeRevision || current.baselineRevision !== enrolled.baselineRevision) {
       this.#drop(enrolled, window?.id, window ? "revision_changed" : "baseline_missing", at);
@@ -255,7 +255,7 @@ export class ObserverQueue {
         const stage = item.observation;
         const drift = stage.kind === "fact" && stage.fact === "definition_drift";
         const current = this.store.enrolment(item.enrolment.key);
-        if (current?.mode !== "shadow" || current.retired || current.pendingWindow || current.pendingBaseline || (!drift && this.#untrusted.get(current.key) === current.baselineRevision) ||
+        if (!current || !isShadowed(current) || current.retired || current.pendingWindow || current.pendingBaseline || (!drift && this.#untrusted.get(current.key) === current.baselineRevision) ||
             current.window?.id !== item.window.id ||
             current.modeRevision !== item.enrolment.modeRevision) {
           this.#shift();

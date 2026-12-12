@@ -1,6 +1,7 @@
 import { vi } from "vitest";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { controlEnrolmentWriter, type EnrolmentPorts, type SavedPlacement } from "../../server/primary/enrolment";
+import { controlEnrolmentWriter, type EnrolmentPorts, type NativeMember, type SavedPlacement } from "../../server/primary/enrolment";
+import { nativeQuietMs } from "../../server/primary/transition";
 import type { ControlIndex, ControlSnapshot, Enrolment } from "../../server/shadow/control-store";
 import { suffix } from "../kernel-client/fake-kernel";
 
@@ -42,13 +43,20 @@ export function enrolmentFixture(scope: Scope, patch: Partial<Enrolment> = {}) {
   };
   const { projectId, teamId, definition, workspaceId } = index.enrolments[0]!;
   const saved: SavedPlacement = { projectId, teamId, definition, workspaceId, claimed: false };
+  // By default every reading of this clock is one quiet period later, so begin never waits. Set `step` to 0 to control it.
+  const clock = { now: 0, step: nativeQuietMs };
   const ports = {
     writer: controlEnrolmentWriter(store, {} as PluginHandlerContext["paseo"]),
     placement: { read: vi.fn(async () => ({ ...saved })) },
+    native: {
+      now: () => clock.now += clock.step,
+      exclusive: async <T>(_row: Readonly<Enrolment>, work: () => Promise<T>) => work(),
+      read: vi.fn(async (): Promise<NativeMember[]> => []),
+    },
   } satisfies EnrolmentPorts;
   const row = () => index.enrolments.find(item => item.key === enrolmentKey)!;
   return {
-    control, store, ports, saved, row, revision: () => index.revision,
+    control, store, ports, saved, clock, row, revision: () => index.revision,
     edit: (change: (row: Enrolment) => void) => edit(next => change(next.enrolments.find(item => item.key === enrolmentKey)!)),
     editIndex: edit,
     /** Another Swarm's write advances only the host revision. */
