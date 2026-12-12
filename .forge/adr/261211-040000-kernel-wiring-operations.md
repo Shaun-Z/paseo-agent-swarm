@@ -1,7 +1,7 @@
 ---
 author: Shaun-Z
-status: proposed
-decided:
+status: accepted
+decided: 2026-12-11
 ---
 # 通信 kernel：第一次接入插件时的运维决定（P3-16）
 
@@ -27,7 +27,20 @@ decided:
 3. **配置文件**：`config.json` 归人类管理，插件从不写入。
 4. **不提高 `requirements.paseo`**：P3-16 只用已有的 hook、RPC、send 和 create 接口。
 
-## 需要人类决定
+## 人类决定（2026-12-11）
+
+Q1 至 Q4 均选 A：
+
+1. **二进制**：操作者自行编译并提供 kernel 二进制，插件按 SHA-256 固定。
+2. **数据目录**：每个 Paseo daemon 的插件设置里必须写明 kernel 数据目录的绝对路径；没有配置就拒绝连接，不回退到默认目录。
+3. **启动和停止**：由人类在终端或用户级服务里启动 `swarm-kernel serve`，插件只连接和显示状态，在 kernel-primary 路径上不启动任何进程。
+4. **平台**：先只在验证过的 Linux 主机上允许启用，其他平台显示“本主机不可用”，Off 和 Shadow 不受影响。
+
+这些决定不等于批准切换：任何 Swarm 进入 kernel-primary 仍需人类另行批准，并且 PROJECT_STATE.md 中 D2 启用清单的每一项都要先验证通过或由人类明确豁免。
+
+下面保留当时的选项和说明。
+
+## 选项与说明
 
 ### Q1. Git 安装的用户怎样拿到 kernel 二进制？
 
