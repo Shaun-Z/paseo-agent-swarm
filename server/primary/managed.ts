@@ -9,6 +9,7 @@ import type { WorkerGeneration } from "./generation";
 import { IntentExecutor, type IntentTarget, type NativeIntentAdapter } from "./intent-executor";
 import { JournalRetention } from "./journal-retention";
 import { requestReset } from "./reset";
+import { runningSessions, stopMembers, type StopRequest } from "./stop";
 import { PrimaryTransition } from "./transition";
 
 export type ResetHost = {
@@ -44,6 +45,13 @@ export class ManagedPrimary {
     try { return await drainManifest({ fence: this.fence, gate: this.gate, operator, driver, worker, revision, host }); }
     finally { this.#draining = false; }
   }
+
+  /** Allowed at any time, also while a drain, a Reset or a native effect is running. */
+  stop(operator: KernelV03Connection, request: StopRequest, operationId: string) {
+    return stopMembers(this.fence, operator, request, operationId);
+  }
+
+  runningSessions(operator: KernelV03Connection) { return runningSessions(this.fence, operator); }
 
   async #reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,
     memberId: string, host: ResetHost) {

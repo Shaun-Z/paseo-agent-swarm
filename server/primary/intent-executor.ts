@@ -74,6 +74,10 @@ const receipt = z.strictObject({
   principalId: ref, journalOperation: ref, completion,
 });
 
+const receiptName = (operationId: string) => `intent-completion-${contentDigest(operationId).slice(7)}.json`;
+export const isCompletionReceipt = (name: string) => /^intent-completion-[0-9a-f]{64}\.json$/.test(name);
+export const readCompletionReceipt = async (path: string) => receipt.parse(JSON.parse(await privateRead(path, FRAME_MAX)));
+
 function canonical(value: Record<string, unknown>) {
   return serializeObject(value, FRAME_MAX, true);
 }
@@ -117,25 +121,29 @@ function refusal(error: unknown) {
 }
 
 type IntentPage = KernelV03Result<"intent.list">;
-async function findIntent(intent: Intent, list: (params: KernelV03Params<"intent.list">) => Promise<IntentPage>) {
+type ListIntents = (params: KernelV03Params<"intent.list">) => Promise<IntentPage>;
+
+export async function* intentPages(filter: Pick<KernelV03Params<"intent.list">, "swarm_id" | "member_id" | "state">, list: ListIntents) {
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < 32; page++) {
-    const result = await list({
-      swarm_id: intent.swarm_id, ...(intent.member_id && { member_id: intent.member_id }),
-      ...(cursor && { cursor }), limit: 200,
-    });
-    const found = result.intents.find(row => row.intent_id === intent.intent_id);
-    if (found) {
-      if (immutableIntent(found) !== immutableIntent(intent)) throw new EffectsBlocked("intent_stale");
-      return { intent: found, asOf: result.as_of };
-    }
+    const result = await list({ ...filter, ...(cursor && { cursor }), limit: 200 });
+    yield result;
     cursor = result.next_cursor;
     if (!cursor) return;
     if (cursors.has(cursor)) throw new EffectsBlocked("intent_page_cycle");
     cursors.add(cursor);
   }
   throw new EffectsBlocked("intent_page_limit");
+}
+
+async function findIntent(intent: Intent, list: ListIntents) {
+  for await (const result of intentPages({ swarm_id: intent.swarm_id, ...(intent.member_id && { member_id: intent.member_id }) }, list)) {
+    const found = result.intents.find(row => row.intent_id === intent.intent_id);
+    if (!found) continue;
+    if (immutableIntent(found) !== immutableIntent(intent)) throw new EffectsBlocked("intent_stale");
+    return { intent: found, asOf: result.as_of };
+  }
 }
 
 /**
@@ -295,11 +303,10 @@ export class IntentExecutor {
     try {
       return await this.gate.recoverCompletion(this.fence, async (marker, recorded) => {
         if (marker.kind !== "intent") return false;
-        const data = await privateRead(this.#receiptPath(marker.operationId), FRAME_MAX)
-          .then(bytes => receipt.parse(JSON.parse(bytes)), error => {
-            if (missing(error)) return undefined;
-            throw error;
-          });
+        const data = await readCompletionReceipt(this.#receiptPath(marker.operationId)).catch(error => {
+          if (missing(error)) return undefined;
+          throw error;
+        });
         if (!data || data.principalId !== connection.session.principal.id || data.journalOperation !== marker.operationId ||
             data.intent.swarm_id !== marker.swarmId || data.intent.intent_id !== marker.claimId ||
             data.intent.lease_epoch !== marker.leaseEpoch || data.intent.replay_key !== marker.requestKey) return false;
@@ -340,7 +347,7 @@ export class IntentExecutor {
   }
 
   #receiptPath(operationId: string) {
-    return join(this.fence.directory, `intent-completion-${contentDigest(operationId).slice(7)}.json`);
+    return join(this.fence.directory, receiptName(operationId));
   }
 
   async #invoke(command: NativeIntentCommand): Promise<NativeIntentOutcome> {

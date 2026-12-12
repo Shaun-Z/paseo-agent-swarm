@@ -20,9 +20,10 @@ type Item = Omit<Awaited<ReturnType<DrainPermit["items"]>>[number], "reason"> & 
 type Outcome = { state: "drained" | "deadline" } | { state: "stalled" | "blocked"; reason: string };
 /**
  * `open` work settles at the commit, once the deadline has passed. `blocked` needs a decision first.
- * Each item carries the known reason for its state. `unlisted` leases are outside the frozen manifest and were returned unsent.
+ * `dropped` lists the expired messages and cancelled intents, with the kernel's reason if it gives one.
+ * Other items carry the known reason for their state. `unlisted` leases are outside the frozen manifest and were returned unsent.
  */
-export type DrainResult = Outcome & { open: Item[]; uncertain: Item[]; failed: Item[]; unlisted: { item_ref: string; reason: string }[] };
+export type DrainResult = Outcome & { open: Item[]; uncertain: Item[]; failed: Item[]; dropped: Item[]; unlisted: { item_ref: string; reason: string }[] };
 
 // SPEC §7.1: without an event, a Driver leases at most once per second.
 const pollMs = 1_000;
@@ -30,6 +31,7 @@ const detachMs = 5_000;
 /** Repeated refusals before the effect mean that this kind of work cannot run now. The rest may still. */
 const maximumRefusals = 3;
 const openStates = new Set(["queued", "pending", "dispatching"]);
+const droppedStates = new Set(["expired", "cancelled"]);
 
 type Input = {
   fence: FenceStore; gate: EffectGate; operator: KernelV03Connection; driver: Pick<KernelClient, "openV03" | "close">;
@@ -61,6 +63,7 @@ export async function drainManifest(input: Input): Promise<DrainResult> {
   const record = await assertDetached(operator, fence.scope.swarmId, input.wait);
   if (record.placement_revision !== permit.placementRevision) outcome = { state: "blocked", reason: "handback_restart_required" };
   const items = (await permit.items(fence, operator)).map((item): Item => {
+    if (droppedStates.has(item.state)) return item;
     // A later drain did not see the lease, but the manifest still shows that the doubt is older than this hand-back.
     const reason = reasons.get(item.item_ref) ?? item.reason ??
       (item.state === "uncertain" && item.outcome_unknown_at_begin ? "earlier_outcome_unknown" : undefined);
@@ -69,6 +72,7 @@ export async function drainManifest(input: Input): Promise<DrainResult> {
   const listed = new Set(items.map(item => item.item_ref));
   return { ...outcome, open: items.filter(item => openStates.has(item.state)),
     uncertain: items.filter(item => item.state === "uncertain"), failed: items.filter(item => item.state === "failed"),
+    dropped: items.filter(item => droppedStates.has(item.state)),
     unlisted: [...reasons].filter(([item_ref]) => !listed.has(item_ref)).map(([item_ref, reason]) => ({ item_ref, reason })) };
 }
 

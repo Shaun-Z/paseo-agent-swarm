@@ -26,7 +26,7 @@ const operationId = "reviewed-hand-back";
 const digest = "sha256:" + "a".repeat(64);
 const id = (prefix: string, index: number) => `${prefix}_${suffix.slice(0, -1)}${index}`;
 const session = { session_id: "sess_" + suffix, epoch: 1 };
-const clean = { open: [], uncertain: [], failed: [], unlisted: [] };
+const clean = { open: [], uncertain: [], failed: [], dropped: [], unlisted: [] };
 const foreignSwarm = id("swarm", 2);
 const slow = { timeout: 20_000 };
 const handedOff = async (): Promise<NativeMessageOutcome> => ({ kind: "handed_off", evidence: "paseo-accepted" });
@@ -165,6 +165,20 @@ async function fixture(options: { count?: number; workspaceIntent?: "new" | "unk
           return reply({ intents: [next] });
         }
         case "intent.list": return reply({ intents: [...intents.values()], as_of: asOf() });
+        case "member.terminate": {
+          // Stop All: every member in this fixture counts as generated.
+          for (const row of messages.values()) {
+            if (row.state === "queued") row.state = "expired";
+            else if (row.state === "dispatching") Object.assign(row, { state: "uncertain", unknown: true });
+          }
+          for (const row of intents.values()) {
+            if (!row.member_id || !["pending", "dispatching", "uncertain"].includes(row.state)) continue;
+            // Work that may have run ends as failed, also when it was uncertain. The kernel then issues a cleanup outside the manifest.
+            const untouched = row.state === "pending" && !row.outcome_unknown;
+            Object.assign(row, { state: untouched ? "cancelled" : "failed", reason: "superseded" });
+          }
+          return reply({ terminated: [{ member_id: "worker", generation: 1, reason: "stop_all" }], intents: [], lineage_revision: 3, policy_revision: 4 });
+        }
         case "session.bind": {
           const row = intents.get(String(frame.params.intent_id))!;
           if (row.state !== "dispatching") return refuse("conflict", "intent_stale");
@@ -444,6 +458,38 @@ it.each(["declined intent", "completed intent", "message"] as const)("never repo
   expect(x.execute).toHaveBeenCalledTimes(kind === "completed intent" ? 1 : 0);
   expect(x.reports()).toEqual([{ kind: "handed_off" }]);
   expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it("stops members while a send is still running, and lists what was never delivered", slow, async () => {
+  const x = await fixture();
+  const entered = deferred(), leave = deferred();
+  x.send.mockImplementationOnce(async () => { entered.resolve(); await leave.promise; return handedOff(); });
+  const draining = x.drain(x.host);
+  await entered.promise;
+  // The send holds the Swarm gate and has left a marker. A stop waits for neither.
+  await expect(x.managed.stop(x.operator, { scope: "stop_all" }, "stop-everything")).resolves.toEqual({
+    terminated: [{ member_id: "worker", generation: 1, reason: "stop_all" }], running: [] });
+  expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: id("dlv", 1) });
+  leave.resolve();
+  const { dropped, ...result } = await draining;
+  expect(result).toMatchObject({ state: "drained", open: [], uncertain: [], failed: [], unlisted: [] });
+  expect(dropped).toEqual([expect.objectContaining({ item_ref: id("dlv", 2), state: "expired" })]);
+  expect(dropped[0]).not.toHaveProperty("reason");
+  expect(x.states()).toEqual(["handed_off", "expired"]);
+  expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it.each(["message", "intent"] as const)("never starts the native call when a stop lands after the %s was leased", slow, async kind => {
+  const x = await fixture({ count: 1, createIntent: kind === "intent" });
+  const stop = async () => { await x.managed.stop(x.operator, { scope: "stop_all" }, "stop-everything"); return true; };
+  if (kind === "message") x.verify.mockImplementationOnce(stop);
+  const host = kind === "intent" ? { ...x.host, intents: { ...x.host.intents, verify: stop } } : x.host;
+  const result = await x.drain(host);
+  expect(x.send).not.toHaveBeenCalled();
+  expect(x.execute).not.toHaveBeenCalled();
+  expect(await x.gate.pending(x.fence)).toBeUndefined();
+  expect(result).toMatchObject({ state: "drained", open: [],
+    ...(kind === "message" ? { uncertain: [{ item_ref: id("dlv", 1) }] } : { failed: [{ item_ref: id("int", 1) }], dropped: [{ item_ref: id("dlv", 1) }] }) });
 });
 
 it("continues the drain after a termination closed the create that was running", slow, async () => {

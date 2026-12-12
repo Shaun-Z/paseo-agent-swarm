@@ -74,7 +74,7 @@ export async function baselineFixture() {
 }
 
 export type Fixture = Awaited<ReturnType<typeof baselineFixture>>;
-type GatedMethod = "swarm.mode.begin" | "policy.commit" | "swarm.register";
+type GatedMethod = "swarm.mode.begin" | "policy.commit" | "swarm.register" | "member.terminate";
 
 export async function approve<Method extends GatedMethod>(fixture: Fixture, method: Method,
   params: KernelV03Params<NoInfer<Method>>, passphrase: string,

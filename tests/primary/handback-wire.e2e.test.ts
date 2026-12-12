@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection, type KernelV03Params } from "../../server/kernel-client";
-import { AttachmentManager } from "../../server/primary/attachment";
-import { contentDigest } from "../../server/primary/content-bundles";
+import { AttachmentManager, type DriverAttachment } from "../../server/primary/attachment";
+import { ContentBundles, contentDigest } from "../../server/primary/content-bundles";
 import type { DrainHost } from "../../server/primary/drain";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
@@ -94,13 +94,15 @@ async function drain(x: Cutover, drainTimeoutMs: number) {
 }
 
 /** Bind both members and queue messages for `worker` through a Driver that is gone before the drain begins. */
-async function queueMessages(x: Cutover, count: number) {
+async function queueMessages(x: Cutover, count: number, approved = policy,
+  more?: (attachment: DriverAttachment, sessions: ReadonlyMap<string, { session_id: string; epoch: number }>) => Promise<void>) {
   const { operator, swarm } = x;
   await initializeWorkerGenerations(x.root, x.scope.installation);
   const worker = (await WorkerGeneration.start(x.root, x.enrolment.control()))!;
   const create: KernelV03Params<"policy.commit"> = {
     ...swarm, expected_revision: (await operator.request("swarm.mode.get", swarm)).policy_revision, operation_id: "fixture-create-members",
-    policy, digest, plan: policy.members.map(({ member_id }) => ({ action: "create", member_id, launch_digest: digest, prompt_digest: digest,
+    policy: approved, digest: approved === policy ? digest : contentDigest(JSON.stringify(approved)),
+    plan: approved.members.map(({ member_id }) => ({ action: "create", member_id, launch_digest: digest, prompt_digest: digest,
       replay_key: `create-${member_id}` })),
   };
   await approve(x, "policy.commit", create, x.passphrase);
@@ -118,6 +120,7 @@ async function queueMessages(x: Cutover, count: number) {
     await attachment.request("message.send", { ...swarm, from: sessions.get("lead")!, to: "worker", idempotency_key: `queued-${index}`,
       thread_id: "drain", summary: `Queued message ${index}`, body: "Disposable fixture message" });
   }
+  await more?.(attachment, sessions);
   before.close();
   return { worker, sessions };
 }
@@ -160,7 +163,7 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
     const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
     const drained = managed.drain(operator, x.openDriver(), worker, revision, drainHost(sessions.get("worker")!, send));
-    await expect(drained).resolves.toEqual({ state: "drained", open: [], uncertain: [], failed: [], unlisted: [] });
+    await expect(drained).resolves.toEqual({ state: "drained", open: [], uncertain: [], failed: [], dropped: [], unlisted: [] });
     expect(send.mock.calls.map(([command]) => [command.message.summary, command.recipient.binding.agent_id])).toEqual(
       [["Queued message 1", "agent-worker"], ["Queued message 2", "agent-worker"]]);
 
@@ -172,6 +175,80 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     const { handback } = await managed.transition.consumeHandback(operator, committed.record.revision);
     expect(handback.deliveries.map(item => item.state)).toEqual(Array(2).fill({ before: "queued", after: "handed_off" }));
     expect(send).toHaveBeenCalledTimes(2);
+  }, 60_000);
+
+  it("stops every generated member during the drain, names their sessions and still finishes the hand-back", async () => {
+    const x = await cutover();
+    const { operator, swarm } = x;
+    const bundles = new ContentBundles(x.root);
+    const launch = { launch_digest: await bundles.put("launch", "{}"), prompt_digest: await bundles.put("prompt", "Fixture prompt") };
+    const spawning: typeof policy = { ...policy, roles: [{ role_id: "member", grants: [{ capability: "swarm.spawn" }, { capability: "team.message" }] }],
+      spawn_policy: { auto_approve: true, max_generated_members: 4, max_depth: 2, allowed_providers: ["claude"] } };
+    // `helper-a` has a session and a waiting message. The create of `helper-b` is still pending when the drain begins.
+    const { worker, sessions } = await queueMessages(x, 1, spawning, async (attachment, bound) => {
+      const from = bound.get("lead")!;
+      const spawn = (member_id: string) => attachment.request("member.spawn", { ...swarm, parent: from, member_id, provider: "claude", grants: [],
+        request_digest: digest, ...launch, replay_key: `spawn-${member_id}`, operation_id: `spawn-${member_id}` });
+      await expect(spawn("helper-a")).resolves.toMatchObject({ outcome: "admitted" });
+      const [create] = (await attachment.request("driver.intents", { ...swarm, max: 1 })).intents;
+      await attachment.request("session.bind", { ...swarm, member_id: "helper-a", intent_id: create.intent_id,
+        binding: { kind: "paseo", agent_id: "agent-helper-a" }, operation_id: "bind-helper-a" });
+      await attachment.request("message.send", { ...swarm, from, to: "helper-a", idempotency_key: "to-helper-a", thread_id: "drain",
+        summary: "Message to a helper", body: "Disposable fixture message" });
+      await expect(spawn("helper-b")).resolves.toMatchObject({ outcome: "admitted" });
+    });
+
+    const { fence, begun, commit, revision, expected } = await startDrain(x, 60_000);
+    expect(begun.manifest_count).toBe(3);
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
+    const stopAll = (operation_id: string) => approve(x, "member.terminate", { ...swarm, scope: "stop_all", operation_id }, x.passphrase);
+    await stopAll("fixture-stop");
+    const stop = () => managed.stop(operator, { scope: "stop_all" }, "fixture-stop");
+    let stopped: Awaited<ReturnType<typeof stop>> | undefined;
+    const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
+    const execute = vi.fn<DrainHost["intents"]["execute"]>(async () => {
+      stopped = await stop();
+      return { kind: "bound", binding: { kind: "paseo", agent_id: "agent-helper-b" }, ready: true, evidence: "fixture-created" };
+    });
+    const host: DrainHost = { ...drainHost(sessions.get("worker")!, send),
+      target: intent => ({ policyRevision: expected.policy, placementRevision: expected.placement, projectRef: placement.project_ref,
+        workspaceRef: placement.workspace_ref, member: { id: intent.member_id!, generation: intent.generation } }),
+      intents: { verify: async () => true, execute, lookup: async () => ({ state: "not_attempted" }) } };
+    const drained = await managed.drain(operator, x.openDriver(), worker, revision, host);
+    expect(drained).toMatchObject({ state: "drained", open: [], uncertain: [], unlisted: [],
+      failed: [{ kind: "intent", reason: "superseded" }], dropped: [{ kind: "message", state: "expired" }] });
+    expect(send.mock.calls.map(([command]) => command.recipient.binding.agent_id)).toEqual(["agent-worker"]);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(stopped?.terminated.map(item => [item.member_id, item.reason]).sort()).toEqual([["helper-a", "stop_all"], ["helper-b", "stop_all"]]);
+    // The create had not returned yet, so its agent ID was still unknown.
+    expect(stopped?.running?.map(item => [item.memberId, item.agentId]).sort()).toEqual([["helper-a", "agent-helper-a"], ["helper-b", undefined]]);
+
+    // The same operation needs no second approval. A new one after a restart ends nobody, and the list is still complete.
+    const agents = [["helper-a", "agent-helper-a"], ["helper-b", "agent-helper-b"]];
+    const repeated = await stop();
+    expect(repeated.terminated).toEqual(stopped?.terminated);
+    expect(repeated.running?.map(item => [item.memberId, item.agentId]).sort()).toEqual(agents);
+    const restarted = new ManagedPrimary(x.open().fence, new EffectGate(), x.enrolment.ports);
+    await expect(restarted.stop(operator, { scope: "stop_all" }, "fixture-stop-again")).rejects.toMatchObject({ reason: "approval_required" });
+    await stopAll("fixture-stop-again");
+    const again = await restarted.stop(operator, { scope: "stop_all" }, "fixture-stop-again");
+    expect(again.terminated).toEqual([]);
+    expect(again.running?.map(item => [item.memberId, item.agentId]).sort()).toEqual(agents);
+
+    const settling = await managed.transition.prepareHandback(operator, revision, digest);
+    const committed = await managed.transition.commit(operator, settling.revision, commit);
+    if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+    // The kernel no longer ends members, but still proves that this stop took effect.
+    await expect(stop()).resolves.toEqual({ terminated: stopped?.terminated, running: undefined });
+    await expect(managed.stop(operator, { scope: "stop_all" }, "too-late")).rejects.toMatchObject({ reason: "handback_unfinished" });
+    const { handback } = await managed.transition.consumeHandback(operator, committed.record.revision);
+    expect(handback.policy).toEqual({ ...spawning, spawn_policy: { ...spawning.spawn_policy, auto_approve: false } });
+    const { policy_revision, lineage_revision } = handback.header.revisions;
+    expect(policy_revision).toMatchObject({ before: expected.policy, after: expected.policy + 1 });
+    expect(lineage_revision.after).toBeGreaterThan(expected.lineage);
+    expect(handback.intents.filter(item => item.kind !== "create").map(item => [item.kind, item.binding?.agent_id, item.state.after, item.reason]).sort())
+      .toEqual([["archive", "agent-helper-a", "failed", "switch_abandoned"], ["cleanup", undefined, "failed", "switch_abandoned"]]);
+    await expect(managed.transition.finish(operator, committed.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
   }, 60_000);
 
   it("returns a message of a Swarm that never switched but shares the Driver credential", async () => {
