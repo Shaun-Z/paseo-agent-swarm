@@ -12,6 +12,16 @@ import { teamFixture } from "../fixtures/research";
 import { deferred, flush, track } from "../fixtures/async";
 import { createServerFixture } from "../fixtures/team-server";
 
+// The reader calls this only once it holds the Project lock.
+const stopping = vi.hoisted(() => ({ reached: () => {} }));
+vi.mock("../../server/team-messenger", async importOriginal => {
+  const original = await importOriginal<typeof import("../../server/team-messenger")>();
+  return { ...original, withMessagingStopped: ((scope, work) => {
+    stopping.reached();
+    return original.withMessagingStopped(scope, work);
+  }) satisfies typeof original.withMessagingStopped };
+});
+
 async function setup() {
   const home = await realpath(await mkdtemp(join(tmpdir(), "paseo-native-reader-")));
   vi.stubEnv("PASEO_HOME", home);
@@ -109,16 +119,31 @@ it("waits for a send and a native writer in progress, and holds back later ones"
   const first = send();
   await started.promise;
 
-  const entered = deferred(), leave = deferred();
-  const stopped = track(x.reader.exclusive(x.row, async () => { entered.resolve(); await leave.promise; }));
+  const order: string[] = [];
+  const writing = deferred(), written = deferred();
+  const earlier = withProjectWriteLock(x.f.root, async () => { writing.resolve(); await written.promise; order.push("earlier writer"); });
+  await writing.promise;
+
+  const locked = deferred(), entered = deferred(), leave = deferred();
+  let holding = false, inside = false;
+  stopping.reached = () => { holding = true; locked.resolve(); };
+  onTestFinished(() => { stopping.reached = () => {}; });
+  const stopped = track(x.reader.exclusive(x.row, async () => {
+    inside = true;
+    entered.resolve();
+    await leave.promise;
+    order.push("switch");
+  }));
   await flush();
-  const writer = track(withProjectWriteLock(x.f.root, async () => {}));
+  expect([holding, inside]).toEqual([false, false]);
+
+  written.resolve();
+  await earlier;
+  // The later writer starts only once the switch holds the Project lock and waits for the send.
+  await Promise.race([locked.promise, entered.promise]);
+  const writer = track(withProjectWriteLock(x.f.root, async () => { order.push("later writer"); }));
   await flush();
-  expect([stopped.state.done, writer.state.done]).toEqual([false, false]);
-  let inside = false;
-  void entered.promise.then(() => { inside = true; });
-  await flush();
-  expect(inside).toBe(false);
+  expect([stopped.state.done, writer.state.done, inside]).toEqual([false, false, false]);
 
   sending.resolve();
   expect((await first).isError).toBeFalsy();
@@ -128,5 +153,6 @@ it("waits for a send and a native writer in progress, and holds back later ones"
   expect([writer.state.done, later.state.done, x.f.sends.length]).toEqual([false, false, 1]);
   leave.resolve();
   await Promise.all([stopped.promise, writer.promise, later.promise]);
+  expect(order).toEqual(["earlier writer", "switch", "later writer"]);
   expect(x.f.sends).toHaveLength(2);
 });
