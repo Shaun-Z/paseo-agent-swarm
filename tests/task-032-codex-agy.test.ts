@@ -621,9 +621,9 @@ describe("TASK-032 3 & 4. UI limit badges, docs, and 4-locale parity for Codex a
     expect(view).toContain('t("spawn.warning")');
     expect(view).not.toContain("acknowledgements");
 
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+    const limitations = readFileSync(resolve(__dirname, "../docs/limitations.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    for (const doc of [readme, overview]) {
+    for (const doc of [limitations, overview]) {
       expect(doc).toMatch(/Codex/i);
       expect(doc).toMatch(/agy/i);
     }

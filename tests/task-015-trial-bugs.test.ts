@@ -199,12 +199,12 @@ describe("TASK-015 F4: first-create and reset tool injection", () => {
 });
 
 describe("TASK-015 Docs: Development instance MCP config", () => {
-  it("documents daemon.mcp.injectIntoAgents true and ENABLE_CLAUDEAI_MCP_SERVERS=false in README Development instance", async () => {
-    const readme = await readFile(join(process.cwd(), "README.md"), "utf8");
+  it("documents daemon.mcp.injectIntoAgents true and ENABLE_CLAUDEAI_MCP_SERVERS=false in docs/development.md Development instance", async () => {
+    const development = await readFile(join(process.cwd(), "docs/development.md"), "utf8");
     const marker = "### Development instance";
-    const start = readme.indexOf(marker);
+    const start = development.indexOf(marker);
     expect(start).toBeGreaterThan(-1);
-    const section = readme.slice(start);
+    const section = development.slice(start);
     expect(section).toContain("daemon.mcp.injectIntoAgents true");
     expect(section).toContain("ENABLE_CLAUDEAI_MCP_SERVERS=false");
   });

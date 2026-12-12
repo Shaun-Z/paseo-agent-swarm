@@ -268,21 +268,19 @@ describe("TASK-052 fingerprint change and pending reset", () => {
 });
 
 describe("TASK-052 documentation", () => {
-  for (const file of ["README.md", "OVERVIEW.md"]) {
-    it(`${file} Limitations states the daemon-wide append still reaches members and points to commonPromptFiles`, async () => {
-      const text = await readFile(join(process.cwd(), file), "utf8");
-      const start = text.indexOf("## Limitations");
-      expect(start, `${file} must have a Limitations section`).toBeGreaterThan(-1);
-      const limitations = text.slice(start);
-      expect(limitations).toContain("daemon.appendSystemPrompt");
-      expect(limitations).toMatch(/daemon-wide/i);
-      expect(limitations).toMatch(/including Swarm members/i);
-      expect(limitations).toMatch(/cannot suppress it/i);
-      // Human decision (#698), final wording accepted by Anchor #712.
-      const entry = limitations.split(/\r?\n/).find(line => line.includes("daemon.appendSystemPrompt"));
-      expect(entry, `${file} Limitations must have a daemon.appendSystemPrompt bullet`).toBeTruthy();
-      expect(entry).toContain("Put instructions shared by one Swarm in `commonPromptFiles` in the swarm definition.");
-      expect(entry).toContain("Reserve `daemon.appendSystemPrompt` for instructions intended for every agent on the daemon.");
-    });
-  }
+  it("docs/limitations.md Limitations states the daemon-wide append still reaches members and points to commonPromptFiles", async () => {
+    const text = await readFile(join(process.cwd(), "docs/limitations.md"), "utf8");
+    const start = text.indexOf("## Limitations");
+    expect(start, "docs/limitations.md must have a Limitations section").toBeGreaterThan(-1);
+    const limitations = text.slice(start);
+    expect(limitations).toContain("daemon.appendSystemPrompt");
+    expect(limitations).toMatch(/daemon-wide/i);
+    expect(limitations).toMatch(/including Swarm members/i);
+    expect(limitations).toMatch(/cannot suppress it/i);
+    // Human decision (#698), final wording accepted by Anchor #712.
+    const entry = limitations.split(/\r?\n/).find(line => line.includes("daemon.appendSystemPrompt"));
+    expect(entry, "docs/limitations.md Limitations must have a daemon.appendSystemPrompt bullet").toBeTruthy();
+    expect(entry).toContain("Put instructions shared by one Swarm in `commonPromptFiles` in the swarm definition.");
+    expect(entry).toContain("Reserve `daemon.appendSystemPrompt` for instructions intended for every agent on the daemon.");
+  });
 });

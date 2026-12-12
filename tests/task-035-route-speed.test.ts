@@ -311,10 +311,10 @@ describe("TASK-035 B 4. UI, docs and locale parity", () => {
     expect(view).toMatch(/hasOverrides\s*=\s*route\.costTier \|\| route\.speedTier/);
     expect(view).toContain("modelGuide.speedTier");
 
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+    const guide = readFileSync(resolve(__dirname, "../docs/model-guide.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
     const template = readFileSync(resolve(__dirname, "../templates/roles/model-researcher.md"), "utf8");
-    expect(readme).toMatch(/route can override cost tier, speed tier, context window and maximum output/i);
+    expect(guide).toMatch(/route can override cost tier, speed tier, context window and maximum output/i);
     expect(overview).toMatch(/route can override relative cost tier, speed tier, context window and maximum output/i);
     expect(template).toMatch(/route override/i);
 

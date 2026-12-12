@@ -1,5 +1,7 @@
 # Paseo 智能体蜂群插件设计草案
 
+> Historical draft (Chinese). It records early design discussion and no longer describes current behaviour; see the guides in this directory and the [README](../README.md) for what the plugin does today.
+
 组织模型已在讨论中确认：用户预先配置固定成员，成员采用可扩展的 Role 和 Paseo Agent Profile，每位成员保留独立的长期会话。Orchestrator 从名单中选择并唤醒成员；成员之间直接使用 Paseo 原生通信。本次实现已加入 v2 配置、Profile 选择、成员会话管理和关系图，并使用用户配置的 Antigravity CLI 与 Codex Profiles 完成原生通信联调。
 
 ## 已确认的协作行为

@@ -411,9 +411,9 @@ describe("TASK-028 3. Route override diffs, entry-level baseline staleness, and 
 
 describe("TASK-028 4. Docs, UI route-override/confidence rendering, and 4-language parity", () => {
   it("documents route-level overrides and route-aware estimates, renders per-route confidence, and keeps 4 locales complete", () => {
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+    const guide = readFileSync(resolve(__dirname, "../docs/model-guide.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    expect(readme).toMatch(/route can override cost tier, speed tier, context window and maximum output/i);
+    expect(guide).toMatch(/route can override cost tier, speed tier, context window and maximum output/i);
     expect(overview).toMatch(/cost tier, speed tier, context window and maximum output/i);
     expect(overview).toMatch(/explicit provider\/model routes/i);
 

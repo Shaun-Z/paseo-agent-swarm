@@ -221,7 +221,7 @@ describe("TASK-049 Role permissions: defaults, scopes, validation, and YAML roun
       expect(Object.keys(res.createFlow.issues).sort(), code).toEqual(Object.keys(en.createFlow.issues).sort());
     }
 
-    for (const docPath of ["../README.md", "../OVERVIEW.md", "../AGENTS.md"]) {
+    for (const docPath of ["../README.md", "../OVERVIEW.md", "../AGENTS.md", "../docs/limitations.md", "../docs/model-guide.md", "../docs/roles-grants-and-spawning.md"]) {
       const doc = readFileSync(resolve(__dirname, docPath), "utf8");
       expect(doc).not.toMatch(/paseo\.read\s+(selects|filters)\s+native/i);
     }

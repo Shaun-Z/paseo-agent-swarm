@@ -315,10 +315,10 @@ describe("TASK-024 2. Idle commands() start preflight, scoped rollback, sanitiza
 });
 
 describe("TASK-024 3. Docs and 4-language UI note user/project/local Claude settings", () => {
-  it("documents user, project and local Claude settings in README, OVERVIEW, and all 4 locales", () => {
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+  it("documents user, project and local Claude settings in docs/limitations.md, OVERVIEW, and all 4 locales", () => {
+    const limitations = readFileSync(resolve(__dirname, "../docs/limitations.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    expect(readme).toMatch(/user, Project and local settings/i);
+    expect(limitations).toMatch(/user, Project and local settings/i);
     expect(overview).toMatch(/User, Project and local Claude settings/i);
 
     expect(en.generatedMembers.limitClaude).toMatch(/best effort/i);

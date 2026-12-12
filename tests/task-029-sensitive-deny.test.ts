@@ -268,12 +268,12 @@ describe("TASK-029 3. End-to-end approval, preflight, and rollback preserve sens
 });
 
 describe("TASK-029 4. Documentation notes advisory read scopes, Claude deny list, and shell bypass", () => {
-  it("documents advisory read scopes, Claude permission deny enforcement, and shell bypass in README and OVERVIEW", () => {
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+  it("documents advisory read scopes, Claude permission deny enforcement, and shell bypass in docs/limitations.md and OVERVIEW", () => {
+    const limitations = readFileSync(resolve(__dirname, "../docs/limitations.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    expect(readme).toMatch(/Read scopes for generated Claude members are advisory/i);
-    expect(readme).toMatch(/Claude Read and Edit deny rules/i);
-    expect(readme).toMatch(/Shell access can bypass both read scopes and path denies/i);
+    expect(limitations).toMatch(/Read scopes for generated Claude members are advisory/i);
+    expect(limitations).toMatch(/Claude Read and Edit deny rules/i);
+    expect(limitations).toMatch(/Shell access can bypass both read scopes and path denies/i);
     expect(overview).toMatch(/Generated Claude read scopes are advisory/i);
     expect(overview).toMatch(/Claude permission denies/i);
     expect(overview).toMatch(/Shell access can bypass the file rules/i);

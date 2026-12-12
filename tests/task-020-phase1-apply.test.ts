@@ -572,14 +572,14 @@ describe("TASK-020 4-7. Partial failure rollback & retry, removal keeping histor
     const teamUi = readFileSync(resolve(__dirname, "../client/ResearchTeam.tsx"), "utf8");
     const spawnUi = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+    const limitations = readFileSync(resolve(__dirname, "../docs/limitations.md"), "utf8");
 
     expect(spawnUi).toContain("researchSpawnPolicyRpc");
     expect(spawnUi).not.toContain("researchSpawnApprovalRpc");
     expect(teamUi).toContain("researchGeneratedRemoveRpc");
     expect(teamUi).toContain("generatedMembers");
     expect(overview).toMatch(/best effort/i);
-    expect(readme).toMatch(/best effort.*no guarantee/i);
+    expect(limitations).toMatch(/best effort.*no guarantee/i);
 
     for (const resource of [en, ko, ja, zh]) {
       expect(Object.keys(resource.generatedMembers).sort()).toEqual(Object.keys(en.generatedMembers).sort());

@@ -16,7 +16,7 @@ All of these must hold; otherwise stop and report what is wrong:
 - On `main`, the working tree is clean, and `git fetch` shows `main` equals `origin/main`.
 - `npm run typecheck` and `npm test` pass.
 - There are commits since the last tag (`git describe --tags --abbrev=0`). If there is no tag yet, this is the first release; use the whole history for the notes.
-- `OVERVIEW.md` and README "Limitations" still describe the shipped behaviour. If a commit since the last release changed behaviour that they describe, update them first and get the user's OK on the wording.
+- `OVERVIEW.md` and `docs/limitations.md` still describe the shipped behaviour. If a commit since the last release changed behaviour that they describe, update them first and get the user's OK on the wording.
 
 ## 2. Record the version
 

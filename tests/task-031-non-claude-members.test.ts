@@ -644,9 +644,9 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     expect(spawnView).not.toContain("acknowledgements");
     expect(spawnView).toContain('accessibilityRole="checkbox"');
 
-    const readme = readFileSync(resolve(__dirname, "../README.md"), "utf8");
+    const limitations = readFileSync(resolve(__dirname, "../docs/limitations.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");
-    for (const doc of [readme, overview]) {
+    for (const doc of [limitations, overview]) {
       expect(doc).toMatch(/Path scopes and sensitive-path rules are not enforced/i);
       expect(doc).toMatch(/Pi/i);
       expect(doc).toMatch(/Codex/i);
