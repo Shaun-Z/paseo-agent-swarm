@@ -24,6 +24,7 @@ import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession }
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { assertNoPendingMigration } from "./migration-guard";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { serializeTeamConfig } from "./team-config";
 import { nativeOutcome, observedDefinitionChange, shadowRuntime } from "./shadow/runtime";
 
@@ -759,6 +760,7 @@ export async function setTeamConcurrency({ workspaceId, policy }: RpcInput<typeo
     if (!own || !workspace || teamFileErrors(listing, own.file).length ||
         await realpath(workspace.workspaceDirectory).catch(() => null) !== root) throw new Error("The Workspace has no valid Swarm definition.");
     if (policy && Object.keys(policy.perProvider).length && !hooksAvailable) throw new Error("Paseo concurrency hooks are unavailable.");
+    await assertNativeOwned(paseo, { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file });
     await assertNoPendingMigration(root, project.id, own.team.id);
     const source = await projectImportText(root, own.file);
     if (source === null) throw new Error("The Swarm definition disappeared.");

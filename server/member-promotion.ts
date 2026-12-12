@@ -8,6 +8,7 @@ import { swarmPackageDirectory } from "../shared/swarm-paths";
 import type { researchPromotionConfirmRpc, researchPromotionPreviewRpc } from "../shared/research-rpc";
 import { activeGenerated, effectiveGenerated, generatedHash, generatedStore } from "./generated-layer";
 import { assertNoPendingMigration } from "./migration-guard";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { generatedAgents } from "./generated-members";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { commitPromotion, promotionCommitted, readPromotion, writePromotion, type PromotionRecord } from "./promotion-records";
@@ -149,6 +150,7 @@ export async function confirmMemberPromotion(input: RpcInput<typeof researchProm
     const context = await promotionContext(input, paseo, { ...project, root });
     const { store, own, source } = context;
     const { promotionId, previewHash, workspaceId } = input;
+    await assertNativeOwned(paseo, { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file });
     const requestHash = generatedHash(input.members);
     let record = await readPromotion(store, promotionId);
     if (record && (record.workspaceId !== workspaceId || record.previewHash !== previewHash || record.requestHash !== requestHash)) {

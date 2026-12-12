@@ -35,6 +35,7 @@ import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName,
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
 import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
+import { assertNativeOwned, nativeFence } from "./shadow/native-guard";
 import { digest, livePolicyProjection } from "./shadow/policy";
 import { DRAFTER_LABEL, DRAFTER_TEMP_LABEL } from "../shared/swarm-draft";
 import { handoffPrompt, handoffTranscript, liveSettingsChange, liveSettingsMatch, memberFingerprint, optionsPatch, sessionBaseline, writeHandoff, type LiveSettings } from "./session-sync";
@@ -268,6 +269,9 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const saved = await readResearchRuntime(project.root, team.id);
       if (saved?.workspaceId === workspace.id) { runtime = saved; Object.assign(bindings, saved.bindings); }
     } catch (error) { errors.push(`Member directory: ${String(error)}`); }
+    // An open client pushes every update listed here, so a swarm under kernel control lists none.
+    const listUpdates = !runtime?.members.some(entry => entry.pendingFingerprint) ||
+      !await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
     for (const member of effective.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
       const bound = runtime?.members.find(entry => entry.id === member.id)?.agentId;
@@ -284,7 +288,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
       const spawnParentMemberId = generated?.launch.get(member.id)?.parent?.memberId;
       const entry = agent && runtime?.members.find(candidate => candidate.id === member.id && candidate.agentId === agent.id);
-      const liveUpdate = entry && entry.pendingFingerprint && entry.pendingSettings && Object.keys(entry.pendingSettings).length
+      const liveUpdate = listUpdates && entry && entry.pendingFingerprint && entry.pendingSettings && Object.keys(entry.pendingSettings).length
         ? { memberId: member.id, agentId: entry.agentId, fingerprint: entry.pendingFingerprint, settings: entry.pendingSettings } : undefined;
       members.push({ id: member.id, agentId: agent?.id ?? null, status: memberSessionStatus(agent), pending,
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
@@ -316,6 +320,8 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
     !resolution.byWorkspaceId.has(entry.id) && key(workspaceLabel(entry)) === key(team.workspace));
   if (!workspace && !sameWorkspace && matchingWorkspaces.length > 1) throw new Error("Multiple Workspaces have this title. Open the intended Workspace and Apply there.");
   const activeWorkspace = workspace ?? (sameWorkspace && resolution.byTeamFile.get(sameWorkspace.file)) ?? matchingWorkspaces[0];
+  // A Project-level Apply finds its Workspace by title, which may belong to another, protected swarm.
+  await assertNativeOwned(paseo, { projectId: project.id, workspaceId: activeWorkspace?.id, teamId: team.id, definition: sameWorkspace?.file });
   if (activeWorkspace) {
     const currentTitle = workspaceLabel(activeWorkspace);
     if (key(team.workspace) !== key(currentTitle) && (!sameWorkspace || key(team.workspace) !== key(sameWorkspace.team.workspace))) {
@@ -565,10 +571,25 @@ export async function applyResearch({ team: input, bindings, storageOriginId, pr
   const origin = ResearchIdSchema.optional().parse(storageOriginId);
   const project = await projectOf(paseo, requested);
   return withProjectWriteLock(project.root, async () => {
+    // Renaming the Steward's Workspace and writing draft prompts come before the shared Apply check. A Project-level
+    // Apply selects by title, so also check each Workspace and unbound definition that its title could select.
+    let context = await researchContext(requested, paseo, project);
+    await assertNativeOwned(paseo, { projectId: project.id, workspaceId: context.workspace?.id, teamId: team.id, definition: context.own?.file });
+    if (!context.workspace) {
+      const key = (value: string) => value.trim().toLowerCase();
+      for (const entry of context.workspaces) if (entry.projectId === project.id && !entry.archivingAt && key(workspaceLabel(entry)) === key(team.workspace)) {
+        await assertNativeOwned(paseo, { projectId: project.id, workspaceId: entry.id });
+      }
+      for (const entry of context.listing.teams) {
+        if (context.resolution.matchByFile.get(entry.file) !== "binding" && key(entry.team.workspace) === key(team.workspace)) {
+          await assertNativeOwned(paseo, { projectId: project.id, teamId: entry.team.id, definition: entry.file });
+        }
+      }
+    }
     // A project-level Steward drafted in its own temporary Workspace; that Workspace becomes the swarm's.
     const target: Target = !approval && stewardAgentId && "projectId" in requested
       ? await adoptStewardWorkspace(paseo, project, requested, stewardAgentId, team.workspace) ?? requested : requested;
-    const context = await researchContext(target, paseo, project);
+    if (target !== requested) context = await researchContext(target, paseo, project);
     const existing = context.own?.team;
     if (approval) {
       const source = existing && context.own?.file === approval.file && context.project.id === approval.projectId &&
@@ -662,6 +683,7 @@ export async function loadResearch({ path, ...target }: RpcInput<typeof research
       throw new Error("Another swarm definition still uses this Workspace title. Apply its renamed Workspace first, then Load again; no files were changed.");
     }
     const file = own?.file ?? teamFileFor(team, [], listing.names);
+    await assertNativeOwned(paseo, { projectId: project.id, workspaceId: target.workspaceId, teamId: team.id, definition: file });
     if (directory) {
       const paths = [...team.commonPromptFiles, ...team.roles.flatMap(role => role.promptFiles), ...team.recordFiles ?? []];
       await Promise.all(paths.map(path => projectFileInfo(project.root, `${directory}/${ProjectPathSchema.parse(path)}`)));
@@ -765,17 +787,22 @@ export async function reloadAfterTurn(agent: { id: string; workspaceId: string |
   if (!snapshot || snapshot.archivedAt || !teamId || !memberId || snapshot.status === "running") return;
   const project = await projectOf(paseo, { workspaceId: agent.workspaceId });
   const root = await realpath(project.root);
-  const due = await withProjectWriteLock(root, async () => {
+  await withProjectWriteLock(root, async () => {
     const file = await existingRuntimeFile(root, teamId);
     const runtime = file ? await readResearchRuntimeFile(root, file) : null;
     const entry = runtime?.workspaceId === agent.workspaceId ? runtime.members.find(candidate => candidate.id === memberId && candidate.agentId === agent.id) : undefined;
-    if (!file || !runtime || !entry?.reloadPending) return false;
+    if (!file || !runtime || !entry?.reloadPending) return;
+    // A new turn may have started while this waited for the lock. Its own end retries the reload.
+    const current = (await paseo.agents.ref(agent.id).refresh())?.agent;
+    if (!current || current.archivedAt || current.status === "running") return;
+    // Keep the marker while the kernel controls the swarm. A switch also refuses to begin while it is set.
+    if (await nativeFence(paseo, { projectId: project.id, workspaceId: runtime.workspaceId, teamId })) return;
     const { reloadPending: _pending, ...rest } = entry;
     runtime.members = runtime.members.map(candidate => candidate === entry ? rest : candidate);
     await atomic(join(root, file), JSON.stringify(runtime, null, 2) + "\n");
-    return true;
+    // Reload under the lock, as Apply does, so no one can see the marker gone before the reload has finished.
+    await paseo.agents.ref(agent.id).reload();
   });
-  if (due) await paseo.agents.ref(agent.id).reload();
 }
 
 const createKey = (target: Target) => "workspaceId" in target ? `workspace:${target.workspaceId}` : `project:${target.projectId}`;

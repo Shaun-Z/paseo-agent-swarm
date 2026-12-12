@@ -1,6 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, realpath, rm, unlink } from "./guarded-files";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { knownPlacement, shadowRuntime, updateObservedPlacement } from "./shadow/runtime";
 import { join } from "node:path";
 import type { teamDeletePreviewRpc, teamDeleteRpc } from "../shared/research-rpc";
@@ -140,6 +141,11 @@ export async function deleteTeam({ projectId, file, keepRecords = true, archiveW
   const project = await projectOf(paseo, { projectId });
   return withProjectWriteLock(project.root, async () => {
     const plan = await deletionPlan(project, file, paseo);
+    await assertNativeOwned(paseo, { projectId, teamId: plan.teamId, definition: file });
+    // The plan can match a Workspace by title alone, so it may belong to another, protected swarm.
+    if (archiveWorkspace) for (const { id, available } of plan.workspaces) {
+      if (available) await assertNativeOwned(paseo, { projectId, workspaceId: id });
+    }
     const result: Required<RpcOutput<typeof teamDeleteRpc>> = {
       files: [], archived: 0, failures: [], fileFailures: [], deletedPaths: [], keptRecordPaths: plan.recordPaths, workspaceResults: [],
     };

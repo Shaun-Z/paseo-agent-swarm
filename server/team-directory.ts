@@ -14,6 +14,7 @@ import { projectImportText } from "./project-files";
 import { activeGenerated, effectiveGenerated } from "./generated-layer";
 import { existingRuntimeFile } from "./swarm-paths";
 import { readResearchRuntimeFile } from "./team-runtime";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { knownPlacement, observeNative, observedEffect, observedPlacementMutation, updateObservedPlacement } from "./shadow/runtime";
 import { digest } from "./shadow/policy";
 
@@ -148,6 +149,7 @@ export async function reconnectTeam({ projectId, file, workspaceId }: RpcInput<t
     const title = workspaceLabel(workspace);
     if (listing.teams.some(entry => entry.file !== file && key(entry.team.workspace) === key(title)) ||
         (resolution.byWorkspaceId.get(workspaceId)?.file !== undefined && resolution.byWorkspaceId.get(workspaceId)?.file !== file)) return { ok: false, errors: [`Workspace "${title}" belongs to another swarm.`] };
+    await assertNativeOwned(paseo, { projectId, workspaceId, teamId: own.team.id, definition: file });
     const source = await readFile(join(project.root, file), "utf8");
     const runtime = await existingRuntimeFile(project.root, own.team.id).catch(() => null);
     const saved = runtime ? await readResearchRuntimeFile(project.root, runtime).catch(() => null) : null;
@@ -180,6 +182,8 @@ export async function restoreTeam({ projectId, file }: RpcInput<typeof teamResto
     if (errors.length) throw new Error(errors.join("\n"));
     const own = context.listing.teams.find(entry => entry.file === file);
     if (!own) throw new Error(`${file} is not a swarm file of ${project.name}.`);
+    // Refuse before observing a Restore. Apply checks again with the Workspace it finds by title.
+    await assertNativeOwned(ctx.paseo, { projectId, teamId: own.team.id, definition: file });
     const placement = knownPlacement(ctx.paseo, projectId, file);
     const observe = placement?.teamId === own.team.id ? observeNative(ctx.paseo, placement, "restore") : undefined;
     return observedPlacementMutation(ctx.paseo, placement, async () => {

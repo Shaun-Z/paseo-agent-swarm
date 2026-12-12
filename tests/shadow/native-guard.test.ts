@@ -1,0 +1,252 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { applyResearch, confirmLiveSync, readResearch, readResearchRuntime, reloadAfterTurn, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
+import { ControlStore, type Enrolment } from "../../server/shadow/control-store";
+import { nativeFence, NativeFenced } from "../../server/shadow/native-guard";
+import { shadowPaths } from "../../server/shadow/paths";
+import { deleteTeam, reconnectTeam, restoreTeam } from "../../server/team-directory";
+import { serializeTeamConfig } from "../../server/team-config";
+import { runtimeFile, type ResearchTeam } from "../../shared/research-team";
+import { DRAFTER_LABEL } from "../../shared/swarm-draft";
+import { teamFixture } from "../fixtures/research";
+import { createServerFixture } from "../fixtures/team-server";
+import { nodeId, suffix, swarmId } from "../kernel-client/fake-kernel";
+
+async function tree(root: string) {
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  return Object.fromEntries(await Promise.all(entries.filter(entry => entry.isFile()).map(async entry => {
+    const path = join(entry.parentPath, entry.name);
+    return [relative(root, path), await readFile(path, "utf8")] as const;
+  })).then(files => files.sort(([a], [b]) => a.localeCompare(b))));
+}
+
+describe.skipIf(process.platform !== "linux")("native changes to a swarm under kernel control", { timeout: 20_000 }, () => {
+  async function setup() {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "paseo-native-guard-")));
+    vi.stubEnv("PASEO_HOME", home);
+    const f = await createServerFixture();
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await f.cleanup();
+      await rm(home, { recursive: true, force: true });
+    });
+    const team = teamFixture();
+    const applied = await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+    const file = relative(f.root, applied.file);
+    const paths = shadowPaths(home)!;
+    const { paseo } = f.ctx;
+    const store = new ControlStore(paths);
+    await store.initialize(paseo);
+    const edit = async (change: (rows: Enrolment[]) => void) => {
+      const snapshot = await store.refresh(paseo);
+      if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+      await store.update(paseo, snapshot.index.revision, { id: randomUUID(), action: "test" }, index => change(index.enrolments));
+    };
+    await edit(rows => { rows.push({ key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: team.id, definition: file,
+      placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId, kernelProjectId: `proj_${suffix}`, swarmId,
+      baselineRevision: 1, baselineTrusted: true }); });
+    const protect = (on = true) => edit(([row]) => { if (on) row!.primaryFence = true; else delete row!.primaryFence; });
+    const effects = async () => structuredClone({ files: await tree(f.root), workspaces: f.workspaces, agents: f.agents, sends: f.sends,
+      creates: f.creates, options: f.optionCalls, archives: f.workspaceArchives, reloads: f.reloads });
+    return { f, home, team, file, paths, edit, protect, effects, agentId: applied.orchestratorAgentId };
+  }
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const changed = (team: ResearchTeam): ResearchTeam => ({ ...team, goal: "Another goal", members: team.members.map(member =>
+    member.id === "coder-a" ? { ...member, launchSnapshot: { ...member.launchSnapshot, model: "alternative", featureValues: {} } } : member) });
+  const entries: [string, (x: Setup) => Promise<unknown>][] = [
+    ["Apply", x => applyResearch({ workspaceId: "wks", team: changed(x.team), bindings: {} }, x.f.ctx)],
+    ["Reset", x => resetResearchMember({ workspaceId: "wks", memberId: "lead" }, x.f.ctx)],
+    ["Reconnect", x => {
+      x.f.addWorkspace({ id: "other", title: "elsewhere" });
+      return reconnectTeam({ projectId: "prj_1", file: x.file, workspaceId: "other" }, x.f.ctx);
+    }],
+    ["Restore", x => restoreTeam({ projectId: "prj_1", file: x.file }, x.f.ctx)],
+    ["Destroy", x => deleteTeam({ projectId: "prj_1", file: x.file, keepRecords: false, archiveWorkspace: true }, x.f.ctx)],
+  ];
+
+  it.each(entries)("refuses %s before its first native effect", async (_label, run) => {
+    const x = await setup();
+    await x.protect();
+    x.f.addWorkspace({ id: "unrelated", title: "unrelated" });
+    const before = await x.effects();
+    await expect(run(x)).rejects.toMatchObject({ reason: "primary_fence" });
+    const after = await x.effects();
+    expect({ ...after, workspaces: after.workspaces.filter(item => item.id !== "other") }).toEqual(before);
+  });
+
+  it.each(entries)("keeps %s working for an enrolled swarm that native messaging owns", async (_label, run) => {
+    const x = await setup();
+    await expect(run(x)).resolves.toBeDefined();
+    // The same change is allowed again after a verified hand-back clears the flag.
+    const y = await setup();
+    await y.protect();
+    await y.protect(false);
+    await expect(run(y)).resolves.toBeDefined();
+  });
+
+  it.each([
+    ["Workspace ID", { workspaceId: "archived" }],
+    ["Workspace ID and Team ID", { workspaceId: "archived", teamId: "renamed" }],
+    ["Workspace ID and definition", { workspaceId: "archived", definition: ".agents/swarms/elsewhere.yaml" }],
+  ] satisfies [string, Partial<Enrolment>][])("still protects a swarm enrolled under another %s", async (_label, patch) => {
+    const x = await setup();
+    await x.edit(([row]) => { Object.assign(row!, patch, { primaryFence: true }); });
+    const before = await x.effects();
+    await expect(restoreTeam({ projectId: "prj_1", file: x.file }, x.f.ctx)).rejects.toMatchObject({ reason: "primary_fence" });
+    expect(await x.effects()).toEqual(before);
+  });
+
+  const otherFile = ".agents/swarms/other.yaml";
+  const otherTeam = (): ResearchTeam => ({ ...teamFixture(), id: "other", workspace: "other" });
+  it.each([
+    ["Destroy", true, (x: Setup) => deleteTeam({ projectId: "prj_1", file: otherFile, archiveWorkspace: true }, x.f.ctx)],
+    ["Restore", true, (x: Setup) => restoreTeam({ projectId: "prj_1", file: otherFile }, x.f.ctx)],
+    ["a Project-level Apply with prompts", false, (x: Setup) => applyResearch({ projectId: "prj_1", bindings: {},
+      team: { ...otherTeam(), commonPromptFiles: ["prompts/new.md"] }, promptWrites: [{ path: "prompts/new.md", text: "new" }] }, x.f.ctx)],
+  ] satisfies [string, boolean, (x: Setup) => Promise<unknown>][])(
+    "refuses %s of an unprotected swarm that matches a protected Workspace by title", async (_label, saved, run) => {
+      const x = await setup();
+      // The protected swarm lost its binding and its Workspace was renamed, so only the title decides who owns it.
+      await writeFile(join(x.f.root, runtimeFile(x.team.id)), "{");
+      x.f.workspaces.find(item => item.id === "wks")!.title = "other";
+      if (saved) await writeFile(join(x.f.root, otherFile), serializeTeamConfig(otherFile, otherTeam()));
+      await x.protect();
+      const before = await x.effects();
+      await expect(run(x)).rejects.toMatchObject({ reason: "primary_fence" });
+      expect(await x.effects()).toEqual(before);
+
+      // Without the flag the same call does reach this Workspace.
+      await x.protect(false);
+      await run(x);
+      expect(x.f.workspaceArchives.includes("wks") || x.f.creates.slice(before.creates.length).some(item => item.workspaceId === "wks")).toBe(true);
+    });
+
+  it("does not rename the Steward's temporary Workspace to the title of a protected, unbound swarm", async () => {
+    const x = await setup();
+    await writeFile(join(x.f.root, runtimeFile(x.team.id)), "{");
+    x.f.workspaces.find(item => item.id === "wks")!.title = "moved";
+    const draft = Object.assign(x.f.addWorkspace({ id: "draft", title: "Swarm drafter" }), { metadata: { [DRAFTER_LABEL]: "project:prj_1" } });
+    const steward = x.f.addAgent({ id: "steward", workspaceId: "draft", labels: { [DRAFTER_LABEL]: "project:prj_1" } });
+    const apply = () => applyResearch({ projectId: "prj_1", team: { ...otherTeam(), workspace: x.team.workspace }, bindings: {}, stewardAgentId: steward.id }, x.f.ctx);
+    await x.protect();
+    const before = await x.effects();
+    await expect(apply()).rejects.toMatchObject({ reason: "primary_fence" });
+    expect(await x.effects()).toEqual(before);
+    // Without the flag the same call does reach the rename. Apply then refuses the different Team ID.
+    await x.protect(false);
+    await expect(apply()).rejects.toThrow();
+    expect(draft.title).toBe(x.team.workspace);
+  });
+
+  it("still destroys that unprotected swarm when its Workspace is kept", async () => {
+    const x = await setup();
+    await writeFile(join(x.f.root, runtimeFile(x.team.id)), "{");
+    x.f.workspaces.find(item => item.id === "wks")!.title = "other";
+    await writeFile(join(x.f.root, otherFile), serializeTeamConfig(otherFile, otherTeam()));
+    await x.protect();
+    await expect(deleteTeam({ projectId: "prj_1", file: otherFile, archiveWorkspace: false }, x.f.ctx)).resolves.toMatchObject({ files: [otherFile] });
+    expect(x.f.workspaceArchives).toEqual([]);
+  });
+
+  it("leaves another Project and an unrelated swarm of the same Project alone", async () => {
+    const x = await setup();
+    await x.edit(([row]) => { Object.assign(row!, { projectId: "prj_2", primaryFence: true }); });
+    await expect(applyResearch({ workspaceId: "wks", team: changed(x.team), bindings: {} }, x.f.ctx)).resolves.toBeDefined();
+    const y = await setup();
+    await y.edit(([row]) => { Object.assign(row!, { workspaceId: "archived", teamId: "other", definition: ".agents/swarms/other.yaml", primaryFence: true }); });
+    await expect(applyResearch({ workspaceId: "wks", team: changed(y.team), bindings: {} }, y.f.ctx)).resolves.toBeDefined();
+  });
+
+  it("keeps a reload queued before the fence pending, and runs it after the hand-back", async () => {
+    const x = await setup();
+    const agent = x.f.agents.find(item => item.id === x.agentId)!;
+    agent.status = "running";
+    await writeFile(join(x.f.root, "prompts/anchor.md"), "updated instructions");
+    await applyResearch({ workspaceId: "wks", team: x.team, bindings: {} }, x.f.ctx);
+    agent.status = "idle";
+    const pending = async () => (await readResearchRuntime(x.f.root, x.team.id))!.members.find(item => item.agentId === agent.id)!.reloadPending;
+    expect(await pending()).toBe(true);
+    await x.protect();
+    await reloadAfterTurn(agent, x.f.ctx.paseo);
+    expect(x.f.reloads).toEqual([]);
+    expect(await pending()).toBe(true);
+    await x.protect(false);
+    await reloadAfterTurn(agent, x.f.ctx.paseo);
+    expect(x.f.reloads).toEqual([agent.id]);
+    expect(await pending()).toBeUndefined();
+  });
+
+  it("stops offering a live settings update, but still records one that a client already applied", async () => {
+    const x = await setup();
+    const { liveUpdates } = await applyResearch({ workspaceId: "wks", team: changed(x.team), bindings: {} }, x.f.ctx);
+    const [update] = liveUpdates!;
+    const offered = async () => (await readResearch({ workspaceId: "wks" }, x.f.ctx)).members.flatMap(member => member.liveUpdate ? [member.liveUpdate] : []);
+    expect(await offered()).toEqual([update]);
+    await x.protect();
+    expect(await offered()).toEqual([]);
+    const input = { workspaceId: "wks", memberId: update!.memberId, agentId: update!.agentId, fingerprint: update!.fingerprint };
+    await expect(confirmLiveSync(input, x.f.ctx)).resolves.toEqual({ synced: false });
+    x.f.agents.find(item => item.id === update!.agentId)!.model = "alternative";
+    await expect(confirmLiveSync(input, x.f.ctx)).resolves.toEqual({ synced: true });
+    await x.protect(false);
+    expect(await offered()).toEqual([]);
+  });
+
+  it("refuses unreadable control records only after a switch was started on this host", async () => {
+    const x = await setup();
+    const apply = () => applyResearch({ workspaceId: "wks", team: x.team, bindings: {} }, x.f.ctx);
+    const index = await readFile(x.paths.index, "utf8");
+    await writeFile(x.paths.index, index.slice(0, -10), { mode: 0o600 });
+    await expect(apply()).resolves.toBeDefined();
+
+    await mkdir(join(x.paths.control, "fence-fixture"), { mode: 0o700 });
+    await expect(apply()).rejects.toMatchObject({ reason: "control_unavailable" });
+    await rm(join(x.paths.control, "fence-fixture"), { recursive: true });
+
+    // The flag is written before the fence directory exists.
+    await writeFile(x.paths.index, index, { mode: 0o600 });
+    await x.protect();
+    await writeFile(x.paths.index, (await readFile(x.paths.index, "utf8")).slice(0, -10), { mode: 0o600 });
+    await expect(apply()).rejects.toBeInstanceOf(NativeFenced);
+  });
+
+  it("keeps the marker when a new turn starts while the delayed reload waits for the Project lock", async () => {
+    const x = await setup();
+    const agent = x.f.agents.find(item => item.id === x.agentId)!;
+    agent.status = "running";
+    await writeFile(join(x.f.root, "prompts/anchor.md"), "updated instructions");
+    await applyResearch({ workspaceId: "wks", team: x.team, bindings: {} }, x.f.ctx);
+    const pending = async () => (await readResearchRuntime(x.f.root, x.team.id))!.members.find(item => item.agentId === agent.id)!.reloadPending;
+    agent.status = "idle";
+    let release!: () => void, locked!: () => void;
+    const held = new Promise<void>(resolve => { locked = resolve; });
+    const writer = withProjectWriteLock(x.f.root, () => new Promise<void>(resolve => { release = resolve; locked(); }));
+    await held;
+    const listed = x.f.hold("workspaceRefresh");
+    const reload = reloadAfterTurn(agent, x.f.ctx.paseo);
+    await listed.reached;
+    // The first status check has passed. The next turn starts before this reload owns the lock.
+    agent.status = "running";
+    listed.release();
+    release();
+    await Promise.all([writer, reload]);
+    expect(x.f.reloads).toEqual([]);
+    expect(await pending()).toBe(true);
+    agent.status = "idle";
+    await reloadAfterTurn(agent, x.f.ctx.paseo);
+    expect(x.f.reloads).toEqual([agent.id]);
+    expect(await pending()).toBeUndefined();
+  });
+
+  it("makes no host request on a host without kernel control records", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "paseo-native-guard-")));
+    vi.stubEnv("PASEO_HOME", home);
+    onTestFinished(async () => { vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); });
+    const paseo = new Proxy({}, { get: (_target, key) => { throw new Error(`Unexpected host request: ${String(key)}`); } });
+    await expect(nativeFence(paseo as never, { projectId: "prj_1", workspaceId: "wks" })).resolves.toBeUndefined();
+    expect(await readdir(home)).toEqual([]);
+  });
+});

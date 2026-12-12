@@ -13,6 +13,7 @@ import { markMigration, migrationHash, migrationStep, migrationWorkspace, pendin
 import { allPages } from "./pagination";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { readResearchRuntimeFile, researchContext, withProjectWriteLock } from "./research-team";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { existingRuntimeFile } from "./swarm-paths";
 import { projectOf } from "./team-directory";
 
@@ -171,6 +172,13 @@ async function ensureTargetWorkspace(paseo: Api, root: string, record: Migration
   return { ...target, workspaceId };
 }
 
+/** A move changes two swarms. Check both before recording it and again when an interrupted move resumes. */
+async function assertBothNative(paseo: Api, projectId: string, plan: Pick<MigrationRecord, "sourceTeamId" | "source" | "target">,
+  workspaceId: string, target: NonNullable<MigrationRecord["preview"]["target"]>) {
+  await assertNativeOwned(paseo, { projectId, workspaceId, teamId: plan.sourceTeamId, definition: plan.source.file });
+  await assertNativeOwned(paseo, { projectId, workspaceId: target.workspaceId ?? undefined, teamId: target.teamId, definition: plan.target.file });
+}
+
 async function completeMigration(root: string, paseo: Api, store: MigrationStore, record: MigrationRecord) {
   const { migrationId } = record.request;
   if (await migrationStep(store, migrationId, "cancelled")) throw new Error("This migration was cancelled. Preview a new move.");
@@ -223,6 +231,7 @@ export function confirmMemberMigration(request: RpcInput<typeof researchMigratio
     const saved = await readMigration(store, migrationId);
     if (saved) {
       if (saved.projectId !== id || generatedHash(saved.request) !== generatedHash(request)) throw new Error("The move does not match the reviewed migration.");
+      if (!await migrationStep(store, migrationId, "complete")) await assertBothNative(paseo, id, saved, request.workspaceId, saved.preview.target!);
       return completeMigration(root, paseo, store, saved);
     }
     const { plan, preview } = await planMemberMigration(input, context, paseo);
@@ -235,6 +244,7 @@ export function confirmMemberMigration(request: RpcInput<typeof researchMigratio
       record.target.file === target.file || record.preview.target!.workspace.toLowerCase() === target.workspace.toLowerCase())) {
       throw new Error("Finish the interrupted member move before starting another one for this Swarm.");
     }
+    await assertBothNative(paseo, id, plan, request.workspaceId, target);
     const record = { ...plan, request, preview: { ...preview, migrationId, previewHash } };
     if (!await writeMigration(store, record)) throw new Error("The migration already exists. Retry it.");
     return completeMigration(root, paseo, store, record);

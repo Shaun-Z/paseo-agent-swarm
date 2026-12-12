@@ -1,6 +1,6 @@
 import { useCreateDraft } from "./useCreateDraft";
 import { SwarmDrafter } from "./SwarmDrafter";
-import { LIVE_SYNC_BUSY, LiveSettingsSync, liveUpdateKey, PendingLiveSync } from "./LiveSettingsSync";
+import { currentLiveUpdates, LIVE_SYNC_BUSY, LiveSettingsSync, liveUpdateKey, PendingLiveSync } from "./LiveSettingsSync";
 import { StewardPanel, useSteward } from "./StewardPanel";
 import type { LiveUpdate } from "../shared/research-rpc";
 import { researchDraftCancelRpc, researchDraftStatusRpc } from "../shared/swarm-draft";
@@ -592,7 +592,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     data.members.some(state => state.id === member.id && state.agentId !== null)) ?? [];
   const draftVisuals = buildMemberVisuals({ members: draft.members, orchestratorMemberId: draft.orchestratorMemberId, colors: c, providerIcons });
   return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
-    {"workspaceId" in target && <PendingLiveSync workspaceId={target.workspaceId} updates={data.members.flatMap(member => member.liveUpdate ? [member.liveUpdate] : [])} exclude={pushedKeys} />}
+    {"workspaceId" in target && <PendingLiveSync workspaceId={target.workspaceId} updates={currentLiveUpdates(query)} exclude={pushedKeys} />}
     {liveQueue?.updates.map(update => <LiveSettingsSync key={`${update.agentId}:${update.fingerprint}`} workspaceId={liveQueue.workspaceId} update={update} onSettled={settleLive} />)}
     <View style={{ paddingHorizontal: surface.layout.compact ? 12 : 20, paddingTop: 14, paddingBottom: 12, gap: 14, borderBottomWidth: 1, borderColor: c.border }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>

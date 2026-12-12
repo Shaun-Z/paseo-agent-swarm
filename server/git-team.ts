@@ -10,6 +10,7 @@ import { gitChange, gitTeamChanges, mergeGitTeam, type GitChange } from "../shar
 import { canonical, type ResearchTeam } from "../shared/research-team";
 import { workspaceLabel } from "../shared/apply-plan";
 import { researchContext, researchDefinitionWrites, withProjectWriteLock } from "./research-team";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { projectOf, teamFileFor, type Project } from "./team-directory";
 import { extractGitTeam, fetchGitSnapshot, gitConfigFiles, promptImportPath, storedPromptPath, storedRecordPath, type GitSnapshot } from "./git-source";
 import { teamIgnoreWrite } from "./prompt-storage";
@@ -181,6 +182,7 @@ export async function importResearchGit(input: RpcInput<typeof researchGitImport
     for (const path of (team.recordFiles ?? []).map(promptImportPath)) if (!selectedRecords.has(path) && !await projectFileInfo(source.root, path)) throw new Error(`Required shared record is missing: ${path}. Select its import or keep the local record list.`);
     const workspaceId = plan.workspaceId ?? (own && resolution.byTeamFile.get(own.file)?.id) ?? workspaces.find(entry => entry.projectId === project.id && !entry.archivingAt && !resolution.byWorkspaceId.has(entry.id) &&
       workspaceLabel(entry).toLowerCase() === team.workspace.toLowerCase())?.id;
+    await assertNativeOwned(paseo, { projectId: project.id, workspaceId, teamId: team.id, definition: plan.file });
     const writes = [...promptWrites, ...recordWrites, ...await researchDefinitionWrites(source.root, project.id, workspaceId, plan.file, plan.before, team, plan.fileSource ?? (plan.configSource || undefined))];
     const ignore = await teamIgnoreWrite(source.root, plan.store);
     if (ignore) writes.unshift(ignore);

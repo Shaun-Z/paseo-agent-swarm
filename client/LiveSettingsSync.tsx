@@ -2,7 +2,8 @@ import { useComposers, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { researchLiveSyncRpc, type LiveUpdate } from "../shared/research-rpc";
+import type { RpcOutput } from "@getpaseo/plugin";
+import { researchLiveSyncRpc, type LiveUpdate, type researchReadRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
 import { invalidateTeamQueries } from "./team-cache";
 
@@ -62,6 +63,16 @@ export function LiveSettingsSync({ workspaceId, update, onSettled }: {
     })().then(synced => finish(synced ? undefined : LIVE_SYNC_UNCONFIRMED), error => finish(error instanceof Error ? error.message : String(error)));
   }, [composer]);
   return null;
+}
+
+/**
+ * The updates from a read that succeeded after this mount. A reopened panel first shows its cached read, and a
+ * failed refetch keeps that old data, so either could list an update the server has already dropped.
+ */
+export function currentLiveUpdates({ data, isFetchedAfterMount, isSuccess }: {
+  data?: RpcOutput<typeof researchReadRpc>; isFetchedAfterMount: boolean; isSuccess: boolean;
+}): LiveUpdate[] {
+  return isFetchedAfterMount && isSuccess ? data?.members.flatMap(member => member.liveUpdate ? [member.liveUpdate] : []) ?? [] : [];
 }
 
 /**

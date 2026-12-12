@@ -23,6 +23,7 @@ import { researchContext, withProjectWriteLock } from "./research-team";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { serializeTeamConfig } from "./team-config";
 import { projectOf, teamFileErrors } from "./team-directory";
+import { assertNativeOwned } from "./shadow/native-guard";
 import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
 import type { ObservationData } from "./shadow/observer";
 
@@ -42,6 +43,8 @@ async function inSwarm<T>(workspaceId: string, paseo: Api, action: (state: Swarm
       throw new Error("The Workspace has no valid Swarm definition.");
     }
     if (await realpath(workspace.workspaceDirectory).catch(() => null) !== root) throw new Error("Manage generated members only in the Project checkout.");
+    // Every spawn, termination, Stop All, removal and spawn policy change passes here.
+    await assertNativeOwned(paseo, { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file });
     await assertNoPendingMigration(root, project.id, own.team.id);
     await beforeLayer?.({ own, root });
     const { active: receipts, history } = await generatedApprovalState(root, project.id, own.team, workspaceId);

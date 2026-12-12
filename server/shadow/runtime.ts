@@ -141,7 +141,7 @@ export function updateObservedPlacement(paseo: Api, projectId: string, file: str
     if (snapshot.state !== "ready") return;
     await shadow.control.update(paseo, snapshot.index.revision, { id: randomUUID(), action: workspaceId ? "placement_observed" : "placement_retired" }, next => {
       const record = next.enrolments.find(item => item.key === known.key);
-      if (!record || record.retired) throw new Error("The Swarm placement changed.");
+      if (!record || record.retired || record.primaryFence) throw new Error("The Swarm placement changed.");
       record.placementRevision++;
       if (workspaceId) {
         record.workspaceId = workspaceId;
