@@ -90,6 +90,14 @@ async function handOff(driver: KernelClient, sent: MessageSendResult, bob: Sessi
   })).resolves.toEqual({ state: "handed_off" });
 }
 
+/** `read_at_ms` is the kernel's clock on this same host. */
+function readAt(result: object) {
+  const { as_of } = result as { as_of: { read_at_ms: number } };
+  expect(Number.isSafeInteger(as_of.read_at_ms)).toBe(true);
+  expect(Math.abs(Date.now() - as_of.read_at_ms)).toBeLessThan(60_000);
+  return as_of.read_at_ms;
+}
+
 describe.skipIf(!binary)("kernel client against the swarm-kernel binary", () => {
   it("authenticates both principals and refuses a wrong token", async () => {
     const { kernel, operator, driver, operatorCredential, driverCredential } = await setup();
@@ -97,10 +105,10 @@ describe.skipIf(!binary)("kernel client against the swarm-kernel binary", () => 
     const driverSession = await driver.connect();
     expect(operatorSession).toMatchObject({
       principal: { kind: "operator", id: operatorCredential.principalId },
-      version: "0.1", scopes: [], nodeId: wireId("node"), instanceId: wireId("inst"),
+      version: "0.3", scopes: [], nodeId: wireId("node"), instanceId: wireId("inst"),
     });
     expect(driverSession).toMatchObject({
-      principal: { kind: "driver", id: driverCredential.principalId }, version: "0.1", scopes: [],
+      principal: { kind: "driver", id: driverCredential.principalId }, version: "0.3", scopes: [],
       instanceId: operatorSession.instanceId, nodeId: operatorSession.nodeId,
     });
     const wrongToken = randomBytes(32).toString("base64url");
@@ -123,6 +131,28 @@ describe.skipIf(!binary)("kernel client against the swarm-kernel binary", () => 
     } };
     const operatorRead = await operator.request("message.get", query);
     expect(operatorRead).toMatchObject(expected);
+    const driverRead = await driver.request("message.get", { ...query, viewer: bob });
+    // Only the time of the read may differ between the two answers.
+    const firstAt = readAt(operatorRead);
+    const secondAt = readAt(driverRead);
+    expect(secondAt).toBeGreaterThanOrEqual(firstAt);
+    expect(driverRead).toEqual({ ...operatorRead, as_of: { ...operatorRead.as_of as object, read_at_ms: secondAt } });
+  }, 45_000);
+
+  // Shadow pins 0.2, and 0.1 is the oldest version the client still offers.
+  it.each(["0.1", "0.2"])("carries a message through a %s session and returns both reads without as_of", async version => {
+    const { kernel, operatorCredential, driverCredential } = await setup();
+    const operator = kernel.client("operator", operatorCredential.token, { versions: [version] });
+    const driver = kernel.client("driver", driverCredential.token, { versions: [version] });
+    expect((await operator.connect()).version).toBe(version);
+    expect((await driver.connect()).version).toBe(version);
+    const { params, sent, bob } = await registerAndSend(operator, driver);
+    await handOff(driver, sent, bob);
+
+    const query = { message_id: sent.message_id };
+    const operatorRead = await operator.request("message.get", query);
+    expect(operatorRead).toMatchObject({ message: { message_id: sent.message_id, body: params.body, delivery: { state: "handed_off" } } });
+    expect(operatorRead).not.toHaveProperty("as_of");
     await expect(driver.request("message.get", { ...query, viewer: bob })).resolves.toEqual(operatorRead);
   }, 45_000);
 
