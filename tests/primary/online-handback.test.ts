@@ -12,6 +12,7 @@ import { PrimaryTransition } from "../../server/primary/transition";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
 import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
 import { enrolmentFixture, operatorId } from "./enrolment-fixture";
+import { fillNearCap } from "./handback-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const digest = "sha256:" + "a".repeat(64);
@@ -241,6 +242,62 @@ it.each([
   await expect(x.planner.consumeHandback(x.connection, x.record.revision)).resolves.toMatchObject({ handback_digest: x.handbackDigest });
 });
 
+type Header = Handback["header"];
+const moved = (["mode", "policy", "lineage", "placement", "driver"] as const).flatMap(name => (["before", "after"] as const).map(moment =>
+  [`the ${name} revision ${moment}`, (header: Header) => {
+    header.revisions[name === "driver" ? "driver_epoch" : `${name}_revision` as const][moment]++;
+  }] as const));
+
+it.each([
+  ["the offline flag", header => { header.offline = true; }],
+  ["an offline operation", header => { header.operation_id = operationId; }],
+  ["a missing transition", header => { delete header.transition_id; }],
+  ["another transition", header => { header.transition_id = "trn_" + suffix.slice(0, -1) + "1"; }],
+  ["another hand-back ID", header => { header.handback_id = "hbk_" + suffix.slice(0, -1) + "1"; }],
+  ["another Swarm", header => { header.swarm_id = "swarm_" + suffix.slice(0, -1) + "1"; }],
+  ["another node", header => { header.node_id = "node_" + suffix.slice(0, -1) + "1"; }],
+  ...moved,
+] satisfies (readonly [string, (header: Header) => void])[])(
+  "refuses a header with %s even when its digest is correct, and saves and consumes nothing", slow, async (_label, change) => {
+    const handback = sample();
+    change(handback.header);
+    // The fixture computes the digest after the change, so only the header comparison can refuse this record.
+    const x = await fixture(handback);
+    const mirror = vi.fn(async () => true);
+    await expect(x.planner.finish(x.connection, x.record.revision, mirror)).rejects.toMatchObject({ reason: "handback_mismatch" });
+    expect(digestHandback(x.handback)).toBe(x.handbackDigest);
+    expect(await x.saved()).toEqual([]);
+    expect(x.consumes).toEqual([]);
+    expect(mirror).not.toHaveBeenCalled();
+    await x.expectClosed();
+  });
+
+it("refuses a header that names another digest, and saves and consumes nothing", slow, async () => {
+  const x = await fixture();
+  x.edit((page, { part }) => { if (part === "header") (page.header as Header).handback_digest = digest; });
+  await expect(x.planner.finish(x.connection, x.record.revision, async () => true)).rejects.toMatchObject({ reason: "handback_mismatch" });
+  expect(await x.saved()).toEqual([]);
+  expect(x.consumes).toEqual([]);
+  await x.expectClosed();
+});
+
+it.each([
+  ["a wrong revision", header => { header.revisions.driver_epoch.after++; }],
+  ["another transition", header => { header.transition_id = "trn_" + suffix.slice(0, -1) + "1"; }],
+] satisfies [string, (header: Header) => void][])(
+  "stays closed when the kernel reports %s in the header it reads again after consumption", slow, async (_label, change) => {
+    const x = await fixture();
+    await x.planner.consumeHandback(x.connection, x.record.revision);
+    const reads = x.gets.length;
+    x.edit((page, { part }) => { if (part === "header") change(page.header as Header); });
+    await expect(x.planner.finish(x.connection, x.record.revision, async () => true)).rejects.toMatchObject({ reason: "handback_mismatch" });
+    // Only the header is read here, so no digest over the whole record can catch the change.
+    expect(x.gets.slice(reads).map(({ part }) => part)).toEqual(["header"]);
+    await x.expectClosed();
+    x.edit();
+    await expect(x.planner.finish(x.connection, x.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable" });
+  });
+
 it("starts over after a connection lost between two pages", slow, async () => {
   const x = await fixture();
   x.edit((_page, { part }) => part === "intents" ? "drop" : undefined);
@@ -392,3 +449,29 @@ it("still names another consumer when the copy is damaged", slow, async () => {
   expect(x.consumes).toHaveLength(1);
   await x.expectClosed();
 });
+
+// The socket has no padding, so this record is as large as its fields allow. SPEC §14.10 caps the lists at 20,157,763 bytes.
+it.skipIf(process.env.SWARM_P316D1_MEMORY !== "1")(
+  "measures peak RSS while reading, saving and consuming a near-cap online record", { timeout: 60_000 }, async () => {
+    const handback = sample();
+    fillNearCap(handback);
+    const wide = (value: string, length: number) => value.padEnd(length, "x");
+    handback.lineage = handback.lineage.map((row, index) => ({ ...row,
+      member_id: wide(`child-${index}-`, 64), parent_member_id: wide("parent-", 64) }));
+    handback.intents = handback.intents.map((row, index) => ({ ...row, member_id: wide(`child-${index}-`, 64), generation: index + 1,
+      replay_key: wide(`intent-${index}-`, 128), binding: { kind: "paseo", agent_id: wide(`agent-${index}-`, 128) },
+      expected_session: { session_id: id("sess", index), epoch: 1 } }));
+    handback.deliveries = handback.deliveries.map((row, index) => ({ ...row,
+      from_member_id: wide("lead-", 64), to_member_id: wide(`child-${index}-`, 64) }));
+    // 100 lineage rows stay below the 1 MiB frame.
+    const x = await fixture(handback, 100);
+    const recordBytes = Buffer.byteLength(JSON.stringify(handback));
+    expect(recordBytes).toBeGreaterThan(17 * 1024 * 1024);
+    const beforeKiB = process.resourceUsage().maxRSS;
+    await expect(x.planner.consumeHandback(x.connection, x.record.revision)).resolves.toMatchObject({ handback_digest: x.handbackDigest });
+    const peakKiB = process.resourceUsage().maxRSS;
+    expect(x.consumes).toHaveLength(1);
+    // The fake kernel runs in this process, so the increase includes its pages and is an upper bound for the plugin.
+    console.info(JSON.stringify({ recordBytes, pages: x.gets.length, beforeKiB, peakKiB, increaseKiB: peakKiB - beforeKiB }));
+  },
+);
