@@ -7,7 +7,7 @@ import { missing, privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked, sessionBindingKey, type DriverAttachment } from "./attachment";
 import { contentDigest, type ContentBundles, type PublicationFile } from "./content-bundles";
 import type { DrainPermit } from "./drain-permit";
-import type { EffectGate, NativeClaim, NativeResult } from "./effect-gate";
+import type { EffectGate, EffectMarker, NativeClaim, NativeResult } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
 
 export type Intent = KernelV03Result<"driver.intents">["intents"][number];
@@ -136,6 +136,16 @@ async function findIntent(intent: Intent, list: (params: KernelV03Params<"intent
     cursors.add(cursor);
   }
   throw new EffectsBlocked("intent_page_limit");
+}
+
+/**
+ * A termination or a replaced session closed this exact lease. The state is final, so no completion can follow.
+ * The kernel then issues a cleanup intent under the same replay key for whatever native session an attempt left.
+ * That also covers an earlier attempt, so `outcome_unknown` does not matter here.
+ */
+function supersededLease(marker: Readonly<EffectMarker>, live: Intent | undefined) {
+  return !!live && bindingIntent(live) && live.replay_key === marker.requestKey && live.lease_epoch === marker.leaseEpoch &&
+    live.state === "failed" && live.reason === "superseded";
 }
 
 function expectedReportState(params: ReportParams, idempotent: boolean): IntentState {
@@ -278,7 +288,7 @@ export class IntentExecutor {
     }
   }
 
-  /** Recover only a kernel completion already committed. No native effect or completion is replayed here. */
+  /** Recover only a completion that the kernel committed or can never accept. No native effect or completion is replayed here. */
   async recover(connection: KernelV03Connection) {
     if (connection.signal.aborted || connection.session.version !== "0.3" || connection.session.principal.kind !== "driver" ||
         connection.session.nodeId !== this.fence.scope.nodeId || connection.kernelHome !== this.fence.scope.kernelHome) return false;
@@ -299,6 +309,10 @@ export class IntentExecutor {
               completion.params.swarm_id !== marker.swarmId || completion.params.intent_id !== marker.claimId ||
               completion.params.member_id !== data.intent.member_id) return false;
           const found = await connection.request("operation.lookup", { method: "session.bind", operation_id: marker.operationId });
+          if (found.status === "absent") {
+            const live = await findIntent(data.intent, params => connection.request("intent.list", params));
+            return !connection.signal.aborted && supersededLease(marker, live?.intent);
+          }
           return !connection.signal.aborted && found.status === "committed" &&
             found.params_digest === contentDigest(canonical(completion)) &&
             wireV03["session.bind"].result.safeParse(found.result).success;
@@ -309,6 +323,8 @@ export class IntentExecutor {
         const state = completion.params.outcome.kind === "done" && recorded.outcome === "accepted" ? "done"
           : completion.params.outcome.kind === "refused" && recorded.outcome === "refused"
             ? (completion.params.outcome.retryable ? "pending" : "failed") : undefined;
+        // A refused create or reset left no session, so only the closed lease has to be proved.
+        if (recorded.outcome === "refused" && supersededLease(marker, live?.intent)) return !connection.signal.aborted;
         // A lapsed or newer lease cannot be treated as our receipt.
         if (!state || live?.intent.lease_epoch !== marker.leaseEpoch || live.intent.state !== state ||
             (state === "failed" && live.intent.reason !== undefined) || (state === "pending" && live.intent.outcome_unknown)) return false;

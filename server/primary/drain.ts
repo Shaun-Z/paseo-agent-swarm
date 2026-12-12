@@ -76,7 +76,8 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
   attachment: DriverAttachment, connection: KernelV03Connection, reasons: Map<string, string>): Promise<Outcome> {
   const messages = new MessageExecutor(fence, gate, host.messages);
   const intents = new IntentExecutor(fence, gate, new ContentBundles(fence.root), host.intents, host.target);
-  if (!await intents.recover(connection) && !await messages.recover(attachment, operator, permit)) {
+  const recover = async () => await intents.recover(connection) || await messages.recover(attachment, operator, permit);
+  if (!await recover()) {
     return { state: "blocked", reason: "pending_effect" };
   }
   const refusals = { intent: 0, message: 0 };
@@ -93,7 +94,16 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
       if (itemRef && done.reason) reasons.set(itemRef, done.reason);
       if (done.state === "paused") {
         reason = done.reason ?? "effect_paused";
-        if (attachment.signal.aborted || await gate.pending(fence)) return { state: "blocked", reason };
+        if (attachment.signal.aborted) return { state: "blocked", reason };
+        if (await gate.pending(fence)) {
+          // The kernel may have closed the claim while its effect ran, for example after a termination. Nothing is repeated.
+          if (!await recover().catch(() => false)) return { state: "blocked", reason };
+          if (itemRef) reasons.delete(itemRef);
+          // Count it, or a claim that the kernel offers again after every recovery would keep this loop busy.
+          refusals[kind]++;
+          progressed = true;
+          continue;
+        }
         refusals[kind]++;
         continue;
       }

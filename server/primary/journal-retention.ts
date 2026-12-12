@@ -88,22 +88,35 @@ export async function hasCompactedOperation(fence: FenceStore, operationId: stri
   return hasKey(fence.directory, hash(operationId));
 }
 
-async function verifiedSettled(connection: KernelV03Connection, marker: EffectMarker) {
+async function verifiedSettled(connection: KernelV03Connection, marker: EffectMarker, outcome: string) {
   if (marker.kind === "intent") {
     const seen = new Set<string>();
+    let settled = false;
+    let cleaned = false;
     let cursor: string | undefined;
     for (let page = 0; page < 32; page++) {
       const result = await connection.request("intent.list", { swarm_id: marker.swarmId, limit: 200, ...(cursor && { cursor }) });
+      cleaned ||= result.intents.some(item => item.kind === "cleanup" && item.state === "done" &&
+        item.swarm_id === marker.swarmId && item.replay_key === marker.requestKey);
       const intent = result.intents.find(item => item.intent_id === marker.claimId);
       if (intent) {
-        return intent.swarm_id === marker.swarmId && intent.replay_key === marker.requestKey &&
-          intent.lease_epoch >= marker.leaseEpoch && !intent.outcome_unknown &&
-          (intent.state === "done" || intent.state === "failed" || intent.state === "cancelled");
+        if (intent.swarm_id !== marker.swarmId || intent.replay_key !== marker.requestKey ||
+            intent.lease_epoch < marker.leaseEpoch ||
+            (intent.state !== "done" && intent.state !== "failed" && intent.state !== "cancelled")) return false;
+        const binds = intent.kind === "create" || intent.kind === "reset" || intent.kind === "rebind";
+        // The cleanup of a superseded intent also settles an earlier attempt whose outcome is unknown.
+        if (intent.outcome_unknown && !(binds && intent.state === "failed" && intent.reason === "superseded")) return false;
+        // This attempt started a session that the kernel never bound. Its receipt is the only record of the agent ID,
+        // so keep it until the cleanup of that session is done.
+        if (!binds || intent.state === "done" || (outcome !== "accepted" && !intent.outcome_unknown)) return true;
+        settled = true;
       }
+      if (settled && cleaned) return true;
       cursor = result.next_cursor;
       if (!cursor || seen.has(cursor)) break;
       seen.add(cursor);
     }
+    if (settled) return false;
   }
   const proof = marker.kernelOperation;
   if (!proof || marker.principalId !== connection.session.principal.id) return false;
@@ -129,12 +142,13 @@ export class JournalRetention {
       await privateDirectory(fence.directory);
       const initial = await readdir(fence.directory);
       await initializeCompactedIndex(fence.directory, initial);
-      const outcomes: { name: string; key: string; marker: EffectMarker }[] = [];
+      const outcomes: { name: string; key: string; marker: EffectMarker; outcome: string }[] = [];
       for (const name of initial) {
         const key = outcomeName.exec(name)?.[1];
         if (!key) continue;
         try {
-          outcomes.push({ name, key, marker: (await this.gate.readOutcome(fence, name)).marker });
+          const { marker, result } = await this.gate.readOutcome(fence, name);
+          outcomes.push({ name, key, marker, outcome: result.outcome });
         } catch (error) { if (!missing(error)) throw error; }
       }
       outcomes.sort((left, right) => right.marker.startedAt - left.marker.startedAt ||
@@ -145,7 +159,7 @@ export class JournalRetention {
         if (!await hasKey(fence.directory, entry.key)) {
           try {
             const released = releaseReceipt.parse(JSON.parse(await privateRead(join(fence.directory, `released-${entry.marker.journalId}.json`), 4096)));
-            if (released.operationId !== entry.marker.operationId || !await verifiedSettled(connection, entry.marker)) continue;
+            if (released.operationId !== entry.marker.operationId || !await verifiedSettled(connection, entry.marker, entry.outcome)) continue;
           } catch (error) { if (missing(error)) continue; throw error; }
         }
         eligible.push(entry);

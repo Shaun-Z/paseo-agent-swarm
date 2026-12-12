@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
+import { ContentBundles } from "../../server/primary/content-bundles";
 import { drainManifest, type DrainHost } from "../../server/primary/drain";
 import { DrainPermit } from "../../server/primary/drain-permit";
 import { EffectGate } from "../../server/primary/effect-gate";
@@ -31,7 +32,8 @@ const slow = { timeout: 20_000 };
 const handedOff = async (): Promise<NativeMessageOutcome> => ({ kind: "handed_off", evidence: "paseo-accepted" });
 
 /** A kernel that is draining `count` queued messages, with real lease and attachment rules. */
-async function fixture(options: { count?: number; workspaceIntent?: "new" | "unknown"; cleanupIntent?: boolean; unknownMessage?: boolean } = {}) {
+async function fixture(options: { count?: number; workspaceIntent?: "new" | "unknown"; cleanupIntent?: boolean; createIntent?: boolean;
+  unknownMessage?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "primary-drain-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const deadline = Date.now() + 60_000;
@@ -51,6 +53,14 @@ async function fixture(options: { count?: number; workspaceIntent?: "new" | "unk
   if (options.cleanupIntent) {
     intents.set(id("int", 1), {
       intent_id: id("int", 1), swarm_id: swarmId, kind: "cleanup", origin: "restore", replay_key: "cleanup-key",
+      state: "pending", lease_epoch: 0, outcome_unknown: false, issued_at_ms: 1, expires_at_ms: deadline + 60_000,
+    } as Intent);
+  }
+  if (options.createIntent) {
+    const bundles = new ContentBundles(root);
+    intents.set(id("int", 1), {
+      intent_id: id("int", 1), swarm_id: swarmId, kind: "create", origin: "spawn", member_id: "worker", generation: 1, replay_key: "create-key",
+      launch_digest: await bundles.put("launch", "{}"), prompt_digest: await bundles.put("prompt", "Approved prompt"),
       state: "pending", lease_epoch: 0, outcome_unknown: false, issued_at_ms: 1, expires_at_ms: deadline + 60_000,
     } as Intent);
   }
@@ -97,7 +107,8 @@ async function fixture(options: { count?: number; workspaceIntent?: "new" | "unk
       if (/^driver\.(?!attach)|^message/.test(frame.method) && attached?.socket !== connection.socket) return refuse("conflict", "not_attached");
       switch (frame.method) {
         case "swarm.mode.get": return reply({ record, policy_revision: 3, lineage_revision: 2 });
-        case "operation.lookup": return reply({ status: "committed", params_digest: digest, result: begin });
+        case "operation.lookup": return reply(frame.params.method === "session.bind" ? { status: "absent" }
+          : { status: "committed", params_digest: digest, result: begin });
         case "swarm.mode.manifest": return reply({ transition_id: transitionId, to: "native", phase: "draining_out",
           manifest_digest: begin.manifest_digest, manifest_count: begin.manifest_count, items: manifest(), as_of: asOf() });
         case "swarm.status": return reply({ record, policy_revision: 3, lineage_revision: 2, providers: [], members: [],
@@ -154,9 +165,16 @@ async function fixture(options: { count?: number; workspaceIntent?: "new" | "unk
           return reply({ intents: [next] });
         }
         case "intent.list": return reply({ intents: [...intents.values()], as_of: asOf() });
+        case "session.bind": {
+          const row = intents.get(String(frame.params.intent_id))!;
+          if (row.state !== "dispatching") return refuse("conflict", "intent_stale");
+          row.state = "done";
+          return reply({ session });
+        }
         case "driver.intent_report": {
           const { intent_id, outcome } = frame.params as KernelV03Params<"driver.intent_report">;
           const row = intents.get(intent_id)!;
+          if (row.state !== "dispatching") return refuse("conflict");
           row.state = outcome.kind === "done" ? "done" : outcome.kind === "refused" ? outcome.retryable ? "pending" : "failed" : "uncertain";
           if (row.state === "uncertain") row.outcome_unknown = true;
           if (row.state === "failed") {
@@ -198,7 +216,8 @@ async function fixture(options: { count?: number; workspaceIntent?: "new" | "unk
   const host: DrainHost = {
     messages: { verify, send },
     intents: { verify: async () => true, execute, lookup },
-    target: () => ({ policyRevision: 3, placementRevision: 1, projectRef: "project", workspaceRef: "workspace" }),
+    target: intent => ({ policyRevision: 3, placementRevision: 1, projectRef: "project", workspaceRef: "workspace",
+      ...(intent.member_id && { member: { id: intent.member_id, generation: intent.generation } }) }),
     occupancy: async () => [{ session, state: "idle" }],
   };
   return { ...first, process, operator, driver, host, verify, send, execute, lookup, messages, intents, requests, record, outside, deadline,
@@ -425,6 +444,49 @@ it.each(["declined intent", "completed intent", "message"] as const)("never repo
   expect(x.execute).toHaveBeenCalledTimes(kind === "completed intent" ? 1 : 0);
   expect(x.reports()).toEqual([{ kind: "handed_off" }]);
   expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it("continues the drain after a termination closed the create that was running", slow, async () => {
+  const x = await fixture({ count: 1, createIntent: true });
+  x.execute.mockImplementationOnce(async () => {
+    Object.assign(x.intents.get(id("int", 1))!, { state: "failed", reason: "superseded" });
+    return { kind: "bound", binding: { kind: "paseo", agent_id: "agent-created" }, ready: true, evidence: "created" };
+  });
+  await expect(x.drain(x.host)).resolves.toMatchObject({ state: "drained", open: [], uncertain: [],
+    failed: [{ item_ref: id("int", 1), reason: "superseded" }] });
+  expect(x.execute).toHaveBeenCalledTimes(1);
+  expect(x.reports()).toEqual([{ kind: "handed_off" }]);
+  expect(await x.gate.pending(x.fence)).toBeUndefined();
+});
+
+it("gives up on a claim that has to be recovered every time", slow, async () => {
+  const x = await fixture({ count: 1, cleanupIntent: true });
+  x.execute.mockResolvedValue({ kind: "refused", retryable: true, reason: "native_retry", evidence: "verified-refusal" });
+  const run = x.gate.run.bind(x.gate);
+  vi.spyOn(x.gate, "run").mockImplementation(async options => {
+    if (options.claim.kind !== "intent") return run(options);
+    // The kernel takes the refusal and offers the intent again, but the reply never arrives.
+    return run({ ...options, report: async (result, attachment) => {
+      await options.report(result, attachment);
+      throw new Error("The fixture lost the reply.");
+    } });
+  });
+  await expect(x.drain(x.host)).resolves.toMatchObject({ state: "stalled", open: [{ item_ref: id("int", 1), state: "pending" }] });
+  expect(x.execute).toHaveBeenCalledTimes(3);
+  expect(x.states()).toEqual(["handed_off"]);
+  expect(await x.gate.pending(x.fence)).toBeUndefined();
+});
+
+it("stops the drain when nothing proves that the running create was closed", slow, async () => {
+  const x = await fixture({ count: 1, createIntent: true });
+  x.execute.mockImplementationOnce(async () => {
+    Object.assign(x.intents.get(id("int", 1))!, { state: "uncertain", outcome_unknown: true });
+    return { kind: "bound", binding: { kind: "paseo", agent_id: "agent-created" }, ready: true, evidence: "created" };
+  });
+  await expect(x.drain(x.host)).resolves.toMatchObject({ state: "blocked", reason: "intent_stale" });
+  expect(x.execute).toHaveBeenCalledTimes(1);
+  expect(x.send).not.toHaveBeenCalled();
+  expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: id("int", 1) });
 });
 
 it("keeps the ordinary effect route and Reset closed during the drain", slow, async () => {

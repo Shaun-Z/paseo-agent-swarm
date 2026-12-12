@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { IntentExecutor, type Intent, type IntentTarget, type NativeIntentAdapter, type NativeIntentOutcome } from "../../server/primary/intent-executor";
+import { JournalRetention } from "../../server/primary/journal-retention";
 import { ManagedPrimary } from "../../server/primary/managed";
 import { requestReset } from "../../server/primary/reset";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
@@ -159,8 +160,10 @@ async function fixture(options: FixtureOptions = {}) {
         const item = rows.get(String(request.params.intent_id))!;
         const outcome = (request.params as KernelV03Params<"driver.intent_report">).outcome;
         if (options.lose === "before_report" && !aborted) { aborted = true; connection.socket.destroy(); return; }
+        // As in the kernel, a claim that is already closed gets a plain conflict without a reason.
+        if (item.state === "failed") return connection.reply({ id: request.id, error: { code: "conflict", message: "Already closed" } });
         if (outcome.kind === "done") {
-          if (bindingKind) return error("conflict", "bind_required");
+          if (["create", "reset", "rebind"].includes(item.kind)) return error("conflict", "bind_required");
           item.state = "done";
           if (outcome.placement) placementRevision++;
         } else if (outcome.kind === "refused") {
@@ -208,6 +211,13 @@ async function fixture(options: FixtureOptions = {}) {
     switchWhileWorking() { transition = true; },
     commitSwitch() { switched = true; modeRevision++; epoch++; },
     stopMember() { const item = rows.get(intentId)!; item.state = "failed"; item.reason = "superseded"; },
+    /** A termination closes the running lease and issues a cleanup under the same replay key. */
+    supersede() {
+      this.stopMember();
+      const { member_id, generation, replay_key, issued_at_ms, expires_at_ms } = rows.get(intentId)!;
+      rows.set(dependentId, { intent_id: dependentId, swarm_id: swarmId, kind: "cleanup", origin: "terminate", member_id, generation,
+        replay_key, state: "pending", lease_epoch: 0, outcome_unknown: false, issued_at_ms, expires_at_ms });
+    },
   };
 }
 
@@ -472,13 +482,99 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
     await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ reason: "pending_effect" });
   });
 
-  it("leaves a superseded create for cleanup when Stop All races its native effect", async () => {
-    const x = await fixture();
-    x.adapter.execute.mockImplementationOnce(async () => { x.stopMember(); return verified; });
+  it.each([["create", false], ["reset", false], ["create", true]] as const)(
+    "recovers a %s that a termination superseded, then runs the cleanup of its session (an earlier attempt is unknown: %s)", async (kind, outcomeUnknown) => {
+    const x = await fixture({ kind, outcomeUnknown });
+    if (kind === "reset") await requestReset(await x.operator.openV03(), resetParams);
+    const key = x.rows.get(intentId)!.replay_key;
+    x.adapter.execute.mockImplementationOnce(async () => { x.supersede(); return verified; })
+      .mockResolvedValueOnce({ kind: "done", evidence: "native-session-archived" });
     await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "intent_stale" });
-    expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: intentId });
-    await expect(x.executor().recover(await x.client.openV03())).resolves.toBe(false);
+    // The marker would block the very cleanup that archives the session.
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "pending_effect" });
+
+    const driver = await x.client.openV03();
+    await expect(x.executor().recover(driver)).resolves.toBe(true);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
     expect(x.adapter.execute).toHaveBeenCalledTimes(1);
+
+    const receipt = `intent-completion-${contentDigest(`${intentId}:1`).slice(7)}.json`;
+    const retention = new JournalRetention(x.gate, 0);
+    await expect(retention.compact(x.fence, driver)).resolves.toMatchObject({ removedOutcomes: 0 });
+    expect(JSON.parse(await readFile(join(x.fence.directory, receipt), "utf8")))
+      .toMatchObject({ completion: { method: "session.bind", params: { binding: newBinding } } });
+
+    const attachment = await x.holder.attach(swarmId, 1);
+    await expect(x.executor().runNext(attachment)).resolves.toMatchObject({ state: "completed", intentId: dependentId });
+    expect(x.adapter.execute).toHaveBeenCalledTimes(2);
+    expect(x.adapter.execute.mock.calls[1][0]).toMatchObject({ requestKey: key, intent: { kind: "cleanup" } });
+    await expect(retention.compact(x.fence, driver)).resolves.toMatchObject({ removedOutcomes: 2 });
+    expect(await readdir(x.fence.directory)).not.toContain(receipt);
+  });
+
+  it("recovers a create whose lease lapsed only after a termination closed it", async () => {
+    const options: FixtureOptions = { refuse: { method: "session.bind", code: "conflict", reason: "epoch_advanced" } };
+    const x = await fixture(options);
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "epoch_advanced" });
+    options.refuse = undefined;
+    Object.assign(x.rows.get(intentId)!, { state: "uncertain", outcome_unknown: true });
+    const driver = await x.client.openV03();
+    await expect(x.executor().recover(driver)).resolves.toBe(false);
+    // The kernel closes an uncertain create too, keeps its doubt and issues the cleanup.
+    x.supersede();
+    expect(x.rows.get(intentId)).toMatchObject({ state: "failed", outcome_unknown: true });
+    await expect(x.executor().recover(driver)).resolves.toBe(true);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    expect(x.adapter.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("recovers a superseded create that the native side refused (retryable=%s)", async retryable => {
+    const x = await fixture();
+    x.adapter.execute.mockImplementationOnce(async () => {
+      x.supersede();
+      return { kind: "refused", retryable, reason: "native_refused", evidence: "verified-refusal" };
+    });
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "conflict" });
+    const driver = await x.client.openV03();
+    await expect(x.executor().recover(driver)).resolves.toBe(true);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    // No session was started, so nothing has to be kept for the cleanup.
+    await expect(new JournalRetention(x.gate, 0).compact(x.fence, driver)).resolves.toMatchObject({ removedOutcomes: 1 });
+  });
+
+  it.each([
+    ["a newer lease", { lease_epoch: 2 }], ["another reason", { reason: "expired" }],
+    ["no reason", { reason: undefined }], ["another state", { state: "cancelled" }], ["another replay key", { replay_key: "foreign-key" }],
+    ["no listed intent", undefined],
+  ] as const)("keeps the marker when the kernel shows %s instead of the superseded lease", async (_case, change) => {
+    for (const outcome of [verified, { kind: "refused", retryable: true, reason: "native_refused", evidence: "verified-refusal" }] as const) {
+      const x = await fixture();
+      x.adapter.execute.mockImplementationOnce(async () => { x.supersede(); return outcome; });
+      await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused" });
+      const driver = await x.client.openV03();
+      const row = { ...x.rows.get(intentId)! };
+      // JSON has no `undefined`: a field without a value is left out.
+      if (change) x.rows.set(intentId, JSON.parse(JSON.stringify({ ...row, ...change })));
+      else x.rows.delete(intentId);
+      await expect(x.executor().recover(driver)).resolves.toBe(false);
+      expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: intentId });
+      // The exact proof still releases it.
+      x.rows.set(intentId, row);
+      await expect(x.executor().recover(driver)).resolves.toBe(true);
+    }
+  });
+
+  it.each(["operation.lookup", "intent.list"])("keeps the marker when %s cannot be read", async method => {
+    const options: FixtureOptions = {};
+    const x = await fixture(options);
+    x.adapter.execute.mockImplementationOnce(async () => { x.supersede(); return verified; });
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "intent_stale" });
+    options.refuse = { method, code: "conflict", reason: "not_attached" };
+    const driver = await x.client.openV03();
+    await expect(x.executor().recover(driver)).resolves.toBe(false);
+    expect(await x.gate.pending(x.fence)).toMatchObject({ claimId: intentId });
+    options.refuse = undefined;
+    await expect(x.executor().recover(driver)).resolves.toBe(true);
   });
 
   it("keeps native evidence when a switch revokes the attachment in flight", async () => {
