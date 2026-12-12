@@ -66,7 +66,7 @@ export interface SettlementClock {
   wait(ms: number, signal: AbortSignal): Promise<void>;
 }
 
-function hostClock(): SettlementClock {
+export function hostClock(): SettlementClock {
   let boot: string | undefined;
   return {
     sample() {
@@ -152,13 +152,15 @@ export async function readNativeTransitionManifest(fence: FenceStore, connection
 }
 
 /** Resume a draining-out transition from its original begin result before doing hand-back work. */
-export async function readPendingNativeTransition(fence: FenceStore, connection: KernelV03Connection, revision: number) {
+export async function readPendingNativeTransition(fence: FenceStore, connection: KernelV03Connection, revision: number,
+  phase: "blocking" | "settled" = "settled") {
   pinnedOperator(fence, connection);
   const record = await fence.read();
   const scope = { swarm_id: fence.scope.swarmId };
-  if (record.revision !== revision || record.mode !== "kernel_primary" ||
-      (record.phase !== "settling" && record.phase !== "awaiting_receipt") ||
-      record.plan.target === "kernel_primary") throw new EffectsBlocked("fence_changed");
+  const validPhase = phase === "blocking" ? record.phase === "blocking" :
+    record.phase === "settling" || record.phase === "awaiting_receipt";
+  if (record.revision !== revision || record.mode !== "kernel_primary" || !validPhase ||
+      !("plan" in record) || record.plan.target === "kernel_primary") throw new EffectsBlocked("fence_changed");
 
   const live = await connection.request("swarm.mode.get", scope);
   const transition = live.record.transition;
@@ -170,7 +172,7 @@ export async function readPendingNativeTransition(fence: FenceStore, connection:
   const begin = lookup.status === "committed" ? wireV03["swarm.mode.begin"].result.safeParse(lookup.result) : undefined;
   if (!begin?.success || begin.data.transition_id !== transition.transition_id ||
       begin.data.drain_deadline_ms !== transition.drain_deadline_ms ||
-      begin.data.manifest_digest !== record.settlement.manifestDigest) throw new EffectsBlocked("manifest_mismatch");
+      ("settlement" in record && begin.data.manifest_digest !== record.settlement.manifestDigest)) throw new EffectsBlocked("manifest_mismatch");
 
   const items = await readNativeTransitionManifest(fence, connection, begin.data);
   if ((await fence.read()).revision !== revision) throw new EffectsBlocked("fence_changed");

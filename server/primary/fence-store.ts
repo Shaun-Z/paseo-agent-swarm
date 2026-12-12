@@ -38,14 +38,18 @@ const settlement = z.strictObject({
 const modeResult = wireV03["swarm.mode.get"].result;
 const commitResult = wireV03["swarm.mode.commit"].result;
 const receipt = z.strictObject({ result: commitResult, authority: modeResult });
+const commitRequest = z.strictObject({
+  transitionId: wireV03["swarm.mode.commit"].params.shape.transition_id,
+  paramsDigest: digest,
+});
 const common = { revision: number.min(1), scope, mode, revisions };
 const record = z.discriminatedUnion("phase", [
   z.strictObject({ ...common, phase: z.literal("stable") }),
   z.strictObject({ ...common, phase: z.literal("requested"), plan }),
   z.strictObject({ ...common, phase: z.literal("blocking"), plan, barrier }),
   z.strictObject({ ...common, phase: z.literal("settling"), plan, barrier, settlement }),
-  z.strictObject({ ...common, phase: z.literal("awaiting_receipt"), plan, barrier, settlement }),
-  z.strictObject({ ...common, phase: z.literal("reconciling"), plan, barrier, settlement, receipt, reconciled: z.array(ref).max(256) }),
+  z.strictObject({ ...common, phase: z.literal("awaiting_receipt"), plan, barrier, settlement, commitRequest: commitRequest.optional() }),
+  z.strictObject({ ...common, phase: z.literal("reconciling"), plan, barrier, settlement, commitRequest: commitRequest.optional(), receipt, reconciled: z.array(ref).max(256) }),
 ]);
 const checkpoint = z.strictObject({ previous: z.string().regex(/^[a-f0-9]{64}$/).nullable(), record });
 
@@ -63,7 +67,7 @@ type LocalUpdate =
   | { phase: "requested"; plan: FencePlan }
   | { phase: "blocking"; barrier: z.input<typeof barrier> }
   | { phase: "settling"; settlement: z.input<typeof settlement> }
-  | { phase: "awaiting_receipt" }
+  | { phase: "awaiting_receipt"; commitRequest?: z.input<typeof commitRequest> }
   | { phase: "reconciling"; reconciled: string[] }
   | { phase: "cancel_preflight" };
 
@@ -85,6 +89,7 @@ function matchesReceipt(current: ModeResult, pending: PendingReceipt, result: Co
   const transition = current.last_transition;
   return !current.record.transition && transition?.phase === "committed" &&
     transition.operation_id === pending.plan.operationId &&
+    (!pending.commitRequest || transition.transition_id === pending.commitRequest.transitionId) &&
     transition.from === (pending.mode === "kernel_primary" ? "kernel" : "native") &&
     transition.to === (pending.plan.target === "kernel_primary" ? "kernel" : "native") &&
     current.record.mode_revision === pending.plan.expected.mode + 1 &&
@@ -204,7 +209,7 @@ export class FenceStore {
         return { state: this.now() < current.plan.approvalExpiresAt ? "resume" : "approval_required", operationId: current.plan.operationId };
       }
       const result = commitResult.safeParse(found.result);
-      if (found.params_digest !== current.plan.paramsDigest || !result.success || !matchesReceipt(authority, current, result.data)) {
+      if (found.params_digest !== (current.commitRequest?.paramsDigest ?? current.plan.paramsDigest) || !result.success || !matchesReceipt(authority, current, result.data)) {
         return { state: "blocked", reason: "conflict" };
       }
       if (current.phase === "reconciling" && !damaged) {

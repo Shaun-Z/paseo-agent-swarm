@@ -5,9 +5,14 @@ import { contentDigest } from "./content-bundles";
 import { consumeOfflineDowngrade } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
-import type { FencePlan, FenceStore } from "./fence-store";
+import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
+
+/** The reviewed binding set and operation ID are known before the kernel allocates a transition ID. */
+export function transitionCommitPlanDigest(params: Omit<KernelV03Params<"swarm.mode.commit">, "transition_id">) {
+  return contentDigest(serializeObject({ method: "swarm.mode.commit", params }, FRAME_MAX, true));
+}
 
 /** Compose the host fence, manifest and hand-back checks on the same gate as the Driver. */
 export class PrimaryTransition {
@@ -64,12 +69,39 @@ export class PrimaryTransition {
     });
   }
 
+  prepareHandback(connection: KernelV03Connection, revision: number, quiescenceProof: string) {
+    return this.#exclusive(connection, async () => {
+      const local = await this.fence.read();
+      if (local.revision !== revision || local.phase !== "blocking" || local.mode !== "kernel_primary" ||
+          local.plan.target === "kernel_primary" || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
+      const { begin } = await readPendingNativeTransition(this.fence, connection, revision, "blocking");
+      if (!this.driverQuiesced()) throw new EffectsBlocked("driver_not_quiesced");
+      return this.fence.advance(revision, { phase: "settling", settlement: {
+        manifestDigest: begin.manifest_digest, quiescenceProof, dispositions: [],
+      } });
+    });
+  }
+
+  awaitOfflineReceipt(connection: KernelV03Connection, revision: number) {
+    return this.#exclusive(connection, async () => {
+      const local = await this.fence.read();
+      if (local.revision !== revision || local.phase !== "settling" || local.mode !== "kernel_primary" ||
+          local.plan.target === "kernel_primary" || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
+      await readPendingNativeTransition(this.fence, connection, revision);
+      return this.fence.advance(revision, { phase: "awaiting_receipt" });
+    });
+  }
+
   commit(connection: KernelV03Connection, revision: number, params: KernelV03Params<"swarm.mode.commit">) {
     return this.#exclusive(connection, async () => {
       const local = await this.fence.read();
+      const { transition_id, ...reviewed } = params;
+      const paramsDigest = contentDigest(serializeObject({ method: "swarm.mode.commit", params }, FRAME_MAX, true));
       if (local.revision !== revision || (local.phase !== "settling" && local.phase !== "awaiting_receipt") ||
           local.plan.operationId !== params.operation_id || local.plan.expected.control !== this.fence.controlRevision() ||
-          local.plan.paramsDigest !== contentDigest(serializeObject({ method: "swarm.mode.commit", params }, FRAME_MAX, true))) {
+          local.plan.paramsDigest !== transitionCommitPlanDigest(reviewed) ||
+          (local.phase === "awaiting_receipt" &&
+            (local.commitRequest?.transitionId !== transition_id || local.commitRequest.paramsDigest !== paramsDigest))) {
         throw new EffectsBlocked("fence_changed");
       }
       if (local.plan.target !== "kernel_primary") {
@@ -82,7 +114,9 @@ export class PrimaryTransition {
       }
       // Persist the original operation before asking the kernel. Read its committed receipt
       // on a later connection if the reply is lost.
-      if (local.phase === "settling") await this.fence.advance(revision, { phase: "awaiting_receipt" });
+      if (local.phase === "settling") {
+        await this.fence.advance(revision, { phase: "awaiting_receipt", commitRequest: { transitionId: transition_id, paramsDigest } });
+      }
       await connection.request("swarm.mode.commit", params);
       return this.fence.recover(connection);
     });
@@ -94,6 +128,11 @@ export class PrimaryTransition {
 
   recover(connection: KernelV03Connection) {
     return this.#exclusive(connection, () => this.fence.recover(connection));
+  }
+
+  finish(connection: KernelV03Connection, revision: number,
+    verifyMirror: (record: Readonly<Extract<FenceRecord, { phase: "reconciling" }>>) => Promise<boolean>) {
+    return this.#exclusive(connection, () => this.fence.finish(revision, connection, verifyMirror));
   }
 
   offline(connection: KernelV03Connection, revision: number, request: unknown) {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -9,8 +9,11 @@ import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { contentDigest } from "../../server/primary/content-bundles";
 import { consumeOfflineDowngrade, digestHandback, offlineConsumerOperationId, offlineRecordLimit, type DowngradeRequest, type OfflineDowngradeCli } from "../../server/primary/downgrade";
 import { OfflineDowngradeFiles } from "../../server/primary/downgrade-files";
+import { EffectGate } from "../../server/primary/effect-gate";
+import { PrimaryTransition } from "../../server/primary/transition";
 import { FenceStore } from "../../server/primary/fence-store";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
+import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
 
 const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -18,11 +21,11 @@ const digest = (value: Record<string, unknown>) => contentDigest(serializeObject
 
 type Handback = z.output<typeof downgradeCliV03.handback_record>["handback"];
 
-async function fixture(fill?: (handback: Handback) => void) {
+async function fixture(fill?: (handback: Handback) => void, existingKernelHome?: string) {
   const root = await mkdtemp(join(tmpdir(), "offline-downgrade-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const kernelHome = join(root, "kernel");
-  await mkdir(kernelHome, { mode: 0o700 });
+  const kernelHome = existingKernelHome ?? join(root, "kernel");
+  if (!existingKernelHome) await mkdir(kernelHome, { mode: 0o700 });
   const installation = randomUUID();
   const control = (): ControlSnapshot => ({ state: "ready", index: {
     format: 1, installation, revision: 1, changedAt: 0, operationId: installation, action: "fixture", enrolments: [],
@@ -117,8 +120,8 @@ it.each(["invalid receipt", "foreign receipt", "invalid record", "changed record
 const allowTestStorage = async () => true;
 const operatorId = "op_00000000000000000000000001";
 
-async function fileFixture(fill?: (handback: Handback) => void) {
-  const x = await fixture(fill);
+async function fileFixture(fill?: (handback: Handback) => void, kernelHome?: string) {
+  const x = await fixture(fill, kernelHome);
   const directory = join(x.fence.directory, `offline-handback-${contentDigest(x.request.operation_id).slice(7)}`);
   await mkdir(directory, { mode: 0o700 });
   const save = (name: string, value: unknown) => writeFile(join(directory, name), bytes(value), { mode: 0o600 });
@@ -138,6 +141,40 @@ it("reads and verifies the human-produced downgrade and consumption files withou
   await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
   await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
 });
+
+it("keeps the planner offline fence closed when the human CLI produces no verified consumption record",
+  { timeout: 15_000 }, async () => {
+    const peer = await fakeKernel({
+      discovery: { versions: ["0.3"] },
+      hello(frame, connection) {
+        connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0], {
+          version: "0.3", node_id: offlineFixtures.record.handback.header.node_id,
+        }) });
+      },
+      auth(frame, connection) {
+        connection.reply({ id: frame.id, result: { principal: { kind: "operator", id: operatorId }, scopes: [] } });
+      },
+    });
+    const x = await fileFixture(undefined, peer.home);
+    const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
+    const gate = new EffectGate();
+    let quiesced = false;
+    const planner = new PrimaryTransition(x.fence, gate, () => quiesced);
+    const checkpoint = await x.fence.read();
+    const artifact = join(x.directory, "consumed.json");
+    const consumed = await readFile(artifact);
+    await rm(artifact);
+    await expect(planner.offline(operator, 5, x.request)).rejects.toMatchObject({ reason: "driver_not_quiesced" });
+    quiesced = true;
+    await expect(planner.offline(operator, 5, x.request)).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+    await expect(x.fence.read()).resolves.toEqual(checkpoint);
+    await writeFile(artifact, consumed, { mode: 0o600, flag: "wx" });
+    await expect(planner.offline(operator, 5, x.request)).resolves.toMatchObject({ consumed: x.consumed });
+    await expect(x.fence.read()).resolves.toEqual(checkpoint);
+    await expect(gate.pending(x.fence)).resolves.toBeUndefined();
+    expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(["hello", "auth"]);
+  },
+);
 
 it("refuses a foreign operator, a shared file, and a symlink at the offline boundary", { timeout: 15_000 }, async () => {
   const x = await fileFixture();

@@ -89,10 +89,13 @@ function item(item_ref: string, state: SettlementItem["state"], details: Partial
 
 type ManifestPage = KernelV03Result<"swarm.mode.manifest">;
 
-async function fixture(primary = false, manifestPages: readonly (ManifestPage | "stale_cursor")[] = [], overrides: {
+async function fixture(primary = false, manifestPages: readonly (ManifestPage | "stale_cursor" | "abort")[] = [], overrides: {
   transition?: NonNullable<KernelV03Result<"swarm.mode.get">["record"]["transition"]>;
   lookup?: KernelV03Result<"operation.lookup">;
   deliveryLeaseTtlMs?: number;
+  authority?: "native" | "kernel";
+  modeRevision?: number;
+  initialMode?: "shadow" | "kernel_primary";
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "primary-settlement-"));
   rootPaths.push(root);
@@ -118,7 +121,8 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
     request(request, connection) {
       const respond = (result: object) => connection.reply({ id: request.id, result });
       if (request.method === "swarm.mode.get") return respond({ record: {
-        authority: primary ? "kernel" : "native", native_mode: "shadow", mode_revision: 1, driver_epoch: driverEpoch,
+        authority: overrides.authority ?? (primary ? "kernel" : "native"), native_mode: "shadow",
+        mode_revision: overrides.modeRevision ?? 1, driver_epoch: driverEpoch,
         worker_generation: generation, placement_revision: 2,
         ...(!primary && { transition: { transition_id: transitionId, operation_id: "switch-operation",
           from: "native", to: "kernel", phase: "fencing_in", started_at_ms: 1000, drain_deadline_ms: 90_000 } }),
@@ -127,6 +131,7 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
       if (request.method === "swarm.mode.manifest") {
         const page = manifestPages[manifestRequests.length];
         manifestRequests.push(request.params as KernelV03Params<"swarm.mode.manifest">);
+        if (page === "abort") return connection.socket.destroy();
         if (page === "stale_cursor") return connection.reply({ id: request.id, error: {
           code: "invalid_params", message: "cursor is not valid for these params",
         } });
@@ -183,7 +188,7 @@ async function fixture(primary = false, manifestPages: readonly (ManifestPage | 
     },
   });
   const fence = new FenceStore(root, { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home }, control, () => 1000);
-  await fence.initialize(primary ? "kernel_primary" : "shadow", revisions);
+  await fence.initialize(overrides.initialMode ?? (primary ? "kernel_primary" : "shadow"), revisions);
   if (!primary) {
     await fence.advance(1, { phase: "requested", plan: {
       target: "kernel_primary", operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
@@ -293,33 +298,149 @@ describe("kernel frozen manifest read", { timeout: 15_000 }, () => {
     expect(x.manifestRequests).toHaveLength(pages.length);
   });
 
-  it.each(["stale fence", "different operation", "absent begin", "different deadline", "different digest"] as const)(
-    "refuses a pending native transition with %s before paging", async failure => {
-      const x = await fixture(true, [], {
-        transition: { transition_id: transitionId, operation_id: failure === "different operation" ? "different" : "switch-operation",
-          from: "kernel", to: "native", phase: "draining_out", started_at_ms: 1000, drain_deadline_ms: begin.drain_deadline_ms },
-        lookup: failure === "absent begin" ? { status: "absent" } : {
-          status: "committed", params_digest: digest, result: {
-            ...begin,
-            ...(failure === "different deadline" && { drain_deadline_ms: begin.drain_deadline_ms + 1 }),
-            ...(failure === "different digest" && { manifest_digest: digest }),
-          },
-        },
-      });
-      await x.fence.advance(1, { phase: "requested", plan: {
-        target: "shadow", operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
-        expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
-      } });
-      await x.fence.advance(2, { phase: "blocking", barrier });
-      const record = await x.fence.advance(3, { phase: "settling", settlement: {
-        manifestDigest: begin.manifest_digest, quiescenceProof: digest, dispositions: [],
-      } });
-      await expect(readPendingNativeTransition(x.fence, x.connection, failure === "stale fence" ? record.revision - 1 : record.revision))
-        .rejects.toMatchObject({ reason: failure === "stale fence" ? "fence_changed" :
-          failure === "different operation" ? "transition_changed" : "manifest_mismatch" });
-      expect(x.manifestRequests).toEqual([]);
+  const otherTransition = "trn_" + suffix.slice(0, -1) + "1";
+  const draining: NonNullable<KernelV03Result<"swarm.mode.get">["record"]["transition"]> = {
+    transition_id: transitionId, operation_id: "switch-operation", from: "kernel", to: "native",
+    phase: "draining_out", started_at_ms: 1000, drain_deadline_ms: begin.drain_deadline_ms,
+  };
+  const committed = (reply: Record<string, unknown> = begin) =>
+    ({ status: "committed", params_digest: digest, result: reply } as const);
+
+  async function pendingFixture(pages: Parameters<typeof fixture>[1] = [page, lastPage], overrides: Parameters<typeof fixture>[2] = {}) {
+    return fixture(true, pages, { transition: draining, lookup: committed(), ...overrides });
+  }
+
+  async function requestCutover(fence: FenceStore, target: "shadow" | "kernel_primary" = "shadow") {
+    return fence.advance(1, { phase: "requested", plan: {
+      target, operationId: "switch-operation", paramsDigest: digest, approvalExpiresAt: 120_000,
+      expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+    } });
+  }
+
+  async function settleCutover(fence: FenceStore, target: "shadow" | "kernel_primary" = "shadow") {
+    await requestCutover(fence, target);
+    await fence.advance(2, { phase: "blocking", barrier });
+    return fence.advance(3, { phase: "settling", settlement: {
+      manifestDigest: begin.manifest_digest, quiescenceProof: digest, dispositions: [],
+    } });
+  }
+
+  async function expectRefusal(x: Awaited<ReturnType<typeof fixture>>, revision: number, refusal: Record<string, string>,
+    expectedLookups: number, expectedPages: number) {
+    const checkpoint = join(x.fence.directory, "current.json");
+    const before = await readFile(checkpoint);
+    await expect(readPendingNativeTransition(x.fence, x.connection, revision)).rejects.toMatchObject(refusal);
+    expect(x.lookupRequests).toEqual(Array.from({ length: expectedLookups }, () =>
+      ({ method: "swarm.mode.begin", operation_id: "switch-operation" })));
+    expect(x.manifestRequests).toHaveLength(expectedPages);
+    expect(await readFile(checkpoint)).toEqual(before);
+    await expect(x.gate.pending(x.fence)).resolves.toBeUndefined();
+  }
+
+  it.each(["stale revision", "stable", "requested", "cancelled preflight", "blocking", "native mode", "kernel target"] as const)(
+    "refuses a pending native transition at the local fence: %s", async failure => {
+      const x = await pendingFixture([], failure === "native mode" ? { initialMode: "shadow" } : {});
+      if (failure === "requested" || failure === "cancelled preflight" || failure === "blocking") await requestCutover(x.fence);
+      if (failure === "cancelled preflight") await x.fence.advance(2, { phase: "cancel_preflight" });
+      if (failure === "blocking") await x.fence.advance(2, { phase: "blocking", barrier });
+      if (failure === "stale revision" || failure === "native mode" || failure === "kernel target") {
+        await settleCutover(x.fence, failure === "native mode" ? "kernel_primary" : "shadow");
+      }
+      const local = await x.fence.read();
+      if (failure === "kernel target") {
+        // A same-mode target cannot be created through FenceStore.advance.
+        if (local.phase !== "settling") throw new Error("The fixture fence has not settled.");
+        vi.spyOn(x.fence, "read").mockResolvedValueOnce({ ...local, plan: { ...local.plan, target: "kernel_primary" } });
+      }
+      await expectRefusal(x, local.revision - Number(failure === "stale revision"), { reason: "fence_changed" }, 0, 0);
     },
   );
+
+  it.each([
+    ["native authority", { authority: "native" }],
+    ["different mode revision", { modeRevision: 2 }],
+    ["no transition", { transition: undefined }],
+    ["fencing_in", { transition: { ...draining, phase: "fencing_in" } }],
+    ["committed", { transition: { ...draining, phase: "committed" } }],
+    ["aborted", { transition: { ...draining, phase: "aborted" } }],
+    ["different operation", { transition: { ...draining, operation_id: "foreign-operation" } }],
+  ] satisfies [string, NonNullable<Parameters<typeof fixture>[2]>][])(
+    "refuses a pending native transition at live authority: %s", async (_label, overrides) => {
+      const x = await pendingFixture([], overrides);
+      const record = await settleCutover(x.fence);
+      await expectRefusal(x, record.revision, { reason: "transition_changed" }, 0, 0);
+    },
+  );
+
+  it.each([
+    ["absent begin", { status: "absent" }],
+    ["malformed committed begin", committed({ ...begin, phase: "committed" })],
+    ["different transition", committed({ ...begin, transition_id: otherTransition })],
+    ["different deadline", committed({ ...begin, drain_deadline_ms: begin.drain_deadline_ms + 1 })],
+    ["different digest", committed({ ...begin, manifest_digest: digest })],
+    ["wrong begin phase", committed({ ...begin, phase: "fencing_in" })],
+    ["count over the frozen maximum", committed({ ...begin, manifest_count: 5888 })],
+  ] satisfies [string, KernelV03Result<"operation.lookup">][])(
+    "refuses a pending native transition at begin evidence: %s", async (_label, lookup) => {
+      const x = await pendingFixture([], { lookup });
+      const record = await settleCutover(x.fence);
+      await expectRefusal(x, record.revision, { reason: "manifest_mismatch" }, 1, 0);
+    },
+  );
+
+  it.each([
+    ["transition", { transition_id: otherTransition }],
+    ["phase", { phase: "fencing_in" }],
+    ["direction", { to: "kernel" }],
+    ["count", { manifest_count: 3 }],
+    ["recorded field", { recorded: 0 }],
+    ["state order", { items: [message] }],
+  ] satisfies [string, Partial<ManifestPage>][])(
+    "discards a partial set when the second manifest page changes %s", async (_label, patch) => {
+      const x = await pendingFixture([page, { ...lastPage, ...patch }]);
+      const record = await settleCutover(x.fence);
+      await expectRefusal(x, record.revision, { reason: "manifest_mismatch" }, 1, 2);
+    },
+  );
+
+  it("discards a partial set when the control revision changes after a page", async () => {
+    const x = await pendingFixture();
+    const record = await settleCutover(x.fence);
+    const request = x.connection.request.bind(x.connection);
+    const originalRevision = x.fence.controlRevision.bind(x.fence);
+    let changed = false;
+    vi.spyOn(x.fence, "controlRevision").mockImplementation(() => originalRevision() + Number(changed));
+    const connection: KernelV03Connection = { ...x.connection, async request(method, params) {
+      const reply = await request(method, params);
+      if (method === "swarm.mode.manifest") changed = true;
+      return reply;
+    } };
+    await expectRefusal({ ...x, connection }, record.revision, { reason: "manifest_mismatch" }, 1, 1);
+  });
+
+  it("discards the verified set if the durable fence advances during paging", async () => {
+    const x = await pendingFixture();
+    const record = await settleCutover(x.fence);
+    const request = x.connection.request.bind(x.connection);
+    let pages = 0;
+    const connection: KernelV03Connection = { ...x.connection, async request(method, params) {
+      const reply = await request(method, params);
+      if (method === "swarm.mode.manifest" && ++pages === 2) {
+        await x.fence.advance(record.revision, { phase: "awaiting_receipt" });
+      }
+      return reply;
+    } };
+    await expect(readPendingNativeTransition(x.fence, connection, record.revision)).rejects.toMatchObject({ reason: "fence_changed" });
+    expect(pages).toBe(2);
+    await expect(x.fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt", revision: record.revision + 1 });
+    await expect(x.gate.pending(x.fence)).resolves.toBeUndefined();
+  });
+
+  it("surfaces protocol_error when the peer closes with the second page unanswered", async () => {
+    const x = await pendingFixture([page, "abort"]);
+    const record = await settleCutover(x.fence);
+    await expectRefusal(x, record.revision, { code: "protocol_error" }, 1, 2);
+  });
 
   it("preserves the closed-transition refusal for hand-back recovery", async () => {
     const x = await fixture(true);
