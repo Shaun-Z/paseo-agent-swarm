@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { missing, privateDirectory, privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked, type DriverAttachment, type DriverLease } from "./attachment";
+import type { DrainPermit } from "./drain-permit";
 import type { FenceStore } from "./fence-store";
 import { assertReleaseQuiesced, finishEffectRelease, hasReleaseReceipt, releaseRecoveryTarget, type ApprovedRelease } from "./effect-release";
 import type { WorkerGeneration } from "./generation";
@@ -197,6 +198,8 @@ export class EffectGate {
     attachment: DriverAttachment;
     lease: DriverLease;
     claim: NativeClaim;
+    /** Required while a hand-back is open. Without it, only a stable kernel-primary fence admits an effect. */
+    drain?: DrainPermit;
     /** Attest the exact lease identity, native binding and control revision from the caller's current state. */
     isCurrent: (claim: NativeClaim) => boolean;
     prepare?: () => Promise<void>;
@@ -204,7 +207,7 @@ export class EffectGate {
     invoke: () => Promise<NativeResult<T>>;
     report: (result: NativeResult<T>, attachment: DriverAttachment) => Promise<void>;
   }): Promise<T> {
-    const { fence, attachment } = options;
+    const { fence, attachment, drain } = options;
     const claim = Object.freeze(claimRecord.parse(options.claim));
     if (attachment.worker.installation !== fence.scope.installation || attachment.nodeId !== fence.scope.nodeId ||
         attachment.swarmId !== fence.scope.swarmId || attachment.kernelHome !== fence.scope.kernelHome) {
@@ -216,7 +219,8 @@ export class EffectGate {
         const record = await fence.read();
         // The durable fence is a floor. checkAuthority also checks the exact
         // current placement so a valid post-Restore claim can use a newer revision.
-        if (record.phase !== "stable" || record.mode !== "kernel_primary" || record.revision !== claim.fenceRevision ||
+        const admitted = drain ? drain.allows(record, claim) : record.phase === "stable" && record.mode === "kernel_primary";
+        if (!admitted || record.revision !== claim.fenceRevision ||
             record.revisions.placement > claim.placementRevision || record.revisions.mode !== attachment.modeRevision ||
             record.revisions.driver > attachment.driverEpoch || record.revisions.worker > attachment.worker.number ||
             record.revisions.control > claim.controlRevision) throw new EffectsBlocked("fence_changed");
@@ -256,7 +260,7 @@ export class EffectGate {
       }
       try {
         await options.prepare?.();
-        await attachment.checkAuthority(claim.placementRevision);
+        await attachment.checkAuthority(claim.placementRevision, drain);
         await options.revalidate?.();
         await check();
         if ((await this.pending(fence))?.journalId !== reserved.journalId) throw new EffectsBlocked("journal_changed");

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { KernelClientError, type KernelV03Connection, type KernelV03Method, type KernelV03Params, type KernelV03Result } from "../kernel-client";
+import type { DrainPermit } from "./drain-permit";
 import type { WorkerGeneration } from "./generation";
 
 const revoked = new Set(["not_attached", "attachment_revoked", "stale_worker", "epoch_advanced"]);
@@ -114,14 +115,17 @@ export class DriverAttachment {
     return granted.expiresAt;
   }
 
-  async checkAuthority(placementRevision: number) {
+  async checkAuthority(placementRevision: number, drain?: DrainPermit) {
     const { record } = await this.request("swarm.mode.get", { swarm_id: this.swarmId });
     if (record.driver_epoch !== this.driverEpoch || record.worker_generation !== this.worker.number ||
         record.mode_revision !== this.modeRevision) {
       this.revoke("epoch_advanced");
       this.assertLive();
     }
-    if (record.authority !== "kernel" || record.transition || record.placement_revision !== placementRevision) {
+    const { transition } = record;
+    const expected = drain ? transition?.phase === "draining_out" && transition.transition_id === drain.transitionId &&
+      transition.operation_id === drain.operationId : !transition;
+    if (record.authority !== "kernel" || !expected || record.placement_revision !== placementRevision) {
       throw new EffectsBlocked("authority_changed");
     }
   }

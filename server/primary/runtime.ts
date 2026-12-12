@@ -12,6 +12,7 @@ import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } f
 import { missing, privateDirectory } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
 import { EffectGate } from "./effect-gate";
+import type { DrainHost, DrainResult } from "./drain";
 import { processIdentity } from "./effect-release";
 import { assertNativeReady, enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
 import { FenceInstallationMismatch, FenceStore, type FenceRecord } from "./fence-store";
@@ -25,7 +26,9 @@ type Purpose = "reset" | "cutover" | "handback";
 type Target = { workspaceId: string } | { key: string };
 type Trusted = { connection: KernelV03Connection; fence: FenceStore; worker: WorkerGeneration;
   values: PrimarySettingsValues; paths: ShadowPaths };
-type TransitionWork<T> = (planner: PrimaryTransition, connection: KernelV03Connection) => Promise<T>;
+/** Deliver the open manifest of a hand-back that has begun. It opens and closes its own Driver connection. */
+type Drain = (revision: number, host: DrainHost) => Promise<DrainResult>;
+type TransitionWork<T> = (planner: PrimaryTransition, connection: KernelV03Connection, drain: Drain) => Promise<T>;
 type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => Promise<ResetHost | undefined>;
 
 // Activation requires a later change. There is no setting or environment override.
@@ -124,15 +127,12 @@ export class PrimaryRuntime {
   }
 
   async beforeReset(workspaceId: string, paseo: Api, memberId?: string): Promise<{ agentId: string } | undefined> {
-    return this.#withFence({ workspaceId }, paseo, "reset", async ({ connection, fence, worker, values, paths }) => {
+    return this.#withFence({ workspaceId }, paseo, "reset", async trusted => {
+      const { connection, fence, worker } = trusted;
       if (!primaryActivationEnabled || !memberId || !this.resolveResetHost) throw new PrimaryUnavailable("reset_not_wired");
       const host = await this.resolveResetHost(paseo, workspaceId, memberId);
       if (!host || host.target.workspaceRef !== workspaceId) throw new PrimaryUnavailable("reset_not_wired");
-      const { kernelHome, nodeId } = fence.scope;
-      const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo,
-        values.binaryPath, values.binarySha256, values.driverTokenPath);
-      const driver = new KernelClient({ kernelHome, role: "driver", token, versions: ["0.3"],
-        expectedNodeId: nodeId, capabilities: ["lifecycle"] });
+      const driver = await this.#driver(trusted, paseo);
       try {
         return await this.#operations(fence, worker).reset(connection, await driver.openV03(), worker, memberId, host);
       } finally { driver.close(); }
@@ -152,8 +152,19 @@ export class PrimaryRuntime {
   }
 
   private async runTransition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
-    return this.#withFence(target, paseo, purpose,
-      ({ connection, fence, worker }) => work(this.#operations(fence, worker).transition, connection));
+    return this.#withFence(target, paseo, purpose, async trusted => {
+      const { connection, fence, worker } = trusted;
+      const operations = this.#operations(fence, worker);
+      return work(operations.transition, connection, async (revision, host) =>
+        operations.drain(connection, await this.#driver(trusted, paseo), worker, revision, host));
+    });
+  }
+
+  async #driver({ fence, values, paths }: Trusted, paseo: Api) {
+    const { kernelHome, nodeId } = fence.scope;
+    const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo,
+      values.binaryPath, values.binarySha256, values.driverTokenPath);
+    return new KernelClient({ kernelHome, role: "driver", token, versions: ["0.3"], expectedNodeId: nodeId, capabilities: ["lifecycle"] });
   }
 
   #gateFor(worker: WorkerGeneration) {

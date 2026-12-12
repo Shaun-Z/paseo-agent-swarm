@@ -6,6 +6,7 @@ import { wireV03 } from "../kernel-client/wire-v03";
 import { missing, privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked, sessionBindingKey, type DriverAttachment } from "./attachment";
 import { contentDigest, type ContentBundles, type PublicationFile } from "./content-bundles";
+import type { DrainPermit } from "./drain-permit";
 import type { EffectGate, NativeClaim, NativeResult } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
 
@@ -61,7 +62,7 @@ export interface NativeIntentAdapter {
 
 export type IntentExecution =
   | { state: "idle" }
-  | { state: "completed" | "refused" | "paused"; intentId?: string; reason?: string; kernelState?: IntentState; binding?: Binding };
+  | { state: "completed" | "refused" | "uncertain" | "paused"; intentId?: string; reason?: string; kernelState?: IntentState; binding?: Binding };
 
 const completion = z.discriminatedUnion("method", [
   z.strictObject({ method: z.literal("session.bind"), params: wireV03["session.bind"].params }),
@@ -148,13 +149,16 @@ export class IntentExecutor {
   constructor(readonly fence: FenceStore, private readonly gate: EffectGate, private readonly bundles: ContentBundles,
     private readonly adapter: NativeIntentAdapter, private readonly currentTarget: (intent: Readonly<Intent>) => IntentTarget | undefined) {}
 
-  async runNext(attachment: DriverAttachment): Promise<IntentExecution> {
+  async runNext(attachment: DriverAttachment, drain?: DrainPermit): Promise<IntentExecution> {
     let intentId: string | undefined;
+    let leased: Intent | undefined;
+    let started = false;
     try {
       const fence = await this.fence.read();
       if (attachment.swarmId !== fence.scope.swarmId || attachment.nodeId !== fence.scope.nodeId ||
           attachment.kernelHome !== fence.scope.kernelHome || attachment.worker.installation !== fence.scope.installation ||
-          fence.phase !== "stable" || fence.mode !== "kernel_primary" || fence.revisions.mode !== attachment.modeRevision) {
+          (drain ? fence.phase !== "blocking" || fence.revision !== drain.revision : fence.phase !== "stable") ||
+          fence.mode !== "kernel_primary" || fence.revisions.mode !== attachment.modeRevision) {
         throw new EffectsBlocked("fence_changed");
       }
       if (await this.gate.pending(this.fence)) throw new EffectsBlocked("pending_effect");
@@ -166,6 +170,17 @@ export class IntentExecutor {
       }
       const intent = Object.freeze(structuredClone(lease));
       intentId = intent.intent_id;
+      leased = intent;
+      if (drain && !drain.covers("intent", intentId)) throw new EffectsBlocked("manifest_mismatch");
+      if (drain && intent.kind === "workspace" && intent.outcome_unknown &&
+          (await this.adapter.lookup(intent.replay_key)).state !== "not_attempted") {
+        // An earlier attempt may have run. This drain starts nothing, so there is no local effect to record.
+        leased = undefined;
+        const { state } = await attachment.request("driver.intent_report", { intent_id: intentId, lease_epoch: intent.lease_epoch,
+          outcome: { kind: "uncertain" } });
+        if (state !== "uncertain") throw new EffectsBlocked("completion_unconfirmed");
+        return { state, intentId, reason: "earlier_outcome_unknown", kernelState: state };
+      }
       const target = this.currentTarget(structuredClone(intent));
       if (!target || !matchesTarget(intent, target)) throw new EffectsBlocked("target_changed");
       const authorizedTarget = structuredClone(target);
@@ -175,14 +190,14 @@ export class IntentExecutor {
         kind: "intent", claimId: intentId, operationId, leaseEpoch: intent.lease_epoch, requestKey: intent.replay_key,
         nativeHandle: intent.binding?.agent_id ?? authorizedTarget.member?.binding?.agent_id ?? intent.replay_key,
         expectedBinding: intent.expected_session ? sessionBindingKey(intent.expected_session) : intent.replay_key,
-        expiresAt: attachment.claimDeadline(lease), fenceRevision: fence.revision,
+        expiresAt: Math.min(attachment.claimDeadline(lease), drain?.deadline ?? Infinity), fenceRevision: fence.revision,
         controlRevision: this.fence.controlRevision(), placementRevision: authorizedTarget.placementRevision,
       };
       let command: NativeIntentCommand;
       let preparedOutcome: NativeIntentOutcome | undefined;
       let kernelState: IntentState | undefined;
       const executed = await this.gate.run({
-        fence: this.fence, attachment, lease, claim,
+        fence: this.fence, attachment, lease, claim, drain,
         isCurrent: () => {
           const current = this.currentTarget(structuredClone(intent));
           return !!current && matchesTarget(intent, current) && targetKey(current) === targetKey(authorizedTarget);
@@ -195,6 +210,11 @@ export class IntentExecutor {
               live.asOf.policy_revision !== authorizedTarget.policyRevision) throw new EffectsBlocked("intent_stale");
         },
         prepare: async () => {
+          if (drain && intent.kind === "workspace") {
+            // Its completion would raise the placement revision, and the kernel would then refuse every commit.
+            preparedOutcome = await this.#decline(intent, "switch_in_progress");
+            return;
+          }
           try {
             command = { intent, requestKey: intent.replay_key, fingerprint, target: authorizedTarget, ...await this.#content(intent) };
           } catch {
@@ -213,6 +233,7 @@ export class IntentExecutor {
           }
         },
         invoke: async (): Promise<NativeResult<{ outcome: NativeIntentOutcome; completion: Completion }>> => {
+          started = true;
           let outcome = preparedOutcome ?? await this.#invoke(command!);
           let next = this.#completion(intent, operationId, outcome);
           if (!next) {
@@ -247,6 +268,12 @@ export class IntentExecutor {
       return { state: "completed", intentId, kernelState,
         ...(executed.outcome.kind === "bound" && { binding: executed.outcome.binding }) };
     } catch (error) {
+      if (drain && leased && !started && !await this.gate.pending(this.fence).catch(() => true)) {
+        // Nothing ran. Return the lease so that it does not lapse into an uncertain outcome. A missing marker alone would
+        // not prove that: the gate removes the marker of a finished effect and can still fail after that.
+        await attachment.request("driver.intent_report", { intent_id: leased.intent_id, lease_epoch: leased.lease_epoch,
+          outcome: { kind: "refused", retryable: true, reason: "not_attempted" } }).catch(() => {});
+      }
       return { state: "paused", ...(intentId && { intentId }), reason: refusal(error) };
     }
   }

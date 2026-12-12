@@ -175,9 +175,11 @@ export class PrimaryTransition {
             (local.commitRequest?.transitionId !== transition_id || local.commitRequest.paramsDigest !== paramsDigest))) {
         throw new EffectsBlocked("fence_changed");
       }
+      let drainDeadline: number | undefined;
       if (local.plan.target !== "kernel_primary") {
         const verified = await readPendingNativeTransition(this.fence, connection, revision);
         if (verified.begin.transition_id !== params.transition_id) throw new EffectsBlocked("transition_changed");
+        drainDeadline = verified.begin.drain_deadline_ms;
       } else {
         const { record } = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
         if (record.transition?.phase !== "fencing_in" || record.transition.transition_id !== params.transition_id ||
@@ -189,6 +191,13 @@ export class PrimaryTransition {
         await this.fence.advance(revision, { phase: "awaiting_receipt", commitRequest: { transitionId: transition_id, paramsDigest } });
       }
       await this.#local(connection, local.phase === "settling" ? revision + 1 : revision);
+      if (drainDeadline !== undefined && Date.now() < drainDeadline &&
+          (await connection.request("swarm.status", { swarm_id: this.fence.scope.swarmId })).attached) {
+        // A worker in another process may have read the fence before it left `blocking`. Every worker attaches before it
+        // reads, so the kernel still shows that one here. The deadline only ends this wait: claims expire before a native
+        // call starts, so a call may still be running after it. Quiescence of another worker needs its own proof.
+        throw new EffectsBlocked("driver_not_quiesced");
+      }
       await connection.request("swarm.mode.commit", params);
       return this.fence.recover(connection);
     });

@@ -1,6 +1,7 @@
-import type { KernelV03Connection } from "../kernel-client";
+import type { KernelClient, KernelV03Connection } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, sessionBindingKey } from "./attachment";
 import { ContentBundles, contentDigest } from "./content-bundles";
+import { drainManifest, type DrainHost } from "./drain";
 import type { EffectGate } from "./effect-gate";
 import type { EnrolmentPorts } from "./enrolment";
 import type { FenceStore } from "./fence-store";
@@ -17,20 +18,31 @@ export type ResetHost = {
 
 export class ManagedPrimary {
   #resetting = false;
+  #draining = false;
   readonly transition: PrimaryTransition;
   readonly #retention: JournalRetention;
 
   constructor(private readonly fence: FenceStore, private readonly gate: EffectGate, enrolment?: EnrolmentPorts) {
-    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting, enrolment);
+    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting && !this.#draining, enrolment);
     this.#retention = new JournalRetention(gate);
   }
 
   async reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,
     memberId: string, host: ResetHost) {
     if (this.#resetting) throw new EffectsBlocked("reset_in_progress");
+    if (this.#draining) throw new EffectsBlocked("drain_in_progress");
     this.#resetting = true;
     try { return await this.#reset(operator, driver, worker, memberId, host); }
     finally { this.#resetting = false; }
+  }
+
+  /** Run between `begin` and `prepareHandback`. Call it again after a lost connection or with a newer worker. */
+  async drain(operator: KernelV03Connection, driver: Pick<KernelClient, "openV03" | "close">, worker: WorkerGeneration,
+    revision: number, host: DrainHost) {
+    if (this.#resetting || this.#draining) throw new EffectsBlocked(this.#draining ? "drain_in_progress" : "reset_in_progress");
+    this.#draining = true;
+    try { return await drainManifest({ fence: this.fence, gate: this.gate, operator, driver, worker, revision, host }); }
+    finally { this.#draining = false; }
   }
 
   async #reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,

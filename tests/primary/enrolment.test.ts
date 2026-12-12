@@ -49,6 +49,7 @@ async function kernel(primary: boolean) {
   const operations = new Map<string, { status: "committed"; params_digest: string; result: Record<string, unknown> }>();
   let header: HandbackPage["header"] | undefined;
   let begun: Authority | undefined;
+  const attached = { value: false };
   let changeHandback: ((page: HandbackPage) => void) | undefined;
   let definitionDigest = digest;
   let policyDigest = digest;
@@ -98,6 +99,10 @@ async function kernel(primary: boolean) {
           as_of: { mode_revision: record.mode_revision, policy_revision: state.policy_revision, lineage_revision: state.lineage_revision,
             placement_revision: record.placement_revision, driver_epoch: record.driver_epoch, read_at_ms: 1 },
         } });
+        case "swarm.status": return connection.reply({ id: frame.id, result: { ...state, providers: [], members: [],
+          intents: { pending: 0, dispatching: 0, uncertain: 0 }, attached: attached.value,
+          as_of: { mode_revision: record.mode_revision, policy_revision: state.policy_revision, lineage_revision: state.lineage_revision,
+            placement_revision: record.placement_revision, driver_epoch: record.driver_epoch, read_at_ms: 1 } } });
         case "swarm.mode.abort":
           if (!record.transition) return refuse("transition_closed");
           delete record.transition;
@@ -155,7 +160,7 @@ async function kernel(primary: boolean) {
       }
     },
   });
-  return { peer, state, operations,
+  return { peer, state, operations, attached,
     lose(method: string, committed: boolean) { lose = { method, committed }; },
     refuseOnce(method: string) { refuseNext = method; },
     async restart() {
@@ -483,6 +488,48 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     await expect(x.planner.finish(connection, record.revision, verified)).rejects.toMatchObject({ reason: "handback_mismatch" });
     await expect(x.fence.read()).resolves.toEqual(record);
     expect(x.enrolment.store.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["before", "after"] as const)("with a Driver still attached %s the drain deadline, decides whether the commit may go out", async moment => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("settling");
+    x.attached.value = true;
+    if (moment === "after") {
+      // The wait is bounded. This does not prove that the other worker has stopped.
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now + 60_000);
+      onTestFinished(() => { vi.restoreAllMocks(); });
+      await expect(x.planner.commit(connection, record.revision, x.commitParams)).resolves.toMatchObject({ state: "reconciling" });
+      return;
+    }
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ reason: "driver_not_quiesced" });
+    expect(x.state.record.authority).toBe("kernel");
+    x.attached.value = false;
+    await expect(x.planner.commit(connection, record.revision + 1, x.commitParams)).resolves.toMatchObject({ state: "reconciling" });
+  });
+
+  it("stays closed after a placement change, because the restart it needs is not possible yet", async () => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance("settling");
+    x.state.record.placement_revision++;
+    const refused = { reason: "handback_restart_required" };
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject(refused);
+    await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject(refused);
+    expect(x.peer.received[0]!.frames.filter(frame => frame.method === "swarm.mode.commit")).toEqual([]);
+    await x.planner.abort(connection, record.revision, "placement changed");
+    expect(x.state.record).not.toHaveProperty("transition");
+
+    // Today's gap: the local fence cannot adopt the new placement, so nothing reopens and no new hand-back can begin.
+    const before = await snapshot(x.fence);
+    for (const planner of [x.planner, x.open().planner]) {
+      await expect(planner.cancel(connection, record.revision)).rejects.toMatchObject({ reason: "transition_changed" });
+    }
+    await expect(x.planner.plan(connection, record.revision, { ...x.plan(), operationId: "second-hand-back" }, x.barrier)).rejects.toThrow();
+    expect(await snapshot(x.fence)).toEqual(before);
+    // The native guard refuses sends and lifecycle changes while the row carries this flag.
+    expect(x.enrolment.row()).toMatchObject({ primaryFence: true });
+    expect(x.enrolment.store.update).not.toHaveBeenCalled();
+    expect(x.peer.received.flatMap(peer => peer.frames).filter(frame => /^(message|driver)\.|\.commit$/.test(frame.method))).toEqual([]);
   });
 
   it("resumes an unanswered drain commit only for the same transition, policy and floors", async () => {

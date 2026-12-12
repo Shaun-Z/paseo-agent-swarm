@@ -170,6 +170,11 @@ export async function readPendingNativeTransition(fence: FenceStore, connection:
       transition?.phase !== "draining_out" || transition.operation_id !== record.plan.operationId) {
     throw new EffectsBlocked("transition_changed");
   }
+  // The commit repeats begin's placement revision, so the kernel refuses every retry. This hand-back needs an abort and a
+  // new begin, but that restart is not possible yet: `cancel` requires the planned placement revision, and the runtime
+  // refuses a changed Workspace reference before it even reaches abort. The Swarm stays closed until the fence and its
+  // row can adopt a placement that the kernel reports and the host confirms. This blocks activation.
+  if (live.record.placement_revision !== record.plan.expected.placement) throw new EffectsBlocked("handback_restart_required");
   const lookup = await connection.request("operation.lookup", { method: "swarm.mode.begin", operation_id: record.plan.operationId });
   const begin = lookup.status === "committed" ? wireV03["swarm.mode.begin"].result.safeParse(lookup.result) : undefined;
   if (!begin?.success || begin.data.transition_id !== transition.transition_id ||

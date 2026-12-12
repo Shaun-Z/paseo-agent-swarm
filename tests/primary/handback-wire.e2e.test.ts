@@ -5,9 +5,13 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection, type KernelV03Params } from "../../server/kernel-client";
+import { AttachmentManager } from "../../server/primary/attachment";
 import { contentDigest } from "../../server/primary/content-bundles";
+import type { DrainHost } from "../../server/primary/drain";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
+import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
+import { ManagedPrimary } from "../../server/primary/managed";
 import { onlineConsumerOperationId } from "../../server/primary/online-handback";
 import { hostClock } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
@@ -52,12 +56,12 @@ async function cutover() {
   const committed = await planner.commit(operator, settled.revision, { ...commit, transition_id: transition.transition_id });
   if (committed.state !== "reconciling") throw new Error(`The fixture cutover ended ${committed.state}.`);
   await planner.finish(operator, committed.record.revision, async () => true);
-  return { ...x, passphrase, enrolment, scope, open };
+  return { ...x, passphrase, enrolment, scope, root, open };
 }
 type Cutover = Awaited<ReturnType<typeof cutover>>;
 
-/** Begin the drain and stop at `settling`, with every revision taken from one live review. */
-async function drain(x: Cutover, drainTimeoutMs: number) {
+/** Begin the drain with every revision taken from one live review. Nothing is delivered yet. */
+async function startDrain(x: Cutover, drainTimeoutMs: number) {
   const { operator, swarm } = x;
   const { fence, planner } = x.open();
   const mode = await operator.request("swarm.mode.get", swarm);
@@ -80,8 +84,52 @@ async function drain(x: Cutover, drainTimeoutMs: number) {
   }, { closedAt, deadline: closedAt + 60_000 });
   await approve(x, "swarm.mode.begin", begin, x.passphrase);
   const begun = await planner.begin(operator, blocked.revision, begin);
-  const settling = await planner.prepareHandback(operator, blocked.revision, digest);
-  return { fence, planner, expected, begun, settling, commit: { ...commit, transition_id: begun.transition_id } };
+  return { fence, planner, expected, begun, revision: blocked.revision, commit: { ...commit, transition_id: begun.transition_id } };
+}
+
+/** Begin the drain and stop at `settling`, without a Driver. */
+async function drain(x: Cutover, drainTimeoutMs: number) {
+  const started = await startDrain(x, drainTimeoutMs);
+  return { ...started, settling: await started.planner.prepareHandback(x.operator, started.revision, digest) };
+}
+
+/** Bind both members and queue messages for `worker` through a Driver that is gone before the drain begins. */
+async function queueMessages(x: Cutover, count: number) {
+  const { operator, swarm } = x;
+  await initializeWorkerGenerations(x.root, x.scope.installation);
+  const worker = (await WorkerGeneration.start(x.root, x.enrolment.control()))!;
+  const create: KernelV03Params<"policy.commit"> = {
+    ...swarm, expected_revision: (await operator.request("swarm.mode.get", swarm)).policy_revision, operation_id: "fixture-create-members",
+    policy, digest, plan: policy.members.map(({ member_id }) => ({ action: "create", member_id, launch_digest: digest, prompt_digest: digest,
+      replay_key: `create-${member_id}` })),
+  };
+  await approve(x, "policy.commit", create, x.passphrase);
+  await operator.request("policy.commit", create);
+  const mode = await operator.request("swarm.mode.get", swarm);
+  const before = x.openDriver();
+  const attachment = await new AttachmentManager(worker, x.scope.nodeId, () => before.openV03()).attach(swarm.swarm_id, mode.record.mode_revision);
+  const sessions = new Map<string, { session_id: string; epoch: number }>();
+  for (const intent of (await attachment.request("driver.intents", { ...swarm, max: 2 })).intents) {
+    const bound = await attachment.request("session.bind", { ...swarm, member_id: intent.member_id!, intent_id: intent.intent_id,
+      binding: { kind: "paseo", agent_id: `agent-${intent.member_id}` }, operation_id: `bind-${intent.member_id}` });
+    sessions.set(intent.member_id!, bound.session);
+  }
+  for (let index = 1; index <= count; index++) {
+    await attachment.request("message.send", { ...swarm, from: sessions.get("lead")!, to: "worker", idempotency_key: `queued-${index}`,
+      thread_id: "drain", summary: `Queued message ${index}`, body: "Disposable fixture message" });
+  }
+  before.close();
+  return { worker, sessions };
+}
+
+/** An idle `worker` session and no intents. */
+function drainHost(session: { session_id: string; epoch: number }, send: DrainHost["messages"]["send"]): DrainHost {
+  const unexpected = async () => { throw new Error("The fixture has no intents to run."); };
+  return {
+    messages: { verify: async () => true, send }, target: () => undefined,
+    intents: { verify: unexpected, execute: unexpected, lookup: unexpected },
+    occupancy: async () => [{ session, state: "idle" }],
+  };
 }
 
 const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : operatorPtySkipReason;
@@ -100,6 +148,66 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     expect(record.handback.header).not.toHaveProperty("operation_id");
     await expect(planner.finish(x.operator, committed.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
     expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  }, 60_000);
+
+  it("delivers the queued messages during the drain and hands them back as delivered", async () => {
+    const x = await cutover();
+    const { operator } = x;
+    const { worker, sessions } = await queueMessages(x, 2);
+
+    const { fence, begun, commit, revision } = await startDrain(x, 60_000);
+    expect(begun.manifest_count).toBe(2);
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
+    const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
+    const drained = managed.drain(operator, x.openDriver(), worker, revision, drainHost(sessions.get("worker")!, send));
+    await expect(drained).resolves.toEqual({ state: "drained", open: [], uncertain: [], failed: [], unlisted: [] });
+    expect(send.mock.calls.map(([command]) => [command.message.summary, command.recipient.binding.agent_id])).toEqual(
+      [["Queued message 1", "agent-worker"], ["Queued message 2", "agent-worker"]]);
+
+    // Nothing is left, so the commit goes out long before the deadline.
+    const settling = await managed.transition.prepareHandback(operator, revision, digest);
+    const committed = await managed.transition.commit(operator, settling.revision, commit);
+    expect(Date.now()).toBeLessThan(begun.drain_deadline_ms);
+    if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+    const { handback } = await managed.transition.consumeHandback(operator, committed.record.revision);
+    expect(handback.deliveries.map(item => item.state)).toEqual(Array(2).fill({ before: "queued", after: "handed_off" }));
+    expect(send).toHaveBeenCalledTimes(2);
+  }, 60_000);
+
+  it("returns a message of a Swarm that never switched but shares the Driver credential", async () => {
+    const x = await cutover();
+    const { operator } = x;
+    // The Operator has a passphrase by now, so each of these writes needs its approval.
+    const register: KernelV03Params<"swarm.register"> = { locator: "foreign-project", team_id: "foreign", operation_id: "foreign-register",
+      registration: { project_ref: "foreign-project", workspace_ref: "foreign-workspace", team_title: "Foreign fixture" } };
+    await approve(x, "swarm.register", register, x.passphrase);
+    const foreign = { swarm_id: (await operator.request("swarm.register", register)).swarm_id };
+    const baseline: KernelV03Params<"policy.commit"> = { ...foreign, expected_revision: 0, digest, policy, operation_id: "foreign-baseline" };
+    await approve(x, "policy.commit", baseline, x.passphrase);
+    await operator.request("policy.commit", baseline);
+    const other = x.openDriver();
+    const connection = await other.openV03();
+    const bind = (member_id: string) => connection.request("session.bind", { ...foreign, member_id,
+      binding: { kind: "paseo", agent_id: `foreign-${member_id}` }, operation_id: `foreign-bind-${member_id}` });
+    const { session: from } = await bind("lead");
+    await bind("worker");
+    // It is admitted first, so the kernel offers it before this Swarm's own message.
+    const { message_id, delivery_id } = await connection.request("message.send", { ...foreign, from, to: "worker", idempotency_key: "foreign",
+      thread_id: "foreign", summary: "Foreign message", body: "Disposable fixture message" });
+    other.close();
+    const { worker, sessions } = await queueMessages(x, 1);
+
+    const { fence, begun, revision } = await startDrain(x, 60_000);
+    expect(begun.manifest_count).toBe(1);
+    const before = await operator.request("message.get", { message_id });
+    expect(before.message.delivery).toMatchObject({ state: "queued", outcome_unknown: false });
+    const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
+    const drained = managed.drain(operator, x.openDriver(), worker, revision, drainHost(sessions.get("worker")!, send));
+    await expect(drained).resolves.toMatchObject({ state: "stalled", reason: "foreign_delivery", open: [{ kind: "message", state: "queued" }],
+      uncertain: [], failed: [], unlisted: [{ item_ref: delivery_id, reason: "foreign_delivery" }] });
+    expect(send).not.toHaveBeenCalled();
+    expect((await operator.request("message.get", { message_id })).message).toEqual(before.message);
   }, 60_000);
 
   it("settles unleased work at the deadline without a Driver, and recovers a lost consume reply across a kernel restart", async () => {
