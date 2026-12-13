@@ -28,6 +28,7 @@ import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
 import { paseoCutoverHost } from "./native-outbox";
 import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
+import { kernelCommand, OfflineKernel } from "./offline-kernel";
 import { mayReloadNow, reloadNextSession, SessionReloads, type ReloadCause, type ReloadChoice } from "./session-reload";
 import { unboundSessions, type StopRequest } from "./stop";
 import { StopClicks, type StopClick } from "./stop-click";
@@ -36,7 +37,7 @@ import type { kernelConfirmRpc, SwitchCheck } from "../../shared/kernel-rpc";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
 import { stopAfterRecordedHandback, stopDuringSwitch, waitingFor, type SwitchStop } from "./switch-stop";
 import { SwitchedSwarm, type NativeStopResult, type SwitchedSwarms, type SwitchStopAnswer } from "./switched";
-import { approveHandback, handBack, settleAuthority, type HandbackResult } from "./handback-run";
+import { approveHandback, finishOffline, handBack, settleAuthority, type HandbackResult } from "./handback-run";
 import { switchToKernel, type RunInput, type CutoverHost, type SwitchResult, type SwitchRunInput, type SwitchStep } from "./switch-run";
 import type { PrimaryTransition } from "./transition";
 import { PrimaryUnavailable } from "./unavailable";
@@ -169,7 +170,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost,
     private readonly enrolmentPorts?: EnrolmentPorts | ((paseo: Api) => EnrolmentPorts), private readonly bindings: (paseo: Api) => SwarmBindings = swarmBindings,
     private readonly log: (line: string) => void = line => console.info(line), private readonly nativeStop?: NativeStop,
-    private readonly cutoverHost: (paseo: Api) => CutoverHost = paseoCutoverHost) {
+    private readonly cutoverHost: (paseo: Api) => CutoverHost = paseoCutoverHost, private readonly offlineCommand: typeof kernelCommand = kernelCommand) {
     if (paths) this.#control = new ControlStore(paths);
   }
 
@@ -658,7 +659,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   /** End the loop before work that needs the Swarm for itself, and keep it off until that work has ended. */
-  async #withoutLoop<T>({ connection, fence, worker }: Trusted, work: (operations: ManagedPrimary) => Promise<T>) {
+  async #withoutLoop<T>({ connection, fence, worker }: Pick<Trusted, "fence" | "worker"> & Partial<Pick<Trusted, "connection">>, work: (operations: ManagedPrimary) => Promise<T>) {
     const { swarmId } = fence.scope;
     const operations = this.#operations(fence, worker);
     if (this.#held.has(swarmId)) throw new EffectsBlocked("transition_in_progress");
@@ -668,7 +669,11 @@ export class PrimaryRuntime implements SwitchedSwarms {
       // `quiesce` ends the loop of this fence.
       const ended = await Promise.all(loops.filter(loop => loop !== operations).map(loop => loop.stopServing(stopLimitMs)));
       if (ended.includes(false)) throw new EffectsBlocked("driver_not_quiesced");
-      if (loops.length) await operations.quiesce(connection, stopLimitMs);
+      if (loops.length) {
+        if (connection) await operations.quiesce(connection, stopLimitMs);
+        // Without a kernel, nothing is attached. Only the native calls of this process count.
+        else if (!await operations.stopServing(stopLimitMs)) throw new EffectsBlocked("driver_not_quiesced");
+      }
       return await work(operations);
     } finally {
       this.#held.delete(swarmId);
@@ -729,8 +734,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
     if (!located) throw new PrimaryUnavailable("fence_missing");
     const cancelled = action === "cancel";
     return this.#oneRun(key, paseo, cancelled, async run => {
-      const open = await this.runTransition("handback", { key }, paseo,
-        (planner, connection, _drain, { fence }) => settleAuthority({ fence, planner, connection }, this.cutoverHost(paseo)));
+      let connected = false;
+      const open = await this.runTransition("handback", { key }, paseo, (planner, connection, _drain, { fence }) => {
+        connected = true;
+        return settleAuthority({ fence, planner, connection }, this.cutoverHost(paseo));
+      }).catch(error => {
+        // Nobody can give up a switch without a kernel. A refusal by a running one is an answer, and the ledger would not help.
+        if (connected || cancelled || !(error instanceof PrimaryUnavailable) || error.reason !== "kernel_unavailable") throw error;
+        return "offline" as const;
+      });
+      if (open === "offline") return this.#finishOffline(run, key, paseo);
       if (!open) throw new PrimaryUnavailable("fence_missing");
       const still = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
       // The switch of another Operator never committed, so it has ended already.
@@ -738,6 +751,33 @@ export class PrimaryRuntime implements SwitchedSwarms {
       return handsBack(open) ? this.#handback(run, key, paseo, { resume: true })
         : this.#switch(run, key, still.row.workspaceId, paseo, { resume: true });
     });
+  }
+
+  /** The kernel does not answer. After a downgrade in the terminal, its ledger has everything that the last steps need. */
+  async #finishOffline(run: ActiveSwitch, key: string, paseo: Api): Promise<HandbackResult> {
+    const trusted = await this.#trustedFence({ key }, paseo, "handback");
+    if (!trusted) throw new PrimaryUnavailable("fence_missing");
+    const { fence, paths, values: { binaryPath, binarySha256 } } = trusted;
+    const { kernelHome } = fence.scope;
+    if (!absolutePath(binaryPath) || !binarySha256 || !/^[a-f0-9]{64}$/.test(binarySha256)) throw new PrimaryUnavailable("kernel_configuration_invalid");
+    await this.#checkPlatform([kernelHome]);
+    const { binding } = await this.#readFence(fence);
+    if (!binding) throw new EffectsBlocked("binding_missing");
+    const kernel = new OfflineKernel(fence.scope, binding.operatorId, { binary: binaryPath,
+      run: this.offlineCommand({ ...paths, kernel: kernelHome }, paseo, { path: binaryPath, sha256: binarySha256 }),
+      signal: AbortSignal.any([run.cancel.signal, this.#stopping.signal]),
+      progress: command => { run.step = { step: "reading", command }; run.since = Date.now(); } });
+    try {
+      const { record } = await kernel.mode();
+      const worker = await this.#workerFor(paths.control, { state: "ready", index: this.#ready() }, record.worker_generation);
+      const result = await this.#withoutLoop({ fence, worker }, operations => finishOffline({ fence, planner: operations.transition, kernel,
+        progress: step => { run.step = step; run.since = Date.now(); } }));
+      this.#nextCopy.delete(key);
+      return result;
+    } finally {
+      this.#forget(fence.scope.swarmId);
+      await this.#resumeClick(key, paseo);
+    }
   }
 
   switchStep(key: string) {
@@ -987,7 +1027,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return this.#snapshot.index;
   }
 
-  async #withFence<T>(target: Target, paseo: Api, purpose: Purpose, work: (trusted: Trusted) => Promise<T>) {
+  /** The row, its fence and the settings, checked on this host alone. Undefined only if the Swarm is not protected. */
+  async #trustedFence(target: Target, paseo: Api, purpose: Purpose) {
     this.#paseo = paseo;
     const settings = await this.settings.read().catch(() => undefined);
     const values = settings?.status === "ready" ? settings.values : undefined;
@@ -1003,7 +1044,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const row = this.#locate(snapshot.index.enrolments, target, purpose);
     if (!row) return;
     if (!values) throw new PrimaryUnavailable("kernel_configuration_invalid");
-    const { kernelHome, binaryPath, binarySha256, operatorTokenPath } = values;
+    const { kernelHome } = values;
     if (!kernelHome) throw new PrimaryUnavailable("kernel_home_not_configured");
     if (!absolutePath(kernelHome)) throw new PrimaryUnavailable("kernel_configuration_invalid");
     try {
@@ -1016,11 +1057,19 @@ export class PrimaryRuntime implements SwitchedSwarms {
     await this.#checkPlatform([this.paths.control]);
 
     const fence = this.#fenceFor(snapshot.index.installation, row, kernelHome, this.paths);
-    const { scope } = fence;
     const present = await lstat(fence.directory).then(() => true, error => {
       if (missing(error) && purpose === "cutover") return false;
       throw new PrimaryUnavailable(missing(error) ? "fence_missing" : "fence_untrusted");
     });
+    return { snapshot, row, values, kernelHome, paths: this.paths, fence, present };
+  }
+
+  async #withFence<T>(target: Target, paseo: Api, purpose: Purpose, work: (trusted: Trusted) => Promise<T>) {
+    const trusted = await this.#trustedFence(target, paseo, purpose);
+    if (!trusted) return;
+    const { snapshot, row, values, kernelHome, paths, fence, present } = trusted;
+    const { binaryPath, binarySha256, operatorTokenPath } = values;
+    const { scope } = fence;
     // A transition may need to repair an interrupted publication or inspect a changed row after it connects.
     const switched = purpose === "reset" || purpose === "serve";
     const record = switched ? await this.#readFence(fence) : undefined;
@@ -1029,7 +1078,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     if (record && record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");
     if (record && (record.mode !== "kernel_primary" || record.release)) throw new PrimaryUnavailable("revision_mismatch");
 
-    const token = await this.#credentials({ ...this.paths, kernel: kernelHome }, paseo, binaryPath, binarySha256, operatorTokenPath);
+    const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo, binaryPath, binarySha256, operatorTokenPath);
     const client = new KernelClient({ kernelHome, role: "operator", token, versions: ["0.3"], expectedNodeId: scope.nodeId });
     try {
       const connection = await openAs("operator", client);
@@ -1060,16 +1109,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
           enrolmentDigest(scope.installation, latest) !== before) throw new PrimaryUnavailable("revision_mismatch");
 
       if (purpose === "cutover" && !this.#worker && !index.enrolments.some(item => item.primaryFence) &&
-          !(await readdir(this.paths.control)).some(name => name.startsWith("fence-"))) {
+          !(await readdir(paths.control)).some(name => name.startsWith("fence-"))) {
         // The first switch on this host. Later, missing records are lost evidence.
-        await provisionWorkerGenerations(this.paths.control, scope.installation);
+        await provisionWorkerGenerations(paths.control, scope.installation);
       }
-      const worker = await this.#workerFor(this.paths.control, { state: "ready", index }, current.worker_generation);
+      const worker = await this.#workerFor(paths.control, { state: "ready", index }, current.worker_generation);
       if (purpose === "cutover") {
         await this.#protect(fence, present, latest, connection, authority, worker);
         await this.#checkProtected(fence, latest.key, connection, worker);
       }
-      return await work({ connection, connect: () => client.openV03(), fence, worker, values, paths: this.paths });
+      return await work({ connection, connect: () => client.openV03(), fence, worker, values, paths });
     } catch (error) {
       if (error instanceof CredentialRejected) {
         this.log(`Swarm ${scope.swarmId}: kernel access failed: the kernel rejected the ${error.role} token`);

@@ -161,7 +161,7 @@ function endedMembers({ handbackDigest, sessions: { receipts, archive, runtimeRe
 /** Decide what a hand-back writes to the native side. */
 export class NativeMirror implements HandbackMirror {
   constructor(private readonly reader: MirrorReader, private readonly writer: MirrorWriter,
-    private readonly lookup: NativeIntentAdapter["lookup"]) {}
+    private readonly lookup: NativeIntentAdapter["lookup"], private readonly log: (line: string) => void = line => console.info(line)) {}
 
   /** Find every problem while the kernel is still in charge. This changes nothing on the native side. */
   async check(fence: FenceStore, connection: KernelV03Connection, row: Row) {
@@ -235,7 +235,9 @@ export class NativeMirror implements HandbackMirror {
     // Native sending opens only after `apply`, so no native message can get a number that the kernel used.
     await this.writer.continueNumbers(row, handback.header.last_origin_seq);
     // Only the Feed needs this, so it never holds up the hand-back.
-    if (!current.done) await endKernelPeriod(fence, handback.header.last_origin_seq).catch(() => {});
+    if (!current.done) await endKernelPeriod(fence, handback.header.last_origin_seq).catch(() => {
+      this.log(`Swarm ${fence.scope.swarmId}: the kernel's messages up to number ${handback.header.last_origin_seq} could not be noted for the Feed. They stay in the kernel.`);
+    });
     if (current.done) return current;
 
     current = await this.#archive(row, current, save);

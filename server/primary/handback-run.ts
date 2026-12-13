@@ -4,6 +4,7 @@ import { KernelClientError } from "../kernel-client";
 import { wireV03 } from "../kernel-client/wire-v03";
 import { ApprovalEnded, approvalWaitMs } from "../shadow/kernel-approval";
 import { EffectsBlocked } from "./attachment";
+import type { Authority } from "./authority";
 import { contentDigest } from "./content-bundles";
 import type { DrainResult } from "./drain";
 import { switchOutcome, type FenceRecord } from "./fence-store";
@@ -226,4 +227,21 @@ export async function settleAuthority({ fence, planner, connection }: Pick<RunIn
     await host.close(row, await planner.settledItems(connection, local.commitRequest.transitionId));
   }
   return planner.takeOver(connection, local.revision);
+}
+
+/**
+ * Finish a downgrade in the terminal while no kernel can run. The user has asked for this. It can be repeated after every
+ * failure: until the native side has everything, the Swarm stays closed.
+ */
+export async function finishOffline(input: Pick<RunInput, "fence" | "planner" | "progress"> & { kernel: Authority }): Promise<HandbackResult> {
+  const { fence, planner, kernel } = input;
+  let local = await fence.read();
+  // After the last step, only the row can still be closed.
+  if (local.phase !== "stable" || local.mode === "kernel_primary") local = await planner.takeOverOffline(kernel, local.revision);
+  else if (!local.release) throw new EffectsBlocked("fence_changed");
+  const handback = handbackOf(local);
+  input.progress({ step: "finishing" });
+  await planner.finish(kernel, local.revision, async () => true);
+  await runsOf(input).remove();
+  return { state: "returned", ...(handback && { handback }) };
 }

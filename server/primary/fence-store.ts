@@ -11,6 +11,7 @@ import { EffectsBlocked } from "./attachment";
 import { cutoverDefinition } from "./definition-copies";
 import { enrolmentBinding, enrolmentDigest, planRowWrite, rowWrite } from "./enrolment";
 import { initializeCompactedIndex } from "./journal-retention";
+import { authorityOf, connectionOf, type AuthoritySource } from "./authority";
 import { onlineHandbackConsumed } from "./online-handback";
 
 const limit = 2 * 1024 * 1024;
@@ -426,12 +427,11 @@ export class FenceStore {
   }
 
   /** Stop All keeps the digest of the definition that this host saved before the commit. Any other new policy has its own. */
-  async #assertPolicyKept(connection: KernelV03Connection, authority: ModeResult, pending: PendingReceipt,
+  async #assertPolicyKept(kernel: AuthoritySource, authority: ModeResult, pending: PendingReceipt,
     committed: Pick<CommitResult, "policy_revision"> | undefined =
       "receipt" in pending && "result" in pending.receipt ? pending.receipt.result : undefined) {
     if (pending.plan.target !== "kernel_primary" || authority.policy_revision === committed?.policy_revision) return;
-    const { digest } = await connection.request("policy.get", { swarm_id: this.scope.swarmId });
-    if (digest !== await cutoverDefinition(this, pending.plan.operationId)) throw new EffectsBlocked("policy_changed");
+    if (await authorityOf(kernel, this.scope.swarmId).policyDigest() !== await cutoverDefinition(this, pending.plan.operationId)) throw new EffectsBlocked("policy_changed");
   }
 
   /** A drain may raise the driver, worker, policy and lineage. Everything that identifies the switch stays exact. */
@@ -453,18 +453,6 @@ export class FenceStore {
     if (!begin?.success || begin.data.transition_id !== record.transition.transition_id ||
         begin.data.manifest_digest !== current.settlement.manifestDigest) return false;
     return (await connection.request("policy.get", { swarm_id: this.scope.swarmId })).digest === policyDigest;
-  }
-
-  /** Save evidence from the pinned CLI only after the restarted kernel reports the same result. */
-  async acceptOffline(expected: number, connection: KernelV03Connection, offline: OfflineReceipt) {
-    const current = await this.read();
-    this.#expectRevision(current, expected);
-    if (!this.#pinned(connection) || current.phase !== "awaiting_receipt") throw new EffectsBlocked("fence_changed");
-    const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
-    if (!matchesOffline(authority, current, offline)) throw new EffectsBlocked("authority_changed");
-    const next: Reconciling = { ...current, revision: expected + 1, phase: "reconciling", receipt: { offline, authority }, reconciled: [] };
-    await this.#next(next, expected);
-    return next;
   }
 
   /** Continue a committed switch of an earlier Operator. The kernel lets only the adopter read the Swarm after `swarm adopt`. */
@@ -491,15 +479,16 @@ export class FenceStore {
   }
 
   /** Save a consumed downgrade that no local plan names. `plan` repeats its request from the kernel's record. */
-  async acceptUnplanned(expected: number, connection: KernelV03Connection, plan: FencePlan, offline: OfflineReceipt) {
+  async acceptUnplanned(expected: number, source: AuthoritySource, plan: FencePlan, offline: OfflineReceipt) {
     const current = await this.read();
     this.#expectRevision(current, expected);
-    if (!this.#pinned(connection)) throw new EffectsBlocked("fence_changed");
-    const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
+    const kernel = authorityOf(source, this.scope.swarmId);
+    if (!this.#pinned(kernel)) throw new EffectsBlocked("fence_changed");
+    const authority = await kernel.mode();
     if (switchOutcome(authority, current)?.kind !== "downgraded") throw new EffectsBlocked("authority_changed");
     const row = this.#protectedRow(), now = this.now();
     const next: Reconciling = { ...this.scopeRecord(expected + 1, "kernel_primary", current.revisions), phase: "reconciling", plan,
-      binding: { version: 1, key: row.key, operatorId: connection.session.principal.id, digest: enrolmentDigest(this.scope.installation, row) },
+      binding: { version: 1, key: row.key, operatorId: kernel.operatorId, digest: enrolmentDigest(this.scope.installation, row) },
       // The stopped kernel was the barrier. Nothing native was settled for a downgrade.
       barrier: { closedAt: now, deadline: now + 1 },
       settlement: { manifestDigest: offline.handbackDigest, quiescenceProof: offline.handbackDigest, dispositions: [] },
@@ -509,23 +498,24 @@ export class FenceStore {
     return next;
   }
 
-  async #verified(expected: number, connection: KernelV03Connection, verify: VerifyMirror) {
+  async #verified(expected: number, source: AuthoritySource, verify: VerifyMirror) {
     const current = await this.read();
     this.#expectRevision(current, expected);
-    if (!this.#pinned(connection) || current.phase !== "reconciling" || !await verify(structuredClone(current))) {
+    const kernel = authorityOf(source, this.scope.swarmId);
+    if (!this.#pinned(kernel) || current.phase !== "reconciling" || !await verify(structuredClone(current))) {
       throw new Error("The local fence has not been reconciled.");
     }
-    const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
+    const authority = await kernel.mode();
     if (!matchesSaved(authority, current)) throw new Error("The kernel fence changed.");
-    await this.#assertPolicyKept(connection, authority, current);
+    await this.#assertPolicyKept(kernel, authority, current);
     if (current.plan.target !== "kernel_primary" && "result" in current.receipt &&
-        !await onlineHandbackConsumed(this.scope, connection, current)) throw new EffectsBlocked("handback_unconsumed");
+        !await onlineHandbackConsumed(this.scope, connectionOf(kernel), current)) throw new EffectsBlocked("handback_unconsumed");
     return { current, authority };
   }
 
   /** Declare every row write a hand-back will make before the first one. */
-  async declarePublication(expected: number, connection: KernelV03Connection, verify: VerifyMirror) {
-    const { current } = await this.#verified(expected, connection, verify);
+  async declarePublication(expected: number, source: AuthoritySource, verify: VerifyMirror) {
+    const { current } = await this.#verified(expected, source, verify);
     const { target } = current.plan;
     if (current.publication || target === "kernel_primary") throw new EffectsBlocked("publication_changed");
     const row = this.#protectedRow();
@@ -537,8 +527,8 @@ export class FenceStore {
     return next;
   }
 
-  async finish(expected: number, connection: KernelV03Connection, verify: VerifyMirror) {
-    const { current, authority } = await this.#verified(expected, connection, verify);
+  async finish(expected: number, source: AuthoritySource, verify: VerifyMirror) {
+    const { current, authority } = await this.#verified(expected, source, verify);
     const { binding, plan, publication } = current;
     if (!binding || (plan.target !== "kernel_primary" && !publication)) throw new EffectsBlocked("publication_missing");
     await this.witness();
@@ -596,10 +586,9 @@ export class FenceStore {
     return { revision, scope: this.scope, mode, revisions };
   }
 
-  #pinned(connection: KernelV03Connection) {
-    return !connection.signal.aborted && connection.session.version === "0.3" &&
-      connection.session.nodeId === this.scope.nodeId && connection.kernelHome === this.scope.kernelHome &&
-      connection.session.principal.kind === "operator";
+  #pinned(source: AuthoritySource) {
+    const { usable, nodeId, kernelHome } = authorityOf(source, this.scope.swarmId);
+    return usable && nodeId === this.scope.nodeId && kernelHome === this.scope.kernelHome;
   }
 
   #expectRevision(value: FenceRecord, expected: number) {

@@ -1,301 +1,299 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { z } from "zod";
 import { downgradeCliV03 } from "../../server/kernel-client/wire-v03";
-import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { contentDigest } from "../../server/primary/content-bundles";
-import { consumeOfflineDowngrade, digestHandback, offlineConsumerOperationId, offlineRecordLimit, type DowngradeRequest, type OfflineDowngradeCli } from "../../server/primary/downgrade";
-import { OfflineDowngradeFiles } from "../../server/primary/downgrade-files";
+import { digestHandback, offlineConsumerOperationId } from "../../server/primary/downgrade";
 import { EffectGate } from "../../server/primary/effect-gate";
-import { PrimaryTransition } from "../../server/primary/transition";
 import { FenceStore } from "../../server/primary/fence-store";
+import { finishOffline } from "../../server/primary/handback-run";
+import { OfflineKernel, receiptBytes, type CommandResult, type OfflineCommand } from "../../server/primary/offline-kernel";
+import type { SwitchStep } from "../../server/primary/switch-run";
+import { PrimaryTransition } from "../../server/primary/transition";
 import { parseTeamConfig } from "../../server/team-config";
-import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
-import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
+import { offlineFixtures, wireFixtures } from "../kernel-client/wire-v03-fixtures";
 import { enrolmentFixture } from "./enrolment-fixture";
 import { fillNearCap } from "./handback-fixture";
 import { everything, expectResult, liveSessions, nativeSide, saveCutover, source, stopped, stoppedRecord, stops } from "./mirror-fixture";
 
 const operatorId = "op_00000000000000000000000001";
-const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
-const digest = (value: Record<string, unknown>) => contentDigest(serializeObject(value, FRAME_MAX, true));
+const digest = contentDigest("fixture");
+const printed = (value: unknown): CommandResult => ({ status: 0, stdout: Buffer.from(`${JSON.stringify(value)}\n`), stderr: "" });
+const refused = (line: string, status = 1): CommandResult => ({ status, stdout: Buffer.alloc(0), stderr: line });
 
-type Handback = z.output<typeof downgradeCliV03.handback_record>["handback"];
+type HandbackRecord = z.output<typeof downgradeCliV03.handback_record>;
+type Handback = HandbackRecord["handback"];
+type Show = z.output<typeof downgradeCliV03.swarm_show_record>;
 
-async function fixture(fill?: (handback: Handback) => void, existingKernelHome?: string) {
+/** A stopped kernel whose ledger holds a downgrade in the terminal. The fence still says that the kernel is in charge. */
+async function fixture(fill?: (handback: Handback) => void) {
   const root = await mkdtemp(join(tmpdir(), "offline-downgrade-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const kernelHome = existingKernelHome ?? join(root, "kernel");
-  if (!existingKernelHome) await mkdir(kernelHome, { mode: 0o700 });
-  const installation = randomUUID();
+  const kernelHome = join(root, "kernel");
+  await mkdir(kernelHome, { mode: 0o700 });
   const { transition_id: _transition, ...saved } = structuredClone(offlineFixtures.record.handback.header);
-  const header: z.output<typeof downgradeCliV03.handback_record>["handback"]["header"] = saved;
-  const request: DowngradeRequest = {
-    swarm_id: header.swarm_id, operation_id: saved.operation_id, native_mode: "shadow",
-    expected_mode_revision: 1, expected_policy_revision: 1, expected_lineage_revision: 1,
-    expected_placement_revision: 1, expected_driver_epoch: 1,
-  };
-  const before = { before: 1, after: 1 };
-  header.revisions = { policy_revision: before, lineage_revision: before, placement_revision: before,
+  const header: Handback["header"] = saved;
+  const same = { before: 1, after: 1 };
+  header.revisions = { policy_revision: same, lineage_revision: { ...same }, placement_revision: { ...same },
     mode_revision: { before: 1, after: 2 }, driver_epoch: { before: 1, after: 2 } };
   const handback: Handback = { ...structuredClone(offlineFixtures.record.handback), header };
   fill?.(handback);
-  const { handback_digest: _old, ...storedHeader } = header;
-  const handbackDigest = fill ? digestHandback(handback) : digest({ ...handback, header: storedHeader });
-  header.handback_digest = handbackDigest;
-  const receipt = { format: 1, receipt_id: header.handback_id, swarm_id: header.swarm_id,
-    operation_id: request.operation_id, handback_digest: handbackDigest };
-  const record = { format: 1, handback, handback_digest: handbackDigest, consumed: null as null | {
-    consumed_at_ms: number; consumer_operation_id: string;
-  } };
-  const scope = { installation, kernelHome, projectRef: "fixture", nodeId: header.node_id, swarmId: header.swarm_id };
+  const record: HandbackRecord = { format: 1, handback, handback_digest: digest, consumed: null };
+  const show: Show = { format: 1,
+    mode: { record: { authority: "native", native_mode: "shadow", mode_revision: 2, driver_epoch: 2, worker_generation: 1, placement_revision: 1 },
+      policy_revision: 1, lineage_revision: 1, last_handback: { handback_id: header.handback_id, handback_digest: digest } },
+    policy: { ...structuredClone(wireFixtures["policy.get"][1]), revision: 1 } };
+  /** Make the digests agree again after a change. */
+  const seal = () => {
+    const value = digestHandback(record.handback);
+    record.handback_digest = header.handback_digest = show.mode.last_handback!.handback_digest = value;
+  };
+  seal();
+
+  const scope = { installation: randomUUID(), kernelHome, projectRef: "fixture", nodeId: header.node_id, swarmId: header.swarm_id };
   const enrolment = enrolmentFixture(scope);
-  const fence = new FenceStore(root, scope, enrolment.control, () => 100);
+  const fence = new FenceStore(root, scope, enrolment.control);
   const revisions = { control: 1, mode: 1, driver: 1, worker: 1, placement: 1, policy: 1, lineage: 1 };
   await fence.initialize("kernel_primary", revisions);
-  await fence.advance(1, { phase: "requested", operatorId, plan: {
-    operationId: request.operation_id, target: "shadow", expected: revisions, approvalExpiresAt: 1000,
-    paramsDigest: digest({ method: "swarm.downgrade", params: request }), policyDigest: handbackDigest,
-    lineageDigest: handbackDigest, differencesDigest: handbackDigest,
-  } });
-  await fence.advance(2, { phase: "blocking", barrier: { closedAt: 100, deadline: 200 } });
-  await fence.advance(3, { phase: "settling", settlement: { manifestDigest: handbackDigest, quiescenceProof: handbackDigest, dispositions: [] } });
-  await fence.advance(4, { phase: "awaiting_receipt" });
 
-  const stopAndQuiesce = vi.fn(async () => true);
-  const downgrade = vi.fn<OfflineDowngradeCli["downgrade"]>(async () => ({ receipt: bytes(receipt), record: bytes(record) }));
-  const consume = vi.fn<OfflineDowngradeCli["consume"]>(async (_scope, _receipt, consumer_operation_id) => {
-    record.consumed = { consumed_at_ms: 100, consumer_operation_id };
-    header.consumed = record.consumed;
-    return bytes(record);
-  });
-  const run = (input: unknown = request) => consumeOfflineDowngrade(fence, 5, input, stopAndQuiesce, { downgrade, consume });
-  return { record, receipt, request, fence, enrolment, stopAndQuiesce, downgrade, consume, run };
-}
-
-it("quiesces the Driver, verifies the receipt and record, and reuses the consume ID after a lost reply", { timeout: 15_000 }, async () => {
-  const x = await fixture();
-  const commit = x.consume.getMockImplementation()!;
-  x.consume.mockImplementationOnce(async (...args) => { await commit(...args); throw new Error("fixture lost reply"); });
-  await expect(x.run()).rejects.toThrow("fixture lost reply");
-  await expect(x.run()).resolves.toMatchObject({ handback_digest: x.receipt.handback_digest, consumed: x.record.consumed });
-  expect(x.stopAndQuiesce.mock.invocationCallOrder[0]).toBeLessThan(x.downgrade.mock.invocationCallOrder[0]!);
-  expect(x.consume.mock.calls[0]).toEqual(x.consume.mock.calls[1]);
-  await expect(x.fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt" });
-});
-
-it("validates the request and refuses to call the CLI without Driver quiescence", { timeout: 15_000 }, async () => {
-  const x = await fixture();
-  await expect(x.run({ ...x.request, expected_mode_revision: "1" })).rejects.toMatchObject({ reason: "invalid_downgrade_request" });
-  await expect(x.run({ ...x.request, expected_mode_revision: 2 })).rejects.toMatchObject({ reason: "fence_changed" });
-  expect(x.stopAndQuiesce).not.toHaveBeenCalled();
-  x.stopAndQuiesce.mockResolvedValueOnce(false);
-  await expect(x.run()).rejects.toMatchObject({ reason: "driver_not_quiesced" });
-  expect(x.downgrade).not.toHaveBeenCalled();
-  expect(x.consume).not.toHaveBeenCalled();
-});
-
-it.each(["invalid receipt", "foreign receipt", "invalid record", "changed record", "foreign consumer"])(
-  "fails closed before consume for %s", { timeout: 15_000 }, async sample => {
-    const x = await fixture();
-    switch (sample) {
-      case "invalid receipt": x.receipt.format = 2; break;
-      case "foreign receipt": x.receipt.operation_id = "foreign"; break;
-      case "invalid record": x.record.format = 2; break;
-      case "changed record": x.record.handback.header.committed_at_ms++; break;
-      case "foreign consumer":
-        x.record.consumed = { consumed_at_ms: 100, consumer_operation_id: "foreign" };
-        x.record.handback.header.consumed = x.record.consumed;
-        break;
-    }
-    const reason = sample.startsWith("invalid") ? "invalid_handback" :
-      sample === "foreign consumer" ? "handback_already_consumed" : "handback_mismatch";
-    await expect(x.run()).rejects.toMatchObject({ reason });
-    expect(x.consume).not.toHaveBeenCalled();
-    await expect(x.fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt" });
-  },
-);
-
-it("says why a record of an earlier kernel without the last number cannot be used", { timeout: 15_000 }, async () => {
-  const x = await fixture();
-  delete (x.record.handback.header as Partial<typeof x.record.handback.header>).last_origin_seq;
-  await expect(x.run()).rejects.toMatchObject({ reason: "handback_number_missing", message: expect.stringContaining("last_origin_seq") });
-  expect(x.consume).not.toHaveBeenCalled();
-  await expect(x.fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt" });
-});
-
-const allowTestStorage = async () => true;
-
-async function fileFixture(fill?: (handback: Handback) => void, kernelHome?: string) {
-  const x = await fixture(fill, kernelHome);
-  const directory = join(x.fence.directory, `offline-handback-${contentDigest(x.request.operation_id).slice(7)}`);
-  await mkdir(directory, { mode: 0o700 });
-  const save = (name: string, value: unknown) => writeFile(join(directory, name), bytes(value), { mode: 0o600 });
-  const request = { format: 1, operator: operatorId, kind: "operation", method: "swarm.downgrade", params: x.request };
-  await save("request.json", request);
-  await save("receipt.json", x.receipt);
-  await save("handback.json", x.record);
-  const consumed = { consumed_at_ms: 100, consumer_operation_id: offlineConsumerOperationId(x.fence.scope, x.request.operation_id) };
-  await save("consumed.json", { ...x.record, consumed, handback: { ...x.record.handback, header: { ...x.record.handback.header, consumed } } });
-  const files = new OfflineDowngradeFiles(x.fence, operatorId, allowTestStorage);
-  const run = () => consumeOfflineDowngrade(x.fence, 5, x.request, x.stopAndQuiesce, files);
-  return { ...x, directory, files, save, run, consumed };
-}
-
-it("reads and verifies the human-produced downgrade and consumption files without a process", { timeout: 15_000 }, async () => {
-  const x = await fileFixture();
-  await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
-  await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
-});
-
-it("keeps the planner offline fence closed when the human CLI produces no verified consumption record",
-  { timeout: 15_000 }, async () => {
-    const peer = await fakeKernel({
-      discovery: { versions: ["0.3"] },
-      hello(frame, connection) {
-        connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0], {
-          version: "0.3", node_id: offlineFixtures.record.handback.header.node_id,
-        }) });
-      },
-      auth(frame, connection) {
-        connection.reply({ id: frame.id, result: { principal: { kind: "operator", id: operatorId }, scopes: [] } });
-      },
-    });
-    const x = await fileFixture(undefined, peer.home);
-    const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
-    const gate = new EffectGate();
-    let quiesced = false;
-    const planner = new PrimaryTransition(x.fence, gate, () => quiesced);
-    const checkpoint = await x.fence.read();
-    const artifact = join(x.directory, "consumed.json");
-    const consumed = await readFile(artifact);
-    await rm(artifact);
-    await expect(planner.offline(operator, 5, x.request)).rejects.toMatchObject({ reason: "driver_not_quiesced" });
-    quiesced = true;
-    await expect(planner.offline(operator, 5, x.request)).rejects.toMatchObject({ reason: "unsafe_handback_files" });
-    await expect(x.fence.read()).resolves.toEqual(checkpoint);
-    await writeFile(artifact, consumed, { mode: 0o600, flag: "wx" });
-    await expect(planner.offline(operator, 5, x.request)).resolves.toMatchObject({ consumed: x.consumed });
-    await expect(x.fence.read()).resolves.toEqual(checkpoint);
-    await expect(gate.pending(x.fence)).resolves.toBeUndefined();
-    expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(["hello", "auth"]);
-  },
-);
-
-/** The restarted kernel after a human ran the offline downgrade. */
-async function offlinePeer() {
-  const record = { authority: "native", native_mode: "shadow", mode_revision: 2, driver_epoch: 2, worker_generation: 1, placement_revision: 1 };
-  const peer = await fakeKernel({
-    discovery: { versions: ["0.3"] },
-    hello(frame, connection) {
-      connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0], {
-        version: "0.3", node_id: offlineFixtures.record.handback.header.node_id,
-      }) });
+  const commands: { command: OfflineCommand; args: readonly string[]; maximumBytes: number; limitMs: number }[] = [];
+  const answers: Record<OfflineCommand, () => CommandResult | Promise<CommandResult>> = {
+    "swarm show": () => printed(show),
+    "swarm receipt show": () => printed(record),
+    "swarm receipt consume": () => {
+      const { args } = commands.at(-1)!;
+      record.consumed ??= { consumed_at_ms: 100, consumer_operation_id: args[args.indexOf("--consumer-operation-id") + 1]! };
+      header.consumed = record.consumed;
+      return printed(record);
     },
-    auth(frame, connection) {
-      connection.reply({ id: frame.id, result: { principal: { kind: "operator", id: operatorId }, scopes: [] } });
-    },
-    request(frame, connection) {
-      if (frame.method !== "swarm.mode.get") throw new Error(`Unexpected request ${frame.method}`);
-      connection.reply({ id: frame.id, result: { record, policy_revision: 1, lineage_revision: 1 } });
-    },
-  });
-  return { peer, record };
+  };
+  const names = () => commands.map(item => item.command);
+  const steps: SwitchStep[] = [];
+  /** New objects for each call, as after a restart of the plugin. */
+  const open = ({ quiesced = true, operator = operatorId, ports = enrolment.ports, signal = new AbortController().signal,
+    home = kernelHome }: { quiesced?: boolean; operator?: string; ports?: typeof enrolment.ports; signal?: AbortSignal; home?: string } = {}) => {
+    const now = new FenceStore(root, scope, enrolment.control);
+    const kernel = new OfflineKernel({ ...scope, kernelHome: home }, operator, { binary: "/opt/kernel's/swarm-kernel", signal,
+      progress: command => { steps.push({ step: "reading", command }); },
+      run: async (args, { maximumBytes, limitMs }) => {
+        const command = (args[1] === "show" ? "swarm show" : `swarm receipt ${args[2]}`) as OfflineCommand;
+        commands.push({ command, args: args.slice(command.split(" ").length), maximumBytes, limitMs });
+        return answers[command]();
+      } });
+    const planner = new PrimaryTransition(now, new EffectGate(), () => quiesced, ports);
+    const run = () => finishOffline({ fence: now, planner, kernel, progress: step => { steps.push(step); } });
+    const takeOver = async () => planner.takeOverOffline(kernel, (await now.read()).revision);
+    return { fence: now, kernel, planner, run, takeOver };
+  };
+  const files = async () => (await readdir(fence.directory)).sort();
+  /** The Swarm is still closed. Without `saved`, not even a copy of the record exists. */
+  const unchanged = async (consumed = false, saved = false) => {
+    expect(names().includes("swarm receipt consume")).toBe(consumed);
+    expect((await files()).some(name => name.startsWith("offline-record-"))).toBe(saved);
+    await expect(open().fence.read()).resolves.toMatchObject({ revision: 1, phase: "stable", mode: "kernel_primary" });
+    expect(enrolment.row()).toMatchObject({ primaryFence: true });
+  };
+  return { root, scope, record, handback, header, show, seal, fence, revisions, enrolment, commands, names, answers, steps, open, files, unchanged };
 }
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const consumerOf = (x: Fixture) => offlineConsumerOperationId(x.scope, x.header.operation_id!);
 
-it("reconciles an offline hand-back by its pinned row without reading the missing Workspace", { timeout: 15_000 }, async () => {
-  const { peer, record } = await offlinePeer();
-  const x = await fileFixture(undefined, peer.home);
+it("finishes a downgrade from the ledger of a stopped kernel, with exactly these commands", async () => {
+  const x = await fixture();
+  // A Workspace that no longer exists does not matter. The row names it.
   x.enrolment.ports.placement.read.mockRejectedValue(new Error("The Workspace is missing."));
-  const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
-  const planner = new PrimaryTransition(x.fence, new EffectGate(), () => true, x.enrolment.ports);
-  await expect(planner.recover(operator)).resolves.toEqual({ state: "blocked", reason: "offline_receipt_required" });
+  const { swarm_id, handback_id, operation_id } = x.header;
+  await expect(x.open().run()).resolves.toEqual({ state: "returned", handback: { id: handback_id, digest: x.record.handback_digest } });
 
-  // A driver that attached after the reviewed request makes the saved evidence insufficient.
-  record.driver_epoch = 3;
-  await expect(planner.reconcileOffline(operator, 5, x.request)).rejects.toMatchObject({ reason: "authority_changed" });
-  record.driver_epoch = 2;
-  const reconciling = await planner.reconcileOffline(operator, 5, x.request);
-  expect(reconciling).toMatchObject({ phase: "reconciling", receipt: { offline: {
-    handbackId: x.receipt.receipt_id, handbackDigest: x.receipt.handback_digest, consumerOperationId: x.consumed.consumer_operation_id,
-  } } });
-  await expect(planner.recover(operator)).resolves.toEqual({ state: "reconciling", record: reconciling });
-  await expect(planner.finish(operator, reconciling.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+  const show = { command: "swarm show", args: ["--swarm", swarm_id], maximumBytes: 1_114_112, limitMs: 120_000 };
+  const receipt = { maximumBytes: 25_165_824, limitMs: 120_000 };
+  expect(x.commands.slice(0, 5)).toEqual([show, { ...receipt, command: "swarm receipt show", args: ["--receipt-id", handback_id] }, show,
+    { ...receipt, command: "swarm receipt consume", args: ["--receipt-id", handback_id, "--swarm", swarm_id, "--operation-id", operation_id,
+      "--digest", x.record.handback_digest, "--consumer-operation-id", consumerOf(x)] }, show]);
+  // Before each change of the fence, the state is read again.
+  expect(new Set(x.names().slice(5))).toEqual(new Set(["swarm show"]));
+  expect(x.steps).toContainEqual({ step: "reading", command: "swarm receipt consume" });
+  expect(x.steps).toContainEqual({ step: "finishing" });
+
+  await expect(x.fence.read()).resolves.toMatchObject({ phase: "stable", mode: "shadow", revisions: { mode: 2, driver: 2 } });
   expect(x.enrolment.row()).toMatchObject({ workspaceId: "workspace", placementRevision: 4, modeRevision: 8 });
   expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
   expect(x.enrolment.ports.placement.read).not.toHaveBeenCalled();
+  // Nothing is left to finish.
+  await expect(x.open().run()).rejects.toMatchObject({ reason: "fence_changed" });
 });
 
-it("refuses a foreign operator, a shared file, and a symlink at the offline boundary", { timeout: 15_000 }, async () => {
-  const x = await fileFixture();
-  const other = new OfflineDowngradeFiles(x.fence, "op_00000000000000000000000002", allowTestStorage);
-  await expect(other.downgrade(x.fence.scope, x.request)).rejects.toMatchObject({ reason: "invalid_downgrade_request" });
-  const nonlocal = new OfflineDowngradeFiles(x.fence, operatorId, async paths => {
-    expect(paths.every(path => path.startsWith("/proc/self/fd/"))).toBe(true);
-    return false;
-  });
-  await expect(nonlocal.downgrade(x.fence.scope, x.request)).rejects.toMatchObject({ reason: "unsafe_handback_files" });
-  const path = join(x.directory, "handback.json");
-  await chmod(path, 0o644);
-  await expect(x.run()).rejects.toMatchObject({ reason: "unsafe_handback_files" });
-  await rm(path);
-  await symlink(join(x.directory, "consumed.json"), path);
-  await expect(x.run()).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+it("also finishes it while an approved hand-back was open", async () => {
+  const x = await fixture();
+  await x.fence.advance(1, { phase: "requested", operatorId, plan: { operationId: "handback:open", target: "shadow", expected: x.revisions,
+    approvalExpiresAt: Date.now() + 60_000, paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest } });
+  await x.fence.advance(2, { phase: "blocking", barrier: { closedAt: 100, deadline: 200 } });
+  await writeFile(join(x.fence.directory, "handback-run.json"), "{}", { mode: 0o600 });
+  // Another Operator than the one of the fence has no right to this.
+  await expect(x.open({ operator: "op_00000000000000000000000002" }).run()).rejects.toMatchObject({ reason: "fence_changed" });
+  expect(x.commands).toEqual([]);
+  await expect(x.open().run()).resolves.toMatchObject({ state: "returned" });
+  expect(await x.files()).not.toContain("handback-run.json");
 });
 
-async function padRecord(path: string, record: unknown, size: number) {
-  const json = bytes(record);
-  await writeFile(path, json);
-  const file = await open(path, "a");
-  try {
-    const spaces = Buffer.alloc(64 * 1024, 0x20);
-    for (let left = size - json.length; left > 0; left -= spaces.length) {
-      await file.writeFile(spaces.subarray(0, left));
-    }
-  } finally { await file.close(); }
-}
+it("repeats the same consume after it was ended, and finishes", async () => {
+  const x = await fixture();
+  const consume = x.answers["swarm receipt consume"];
+  // The kernel saved it, but nobody read the answer.
+  x.answers["swarm receipt consume"] = async () => ({ ...await consume(), status: null, stdout: Buffer.alloc(0), ended: "time_limit" });
+  await expect(x.open().run()).rejects.toMatchObject({ reason: "time_limit", step: "swarm receipt consume", message: expect.stringContaining("2 minutes") });
+  await x.unchanged(true);
+  x.answers["swarm receipt consume"] = consume;
+  await expect(x.open().run()).resolves.toMatchObject({ state: "returned" });
+  const calls = x.commands.filter(item => item.command === "swarm receipt consume");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toEqual(calls[1]);
+});
 
-it("accepts a valid record at the byte cap and refuses the next byte before decoding", { timeout: 15_000 }, async () => {
-  const x = await fileFixture();
-  const path = join(x.directory, "handback.json");
-  await padRecord(path, x.record, offlineRecordLimit);
-  await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
-  await truncate(path, offlineRecordLimit + 1);
-  await expect(x.run()).rejects.toMatchObject({ reason: "unsafe_handback_files" });
+it.each<[string, string, (x: Fixture) => unknown]>([
+  ["the kernel is still in charge, so nobody ran the downgrade", "downgrade_required", x => {
+    Object.assign(x.show.mode.record, { authority: "kernel", mode_revision: 1 }); delete x.show.mode.last_handback; }],
+  ["a transition is open", "transition_changed", x => {
+    x.show.mode.record.transition = { transition_id: "trn_00000000000000000000000001", operation_id: "next", from: "native", to: "kernel",
+      phase: "fencing_in", started_at_ms: 1, drain_deadline_ms: 2 } as never; }],
+  ["a later switch followed", "transition_changed", x => { x.show.mode.record.mode_revision++; }],
+  ["the ledger names no hand-back", "transition_changed", x => { delete x.show.mode.last_handback; }],
+  ["the Swarm has no policy", "handback_mismatch", x => { x.show.policy = null; }],
+  ["the state is not readable", "invalid_authority", x => { Object.assign(x.show, { format: 2 }); }],
+  ["the record is not readable", "invalid_handback", x => { Object.assign(x.record, { format: 2 }); }],
+  ["the record was changed", "handback_mismatch", x => { x.header.committed_at_ms++; }],
+  ["the ledger names another digest", "handback_mismatch", x => { x.show.mode.last_handback!.handback_digest = digest; }],
+  ["the ledger names another record", "handback_mismatch", x => { x.show.mode.last_handback!.handback_id = "hbk_0000000000000000000000000Z"; }],
+  ["the record is of another Swarm", "handback_mismatch", x => { x.header.swarm_id = "swarm_0000000000000000000000000Z"; x.seal(); }],
+  ["the record is of another node", "handback_mismatch", x => { x.header.node_id = "node_0000000000000000000000000Z"; x.seal(); }],
+  ["the record is an online hand-back", "handback_mismatch", x => { x.header.offline = false; x.seal(); }],
+  ["the record leads to another revision", "handback_mismatch", x => { x.header.revisions.mode_revision.after = 3; x.seal(); }],
+  ["something else consumed the record", "handback_already_consumed", x => {
+    x.record.consumed = x.header.consumed = { consumed_at_ms: 1, consumer_operation_id: "somebody-else" }; }],
+  ["the two notes about the consumer differ", "handback_mismatch", x => { x.record.consumed = { consumed_at_ms: 1, consumer_operation_id: consumerOf(x) }; }],
+  ["the record has no last number", "handback_number_missing", x => { delete (x.header as Partial<typeof x.header>).last_origin_seq; }],
+  ["the binary says that the last number is missing", "handback_number_missing", x => {
+    x.answers["swarm receipt show"] = () => refused("swarm-kernel: conflict: no last_origin_seq"); }],
+  ["the record is larger than a kernel prints", "invalid_handback", x => {
+    x.answers["swarm receipt show"] = () => ({ ...refused(""), status: null, ended: "too_large" }); }],
+])("consumes nothing and stays closed when %s", async (_label, reason, change) => {
+  const x = await fixture();
+  change(x);
+  await expect(x.open().run()).rejects.toMatchObject({ reason });
+  await x.unchanged();
+});
+
+it.each<[string, string, (x: Fixture) => unknown]>([
+  ["another record", "handback_mismatch", x => { x.header.handback_id = "hbk_0000000000000000000000000Z"; }],
+  ["another digest", "handback_mismatch", x => { x.record.handback_digest = digest; }],
+  ["another consumer", "handback_mismatch", x => { x.record.consumed = x.header.consumed = { consumed_at_ms: 1, consumer_operation_id: "somebody-else" }; }],
+  ["no consumer", "handback_mismatch", x => { x.record.consumed = null; delete x.header.consumed; }],
+])("saves nothing if the consume prints %s", async (_label, reason, change) => {
+  const x = await fixture();
+  const consume = x.answers["swarm receipt consume"];
+  x.answers["swarm receipt consume"] = async () => { await consume(); change(x); return printed(x.record); };
+  await expect(x.open().run()).rejects.toMatchObject({ reason });
+  await x.unchanged(true);
+});
+
+it.each<[string, (x: Fixture) => unknown]>([
+  ["authority", x => { x.show.mode.record.driver_epoch++; }],
+  ["policy", x => { x.show.policy!.digest = digest; }],
+])("stops if somebody changes the %s between the commands", async (_label, change) => {
+  const x = await fixture();
+  const consume = x.answers["swarm receipt consume"];
+  x.answers["swarm receipt consume"] = async () => { const result = await consume(); change(x); return result; };
+  await expect(x.open().run()).rejects.toMatchObject({ reason: "authority_changed" });
+  // The verified copy of the record is harmless. Only the fence decides, and it has not moved.
+  await x.unchanged(true, true);
+});
+
+it("starts no command while this process may still change a session, and takes over nothing else", async () => {
+  const x = await fixture();
+  await expect(x.open({ quiesced: false }).run()).rejects.toMatchObject({ reason: "driver_not_quiesced" });
+  await expect(x.open({ home: join(x.root, "another") }).run()).rejects.toMatchObject({ reason: "invalid_operator_connection" });
+  const stop = new AbortController();
+  stop.abort();
+  await expect(x.open({ signal: stop.signal }).run()).rejects.toMatchObject({ reason: "invalid_operator_connection" });
+  expect(x.commands).toEqual([]);
+  await x.unchanged();
+});
+
+it("needs a running kernel for a switch that this host never finished", async () => {
+  const x = await fixture();
+  // The same Swarm, but the cutover before the downgrade is still open here.
+  const root = join(x.root, "unfinished");
+  await mkdir(root, { mode: 0o700 });
+  const fence = new FenceStore(root, x.scope, x.enrolment.control);
+  const expected = { ...x.revisions, mode: 0 }, transitionId = "trn_00000000000000000000000001";
+  await fence.initialize("shadow", expected);
+  await fence.advance(1, { phase: "requested", operatorId, plan: { operationId: "cutover:open", target: "kernel_primary", expected, lastNativeSeq: 0,
+    approvalExpiresAt: Date.now() + 60_000, paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest } });
+  await fence.advance(2, { phase: "blocking", barrier: { closedAt: 100, deadline: 200 } });
+  await fence.advance(3, { phase: "settling", settlement: { manifestDigest: digest, quiescenceProof: digest, dispositions: [] } });
+  await fence.advance(4, { phase: "awaiting_receipt", commitRequest: { transitionId, paramsDigest: digest } });
+  Object.assign(x.show.mode, { last_transition: { transition_id: transitionId, operation_id: "cutover:open", from: "native", to: "kernel",
+    phase: "committed", started_at_ms: 1, drain_deadline_ms: 2, committed_at_ms: 3 } });
+  const { kernel } = x.open();
+  const planner = new PrimaryTransition(fence, new EffectGate(), () => true, x.enrolment.ports);
+  const before = await fence.read();
+  await expect(planner.takeOverOffline(kernel, before.revision)).rejects.toMatchObject({ reason: "kernel_required" });
+  await expect(fence.read()).resolves.toEqual(before);
+  expect(x.names()).toEqual(["swarm show"]);
+});
+
+const codes = ["kernel_running", "home_unusable", "ledger_missing", "ledger_unusable", "ledger_older", "ledger_newer", "corrupt_store", "not_found",
+  "output_failed", "invalid_params"];
+it.each<[string, CommandResult, string]>([
+  ...codes.map((code): [string, CommandResult, string] => [code, refused(`swarm-kernel: ${code}: secret text\n`), code]),
+  ["an unknown code", refused("swarm-kernel: something_new: secret text"), "command_failed"],
+  ["a line without a code", refused("swarm-kernel: secret text"), "command_failed"],
+  ["no line", refused(""), "command_failed"],
+  ["a code behind another line", refused("secret text\nswarm-kernel: kernel_running: secret text"), "command_failed"],
+  ["a signal", { ...refused("swarm-kernel: kernel_running: secret text"), status: null }, "command_failed"],
+  ["a binary without this command", refused("swarm-kernel: secret text", 2), "binary_outdated"],
+])("names the reason for %s, and never the text of the command", async (_label, result, reason) => {
+  const x = await fixture();
+  x.answers["swarm show"] = () => result;
+  const error = await x.open().run().catch(value => value);
+  expect(error).toMatchObject({ reason, step: "swarm show" });
+  expect(error.message).not.toContain("secret text");
+  expect(error.message).not.toBe("The worker cannot start a native effect.");
+  // The plugin shows this command and never runs it.
+  expect(error.command).toBe(reason === "ledger_older"
+    ? `'/opt/kernel'\\''s/swarm-kernel' --home '${x.scope.kernelHome}' principal list` : undefined);
+  if (reason === "kernel_running") expect(error.message).toBe("The kernel or another command uses the ledger. Try again.");
+  expect(x.names()).toEqual(["swarm show"]);
+  await x.unchanged();
 });
 
 it.skipIf(process.env.SWARM_P316D1_MEMORY !== "1")(
-  "measures peak RSS while verifying a 20 MiB offline record", { timeout: 30_000 }, async () => {
-    const x = await fileFixture(fillNearCap);
-    const recordBytes = 20 * 1024 * 1024;
-    expect(bytes(x.record).byteLength).toBeGreaterThan(15 * 1024 * 1024);
-    await padRecord(join(x.directory, "handback.json"), x.record, recordBytes);
+  "measures peak RSS while verifying a record near the limit", { timeout: 30_000 }, async () => {
+    const x = await fixture(fillNearCap);
+    const { stdout } = await x.answers["swarm receipt show"]();
+    expect(stdout.byteLength).toBeGreaterThan(15 * 1024 * 1024);
+    expect(stdout.byteLength).toBeLessThanOrEqual(receiptBytes);
     const beforeKiB = process.resourceUsage().maxRSS;
-    await expect(x.run()).resolves.toMatchObject({ consumed: x.consumed });
+    await expect(x.open().takeOver()).resolves.toMatchObject({ phase: "reconciling" });
     const peakKiB = process.resourceUsage().maxRSS;
-    console.info(JSON.stringify({ recordBytes, beforeKiB, peakKiB, increaseKiB: peakKiB - beforeKiB }));
+    console.info(JSON.stringify({ recordBytes: stdout.byteLength, beforeKiB, peakKiB, increaseKiB: peakKiB - beforeKiB }));
   },
 );
 
 describe("an offline hand-back of a Swarm that a Stop All changed", { timeout: 15_000 }, () => {
   async function setup(text = source, change: (handback: Handback) => void = () => {}) {
-    const { peer } = await offlinePeer();
-    const x = await fileFixture(handback => { Object.assign(handback, stoppedRecord(text)); change(handback); }, peer.home);
+    const x = await fixture(handback => { Object.assign(handback, stoppedRecord(text)); change(handback); });
     await saveCutover(x.fence, text);
     const side = nativeSide(text);
-    const operator = await peer.client({ versions: ["0.3"], role: "operator" }).openV03();
     /** A plugin that has just started: it knows only what is on disk. */
-    const restart = () => {
-      const fence = new FenceStore(x.fence.root, x.fence.scope, x.enrolment.control);
-      return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true, { ...x.enrolment.ports, mirror: side.open() }) };
-    };
-    const reconcile = () => restart().planner.reconcileOffline(operator, 5, x.request);
+    const restart = () => x.open({ ports: { ...x.enrolment.ports, mirror: side.open() } as never });
+    const reconcile = () => restart().takeOver();
     const finish = async () => {
-      const { fence, planner } = restart();
-      return planner.finish(operator, (await fence.read()).revision, async () => true);
+      const { fence, kernel, planner } = restart();
+      return planner.finish(kernel, (await fence.read()).revision, async () => true);
     };
     const closed = async () => {
       await expect(restart().fence.read()).resolves.toMatchObject({ phase: "reconciling" });
@@ -305,12 +303,12 @@ describe("an offline hand-back of a Swarm that a Stop All changed", { timeout: 1
   }
   const opened = { phase: "stable", mode: "shadow" };
 
-  it("changes nothing before the record is saved, and then no longer needs the files of the CLI", async () => {
+  it("changes nothing before the record is saved, and then reads it only from there", async () => {
     const x = await setup();
     await x.reconcile();
     await x.closed();
     expect(x.log).toEqual([]);
-    await rm(x.directory, { recursive: true });
+    x.answers["swarm receipt show"] = x.answers["swarm receipt consume"] = () => { throw new Error("The record was read again."); };
     await expect(x.finish()).resolves.toMatchObject(opened);
     expect(x.log).toEqual(everything);
     expectResult(x);

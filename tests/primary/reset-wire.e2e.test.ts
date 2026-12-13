@@ -1,17 +1,15 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/reset-wire.e2e.test.ts
-import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection, type KernelV03Method, type KernelV03Params } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
 import { AttachmentManager, sessionBindingKey } from "../../server/primary/attachment";
 import { ContentBundles, contentDigest } from "../../server/primary/content-bundles";
-import { offlineConsumerOperationId, type DowngradeRequest } from "../../server/primary/downgrade";
+import { offlineConsumerOperationId, readOfflineSavedRecord, type DowngradeRequest } from "../../server/primary/downgrade";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
@@ -22,8 +20,6 @@ import { hostClock, settlementManifestDigest } from "../../server/primary/settle
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
 import { enrolmentFixture } from "./enrolment-fixture";
 import { approvalRequired, approve, baselineFixture, binary, controlDirectory, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
-
-const exec = promisify(execFile);
 
 const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : process.platform !== "linux" ? "requires Linux" : undefined;
 describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (skipped: ${skip})` : ""}`, () => {
@@ -314,8 +310,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     expect(verified.items).toHaveLength(2);
     expect(settlementManifestDigest(verified.items)).toBe(drain.manifest_digest);
 
-    const awaiting = await planner.awaitOfflineReceipt(operator, settling.revision);
-    const directory = join(fence.directory, `offline-handback-${contentDigest(offline.operation_id).slice(7)}`);
+    const directory = join(x.home, "downgrade-fixture");
     await mkdir(directory, { mode: 0o700 });
     const request = join(directory, "request.json");
     const receipt = join(directory, "receipt.json");
@@ -328,19 +323,15 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
       ["Passphrase: "], passphrase, output);
     const metadata = JSON.parse(await readFile(receipt, "utf8"));
     const consumer = offlineConsumerOperationId(fence.scope, offline.operation_id);
-    const { stdout } = await exec(x.binary, [
-      "--home", x.home, "swarm", "receipt", "consume", "--receipt-id", metadata.receipt_id,
-      "--swarm", metadata.swarm_id, "--operation-id", metadata.operation_id, "--digest", metadata.handback_digest,
-      "--consumer-operation-id", consumer,
-    ], { cwd: x.home, timeout: 10_000, maxBuffer: FRAME_MAX });
-    // Start the disposable service for an authenticated Operator connection. The production
-    // planner only reads these artifacts. The fixture is the sole caller of the CLI.
     await x.kernel.start();
     operator = await x.openOperator();
-    await expect(planner.offline(operator, awaiting.revision, offline)).rejects.toMatchObject({ reason: "unsafe_handback_files" });
-    await expect(fence.read()).resolves.toEqual(awaiting);
-    await writeFile(join(directory, "consumed.json"), stdout, { mode: 0o600, flag: "wx" });
-    const handback = await planner.offline(operator, awaiting.revision, offline);
+    await expect(fence.read()).resolves.toEqual(settling);
+    // The plugin reads neither file. The kernel's record alone decides.
+    await rm(directory, { recursive: true });
+    const reconciling = await planner.takeOver(operator, settling.revision);
+    expect(reconciling).toMatchObject({ phase: "reconciling", receipt: { offline: { handbackId: metadata.receipt_id, handbackDigest: metadata.handback_digest } } });
+    if (reconciling.phase !== "reconciling" || !("offline" in reconciling.receipt)) throw new Error("The fixture did not take over the downgrade.");
+    const handback = await readOfflineSavedRecord(fence, reconciling.receipt.offline);
     expect(handback.handback.header).toMatchObject({ offline: true, operation_id: offline.operation_id });
     expect(handback.handback.deliveries).toEqual([expect.objectContaining({ delivery_id: delivery.delivery_id,
       message_id: delivery.message_id, state: { before: "uncertain", after: "uncertain" }, outcome_unknown: true })]);
@@ -352,10 +343,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     ])).toBe(drain.manifest_digest);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(handback.consumed?.consumer_operation_id).toBe(consumer);
-    await expect(fence.read()).resolves.toEqual(awaiting);
 
-    const reconciling = await planner.reconcileOffline(operator, awaiting.revision, offline);
-    expect(reconciling).toMatchObject({ phase: "reconciling", receipt: { offline: { handbackId: metadata.receipt_id } } });
     const { modeRevision } = enrolment.row();
     await expect(planner.finish(operator, reconciling.revision, async () => true)).resolves.toMatchObject({
       phase: "stable", mode: "shadow", revisions: { mode: reviewed.mode + 1, driver: reviewed.driver + 1 },

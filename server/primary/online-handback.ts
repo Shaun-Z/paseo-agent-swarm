@@ -49,7 +49,7 @@ export function matchesOnlineHeader(header: Readonly<Header>, scope: Readonly<Fe
     moved(revisions.driver_epoch, expected.driver, result.driver_epoch);
 }
 
-export async function readHandback(scope: Readonly<FenceScope>, connection: KernelV03Connection,
+export async function readHandback(scope: Readonly<Pick<FenceScope, "swarmId">>, connection: KernelV03Connection,
   { handbackId, handbackDigest }: Pick<Receipt, "handbackId" | "handbackDigest">): Promise<Handback> {
   const read = async (part: Part, cursor?: string): Promise<Page> => {
     const page = await connection.request("swarm.handback.get", {

@@ -14,6 +14,7 @@ import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
 import { SwitchRefused } from "./enrolment";
 import type { FenceStore } from "./fence-store";
+import type { OfflineCommand } from "./offline-kernel";
 import { SessionReloads } from "./session-reload";
 import { startKernelPeriod } from "./kernel-period";
 import { frozenItem, hostClock, settlementManifestDigest, type NativeSettlementAdapter, type SettlementItem, type SettlementLane } from "./settlement";
@@ -87,6 +88,8 @@ export type SwitchStep =
   | { step: "checking" | "closing" | "moving" | "finishing" | "cancelling" }
   /** Messages and session changes that were waiting in the kernel are still carried out until then. */
   | { step: "draining"; until: number }
+  /** No kernel runs, and the plugin reads its ledger with this command. Each one has a time limit. */
+  | { step: "reading"; command: OfflineCommand }
   | { step: "approving"; command: string; expiresAt: number };
 export type SwitchResult =
   | { state: "switched"; messages: LostMessage[] }

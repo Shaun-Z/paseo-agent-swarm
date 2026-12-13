@@ -2,10 +2,10 @@ import { KernelClientError, type KernelV03Connection, type KernelV03Params, type
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { wireV03 } from "../kernel-client/wire-v03";
 import { EffectsBlocked } from "./attachment";
+import { authorityOf, connectionOf, type Authority, type AuthoritySource } from "./authority";
 import { contentDigest } from "./content-bundles";
 import { saveDefinitionCopy } from "./definition-copies";
-import { consumeOfflineDowngrade, consumeUnplannedDowngrade, offlineReceipt, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
-import { OfflineDowngradeFiles } from "./downgrade-files";
+import { consumeUnplannedDowngrade, offlineReceipt, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
 import type { EffectGate } from "./effect-gate";
 import { assertNativeReady, readMovedWorkspace, SwitchRefused, type EnrolmentPorts, type NativeReader, type RowWrite } from "./enrolment";
 import { maximumNativeSeq, switchOutcome, type FencePlan, type FenceRecord, type FenceStore } from "./fence-store";
@@ -276,16 +276,6 @@ export class PrimaryTransition {
     });
   }
 
-  awaitOfflineReceipt(connection: KernelV03Connection, revision: number) {
-    return this.#exclusive(connection, async () => {
-      const local = await this.#local(connection, revision);
-      if (local.phase !== "settling" || local.mode !== "kernel_primary" ||
-          local.plan.target === "kernel_primary" || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
-      await readPendingNativeTransition(this.fence, connection, revision);
-      return this.fence.advance(revision, { phase: "awaiting_receipt" });
-    });
-  }
-
   commit(connection: KernelV03Connection, revision: number, params: KernelV03Params<"swarm.mode.commit">) {
     return this.#exclusive(connection, async () => {
       const local = await this.#local(connection, revision);
@@ -357,31 +347,31 @@ export class PrimaryTransition {
     });
   }
 
-  finish(connection: KernelV03Connection, revision: number,
+  finish(source: AuthoritySource, revision: number,
     verifyMirror: (record: Readonly<Extract<FenceRecord, { phase: "reconciling" }>>) => Promise<boolean>) {
-    return this.#exclusive(connection, async () => {
-      let local = await this.#local(connection, revision);
+    return this.#exclusive(source, async kernel => {
+      let local = await this.#local(kernel, revision);
       let verify = verifyMirror;
       if (local.phase === "reconciling") {
         if (local.plan.target !== "kernel_primary") {
           const { mirror, native } = this.#ports();
           // A retry repeats the same consume, so the mirror is never checked before consumption has succeeded.
-          const record = "result" in local.receipt ? await consumeOnlineHandback(this.fence, connection, local.revision)
+          const record = "result" in local.receipt ? await consumeOnlineHandback(this.fence, connectionOf(kernel), local.revision)
             : await readOfflineSavedRecord(this.fence, local.receipt.offline);
           const { row } = await this.fence.enrolment();
           const { policyDigest } = local.plan;
           // The native path is still closed for everyone else. It opens only with `#release` below.
           await native.exclusive(row, () => mirror.apply(this.fence, row, record, policyDigest));
           verify = async current => await mirror.verify(this.fence, record) && await verifyMirror(current);
-          if (!local.publication) local = await this.fence.declarePublication(local.revision, connection, verify);
-          if (local.publication?.select) await this.#publish(connection, local, local.publication.select);
+          if (!local.publication) local = await this.fence.declarePublication(local.revision, kernel, verify);
+          if (local.publication?.select) await this.#publish(kernel, local, local.publication.select);
         } else {
           await finishImportedMembers(this.fence, local.plan.operationId, local.plan.expected.policy,
-            async () => (await connection.request("lineage.get", { swarm_id: this.fence.scope.swarmId })).members);
+            async () => (await connectionOf(kernel).request("lineage.get", { swarm_id: this.fence.scope.swarmId })).members);
         }
-        local = await this.fence.finish(local.revision, connection, verify);
+        local = await this.fence.finish(local.revision, kernel, verify);
       }
-      return this.#release(connection, local);
+      return this.#release(kernel, local);
     });
   }
 
@@ -458,45 +448,51 @@ export class PrimaryTransition {
       if (outcome?.kind === "committed" || (local.phase === "reconciling" && "offline" in local.receipt)) {
         return this.fence.adoptCommitted(revision, connection);
       }
-      const { native_mode: target } = authority.record;
       if (outcome?.kind !== "downgraded") throw new EffectsBlocked("transition_changed");
-      const { record, plan } = await consumeUnplannedDowngrade(this.fence, connection, outcome.before, outcome.handback, target);
-      if ("plan" in local && local.mode !== "kernel_primary") {
-        // The cutover committed, but this host never finished it. The mirror needs its list of generated members.
-        await finishImportedMembers(this.fence, local.plan.operationId, local.plan.expected.policy,
-          async () => record.handback.lineage.filter(member => member.state !== "terminated"));
+      return this.#acceptDowngrade(connection, local, outcome, authority.record.native_mode);
+    });
+  }
+
+  /**
+   * Accept a downgrade in the terminal while no kernel runs. Nothing else can be settled like this, because only a kernel
+   * answers for a switch or an online hand-back. Call `finish` with the same source if this returns a reconciling record.
+   */
+  takeOverOffline(kernel: Authority, revision: number): Promise<FenceRecord> {
+    return this.#exclusive(kernel, async () => {
+      const local = await this.#local(kernel, revision);
+      if (!this.driverQuiesced()) throw new EffectsBlocked("driver_not_quiesced");
+      if (local.phase === "reconciling") {
+        if ("offline" in local.receipt) return local;
+        throw new EffectsBlocked("kernel_required");
       }
-      await saveOfflineRecord(this.fence, record);
-      return this.fence.acceptUnplanned(revision, connection, plan, offlineReceipt(record));
+      const authority = await kernel.mode();
+      const outcome = switchOutcome(authority, local);
+      if (outcome?.kind === "unchanged") throw new EffectsBlocked("downgrade_required");
+      if (outcome?.kind === "committed") throw new EffectsBlocked("kernel_required");
+      if (outcome?.kind !== "downgraded") throw new EffectsBlocked("transition_changed");
+      // Paseo's queue still shows messages that this unfinished switch has settled. Only a kernel can say which.
+      if ("plan" in local && local.plan.target === "kernel_primary") throw new EffectsBlocked("kernel_required");
+      return this.#acceptDowngrade(kernel, local, outcome, authority.record.native_mode);
     });
   }
 
-  offline(connection: KernelV03Connection, revision: number, request: unknown) {
-    return this.#exclusive(connection, () => this.#consumeOffline(connection, revision, request));
-  }
-
-  /** Bind the consumed CLI record to the restarted kernel's authority. `finish` then publishes the row. */
-  reconcileOffline(connection: KernelV03Connection, revision: number, request: unknown) {
-    return this.#exclusive(connection, async () => {
-      const record = await this.#consumeOffline(connection, revision, request);
-      await saveOfflineRecord(this.fence, record);
-      return this.fence.acceptOffline(revision, connection, offlineReceipt(record));
-    });
-  }
-
-  async #consumeOffline(connection: KernelV03Connection, revision: number, request: unknown) {
-    await this.#local(connection, revision);
-    // The awaiting-receipt fence closes admission. This callback verifies our
-    // own Driver path has no in-flight Reset. It makes no claim about Paseo sessions.
-    return consumeOfflineDowngrade(this.fence, revision, request, async () => this.driverQuiesced(),
-      new OfflineDowngradeFiles(this.fence, connection.session.principal.id));
+  async #acceptDowngrade(source: AuthoritySource, local: FenceRecord,
+    { before, handback }: Extract<ReturnType<typeof switchOutcome>, { kind: "downgraded" }>, target: "off" | "shadow") {
+    const { record, plan } = await consumeUnplannedDowngrade(this.fence, source, before, handback, target);
+    if ("plan" in local && local.mode !== "kernel_primary") {
+      // The cutover committed, but this host never finished it. The mirror needs its list of generated members.
+      await finishImportedMembers(this.fence, local.plan.operationId, local.plan.expected.policy,
+        async () => record.handback.lineage.filter(member => member.state !== "terminated"));
+    }
+    await saveOfflineRecord(this.fence, record);
+    return this.fence.acceptUnplanned(local.revision, source, plan, offlineReceipt(record));
   }
 
   /** Re-read the bound row and checkpoint. Only the Operator that started a transition may continue it. */
-  async #local(connection: KernelV03Connection, revision: number) {
+  async #local(source: AuthoritySource, revision: number) {
     const local = await this.fence.read();
     if (local.revision !== revision || (local.phase !== "stable" &&
-        local.binding?.operatorId !== connection.session.principal.id)) throw new EffectsBlocked("fence_changed");
+        local.binding?.operatorId !== authorityOf(source, this.fence.scope.swarmId).operatorId)) throw new EffectsBlocked("fence_changed");
     return local;
   }
 
@@ -533,33 +529,33 @@ export class PrimaryTransition {
     return result.data;
   }
 
-  async #publish(connection: KernelV03Connection, local: FenceRecord, write: RowWrite) {
+  async #publish(source: AuthoritySource, local: FenceRecord, write: RowWrite) {
     if (!local.binding) throw new EffectsBlocked("binding_missing");
-    await this.#ports().writer.publish(local.binding.key, write, connection.session.principal.id);
+    await this.#ports().writer.publish(local.binding.key, write, authorityOf(source, this.fence.scope.swarmId).operatorId);
     await this.fence.read();
   }
 
   /** The stable fence is already published. A crash before this write keeps admission closed until a retry. */
-  async #release(connection: KernelV03Connection, local: FenceRecord) {
+  async #release(source: AuthoritySource, local: FenceRecord) {
     if (local.phase !== "stable" || !local.release) return local;
     await this.fence.read();
-    if (!this.fence.released(local)) await this.#publish(connection, local, local.release);
+    if (!this.fence.released(local)) await this.#publish(source, local, local.release);
     this.#quietFrom = undefined;
     return this.fence.advance(local.revision, { phase: "released" });
   }
 
-  #assertOperator(connection: KernelV03Connection) {
-    if (connection.signal.aborted || connection.session.version !== "0.3" ||
-        connection.session.principal.kind !== "operator" || connection.session.nodeId !== this.fence.scope.nodeId ||
-        connection.kernelHome !== this.fence.scope.kernelHome) throw new EffectsBlocked("invalid_operator_connection");
+  #assertOperator(source: AuthoritySource) {
+    const { usable, nodeId, kernelHome } = authorityOf(source, this.fence.scope.swarmId);
+    if (!usable || nodeId !== this.fence.scope.nodeId || kernelHome !== this.fence.scope.kernelHome) throw new EffectsBlocked("invalid_operator_connection");
   }
 
-  #exclusive<T>(connection: KernelV03Connection, work: () => Promise<T>) {
-    this.#assertOperator(connection);
+  #exclusive<T>(source: AuthoritySource, work: (kernel: Authority) => Promise<T>) {
+    const kernel = authorityOf(source, this.fence.scope.swarmId);
+    this.#assertOperator(kernel);
     return this.gate.withSwarms([this.fence.scope.swarmId], async () => {
-      this.#assertOperator(connection);
+      this.#assertOperator(kernel);
       if (await this.gate.pending(this.fence)) throw new EffectsBlocked("pending_effect");
-      return work();
+      return work(kernel);
     });
   }
 }

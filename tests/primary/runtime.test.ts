@@ -10,7 +10,8 @@ import { DriverLoop } from "../../server/primary/driver-loop";
 import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
-import { approveHandback, handBack, settleAuthority } from "../../server/primary/handback-run";
+import { approveHandback, finishOffline, handBack, settleAuthority } from "../../server/primary/handback-run";
+import type { RunCommand } from "../../server/primary/offline-kernel";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { SessionReloads } from "../../server/primary/session-reload";
 import { StopClicks, type StopClick } from "../../server/primary/stop-click";
@@ -44,7 +45,8 @@ vi.mock("../../server/primary/switch-run", async importOriginal => {
 
 vi.mock("../../server/primary/handback-run", async importOriginal => {
   const actual = await importOriginal<typeof import("../../server/primary/handback-run")>();
-  return { ...actual, approveHandback: vi.fn(actual.approveHandback), handBack: vi.fn(actual.handBack), settleAuthority: vi.fn(actual.settleAuthority) };
+  return { ...actual, approveHandback: vi.fn(actual.approveHandback), handBack: vi.fn(actual.handBack), settleAuthority: vi.fn(actual.settleAuthority),
+    finishOffline: vi.fn(actual.finishOffline) };
 });
 
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -56,7 +58,7 @@ afterEach(async () => {
     vi.restoreAllMocks();
     await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
     // A run that ends only now would otherwise count for the next test.
-    for (const mock of [switchToKernel, approveHandback, handBack, settleAuthority]) vi.mocked(mock as () => unknown).mockReset();
+    for (const mock of [switchToKernel, approveHandback, handBack, settleAuthority, finishOffline]) vi.mocked(mock as () => unknown).mockReset();
   }
 });
 
@@ -430,7 +432,7 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
 
 // The entry points stay disabled. These tests reach the private implementation behind their activation check.
 describe("authority transition entry points", { timeout: 20_000 }, () => {
-  async function transitionFixture(mode: "shadow" | "primary") {
+  async function transitionFixture(mode: "shadow" | "primary", offline?: RunCommand) {
     const x = await fixture(mode, { configured: true });
     const { paseo } = x.f.ctx;
     const writer = controlEnrolmentWriter(x.store, paseo);
@@ -457,7 +459,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     const route = () => {
       const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
       x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, review: async () => [], mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } },
-      undefined, line => { lines.push(line); }, nativeStop);
+      undefined, line => { lines.push(line); }, nativeStop, undefined, offline && (() => offline));
       // An open run goes on until its process ends, so it would reach the next test.
       cleanups.push(() => runtime.stop());
       return runtime;
@@ -669,10 +671,12 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       const digest = `sha256:${hash("plan")}`;
       await x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async (planner, connection, _drain, { fence }) => {
         const { revisions, revision } = await fence.read();
+        // The fence refuses a barrier that outlives the approval, also by one millisecond.
+        const now = Date.now();
         await planner.plan(connection, revision, { operationId: "switch:fixture", target: "kernel_primary",
-          expected: { ...revisions, control: fence.controlRevision() }, approvalExpiresAt: Date.now() + 60_000,
+          expected: { ...revisions, control: fence.controlRevision() }, approvalExpiresAt: now + 60_000,
           paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest, lastNativeSeq: 0 },
-          { closedAt: Date.now(), deadline: Date.now() + 60_000 });
+          { closedAt: now, deadline: now + 60_000 });
         if (begun) await fence.recordBegin("switch:fixture", "an-earlier-kernel-process");
       });
     }
@@ -842,9 +846,11 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       Object.assign(x.authority, { digest });
       await x.route()["runTransition"]("handback", { key: x.key }, x.paseo, async (planner, connection, _drain, { fence }) => {
         const { revisions, revision } = await fence.read();
+        // The fence refuses a barrier that outlives the approval, also by one millisecond.
+        const now = Date.now();
         await planner.plan(connection, revision, { operationId: "handback:fixture", target: "shadow", expected: { ...revisions, control: fence.controlRevision() },
-          approvalExpiresAt: Date.now() + 60_000, paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest },
-          { closedAt: Date.now(), deadline: Date.now() + 60_000 });
+          approvalExpiresAt: now + 60_000, paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest },
+          { closedAt: now, deadline: now + 60_000 });
         if (begun) await fence.recordBegin("handback:fixture", "an-earlier-kernel-process");
       });
       return x;
@@ -900,6 +906,77 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       expect(commands).toMatchObject({ nativeMode: "shadow", attempt: 1, prepare: expect.stringContaining(`--swarm '${swarmId}'`) });
       expect(commands.status).toBe(`'${x.values.binaryPath}' --home '${x.values.kernelHome}' status`);
       await expect(x.route()["offlineCommands"]("missing", x.paseo, {})).rejects.toMatchObject({ reason: "fence_missing" });
+    });
+
+    describe("while no kernel answers", () => {
+      const finish = vi.mocked(finishOffline);
+      const down = new KernelClientError("kernel_unavailable", "The fixture kernel is stopped.");
+      /** What the ledger of the stopped kernel shows. */
+      async function stopped(answer?: RunCommand) {
+        const command = vi.fn<RunCommand>(async (...args) => answer ? answer(...args) : { status: 0, stderr: "",
+          stdout: Buffer.from(JSON.stringify({ format: 1, mode: { record: { authority: "native", native_mode: "shadow", mode_revision: 2, driver_epoch: 2,
+            worker_generation: 1, placement_revision: 1 }, policy_revision: 1, lineage_revision: 1 }, policy: null })) });
+        const x = await transitionFixture("primary", command);
+        await x.route()["runTransition"]("handback", { key: x.key }, x.paseo, async (_planner, connection, _drain, { fence }) => {
+          const { revisions, revision } = await fence.read();
+          const digest = `sha256:${hash("plan")}`;
+          await fence.advance(revision, { phase: "requested", operatorId: connection.session.principal.id, plan: { operationId: "handback:fixture", target: "shadow",
+            expected: { ...revisions, control: fence.controlRevision() }, approvalExpiresAt: Date.now() + 60_000,
+            paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest } });
+        });
+        x.open.mockRejectedValue(down);
+        return { ...x, command };
+      }
+
+      it("finishes from the ledger, and shows which command runs", async () => {
+        const x = await stopped(async () => {
+          expect(route.switchStep(x.key)).toMatchObject({ step: "reading", command: "swarm show", since: expect.any(Number) });
+          return { status: 0, stderr: "", stdout: Buffer.from(JSON.stringify({ format: 1, mode: { record: { authority: "native", native_mode: "shadow",
+            mode_revision: 2, driver_epoch: 2, worker_generation: 1, placement_revision: 1 }, policy_revision: 1, lineage_revision: 1 }, policy: null })) };
+        });
+        const route = x.route();
+        finish.mockImplementation(async ({ progress, kernel, fence }) => {
+          expect(kernel).toMatchObject({ kernelHome: x.values.kernelHome, operatorId: `op_${suffix}`, nodeId });
+          expect(kernel).not.toHaveProperty("connection");
+          expect((await fence.read()).phase).toBe("requested");
+          progress({ step: "finishing" });
+          expect(route.switchStep(x.key)).toMatchObject({ step: "finishing" });
+          return { state: "returned" };
+        });
+        await expect(route["resumeRun"](x.key, x.paseo, "continue")).resolves.toEqual({ state: "returned" });
+        expect(finish).toHaveBeenCalledOnce();
+        expect(settle).not.toHaveBeenCalled();
+        expect(route.switchStep(x.key)).toBeUndefined();
+      });
+
+      it("reads no ledger for a cancel, after a restart by itself, or after a kernel has answered", async () => {
+        const x = await stopped();
+        await expect(x.route()["resumeRun"](x.key, x.paseo, "cancel")).rejects.toMatchObject({ reason: "kernel_unavailable" });
+        await x.route()["serveSwitched"](x.paseo);
+        x.open.mockRejectedValue(new EffectsBlocked("credential_rejected"));
+        await expect(x.route()["resumeRun"](x.key, x.paseo, "continue")).rejects.toMatchObject({ reason: "credential_rejected" });
+        expect(x.command).not.toHaveBeenCalled();
+        expect(finish).not.toHaveBeenCalled();
+      });
+
+      it("ends the command when the plugin stops", async () => {
+        let ended = false;
+        const x = await stopped((_args, { signal }) => new Promise(resolve => {
+          signal.addEventListener("abort", () => { ended = true; resolve({ status: null, stdout: Buffer.alloc(0), stderr: "", ended: "stopped" }); });
+        }));
+        const route = x.route();
+        const run = expect(route["resumeRun"](x.key, x.paseo, "continue")).rejects.toMatchObject({ reason: "stopped" });
+        await until(() => expect(x.command).toHaveBeenCalledOnce());
+        await route.stop();
+        expect(ended).toBe(true);
+        await run;
+      });
+
+      it("does not start before activation", async () => {
+        const x = await stopped();
+        await expect(x.route().continueSwitch(x.key, x.paseo, "continue")).rejects.toMatchObject({ reason: "transition_not_wired" });
+        expect(x.command).not.toHaveBeenCalled();
+      });
     });
 
     it("runs neither direction when nothing is open any more", async () => {

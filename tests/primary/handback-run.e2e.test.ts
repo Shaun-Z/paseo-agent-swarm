@@ -1,17 +1,22 @@
-import { randomUUID } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection } from "../../server/kernel-client";
 import { AttachmentManager } from "../../server/primary/attachment";
 import type { DrainHost } from "../../server/primary/drain";
 import { downgradeCommands } from "../../server/primary/downgrade-commands";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { contentDigest } from "../../server/primary/content-bundles";
-import { approveHandback, handBack, settleAuthority, type HandbackRunInput } from "../../server/primary/handback-run";
+import { approveHandback, finishOffline, handBack, settleAuthority, type HandbackRunInput } from "../../server/primary/handback-run";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { ManagedPrimary } from "../../server/primary/managed";
+import { kernelCommand, OfflineKernel } from "../../server/primary/offline-kernel";
 import type { SwitchStep } from "../../server/primary/switch-run";
+import { PrimaryTransition } from "../../server/primary/transition";
+import { shadowPaths } from "../../server/shadow/paths";
+import { createServerFixture } from "../fixtures/team-server";
 import { runKernelPty } from "../kernel-client/operator-pty";
 import { binary, policy, approve } from "./kernel-fixture";
 import { losing, swarm } from "./run-fixture";
@@ -211,7 +216,7 @@ describe.skipIf(!binary)("the run back to Paseo with the real kernel", { timeout
   }
 
   /** What the human does in the terminal while the kernel is stopped. */
-  async function downgrade(x: Awaited<ReturnType<typeof switched>>, stale = false) {
+  async function downgrade(x: Awaited<ReturnType<typeof switched>>, stale = false, start = true) {
     const place = { kernelHome: x.home, binary: x.binary };
     const commands = await downgradeCommands(x.open().fence, place, { nativeMode: "shadow" });
     const restart = async () => {
@@ -232,8 +237,62 @@ describe.skipIf(!binary)("the run back to Paseo with the real kernel", { timeout
       await terminal(x, again.prepare, false);
       await terminal(x, again.downgrade, true);
     } else await terminal(x, commands.downgrade, true);
-    await restart();
+    if (start) await restart();
+    return restart;
   }
+
+  /** The plugin after a restart, with the real binary and no connection. `onCommand` sees each command before it starts. */
+  async function offline(x: Awaited<ReturnType<typeof switched>>, onCommand: (command: string, stop: AbortController) => unknown = () => {}) {
+    const f = await createServerFixture();
+    onTestFinished(f.cleanup);
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "offline-run-")));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const paths = { ...shadowPaths(directory)!, kernel: x.home };
+    for (const path of [paths.plugin, paths.control]) await mkdir(path, { recursive: true, mode: 0o700 });
+    // The plugin accepts no binary in a directory that others can write.
+    const path = join(directory, "swarm-kernel"), bytes = await readFile(x.binary);
+    await writeFile(path, bytes, { mode: 0o700 });
+    const { fence } = x.open();
+    const stop = new AbortController();
+    const kernel = new OfflineKernel(fence.scope, x.operatorId, { signal: stop.signal, binary: path,
+      run: kernelCommand(paths, f.ctx.paseo, { path, sha256: createHash("sha256").update(bytes).digest("hex") }),
+      progress: command => { onCommand(command, stop); } });
+    return finishOffline({ fence, kernel, planner: new PrimaryTransition(fence, new EffectGate(), () => true, x.enrolment.ports), progress: () => {} });
+  }
+
+  it("finishes a downgrade without any kernel, and the kernel agrees when one runs again", async () => {
+    const x = await switched();
+    await x.queue(1);
+    await expect(offline(x)).rejects.toMatchObject({ reason: "kernel_running", message: "The kernel or another command uses the ledger. Try again." });
+    await x.kernel.stop();
+    await expect(offline(x)).rejects.toMatchObject({ reason: "downgrade_required" });
+    const restart = await downgrade(x, false, false);
+    await expect(offline(x)).resolves.toMatchObject({ state: "returned", handback: { id: expect.any(String) } });
+    expect(await x.local()).toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.protectedNow()).toBe(false);
+    expect(x.send).not.toHaveBeenCalled();
+    const [, , record] = x.enrolment.ports.mirror.apply.mock.calls.at(-1) as unknown as [unknown, unknown, { handback: { deliveries: object[] } }];
+    expect(record.handback.deliveries).toHaveLength(1);
+    await restart();
+    expect((await x.now().request("swarm.mode.get", x.swarm)).record).toMatchObject({ authority: "native", mode_revision: (await x.local()).revisions.mode });
+    await expect(x.again()).resolves.toMatchObject({ state: "switched" });
+  });
+
+  it.each([0, 5, 20, 60])("finishes after the consume was killed %d ms after its start", async delay => {
+    const x = await switched();
+    await x.kernel.stop();
+    await downgrade(x, false, false);
+    const first = await offline(x, (command, stop) => {
+      if (command === "swarm receipt consume") setTimeout(() => stop.abort(), delay);
+    }).catch(error => error);
+    // With a long delay the command can be faster, and then a later step stops or nothing does.
+    if (first instanceof Error) {
+      expect(await x.local()).toMatchObject({ mode: "kernel_primary" });
+      await expect(offline(x)).resolves.toMatchObject({ state: "returned" });
+    }
+    expect(await x.local()).toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.protectedNow()).toBe(false);
+  });
 
   it.each(["before a hand-back", "during the drain", "after a lost commit"] as const)("finishes a downgrade in the terminal %s", async when => {
     const x = await switched();

@@ -809,6 +809,16 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
       expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
     });
 
+    it("takes over nothing while this process may still change a session", async () => {
+      const x = await fixture(true);
+      x.downgrade();
+      const before = await snapshot(x.fence);
+      const planner = new PrimaryTransition(x.fence, new EffectGate(), () => false, x.enrolment.ports);
+      await expect(planner.takeOver(await x.connect(), (await x.fence.read()).revision)).rejects.toMatchObject({ reason: "fence_changed" });
+      expect(await snapshot(x.fence)).toEqual(before);
+      expect(requests(x)).not.toContain("swarm.handback.consume");
+    });
+
     it.each(["lost", "saved"] as const)("reconciles a downgrade after a cutover that this host never finished (commit reply %s)", async reply => {
       const x = await fixture(false, {}, [{ member_id: "helper", driver_id: "drv_" + suffix, binding: { kind: "paseo", agent_id: "agent-helper" } }]);
       x.importMember("helper");

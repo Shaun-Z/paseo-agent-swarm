@@ -16,7 +16,8 @@ export type Credentials = NonNullable<ControlIndex["credentials"]>;
 type Binary = NonNullable<ControlIndex["binary"]>;
 const roles = ["operator", "observer"] as const;
 
-async function checkedBinary(paths: ShadowPaths, paseo: Api, binary: Binary) {
+/** Open the configured executable after every check. Start it through this descriptor, so that nothing can replace it in between. */
+export async function checkedBinary(paths: ShadowPaths, paseo: Api, binary: Binary) {
   const inventory = await validateHomes(paths, paseo);
   if (!isAbsolute(binary.path) || /[\u0000-\u001f\u007f-\u009f]/.test(binary.path)) throw new Error("Choose an absolute kernel executable path.");
   const resolved = await realpath(binary.path);
