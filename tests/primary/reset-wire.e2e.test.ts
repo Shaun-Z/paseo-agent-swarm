@@ -21,7 +21,7 @@ import { requestReset } from "../../server/primary/reset";
 import { hostClock, settlementManifestDigest } from "../../server/primary/settlement";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
 import { enrolmentFixture } from "./enrolment-fixture";
-import { approvalRequired, approve, baselineFixture, binary, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
+import { approvalRequired, approve, baselineFixture, binary, controlDirectory, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
 
 const exec = promisify(execFile);
 
@@ -41,8 +41,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     const clock = hostClock();
     const sample = clock.sample();
     const begin = { ...x.begin, host: { ...x.begin.host, barrier: { ...x.begin.host.barrier, closed_at_ms: sample.wallMs } } };
-    const root = join(x.home, "plugin-control");
-    await mkdir(root, { mode: 0o700 });
+    const root = await controlDirectory();
     const installation = randomUUID();
     const scope = { installation, swarmId: x.swarm.swarm_id, projectRef: placement.project_ref,
       nodeId: x.driver.session.nodeId, kernelHome: x.home };

@@ -1,11 +1,10 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/kernel-client/e2e.test.ts
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { access } from "node:fs/promises";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { KernelClientError, type KernelClient, type MessageSendParams, type MessageSendResult } from "../../server/kernel-client";
-import { KernelHarness, resolveExecutable } from "./e2e-harness";
+import { createKernelHome, KernelHarness, resolveExecutable } from "./e2e-harness";
 
 const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
 const policy = {
@@ -26,8 +25,7 @@ const recipientBinding = { kind: "paseo", agent_id: "test-bob" };
 
 async function setup() {
   if (!binary) throw new Error("Set SWARM_KERNEL_BIN to an executable swarm-kernel binary.");
-  // Keep the temporary home and its runtime path short enough for Unix socket limits.
-  const home = await mkdtemp(join(await realpath("/tmp"), "swarm-e2e-"));
+  const home = await createKernelHome("swarm-e2e-");
   const kernel = new KernelHarness(binary, home);
   onTestFinished(() => kernel.dispose(), 15_000);
   await kernel.prepare();

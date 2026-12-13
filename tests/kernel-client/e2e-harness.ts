@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -59,6 +59,11 @@ async function waitForClose(server: Server, timeoutMs: number) {
   } finally {
     timer.abort();
   }
+}
+
+/** Set SWARM_KERNEL_TEST_ROOT=/dev/shm if a slow disk delays the kernel. The path must stay short enough for Unix socket limits. */
+export async function createKernelHome(prefix: string) {
+  return mkdtemp(join(await realpath(process.env.SWARM_KERNEL_TEST_ROOT ?? "/tmp"), prefix));
 }
 
 export class KernelHarness {

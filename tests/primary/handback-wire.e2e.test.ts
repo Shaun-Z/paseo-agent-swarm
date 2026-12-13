@@ -1,6 +1,6 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/handback-wire.e2e.test.ts
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
@@ -18,7 +18,7 @@ import { hostClock } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
 import { enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
-import { approve, baselineFixture, binary, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
+import { approve, baselineFixture, binary, controlDirectory, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
 import { liveSessions, nativeSide } from "./mirror-fixture";
 
 const minimumFrame = 16 * 1024;
@@ -51,8 +51,7 @@ async function cutover(text = fixtureDefinition, approved = policy) {
   const passphrase = randomBytes(24).toString("base64url");
   await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", x.operatorId],
     ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
-  const root = join(x.home, "plugin-control");
-  await mkdir(root, { mode: 0o700 });
+  const root = await controlDirectory();
   const scope = { installation: randomUUID(), swarmId: x.swarm.swarm_id, projectRef: placement.project_ref,
     nodeId: x.driver.session.nodeId, kernelHome: x.home };
   const enrolment = enrolmentFixture(scope, { workspaceId: placement.workspace_ref, mode: "off" });

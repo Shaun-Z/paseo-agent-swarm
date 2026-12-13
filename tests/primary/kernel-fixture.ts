@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, onTestFinished } from "vitest";
 import type { KernelV03Params } from "../../server/kernel-client";
 import { contentDigest } from "../../server/primary/content-bundles";
 import { settlementManifestDigest } from "../../server/primary/settlement";
-import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
+import { createKernelHome, KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { runKernelPty } from "../kernel-client/operator-pty";
 import { defaultSpawnPolicy, fixtureDefinition } from "./enrolment-fixture";
 
@@ -26,9 +26,16 @@ export const placement = { project_ref: "reset-wire-project", workspace_ref: "re
 export const leaseTtlMs = 5_000;
 export const approvalRequired = { code: "forbidden", reason: "approval_required" };
 
+/** The plugin's own directory stays on disk, because the plugin refuses files on tmpfs. */
+export async function controlDirectory() {
+  const directory = await mkdtemp(join(await realpath("/tmp"), "plugin-control-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 async function registerFixture() {
   if (!binary) throw new Error("Set SWARM_KERNEL_BIN to an executable swarm-kernel binary.");
-  const home = await mkdtemp(join(await realpath("/tmp"), "reset-wire-"));
+  const home = await createKernelHome("reset-wire-");
   const kernel = new KernelHarness(binary, home);
   onTestFinished(() => kernel.dispose(), 15_000);
   await kernel.prepare();
