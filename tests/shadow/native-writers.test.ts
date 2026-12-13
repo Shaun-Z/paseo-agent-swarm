@@ -61,6 +61,7 @@ const unguardedRpcs: Record<string, string> = {
   "research.export": "copies the saved definition to another file and refuses active swarm paths",
   "research.member-migration.cancel": "marks an unpublished legacy record; it changes no definition or session",
   "shadow.state": READ_ONLY,
+  "kernel.check": READ_ONLY,
   "shadow.operator.prepare": SHADOW,
   "shadow.operator.consume": SHADOW,
   "shadow.operator.cancel": SHADOW,

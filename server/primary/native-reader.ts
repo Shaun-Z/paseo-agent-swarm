@@ -10,7 +10,7 @@ import { projectOf, teamFileErrors } from "../team-directory";
 import { highestNativeSeq, withMessagingStopped } from "../team-messenger";
 import type { NativeReader } from "./enrolment";
 
-/** Read the bound Paseo sessions. Nothing constructs this in production before activation. */
+/** Read the bound Paseo sessions. Before activation, nothing calls it in production. */
 export function paseoNativeReader(paseo: PluginHandlerContext["paseo"]): NativeReader {
   return {
     now: () => performance.now(),
@@ -32,11 +32,11 @@ export function paseoNativeReader(paseo: PluginHandlerContext["paseo"]): NativeR
       const { team } = effectiveGenerated(own.team, await activeGenerated(root, projectId, own.team, workspaceId));
       const bound = new Set(runtime.members.map(member => member.id));
       // A member that was saved but never applied has no session yet.
-      const missing = team.members.filter(member => !bound.has(member.id)).map(({ id }) => ({ memberId: id, pending: false, matches: false }));
+      const missing = team.members.filter(member => !bound.has(member.id)).map(({ id }) => ({ memberId: id, pending: false, matches: false, unbound: true }));
       const sessions = await Promise.all(runtime.members.map(async ({ id, agentId, pendingFingerprint, pendingSettings, reloadPending }) => {
         const launch = team.members.find(member => member.id === id)?.launchSnapshot;
         const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
-        return { memberId: id, pending: !!(pendingFingerprint || pendingSettings || reloadPending),
+        return { memberId: id, pending: !!(pendingFingerprint || pendingSettings || reloadPending), unbound: !agent || !!agent.archivedAt,
           matches: !!launch && !!agent && !agent.archivedAt && agent.workspaceId === workspaceId &&
             // The first check needs every saved setting to be reported. The second also finds settings that the launch does not name.
             liveSettingsMatch(launch, agent) && !sessionSettingsDiffer(launch, agent) };

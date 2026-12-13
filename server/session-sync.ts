@@ -68,6 +68,20 @@ export function optionsPatch(actual: Record<string, unknown>, target: Record<str
   return Object.keys(patch).length ? patch : null;
 }
 
+export type SessionWork = { memberId: string; agentId: string; provider: string; backgroundWork?: number };
+/**
+ * The members' live sessions with the shells and watchers that a reload would end. Without a count, Paseo reports nothing for
+ * the session: there may be none, or its provider does not report them.
+ */
+export async function sessionsWithBackgroundWork(paseo: Api, members: readonly { id: string; agentId: string }[]): Promise<SessionWork[]> {
+  return (await Promise.all(members.map(async ({ id, agentId }) => {
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!agent || agent.archivedAt) return [];
+    const { backgroundWork } = agent;
+    return [{ memberId: id, agentId, provider: agent.provider, ...(backgroundWork && { backgroundWork: backgroundWork.count }) }];
+  }))).flat();
+}
+
 type TimelineItem = { type?: string; text?: string; name?: string; status?: string; message?: string };
 const HANDOFF_LIMIT = 96 * 1024;
 

@@ -7,7 +7,7 @@ import { saveDefinitionCopy } from "./definition-copies";
 import { consumeOfflineDowngrade, consumeUnplannedDowngrade, offlineReceipt, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
-import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
+import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type NativeReader, type RowWrite } from "./enrolment";
 import { maximumNativeSeq, switchOutcome, type FencePlan, type FenceRecord, type FenceStore } from "./fence-store";
 import { finishImportedMembers, saveImportedMembers } from "./generated-sessions";
 import { consumeOnlineHandback } from "./online-handback";
@@ -65,13 +65,23 @@ export class SpawnPolicyRefused extends EffectsBlocked {
   }
 }
 
-/** An accepted definition can still lack its spawn settings in the kernel: they are above a limit, or an older plugin sent it. */
-function assertSpawnPolicy(file: string, text: string, accepted: KernelV03Result<"policy.get">["policy"]) {
+/**
+ * An accepted definition can still lack its spawn settings in the kernel: they are above a limit, or an older plugin sent it.
+ * Without `accepted`, this checks only the limits.
+ */
+export function assertSpawnPolicy(file: string, text: string, accepted?: KernelV03Result<"policy.get">["policy"]) {
   let projected: ReturnType<typeof projectSpawnPolicy>;
   try { projected = projectSpawnPolicy((swarmPackageDirectory(file) ? PackageResearchTeamSchema : ResearchTeamSchema).parse(parseTeamConfig(file, text))); }
   catch { throw new EffectsBlocked("native_unverified"); }
   if (projected.aboveLimit.length) throw new SpawnPolicyRefused(projected.aboveLimit);
-  if (canonical(accepted.spawn_policy ?? null) !== canonical(projected.spawnPolicy)) throw new SpawnPolicyRefused();
+  if (accepted && canonical(accepted.spawn_policy ?? null) !== canonical(projected.spawnPolicy)) throw new SpawnPolicyRefused();
+}
+
+/** The highest native message number, if the kernel can continue after it. */
+export async function assertNativeSeq(native: Pick<NativeReader, "lastSeq">, row: Readonly<Enrolment>) {
+  const last = await native.lastSeq(row).catch(error => { throw new MessageNumbersRefused("message_numbers_unreadable", error); });
+  if (last > maximumNativeSeq) throw new MessageNumbersRefused("message_numbers_exhausted");
+  return last;
 }
 
 /** Compose the host fence, manifest and hand-back checks on the same gate as the Driver. */
@@ -102,11 +112,7 @@ export class PrimaryTransition {
     return this.#ports().native.exclusive(row, () => this.#readLastSeq(row));
   }
 
-  async #readLastSeq(row: Readonly<Enrolment>) {
-    const last = await this.#ports().native.lastSeq(row).catch(error => { throw new MessageNumbersRefused("message_numbers_unreadable", error); });
-    if (last > maximumNativeSeq) throw new MessageNumbersRefused("message_numbers_exhausted");
-    return last;
-  }
+  #readLastSeq(row: Readonly<Enrolment>) { return assertNativeSeq(this.#ports().native, row); }
 
   async #assertLastSeq(row: Readonly<Enrolment>, plan: FencePlan) {
     if (await this.#readLastSeq(row) !== plan.lastNativeSeq) throw new MessageNumbersRefused("message_numbers_changed");

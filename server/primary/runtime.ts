@@ -23,6 +23,8 @@ import { ManagedPrimary, type ResetHost } from "./managed";
 import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
 import { unboundSessions, type StopRequest } from "./stop";
 import { StopClicks, type StopClick } from "./stop-click";
+import { checkKernelSide, checkNativeSide, SwitchReasons, type ComparisonConfirmation, type SwitchDetails } from "./switch-check";
+import type { SwitchCheck } from "../../shared/kernel-rpc";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
 import { stopAfterRecordedHandback, stopDuringSwitch, waitingFor, type SwitchStop } from "./switch-stop";
 import { SwitchedSwarm, type NativeStopResult, type SwitchedSwarms, type SwitchStopAnswer } from "./switched";
@@ -92,6 +94,13 @@ export class PrimaryUnavailable extends Error {
   }
 }
 
+/** The kernel answers the same for a Swarm of another Operator and for one that it does not have. */
+function modeOf(connection: KernelV03Connection, swarmId: string) {
+  return connection.request("swarm.mode.get", { swarm_id: swarmId }).catch(error => {
+    throw error instanceof KernelClientError && error.code === "not_found" ? new PrimaryUnavailable("foreign_operator") : error;
+  });
+}
+
 async function supportedStorage(paths: readonly string[]) {
   if (process.platform !== "linux") return false;
   await processIdentity();
@@ -155,9 +164,80 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   constructor(private readonly settings: Pick<Settings, "read">, private readonly paths = shadowPaths(process.env.PASEO_HOME),
     private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost,
-    private readonly enrolment?: EnrolmentPorts, private readonly bindings: (paseo: Api) => SwarmBindings = swarmBindings,
+    private readonly enrolmentPorts?: EnrolmentPorts | ((paseo: Api) => EnrolmentPorts), private readonly bindings: (paseo: Api) => SwarmBindings = swarmBindings,
     private readonly log: (line: string) => void = line => console.info(line), private readonly nativeStop?: NativeStop) {
     if (paths) this.#control = new ControlStore(paths);
+  }
+
+  /** With a factory, every access builds new ports, so no port may keep state of its own. */
+  private get enrolment() {
+    if (typeof this.enrolmentPorts !== "function") return this.enrolmentPorts;
+    return this.#paseo && this.enrolmentPorts(this.#paseo);
+  }
+
+  /** Every reason why this Swarm cannot switch now, and what the user decides about. Changes nothing and needs no approval. */
+  async check(workspaceId: string, paseo: Api): Promise<SwitchCheck> {
+    if (!primaryActivationEnabled) return { available: false };
+    return this.runCheck(workspaceId, paseo);
+  }
+
+  private async runCheck(workspaceId: string, paseo: Api, confirmed?: ComparisonConfirmation): Promise<SwitchCheck> {
+    this.#paseo = paseo;
+    const reasons = new SwitchReasons();
+    const answer = (shown: SwitchDetails = { waiting: [], sessions: [] }) =>
+      ({ available: true as const, reasons: reasons.found, ...shown });
+    const snapshot = await this.#witness();
+    const ports = this.enrolment;
+    if (snapshot.state !== "ready" || !this.paths || !ports) {
+      reasons.add(snapshot.state === "unavailable" ? "fence_untrusted" : "enrolment_missing");
+      return answer();
+    }
+    const rows = snapshot.index.enrolments.filter(row => !row.retired && row.workspaceId === workspaceId);
+    const row = rows.find(item => item.primaryFence) ?? rows[0];
+    if (!row) {
+      reasons.add("enrolment_missing");
+      return answer();
+    }
+    if (row.primaryFence) reasons.add("transition_in_progress");
+    const { paths } = this;
+    const [shown] = await Promise.all([checkNativeSide(reasons, paseo, snapshot.index, row, ports, confirmed),
+      reasons.run(() => this.#checkKernel(reasons, paths, snapshot.index.installation, row, ports, paseo), "kernel_unavailable")]);
+    return answer(shown);
+  }
+
+  async #checkKernel(reasons: SwitchReasons, paths: ShadowPaths, installation: string, row: Enrolment, ports: EnrolmentPorts, paseo: Api) {
+    const settings = await this.settings.read();
+    if (settings.status !== "ready") throw new PrimaryUnavailable("kernel_configuration_invalid");
+    const { values } = settings;
+    if (!values.kernelHome) throw new PrimaryUnavailable("kernel_home_not_configured");
+    if (!absolutePath(values.kernelHome)) throw new PrimaryUnavailable("kernel_configuration_invalid");
+    await this.#checkPlatform([paths.control]);
+    const fence = this.#fenceFor(installation, row, values.kernelHome, paths);
+    const present = await lstat(fence.directory).then(() => true, error => {
+      if (missing(error)) return false;
+      throw new PrimaryUnavailable("fence_untrusted");
+    });
+    if (present) {
+      await reasons.run(async () => { if (await this.#clicks(fence).read({ readOnly: true })) throw new PrimaryUnavailable("stop_unfinished"); }, "fence_untrusted");
+      await reasons.run(async () => { if (await new EffectGate().pending(fence)) throw new EffectsBlocked("pending_effect"); }, "fence_untrusted");
+    }
+    // Both tokens, so that a person repairs both at once.
+    for (const role of ["operator", "driver"] as const) {
+      await reasons.run(async () => {
+        const client = await this.#client(role, { fence, values, paths }, paseo);
+        try {
+          const connection = await openAs(role, client);
+          if (role === "operator") {
+            const authority = await modeOf(connection, row.swarmId);
+            await checkKernelSide(reasons, connection, row, authority, ports);
+          }
+        } catch (error) {
+          if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
+          if (error instanceof KernelClientError && error.code === "unsupported_version") throw new PrimaryUnavailable("unsupported_version");
+          throw error;
+        } finally { client.close(); }
+      }, "kernel_unavailable");
+    }
   }
 
   async beforeReset(workspaceId: string, paseo: Api, memberId?: string): Promise<{ agentId: string } | undefined> {
@@ -661,10 +741,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       const connection = await openAs("operator", client);
       if (connection.session.version !== "0.3") throw new PrimaryUnavailable("unsupported_version");
       if (connection.session.nodeId !== scope.nodeId) throw new PrimaryUnavailable("node_mismatch");
-      const authority = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId }).catch(error => {
-        // The kernel answers the same for a Swarm of another Operator and for one that it does not have.
-        throw error instanceof KernelClientError && error.code === "not_found" ? new PrimaryUnavailable("foreign_operator") : error;
-      });
+      const authority = await modeOf(connection, scope.swarmId);
       const current = authority.record;
       if (record) {
         if (current.transition) throw new PrimaryUnavailable("transition_in_progress");

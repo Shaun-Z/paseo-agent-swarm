@@ -85,6 +85,8 @@ export type NativeMember = {
   pending: boolean;
   /** The session exists and runs the saved provider, model, mode and thinking. */
   matches: boolean;
+  /** The member has no live session. The kernel would end such an imported member soon after the switch. */
+  unbound?: boolean;
 };
 /** Read what the native side still has to finish. It never changes a session. */
 export interface NativeReader {
@@ -111,10 +113,12 @@ export interface HandbackMirror {
 export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader; mirror: HandbackMirror };
 
 export class NativeNotReady extends EffectsBlocked {
-  constructor(reason: "update_pending" | "settings_changed", readonly members: readonly string[]) {
+  constructor(reason: "update_pending" | "member_without_session" | "settings_changed", readonly members: readonly string[]) {
     super(reason);
     this.message = reason === "update_pending"
       ? `Wait until pending updates have reached these members, then try again: ${members.join(", ")}.`
+      : reason === "member_without_session"
+      ? `These members have no session. Start them with Apply or remove them, accept a new baseline, then try again: ${members.join(", ")}.`
       : `These members do not run their saved settings. Restore the settings or Apply them, then try again: ${members.join(", ")}.`;
   }
 }
@@ -126,6 +130,8 @@ export async function assertNativeReady(native: NativeReader, row: Readonly<Enro
   catch { throw new EffectsBlocked("native_unverified"); }
   const pending = members.filter(member => member.pending);
   if (pending.length) throw new NativeNotReady("update_pending", pending.map(member => member.memberId));
+  const unbound = checks === "pending" ? [] : members.filter(member => member.unbound);
+  if (unbound.length) throw new NativeNotReady("member_without_session", unbound.map(member => member.memberId));
   const changed = checks === "pending" ? [] : members.filter(member => !member.matches);
   if (changed.length) throw new NativeNotReady("settings_changed", changed.map(member => member.memberId));
 }

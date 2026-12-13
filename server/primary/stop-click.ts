@@ -36,7 +36,8 @@ export class StopClicks {
 
   get #path() { return join(this.fence.directory, "stop-click.json"); }
 
-  async read(): Promise<StopClick | undefined> {
+  /** With `readOnly`, a damaged file stays where it is. The next start of a switch sets it aside. */
+  async read({ readOnly = false } = {}): Promise<StopClick | undefined> {
     const kept = unsaved.get(this.#path);
     if (kept) return kept;
     let text: string;
@@ -50,6 +51,7 @@ export class StopClicks {
       return finished.has(found.clickId) ? undefined : found;
     }
     catch {
+      if (readOnly) return;
       // Nobody can tell which sessions it meant. A guess could end later members, and leaving it would block spawning for good.
       await rename(this.#path, `${this.#path}.${randomUUID()}.damaged`);
       this.log("A saved Stop All is damaged and was set aside. Click Stop All again.");
