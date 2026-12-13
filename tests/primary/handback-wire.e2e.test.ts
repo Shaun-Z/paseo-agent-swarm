@@ -229,8 +229,7 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     const { fence, begun, commit, revision, expected } = await startDrain(x, 60_000);
     expect(begun.manifest_count).toBe(3);
     const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
-    const stopAll = (operation_id: string) => approve(x, "member.terminate", { ...swarm, scope: "stop_all", operation_id }, x.passphrase);
-    await stopAll("fixture-stop");
+    // Stop All needs no passphrase, so nothing here asks for an approval.
     const stop = () => managed.stop(operator, { scope: "stop_all" }, "fixture-stop");
     let stopped: Awaited<ReturnType<typeof stop>> | undefined;
     const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
@@ -253,14 +252,12 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     // The create had not returned yet, so its agent ID was still unknown.
     expect(stopped?.running?.map(item => [item.memberId, item.agentId]).sort()).toEqual([["helper-a", "agent-helper-a"], ["helper-b", undefined]]);
 
-    // The same operation needs no second approval. A new one after a restart ends nobody, and the list is still complete.
+    // A repeat returns the first result. A new operation after a restart ends nobody, and the list is still complete.
     const agents = [["helper-a", "agent-helper-a"], ["helper-b", "agent-helper-b"]];
     const repeated = await stop();
     expect(repeated.terminated).toEqual(stopped?.terminated);
     expect(repeated.running?.map(item => [item.memberId, item.agentId]).sort()).toEqual(agents);
     const restarted = new ManagedPrimary(x.open().fence, new EffectGate(), x.enrolment.ports);
-    await expect(restarted.stop(operator, { scope: "stop_all" }, "fixture-stop-again")).rejects.toMatchObject({ reason: "approval_required" });
-    await stopAll("fixture-stop-again");
     const again = await restarted.stop(operator, { scope: "stop_all" }, "fixture-stop-again");
     expect(again.terminated).toEqual([]);
     expect(again.running?.map(item => [item.memberId, item.agentId]).sort()).toEqual(agents);
