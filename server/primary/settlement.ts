@@ -279,11 +279,12 @@ export class SettlementLane {
     return bytes === undefined ? undefined : manifest.parse(JSON.parse(bytes));
   }
 
-  async #load(connection: KernelV03Connection) {
+  /** `finished` reads what a committed switch settled, also for the Operator that took the Swarm over afterwards. */
+  async #load(connection: KernelV03Connection, finished = false) {
     const principal = pinnedOperator(this.fence, connection);
     await privateDirectory(this.directory);
     const value = await this.#saved();
-    if (!value || !sameScope(value.scope, this.fence.scope) || value.operatorId !== principal ||
+    if (!value || !sameScope(value.scope, this.fence.scope) || (!finished && value.operatorId !== principal) ||
         value.transitionId !== this.transitionId || value.manifestDigest !== settlementManifestDigest(value.items) ||
         value.cutoffMs - value.sample.wallMs !== value.cutoffMonotonicMs - value.sample.monotonicMs ||
         value.sample.wallMs < value.closedAtMs || value.cutoffMs < value.sample.wallMs || value.cutoffMs - value.sample.wallMs > budgetMs ||
@@ -496,7 +497,7 @@ export class SettlementLane {
 
   /** Every frozen item with its durable outcome. Throws while one is missing, so that nobody closes the native side too early. */
   async outcomes(connection: KernelV03Connection) {
-    const value = await this.#load(connection);
+    const value = await this.#load(connection, true);
     return Promise.all(value.items.map(async item => {
       const entry = await this.#outcome(item);
       if (!entry) throw new Error("Settlement is incomplete.");

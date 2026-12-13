@@ -29,6 +29,8 @@ const idleMs = 5_000;
 const firstRetryMs = 1_000;
 const maximumRetryMs = 30_000;
 const sendRetryMs = 250;
+/** So many looks in a row that only find messages for a session that reloads come quickly. Then the wait grows as for any other refusal. */
+const quickLooks = 6;
 /** These do not pass with time alone. */
 const blocking = new Set(["pending_effect", "outcome_unknown", "unresolved_effect", "fence_changed", "authority_changed", "stale_worker",
   "invalid_driver_connection", "credential_rejected", "release_pending", "release_owner_unknown"]);
@@ -260,7 +262,7 @@ export class DriverLoop {
     if (!await recover()) throw new EffectsBlocked("pending_effect");
     const kinds = { intent: new Backoff(this.#now), message: new Backoff(this.#now) };
     const reasons: Partial<Record<keyof typeof kinds, string>> = {};
-    let restMs = firstRetryMs;
+    let restMs = firstRetryMs, heldLooks = 0;
 
     while (!this.#stopping) {
       attachment.assertLive();
@@ -285,11 +287,12 @@ export class DriverLoop {
         if (step.state === "settled") {
           delete reasons[kind];
           kinds[kind].reset();
+          if (kind === "message") heldLooks = 0;
           progressed = true;
         } else {
           reasons[kind] = step.reason;
           // Only one session is closed, so a message for another one must not wait long.
-          kinds[kind].fail(step.reason === "session_reloading" ? idleMs : undefined);
+          kinds[kind].fail(step.reason === "session_reloading" && heldLooks++ < quickLooks ? idleMs : undefined);
         }
       }
       // Only a whole pass proves that the connection is of use.

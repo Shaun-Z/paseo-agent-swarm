@@ -280,6 +280,10 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     expect(await uses(/\breadTeamFeed\b/g)).toEqual(["team-messenger.ts"]);
     expect(await uses(/\.feed\(/g)).toEqual(["team-messenger.ts"]);
     expect(await uses(/request\("message\.list"/g)).toEqual(["primary/switched.ts"]);
+    // The copy after a hand-back: one writer, and only the app's Feed reads it.
+    expect(await uses(/\breadEveryMessage\(/g)).toEqual(expect.arrayContaining(["primary/kernel-period.ts", "primary/switched.ts"]));
+    expect(await uses(/\breadEveryMessage\(/g)).toHaveLength(2);
+    expect((await uses(/\breadKernelFeed\(/g)).sort()).toEqual(["kernel-feed.ts", "team-messenger.ts"]);
   });
 
   it.each(cases)("%s changes nothing while the swarm is protected", async (name, prepare) => {

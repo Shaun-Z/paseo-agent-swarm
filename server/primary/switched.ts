@@ -22,6 +22,8 @@ export interface SwitchedSwarms {
   stopWhileSwitching(paseo: PluginHandlerContext["paseo"], target: NativeTarget, request: StopRequest): Promise<SwitchStopAnswer | undefined>;
   /** Whether a saved Stop All has not chosen its sessions yet. A member that starts now could be ended by it. */
   stopPending(paseo: PluginHandlerContext["paseo"], target: NativeTarget): Promise<boolean>;
+  /** The numbers of messages that a hand-back left in the kernel alone. Asking for them also starts a copy into the Project. */
+  unsavedMessages(paseo: PluginHandlerContext["paseo"], target: NativeTarget): Promise<{ first: number; last: number } | undefined>;
   /** This session opens now with the instructions for a switched Swarm, so it needs no reload. */
   opened(paseo: PluginHandlerContext["paseo"], target: NativeTarget, agentId: string): Promise<void>;
 }
@@ -46,6 +48,35 @@ const sendLimitMs = 10_000;
 const final = new Set<Message["delivery"]["state"]>(["handed_off", "failed", "expired"]);
 const deliveryStatus = { admitted: "queued", queued: "queued", dispatching: "queued", handed_off: "delivered",
   uncertain: "uncertain", failed: "failed", expired: "expired" } as const satisfies Record<Message["delivery"]["state"], StructuredFeedMessage["deliveryStatus"]>;
+
+function feedMessage({ message_id, reply_to, delivery, ...message }: Message, agents: ReadonlyMap<string, string>): StructuredFeedMessage {
+  const agent = (memberId: string) => agents.get(memberId) ?? `kernel:${memberId}`;
+  return {
+    seq: message_id.origin_seq, deliveryId: delivery.delivery_id, threadId: message.thread_id,
+    ...(message.thread_title && { threadTitle: message.thread_title }), ...(reply_to && { replyToSeq: reply_to.origin_seq }),
+    fromMemberId: message.from_member_id, fromAgentId: agent(message.from_member_id),
+    toMemberId: message.to_member_id, toAgentId: agent(message.to_member_id),
+    summary: message.summary, body: message.body, ...(message.tag && { tag: message.tag }),
+    timestamp: message.admitted_at_ms, deliveryStatus: deliveryStatus[delivery.state],
+  };
+}
+
+const messagePage = (connection: KernelV03Connection, swarm_id: string, cursor?: string) =>
+  connection.request("message.list", { swarm_id, limit: pageSize, ...(cursor && { cursor }) });
+
+/** Every message that the kernel still has, after it has handed the Swarm back. Only the Operator may read this. */
+export async function readEveryMessage(connection: KernelV03Connection, swarmId: string, agents: ReadonlyMap<string, string>) {
+  const messages: StructuredFeedMessage[] = [];
+  const cursors = new Set<string>();
+  for (let cursor: string | undefined; ;) {
+    const page: Page = await messagePage(connection, swarmId, cursor);
+    messages.push(...page.messages.map(message => feedMessage(message, agents)));
+    cursor = page.next_cursor;
+    if (!cursor) return messages;
+    if (cursors.has(cursor)) throw new EffectsBlocked("message_page_cycle");
+    cursors.add(cursor);
+  }
+}
 
 /** The messages, Feed and status of one Swarm that the kernel is in charge of. Nothing here falls back to Paseo. */
 export class SwitchedSwarm {
@@ -106,16 +137,9 @@ export class SwitchedSwarm {
   /** The kernel's messages. If it cannot answer, the last confirmed ones with `live: false`. */
   async feed(): Promise<{ messages: StructuredFeedMessage[]; live: boolean; confirmedAt?: number }> {
     const live = await this.#read().then(() => true, () => false);
-    const agent = (memberId: string) => this.#agents.get(memberId) ?? `kernel:${memberId}`;
+    const agents = this.#agents;
     return { live, ...(this.#confirmedAt !== undefined && { confirmedAt: this.#confirmedAt }),
-      messages: this.#pages.flatMap(({ page }) => page.messages.map(({ message_id, reply_to, delivery, ...message }) => ({
-        seq: message_id.origin_seq, deliveryId: delivery.delivery_id, threadId: message.thread_id,
-        ...(message.thread_title && { threadTitle: message.thread_title }), ...(reply_to && { replyToSeq: reply_to.origin_seq }),
-        fromMemberId: message.from_member_id, fromAgentId: agent(message.from_member_id),
-        toMemberId: message.to_member_id, toAgentId: agent(message.to_member_id),
-        summary: message.summary, body: message.body, ...(message.tag && { tag: message.tag }),
-        timestamp: message.admitted_at_ms, deliveryStatus: deliveryStatus[delivery.state],
-      }))) };
+      messages: this.#pages.flatMap(({ page }) => page.messages.map(message => feedMessage(message, agents))) };
   }
 
   /** Every message that may or may not have arrived, until the user decides about it. Throws without a current answer. No text leaves here. */
@@ -146,7 +170,7 @@ export class SwitchedSwarm {
     for (;;) {
       let page = known[pages.length]?.page;
       if (!page?.next_cursor || page.messages.some(message => !final.has(message.delivery.state))) {
-        try { page = await reader.request("message.list", { swarm_id: this.swarmId, limit: pageSize, ...(cursor && { cursor }) }); }
+        try { page = await messagePage(reader, this.swarmId, cursor); }
         catch (error) {
           if (!cursor || !known.length || !(error instanceof KernelClientError) || error.code !== "invalid_params") throw error;
           // The kernel no longer takes a saved cursor, for example after an update. Start again without any.

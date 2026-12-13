@@ -52,7 +52,7 @@ describe.skipIf(process.platform !== "linux")("Remove, terminate and Stop All of
       terminate: vi.fn(async (..._ids: string[]): Promise<object[]> => [{ member_id: "helper" }]),
     };
     const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined),
-      stopWhileSwitching: vi.fn(async (..._args: unknown[]): Promise<SwitchStopAnswer | undefined> => undefined), stopPending: vi.fn(async () => false), opened: vi.fn(async () => {}) };
+      stopWhileSwitching: vi.fn(async (..._args: unknown[]): Promise<SwitchStopAnswer | undefined> => undefined), stopPending: vi.fn(async () => false), unsavedMessages: async () => undefined, opened: vi.fn(async () => {}) };
     const call = (create: typeof createTerminateMemberTool | typeof createSpawnMemberTool, memberId: string, input: object, agentId = session(memberId).id) =>
       create({ projectRoot: f.root, workspaceId: "wks", teamId: team.id, senderMemberId: memberId, senderAgentId: session(memberId).id,
         paseo: f.ctx.paseo, kernel } as never).execute(input as never, { agent: { id: agentId, workspaceId: "wks" } } as never);

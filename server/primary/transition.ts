@@ -197,6 +197,14 @@ export class PrimaryTransition {
     });
   }
 
+  /** Find before the approval what would stop a hand-back. The kernel stays in charge, and `begin` repeats this. */
+  async checkHandback(connection: KernelV03Connection) {
+    this.#assertOperator(connection);
+    const { row } = await this.fence.enrolment();
+    await this.#ports().mirror.check(this.fence, connection, row);
+    return row;
+  }
+
   /** The definition file must still be the exact text whose policy the kernel holds, including its spawn settings. */
   async #acceptedDefinition(connection: KernelV03Connection, row: Readonly<Enrolment>) {
     const { digest, policy, revision } = await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId });
@@ -432,17 +440,19 @@ export class PrimaryTransition {
   }
 
   /**
-   * Continue after `swarm adopt`, or after a downgrade that this host did not plan. The kernel answers no lookup for an
+   * Continue after `swarm adopt`, or after a downgrade in the terminal. The kernel answers no lookup for an
    * earlier Operator, so its record decides: cancel what never committed, or reconcile what did. Call `finish` if this
-   * returns a reconciling record. Nothing that the earlier Operator approved is sent again.
+   * returns a reconciling record. Nothing that was approved earlier is sent again. With an open switch of its own, the
+   * same Operator may only use this for a downgrade, because every other answer is still within its reach.
    */
   takeOver(connection: KernelV03Connection, revision: number): Promise<FenceRecord> {
     return this.#exclusive(connection, async () => {
       const local = await this.fence.read();
       const adopted = local.phase !== "stable" && local.binding?.operatorId !== connection.session.principal.id;
-      if (local.revision !== revision || !this.driverQuiesced() || (local.phase !== "stable" && !adopted)) throw new EffectsBlocked("fence_changed");
+      if (local.revision !== revision || !this.driverQuiesced()) throw new EffectsBlocked("fence_changed");
       const authority = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
       const outcome = switchOutcome(authority, local);
+      if (local.phase !== "stable" && !adopted && outcome?.kind !== "downgraded") throw new EffectsBlocked("fence_changed");
       if (outcome?.kind === "unchanged") return this.#cancel(connection, local);
       // A downgrade that this host already consumed keeps its saved record.
       if (outcome?.kind === "committed" || (local.phase === "reconciling" && "offline" in local.receipt)) {

@@ -23,6 +23,7 @@ import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession }
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
+import { readKernelFeed } from "./kernel-feed";
 import { kernelSide, sendThroughKernel } from "./kernel-messages";
 import { assertNoPendingMigration } from "./migration-guard";
 import type { SwitchedSwarms } from "./primary/switched";
@@ -137,6 +138,9 @@ export async function continueNativeSeq(root: string, teamId: string, lastSeq: n
   return rel;
 }
 
+/** Enough for one look at the Feed. The app asks for older ones by number. */
+const kernelFeedPage = 200;
+
 export async function readTeamFeed(
   target: RpcInput<typeof researchFeedRpc>,
   { paseo }: PluginHandlerContext,
@@ -145,6 +149,10 @@ export async function readTeamFeed(
   const { project, own, workspace } = await researchContext(target, paseo);
   if (!own) return { teamId: null, messages: [] };
   const root = await realpath(project.root);
+  // A damaged copy hides only itself.
+  const saved = await readKernelFeed(root, own.team.id, kernelFeedPage, target.before).catch(() => ({ messages: [], older: 0 }));
+  if (target.before !== undefined) return { teamId: own.team.id, messages: saved.messages, kernelHistory: { older: saved.older } };
+  let kernelHistory: RpcOutput<typeof researchFeedRpc>["kernelHistory"] = saved.older ? { older: saved.older } : undefined;
   const [messages, events] = await Promise.all([readFeedLedger(root, own.team.id), readGeneratedEvents(root, own.team.id)]);
   if (workspace) {
     const scope = { root, projectId: project.id, workspaceId: workspace.id, teamId: own.team.id };
@@ -154,17 +162,24 @@ export async function readTeamFeed(
     if (swarm || unavailable) {
       // What Paseo delivered before the switch stays as history. Nothing here may wake the native queue.
       const feed = await swarm?.feed();
-      messages.push(...feed?.messages ?? []);
+      const current = new Set(feed?.messages.map(message => message.deliveryId));
+      messages.push(...feed?.messages ?? [], ...saved.messages.filter(message => !current.has(message.deliveryId)));
       messages.sort((a, b) => a.seq - b.seq);
-      return { teamId: own.team.id, messages, ...(events.length ? { events } : {}),
+      return { teamId: own.team.id, messages, ...(events.length ? { events } : {}), ...(kernelHistory && { kernelHistory }),
         kernel: { state: feed?.live ? "connected" : "unavailable", ...(feed?.confirmedAt !== undefined && { confirmedAt: feed.confirmedAt }) } };
     }
+    const unsaved = await kernel?.unsavedMessages(paseo, { ...scope, definition: own.file }).catch(() => undefined);
+    if (unsaved) kernelHistory = { ...kernelHistory, unsaved };
+    messages.push(...saved.messages);
     messages.sort((a, b) => a.seq - b.seq);
     if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, paseo);
-    nativeOutcome(paseo, scope, "feed", "allow", { source: "available", rows: messages.length,
+    nativeOutcome(paseo, scope, "feed", "allow", { source: "available", rows: messages.length - saved.messages.length,
       project_ref: project.id, workspace_ref: workspace.id, placement: "matched" });
+  } else {
+    messages.push(...saved.messages);
+    messages.sort((a, b) => a.seq - b.seq);
   }
-  return { teamId: own.team.id, messages, ...(events.length ? { events } : {}) };
+  return { teamId: own.team.id, messages, ...(events.length ? { events } : {}), ...(kernelHistory && { kernelHistory }) };
 }
 
 export function teamMessengerPrompt(team: ResearchTeam, memberId: string, allowNativeFallback = true): string {

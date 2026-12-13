@@ -21,6 +21,7 @@ import type { HandbackRecord } from "./downgrade";
 import type { HandbackMirror } from "./enrolment";
 import type { FenceStore } from "./fence-store";
 import { generatedSessions } from "./generated-sessions";
+import { endKernelPeriod } from "./kernel-period";
 import { intentPages, type Intent, type NativeIntentAdapter } from "./intent-executor";
 import { readMirrorRecord, saveMirrorRecord, type MirrorRecord } from "./mirror-record";
 import { decideSessions, type MemberRecord, type SessionSource } from "./session-mirror";
@@ -233,6 +234,8 @@ export class NativeMirror implements HandbackMirror {
       ...await this.decide(fence, row, handback, policyDigest, published, "after") });
     // Native sending opens only after `apply`, so no native message can get a number that the kernel used.
     await this.writer.continueNumbers(row, handback.header.last_origin_seq);
+    // Only the Feed needs this, so it never holds up the hand-back.
+    if (!current.done) await endKernelPeriod(fence, handback.header.last_origin_seq).catch(() => {});
     if (current.done) return current;
 
     current = await this.#archive(row, current, save);

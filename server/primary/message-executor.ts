@@ -40,6 +40,9 @@ export type MessageExecution =
   | { state: "handed_off" | "refused" | "uncertain"; deliveryId: string; reason?: string }
   | { state: "paused"; deliveryId?: string; reason: string };
 
+/** Every held message costs the kernel a lease and a return. A message behind this many waits until the session is open again. */
+const maximumHeld = 64;
+
 const expectedState = (outcome: Report) => outcome.kind === "refused" ? outcome.retryable ? "queued" : "failed" : outcome.kind;
 
 /** Another Driver made the call, so the kernel takes no evidence for it here. An old record without a principal does not say so. */
@@ -83,9 +86,9 @@ export class MessageExecutor {
       // The kernel offers the oldest message first, so a closed session would hold up all others. Keep its messages until
       // another one is found, and return them before anything is sent, so that their leases cannot lapse.
       const held: Lease[] = [];
-      let leases: Lease[];
+      let leases: Lease[] = [];
       try {
-        for (;;) {
+        while (held.length < maximumHeld) {
           ({ leases } = await attachment.request("driver.lease", { max: 1 }));
           [lease] = leases;
           if (!lease || !this.adapter.closed?.(lease.recipient.binding.agent_id)) break;

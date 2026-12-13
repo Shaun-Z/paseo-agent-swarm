@@ -37,6 +37,8 @@ const droppedStates = new Set(["expired", "cancelled"]);
 type Input = {
   fence: FenceStore; gate: EffectGate; operator: KernelV03Connection; driver: Pick<KernelClient, "openV03" | "close">;
   worker: WorkerGeneration; revision: number; host: DrainHost; now?: () => number; wait?: (ms: number) => Promise<unknown>;
+  /** Start nothing more. What is running ends first, and a later drain goes on with the rest. */
+  signal?: AbortSignal;
 };
 
 /** Deliver what the manifest still holds, then detach the Driver. The caller commits only after this returns. */
@@ -77,7 +79,7 @@ export async function drainManifest(input: Input): Promise<DrainResult> {
     unlisted: [...reasons].filter(([item_ref]) => !listed.has(item_ref)).map(([item_ref, reason]) => ({ item_ref, reason })) };
 }
 
-async function run({ fence, gate, operator, host, now = Date.now, wait = delay }: Input, permit: DrainPermit,
+async function run({ fence, gate, operator, host, signal, now = Date.now, wait = delay }: Input, permit: DrainPermit,
   attachment: DriverAttachment, connection: KernelV03Connection, reasons: Map<string, string>): Promise<Outcome> {
   const messages = new MessageExecutor(fence, gate, host.messages);
   const intents = new IntentExecutor(fence, gate, new ContentBundles(fence.root), host.intents, host.target);
@@ -92,11 +94,12 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
   const refusals = { intent: 0, message: 0 };
   let reason = "";
   while (now() < permit.deadline) {
+    if (signal?.aborted) return { state: "stalled", reason: "stopped" };
     const sessions = await host.occupancy();
     if (sessions.length) await attachment.request("driver.occupancy", { sessions });
     let progressed = false;
     for (const kind of ["intent", "message"] as const) {
-      if (refusals[kind] >= maximumRefusals) continue;
+      if (refusals[kind] >= maximumRefusals || signal?.aborted) continue;
       const step = await runEffect(kind === "intent" ? intents : messages, { fence, gate, attachment, permit, recover });
       if (step.state === "idle") continue;
       const { itemRef } = step;

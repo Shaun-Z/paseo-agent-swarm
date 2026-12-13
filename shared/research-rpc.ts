@@ -146,9 +146,13 @@ export const researchLoadRpc = defineRpc({ name: "research.load", input: target.
 export const researchExportRpc = defineRpc({ name: "research.export", input: z.object({ workspaceId: z.string(), path: z.string().trim().min(1), overwrite: z.boolean().default(false) }), output: z.object({ file: z.string() }) });
 export const researchFeedRpc = defineRpc({
   name: "research.feed",
-  input: target,
+  /** `before` asks for older messages of the time under the kernel. */
+  input: target.and(z.object({ before: z.number().int().positive().optional() })),
   output: z.object({ teamId: z.string().nullable(), messages: z.array(StructuredFeedMessageSchema), events: z.array(GeneratedFeedEventSchema).optional(),
-    kernel: KernelStateSchema.optional() }),
+    kernel: KernelStateSchema.optional(),
+    /** How many older messages of the time under the kernel exist, and which numbers are still only in the kernel. */
+    kernelHistory: z.object({ older: z.number().int().min(0).optional(),
+      unsaved: z.object({ first: z.number().int(), last: z.number().int() }).optional() }).optional() }),
 });
 
 export const teamProjectsRpc = defineRpc({ name: "team.projects", input: z.object({}), output: z.array(z.object({

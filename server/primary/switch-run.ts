@@ -15,6 +15,7 @@ import { contentDigest } from "./content-bundles";
 import { SwitchRefused } from "./enrolment";
 import type { FenceStore } from "./fence-store";
 import { SessionReloads } from "./session-reload";
+import { startKernelPeriod } from "./kernel-period";
 import { frozenItem, hostClock, settlementManifestDigest, type NativeSettlementAdapter, type SettlementItem, type SettlementLane } from "./settlement";
 import { transitionCommitPlanDigest, type PrimaryTransition } from "./transition";
 
@@ -41,13 +42,13 @@ const runFile = z.strictObject({
 });
 type Run = z.infer<typeof runFile>;
 
-/** One file for each Swarm, beside its fence. Only a started switch that has not ended has one. */
-export class SwitchRuns {
-  constructor(private readonly fence: Pick<FenceStore, "directory">) {}
+/** One file for each Swarm and direction, beside its fence. Only a started run that has not ended has one. */
+export class RunFile<T extends object> {
+  constructor(private readonly fence: Pick<FenceStore, "directory">, private readonly name: string, private readonly shape: z.ZodType<T>) {}
 
-  get #path() { return join(this.fence.directory, "switch-run.json"); }
+  get #path() { return join(this.fence.directory, this.name); }
 
-  async read(): Promise<Run | undefined> {
+  async read(): Promise<T | undefined> {
     let text: string;
     try { text = await privateRead(this.#path, runLimit); }
     catch (error) {
@@ -55,13 +56,13 @@ export class SwitchRuns {
       throw error;
     }
     // Without a readable file, a switch that has not committed is cancelled, and a committed one can still finish.
-    try { return runFile.parse(JSON.parse(text)); }
+    try { return this.shape.parse(JSON.parse(text)); }
     catch { return undefined; }
   }
 
-  async save(run: Run) {
+  async save(run: T) {
     await privateDirectory(this.fence.directory);
-    await privateWrite(this.#path, JSON.stringify(runFile.parse(run)), true);
+    await privateWrite(this.#path, JSON.stringify(this.shape.parse(run)), true);
   }
 
   async remove() {
@@ -83,38 +84,42 @@ export interface CutoverHost {
 export type LostMessage = { seq: number; from: string; to: string; summary: string; outcome: "not_sent" | "uncertain" };
 
 export type SwitchStep =
-  | { step: "closing" | "moving" | "finishing" | "cancelling" }
+  | { step: "checking" | "closing" | "moving" | "finishing" | "cancelling" }
+  /** Messages and session changes that were waiting in the kernel are still carried out until then. */
+  | { step: "draining"; until: number }
   | { step: "approving"; command: string; expiresAt: number };
 export type SwitchResult =
   | { state: "switched"; messages: LostMessage[] }
   | { state: "cancelled"; reason: string; reasons?: readonly SwitchReason[] };
 
-export type SwitchRunInput = {
-  fence: FenceStore; planner: PrimaryTransition; connection: KernelV03Connection; host: CutoverHost;
+/** What a run in either direction needs. */
+export type RunInput = {
+  fence: FenceStore; planner: PrimaryTransition; connection: KernelV03Connection; approvals: ApprovalPlace; workerRef: string;
+  /** The user gives up. Until the commit is sent, nothing changes hands. */
+  cancel: AbortSignal;
+  /** The plugin ends. The next start continues. */
+  stop: AbortSignal;
+  progress(step: SwitchStep): void;
+};
+export type SwitchRunInput = RunInput & {
+  host: CutoverHost;
   /** Proves that the Driver token works and returns the Driver that will own the sessions. */
   driver(): Promise<string>;
-  approvals: ApprovalPlace;
-  workerRef: string;
   /** Whether this process still holds the protected Swarm. */
   stillFenced(): boolean;
   endBackgroundWork?: boolean;
   confirmedDifferences: NonNullable<KernelV03Params<"swarm.mode.begin">["confirmed_differences"]>;
   /** Continue what an earlier call left behind, and start nothing new. */
   resume?: boolean;
-  /** The user gives up. Until the commit is sent, the Swarm goes back to Paseo. */
-  cancel: AbortSignal;
-  /** The plugin ends. The next start continues. */
-  stop: AbortSignal;
-  progress(step: SwitchStep): void;
 };
 
-const needsApproval = (error: unknown) => error instanceof KernelClientError && error.reason === "approval_required";
+export const needsApproval = (error: unknown) => error instanceof KernelClientError && error.reason === "approval_required";
 // The kernel's answer is unknown after these, so the switch stays open and continues later.
 const unanswered = new Set(["kernel_unavailable", "request_timeout", "client_closed", "protocol_error", "internal"]);
-const answered = (error: unknown) => error instanceof EffectsBlocked ? error.reason !== "begin_unresolved" && error.reason !== "pending_effect"
+export const answered = (error: unknown) => error instanceof EffectsBlocked ? error.reason !== "begin_unresolved" && error.reason !== "pending_effect"
   : error instanceof ApprovalEnded || (error instanceof KernelClientError && !unanswered.has(error.code));
-const unconfirmed = () => new KernelClientError("kernel_unavailable", "The kernel has not confirmed the switch yet.");
-const reasonOf = (error: unknown) => error instanceof EffectsBlocked || error instanceof ApprovalEnded ? error.reason
+export const unconfirmed = () => new KernelClientError("kernel_unavailable", "The kernel has not confirmed the switch yet.");
+export const reasonOf = (error: unknown) => error instanceof EffectsBlocked || error instanceof ApprovalEnded ? error.reason
   : error instanceof KernelClientError ? error.reason ?? error.code : "failed";
 
 /**
@@ -123,7 +128,7 @@ const reasonOf = (error: unknown) => error instanceof EffectsBlocked || error in
  */
 export async function switchToKernel(input: SwitchRunInput): Promise<SwitchResult> {
   const { fence } = input;
-  const runs = new SwitchRuns(fence);
+  const runs = new RunFile(fence, "switch-run.json", runFile);
   let run = await runs.read();
   const local = await fence.read();
   if (local.phase === "stable") {
@@ -166,7 +171,7 @@ const protectedStill = (fence: FenceStore) => fence.enrolment().then(() => true,
   throw error;
 });
 
-async function wait(ms: number, { cancel, stop }: SwitchRunInput) {
+export async function wait(ms: number, { cancel, stop }: Pick<RunInput, "cancel" | "stop">) {
   const signal = AbortSignal.any([cancel, stop]);
   await delay(ms, undefined, { signal }).catch(() => {});
   if (signal.aborted) throw new ApprovalEnded(stop.aborted ? "stopped" : "cancelled");
@@ -179,7 +184,7 @@ async function quiet(input: SwitchRunInput) {
   }
 }
 
-async function prepare(input: SwitchRunInput, runs: SwitchRuns) {
+async function prepare(input: SwitchRunInput, runs: RunFile<Run>) {
   const { fence, planner, connection, host } = input;
   const swarm = { swarm_id: fence.scope.swarmId };
   input.progress({ step: "closing" });
@@ -225,32 +230,41 @@ async function prepare(input: SwitchRunInput, runs: SwitchRuns) {
 
 /** Begin once the human has approved exactly this request. The first try also tells whether an approval is needed. */
 async function approvedBegin(input: SwitchRunInput, { begin, approveBefore }: Run, revision: number) {
-  const { planner, connection, approvals } = input;
+  const { planner, connection } = input;
   const earlier = await planner.beginReceipt(connection, begin.operation_id);
   if (earlier) return earlier;
-  // A restart can find a switch whose time is over. It must not begin, also with a late approval.
-  if (Date.now() >= approveBefore) throw new ApprovalEnded("expired");
-  const attempt = async () => {
+  return approved(input, begin, approveBefore, async () => {
     await quiet(input);
     // Begin itself does not need the Driver. Without a working token, the switched Swarm could deliver nothing.
     if (await input.driver() !== begin.drivers?.[0]) throw new EffectsBlocked("driver_changed");
     if (input.cancel.aborted) throw new ApprovalEnded("cancelled");
     return planner.begin(connection, revision, begin);
-  };
-  await (await interruptedApproval(approvals.directory, begin.operation_id))?.discard();
+  });
+}
+
+/** Send begin, and ask the human for an approval if the kernel wants one. */
+export async function approved<T>(input: RunInput, begin: KernelV03Params<"swarm.mode.begin">, approveBefore: number, attempt: () => Promise<T>) {
+  // A restart can find a switch whose time is over. It must not begin, also with a late approval.
+  if (Date.now() >= approveBefore) throw new ApprovalEnded("expired");
+  await (await interruptedApproval(input.approvals.directory, begin.operation_id))?.discard();
   try { return await attempt(); }
   catch (error) { if (!needsApproval(error)) throw error; }
+  await askApproval(input, begin, approveBefore);
+  return attempt();
+}
+
+/** Wait until the human has approved exactly this begin in the terminal. */
+export async function askApproval({ approvals, connection, cancel, stop, progress }: RunInput, begin: KernelV03Params<"swarm.mode.begin">, approveBefore: number) {
   const request = await requestApproval(approvals, { operator: connection.session.principal.id, kind: "operation", method: "swarm.mode.begin", params: begin });
   const expiresAt = Math.min(request.expiresAt, approveBefore);
-  input.progress({ step: "approving", command: request.command, expiresAt });
-  try { await approvalGiven({ ...request, expiresAt }, input.cancel, input.stop); }
+  progress({ step: "approving", command: request.command, expiresAt });
+  try { await approvalGiven({ ...request, expiresAt }, cancel, stop); }
   catch (error) {
     // After a stop, the file proves that the kernel has nothing.
     if (!(error instanceof ApprovalEnded) || error.reason !== "stopped") await request.discard();
     throw error;
   }
   await request.discard();
-  return attempt();
 }
 
 async function move(input: SwitchRunInput, run: Run | undefined) {
@@ -290,6 +304,7 @@ async function move(input: SwitchRunInput, run: Run | undefined) {
   input.progress({ step: "finishing" });
   const settled = await planner.settledItems(connection, local.commitRequest.transitionId);
   const { row } = await fence.enrolment();
+  if ("result" in local.receipt) await startKernelPeriod(fence, run?.begin.drivers?.[0], local.plan.lastNativeSeq, local.receipt.result);
   if ("result" in local.receipt) await new SessionReloads(fence).start(local.receipt.result.mode_revision, await host.sessions(row), run?.endBackgroundWork);
   let messages: LostMessage[] = [];
   // Only after this does the Swarm count as switched, so a later hand-back never finds a message that may be sent again.
@@ -301,7 +316,14 @@ async function move(input: SwitchRunInput, run: Run | undefined) {
 }
 
 /** Return the Swarm to Paseo. The kernel must prove first that the switch did not happen and cannot happen any more. */
-async function giveUp(input: SwitchRunInput, runs: SwitchRuns, run: Run | undefined, reason: string, cause?: unknown): Promise<SwitchResult> {
+async function giveUp(input: SwitchRunInput, runs: RunFile<Run>, run: Run | undefined, reason: string, cause?: unknown): Promise<SwitchResult> {
+  await undo(input, runs, run, reason);
+  return { state: "cancelled", reason, ...(cause instanceof SwitchRefused && { reasons: cause.reasons }) };
+}
+
+/** Close the open transition and leave the Swarm where it was. Throws if the kernel cannot prove that nothing has changed hands. */
+export async function undo<T extends { begin: KernelV03Params<"swarm.mode.begin">; ending?: string }>(input: RunInput, runs: RunFile<T>,
+  run: T | undefined, reason: string) {
   const { fence, planner, connection } = input;
   input.progress({ step: "cancelling" });
   if (run && !run.ending) await runs.save({ ...run, ending: reason });
@@ -313,5 +335,4 @@ async function giveUp(input: SwitchRunInput, runs: SwitchRuns, run: Run | undefi
   await planner.cancel(connection, (await fence.read()).revision);
   if (run) await (await interruptedApproval(input.approvals.directory, run.begin.operation_id))?.discard();
   await runs.remove();
-  return { state: "cancelled", reason, ...(cause instanceof SwitchRefused && { reasons: cause.reasons }) };
 }

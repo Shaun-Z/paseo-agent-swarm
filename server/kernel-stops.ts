@@ -6,7 +6,7 @@ import { currentAgents } from "./generated-members";
 import { KernelClientError } from "./kernel-client";
 import { kernelSide } from "./kernel-messages";
 import { EffectsBlocked } from "./primary/attachment";
-import { PrimaryUnavailable } from "./primary/runtime";
+import { PrimaryUnavailable } from "./primary/unavailable";
 import type { RunningSession, StopRequest, StopResult } from "./primary/stop";
 import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
 import { researchContext } from "./research-team";

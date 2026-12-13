@@ -132,7 +132,7 @@ export async function drain(x: Cutover, drainTimeoutMs: number, operationId?: st
 
 /** Bind both members and queue messages for `worker` through a Driver that is gone before the drain begins. */
 export async function queueMessages(x: Cutover, count: number, approved = x.policy,
-  more?: (attachment: DriverAttachment, sessions: ReadonlyMap<string, { session_id: string; epoch: number }>) => Promise<void>) {
+  more?: (attachment: DriverAttachment, sessions: Map<string, { session_id: string; epoch: number }>) => Promise<void>) {
   const { operator, swarm } = x;
   await initializeWorkerGenerations(x.root, x.scope.installation);
   const worker = (await WorkerGeneration.start(x.root, x.enrolment.control()))!;

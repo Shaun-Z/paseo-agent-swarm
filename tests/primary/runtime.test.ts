@@ -10,6 +10,7 @@ import { DriverLoop } from "../../server/primary/driver-loop";
 import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
+import { approveHandback, handBack, settleAuthority } from "../../server/primary/handback-run";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { SessionReloads } from "../../server/primary/session-reload";
 import { StopClicks, type StopClick } from "../../server/primary/stop-click";
@@ -41,6 +42,11 @@ vi.mock("../../server/primary/switch-run", async importOriginal => {
   return { ...actual, switchToKernel: vi.fn(actual.switchToKernel) };
 });
 
+vi.mock("../../server/primary/handback-run", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../server/primary/handback-run")>();
+  return { ...actual, approveHandback: vi.fn(actual.approveHandback), handBack: vi.fn(actual.handBack), settleAuthority: vi.fn(actual.settleAuthority) };
+});
+
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   try {
@@ -50,7 +56,7 @@ afterEach(async () => {
     vi.restoreAllMocks();
     await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
     // A run that ends only now would otherwise count for the next test.
-    vi.mocked(switchToKernel).mockReset();
+    for (const mock of [switchToKernel, approveHandback, handBack, settleAuthority]) vi.mocked(mock as () => unknown).mockReset();
   }
 });
 
@@ -785,6 +791,123 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     await remove();
     await expect(cutover()).rejects.toMatchObject({ reason: "generation_mismatch" });
     expect(await readdir(x.paths.control)).not.toEqual(expect.arrayContaining(names.slice(0, 1)));
+  });
+
+  describe("a hand-back that runs in this process", () => {
+    const approve = vi.mocked(approveHandback), run = vi.mocked(handBack), settle = vi.mocked(settleAuthority);
+    const approved = { format: 1, approveBefore: 1, begin: { operation_id: "handback:fixture" } } as never;
+    const waiting = `Swarm ${swarmId}: a restart interrupted the hand-back to Paseo. It waits for the user.`;
+
+    it("does not start before activation", async () => {
+      const x = await transitionFixture("primary");
+      await expect(x.route().startHandback(x.key, x.paseo)).rejects.toMatchObject({ reason: "transition_not_wired" });
+      expect(approve).not.toHaveBeenCalled();
+      expect(x.open).not.toHaveBeenCalled();
+    });
+
+    it("has the hand-back approved first, and then gives the Swarm back with that approval", async () => {
+      const x = await transitionFixture("primary");
+      const route = x.route();
+      approve.mockImplementation(async input => {
+        expect(input).toMatchObject({ nativeMode: "off", workerRef: "worker:1" });
+        input.progress({ step: "approving", command: "approve", expiresAt: 5 });
+        expect(route.switchStep(x.key)).toMatchObject({ step: "approving", command: "approve" });
+        // Nobody else may start now, but the loop for deliveries may still run.
+        await expect(route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {})).rejects.toMatchObject({ reason: "transition_in_progress" });
+        return approved;
+      });
+      run.mockResolvedValue({ state: "returned" });
+      await expect(route["runHandback"](x.key, x.paseo, { nativeMode: "off" })).resolves.toEqual({ state: "returned" });
+      expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ run: approved }));
+      expect(route.switchStep(x.key)).toBeUndefined();
+    });
+
+    it("ends no delivery if the user cancels before the approval", async () => {
+      const x = await transitionFixture("primary");
+      const route = x.route();
+      approve.mockImplementation(async ({ cancel }) => {
+        route.cancelSwitch(x.key);
+        expect(cancel.aborted).toBe(true);
+        return { cancelled: "cancelled" };
+      });
+      await expect(route["runHandback"](x.key, x.paseo, {})).resolves.toEqual({ state: "cancelled", reason: "cancelled" });
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    /** A hand-back that another process planned, and for which it may have sent begin. */
+    async function planned(begun: boolean) {
+      const x = await transitionFixture("primary");
+      const digest = `sha256:${hash("plan")}`;
+      // This kernel gives the same answer to every request.
+      Object.assign(x.authority, { digest });
+      await x.route()["runTransition"]("handback", { key: x.key }, x.paseo, async (planner, connection, _drain, { fence }) => {
+        const { revisions, revision } = await fence.read();
+        await planner.plan(connection, revision, { operationId: "handback:fixture", target: "shadow", expected: { ...revisions, control: fence.controlRevision() },
+          approvalExpiresAt: Date.now() + 60_000, paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest },
+          { closedAt: Date.now(), deadline: Date.now() + 60_000 });
+        if (begun) await fence.recordBegin("handback:fixture", "an-earlier-kernel-process");
+      });
+      return x;
+    }
+
+    it("ends by itself after a restart if begin was certainly never sent", async () => {
+      const x = await planned(false);
+      run.mockResolvedValue({ state: "cancelled", reason: "expired" });
+      await x.route()["serveSwitched"](x.paseo);
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted hand-back to Paseo was cancelled (expired)`));
+      expect(approve).not.toHaveBeenCalled();
+      expect(run.mock.calls[0]![0].run).toBeUndefined();
+    });
+
+    it.each(["continue", "cancel"] as const)("waits for the user after a restart once begin may have been sent (%s)", async action => {
+      const x = await planned(true);
+      const route = x.route();
+      await route["serveSwitched"](x.paseo);
+      await until(() => expect(x.lines).toContain(waiting));
+      expect(run).not.toHaveBeenCalled();
+
+      settle.mockImplementation(({ fence }) => fence.read());
+      run.mockResolvedValue({ state: "cancelled", reason: "cancelled" });
+      await expect(route["resumeRun"](x.key, x.paseo, action)).resolves.toEqual({ state: "cancelled", reason: "cancelled" });
+      expect(settle).toHaveBeenCalledOnce();
+      expect(approve).not.toHaveBeenCalled();
+      expect(run.mock.calls[0]![0].cancel.aborted).toBe(action === "cancel");
+    });
+
+    it.each([["finishes by itself", true], ["waits for the user", false]] as const)(
+      "%s after a restart if the kernel says that this hand-back has committed (%s)", async (_label, ours) => {
+      const x = await planned(true);
+      const digest = `sha256:${hash("plan")}`, transitionId = `trn_${"0".repeat(26)}`;
+      await x.route()["runTransition"]("handback", { key: x.key }, x.paseo, async (_planner, _connection, _drain, { fence }) => {
+        const { revision } = await fence.read();
+        await fence.advance(revision, { phase: "settling", settlement: { manifestDigest: digest, quiescenceProof: digest, dispositions: [] } });
+        await fence.advance(revision + 1, { phase: "awaiting_receipt", commitRequest: { transitionId, paramsDigest: digest } });
+      });
+      Object.assign(x.authority.record, { authority: "native", mode_revision: 2 });
+      Object.assign(x.authority, { last_transition: { transition_id: transitionId, operation_id: ours ? "handback:fixture" : "handback:other", phase: "committed" } });
+      run.mockResolvedValue({ state: "returned" });
+      await x.route()["serveSwitched"](x.paseo);
+      await until(() => expect(x.lines).toContain(ours ? `Swarm ${swarmId}: an interrupted hand-back to Paseo was finished` : waiting));
+      if (!ours) expect(run).not.toHaveBeenCalled();
+    });
+
+    it("gives the commands for the terminal without asking the kernel", async () => {
+      const x = await planned(true);
+      // No kernel can be found here, so a question to it would fail.
+      await expect(readFile(join(x.values.kernelHome!, "discovery.json"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(x.route().offlineHandback(x.key, x.paseo)).rejects.toMatchObject({ reason: "transition_not_wired" });
+      const commands = await x.route()["offlineCommands"](x.key, x.paseo, { nativeMode: "shadow" });
+      expect(commands).toMatchObject({ nativeMode: "shadow", attempt: 1, prepare: expect.stringContaining(`--swarm '${swarmId}'`) });
+      expect(commands.status).toBe(`'${x.values.binaryPath}' --home '${x.values.kernelHome}' status`);
+      await expect(x.route()["offlineCommands"]("missing", x.paseo, {})).rejects.toMatchObject({ reason: "fence_missing" });
+    });
+
+    it("runs neither direction when nothing is open any more", async () => {
+      const x = await transitionFixture("primary");
+      settle.mockImplementation(({ fence }) => fence.read());
+      await expect(x.route()["resumeRun"](x.key, x.paseo, "continue")).resolves.toEqual({ state: "cancelled", reason: "not_committed" });
+      expect(run).not.toHaveBeenCalled();
+    });
   });
 
   it("leaves the row alone while an update is pending, and checks and protects it in one exclusive section", async () => {

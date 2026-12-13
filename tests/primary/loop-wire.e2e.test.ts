@@ -35,12 +35,12 @@ const switched = (text?: string, approved?: Parameters<typeof cutover>[1]) => cu
 
 /** The production loop of one plugin process, with a fake native side. */
 function startLoop(x: Cutover, worker: WorkerGeneration, session: Session, send: Send, find: DrainHost["messages"]["find"] = async () => undefined,
-  lifecycle: Partial<Pick<DrainHost, "intents" | "target">> = {}, openDriver = x.openDriver) {
+  { closed, ...lifecycle }: Partial<Pick<DrainHost, "intents" | "target" | "occupancy">> & Pick<DrainHost["messages"], "closed"> = {}, openDriver = x.openDriver) {
   const { fence } = x.open();
   const gate = new EffectGate(Date.now, worker);
   const managed = new ManagedPrimary(fence, gate, x.enrolment.ports);
   const host = { ...drainHost(session, send), ...lifecycle };
-  host.messages.find = find;
+  Object.assign(host.messages, { find, closed });
   const lines: string[] = [];
   managed.serve({ worker, host, log: line => { lines.push(line); }, connect: async wake => ({
     operator: x.kernel.client("operator", x.operatorToken, { versions: ["0.3"] }), driver: openDriver(wake) }) });
@@ -229,6 +229,33 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
     expect(send).toHaveBeenCalledTimes(2);
     await until(async () => expect(await loop.pending()).toBeUndefined());
   }, slow);
+
+  it.each([[1, "waits too, because the kernel counts the held message"], [2, "goes on"]] as const)(
+    "keeps the messages for a session that reloads; with a provider limit of %i, a message for another session %s", async (limit, _other) => {
+      const x = await switched();
+      const policy = { ...x.policy, members: [...x.policy.members, { member_id: "second", role_id: "member", provider: "claude" }],
+        concurrency: { ...x.policy.concurrency, per_provider: { claude: limit } } };
+      const { worker, sessions } = await queueMessages(x, 1, policy, async (attachment, bound) => {
+        const [intent] = (await attachment.request("driver.intents", { ...x.swarm, max: 1 })).intents;
+        bound.set("second", (await attachment.request("session.bind", { ...x.swarm, member_id: "second", intent_id: intent!.intent_id,
+          binding: { kind: "paseo", agent_id: "agent-second" }, operation_id: "bind-second" })).session);
+        await attachment.request("message.send", { ...x.swarm, from: bound.get("lead")!, to: "second", idempotency_key: "second",
+          thread_id: "drain", summary: "Queued message 2", body: "Disposable fixture message" });
+      });
+      let reloading = true, looks = 0;
+      const send = sendSpy();
+      const loop = startLoop(x, worker, sessions.get("worker")!, send, undefined, {
+        closed: agentId => agentId === "agent-worker" && reloading && ++looks > 0,
+        occupancy: async () => ["worker", "second"].map(id => ({ session: sessions.get(id)!, state: "idle" as const })),
+      });
+      await until(() => expect(looks).toBeGreaterThanOrEqual(3));
+      await until(async () => expect(await states(x, 2)).toEqual({ "Queued message 1": "queued", "Queued message 2": limit === 1 ? "queued" : "handed_off" }));
+      expect(loop.managed.loopStatus).toMatchObject({ state: "waiting", reason: "session_reloading" });
+      reloading = false;
+      await until(async () => expect(await states(x, 2)).toEqual({ "Queued message 1": "handed_off", "Queued message 2": "handed_off" }));
+      expect(sent(send)).toEqual(limit === 1 ? ["Queued message 1", "Queued message 2"] : ["Queued message 2", "Queued message 1"]);
+      await until(async () => expect(await loop.pending()).toBeUndefined());
+    }, slow);
 
   it("serves an adopted Swarm although a send of the revoked Driver never ended", async () => {
     const x = await switched();

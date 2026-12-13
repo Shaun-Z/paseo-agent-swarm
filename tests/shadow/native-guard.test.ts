@@ -15,6 +15,7 @@ import { KERNEL_MESSAGING_PROMPT } from "../../server/kernel-messages";
 import { KernelClientError } from "../../server/kernel-client";
 import { EffectsBlocked } from "../../server/primary/attachment";
 import type { SwitchedSwarm } from "../../server/primary/switched";
+import { saveKernelFeed } from "../../server/kernel-feed";
 import { createTeamSendMessageTool, drainTeamQueue, readTeamFeed, registerConcurrencyHooks, withMessagingStopped } from "../../server/team-messenger";
 import { deleteTeam, reconnectTeam, restoreTeam } from "../../server/team-directory";
 import { serializeTeamConfig } from "../../server/team-config";
@@ -363,7 +364,7 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
         status: vi.fn(async (): Promise<object> => ({ as_of: { read_at_ms: 5 }, providers: [{ provider: "test", occupied: 1, queued: 2, dispatching: 1, uncertain: 0 }] })),
       };
       const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined), stopWhileSwitching: async () => undefined,
-        stopPending: async () => false, opened: vi.fn(async (..._args: unknown[]) => {}) };
+        stopPending: async () => false, unsavedMessages: vi.fn(async (): Promise<{ first: number; last: number } | undefined> => undefined), opened: vi.fn(async (..._args: unknown[]) => {}) };
       const lead = x.f.agents.find(item => item.id === x.agentId)!;
       const tool = (patch: object = {}) => createTeamSendMessageTool({ projectRoot: x.f.root, projectId: "prj_1", projectName: "Demo", workspaceId: "wks",
         teamId: x.team.id, teamFile: x.file, senderMemberId: "lead", senderAgentId: lead.id, paseo: x.f.ctx.paseo, kernel,
@@ -445,6 +446,30 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
       x.kernel.switched.mockRejectedValue(new Error("fixture"));
       expect(await feed()).toMatchObject({ kernel: { state: "unavailable" }, messages: [{ summary: "Wait" }] });
       expect(await x.effects()).toEqual(effects);
+    });
+
+    it("keeps the kernel's messages in the Feed after a hand-back, one page at a time", async () => {
+      const x = await switched();
+      const read = (before?: number) => readTeamFeed({ workspaceId: "wks", ...(before && { before }) }, x.f.ctx, x.kernel);
+      const kept = Array.from({ length: 250 }, (_, index) => ({ ...own, seq: index + 7, deliveryId: `dlv_${index + 7}`, deliveryStatus: "delivered" as const }));
+      await saveKernelFeed(x.f.root, x.team.id, kept);
+
+      // The kernel's own answer is newer, also about a message that the file has.
+      x.swarm.feed.mockResolvedValue({ live: true, messages: [{ ...own, seq: 256, deliveryId: "dlv_256", deliveryStatus: "failed" }] });
+      const live = await read();
+      expect(live.messages.filter(message => message.seq === 256)).toEqual([expect.objectContaining({ deliveryStatus: "failed" })]);
+      expect(x.kernel.unsavedMessages).not.toHaveBeenCalled();
+
+      await x.protect(false);
+      x.kernel.switched.mockResolvedValue(undefined);
+      x.kernel.unsavedMessages.mockResolvedValueOnce({ first: 257, last: 260 });
+      const native = await read();
+      expect(native).toMatchObject({ kernelHistory: { older: 50, unsaved: { first: 257, last: 260 } } });
+      expect(native.kernel).toBeUndefined();
+      expect(native.messages.map(message => message.seq)).toEqual([1, ...kept.slice(50).map(message => message.seq)]);
+      expect(await read(57)).toEqual({ teamId: x.team.id, messages: kept.slice(0, 50), kernelHistory: { older: 0 } });
+      x.kernel.unsavedMessages.mockRejectedValueOnce(new Error("fixture"));
+      expect((await read()).kernelHistory).toEqual({ older: 50 });
     });
 
     it("tells a session that opens now to use only team_send_message, and drops that text after a hand-back", async () => {

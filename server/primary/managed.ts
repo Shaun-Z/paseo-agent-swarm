@@ -77,11 +77,11 @@ export class ManagedPrimary {
 
   /** Run between `begin` and `prepareHandback`. Call it again after a lost connection or with a newer worker. */
   async drain(operator: KernelV03Connection, driver: Pick<KernelClient, "openV03" | "close">, worker: WorkerGeneration,
-    revision: number, host: DrainHost) {
+    revision: number, host: DrainHost, signal?: AbortSignal) {
     if (this.#resetting || this.#draining) throw new EffectsBlocked(this.#draining ? "drain_in_progress" : "reset_in_progress");
     if (this.serving) throw new EffectsBlocked("driver_loop_running");
     this.#draining = true;
-    try { return await drainManifest({ fence: this.fence, gate: this.gate, operator, driver, worker, revision, host }); }
+    try { return await drainManifest({ fence: this.fence, gate: this.gate, operator, driver, worker, revision, host, signal }); }
     finally { this.#draining = false; }
   }
 
