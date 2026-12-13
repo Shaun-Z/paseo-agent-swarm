@@ -6,7 +6,7 @@ import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { shadowWindowPage } from "../../shared/shadow-rpc";
 import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
-import { begin, kernelBegin, kernelManifestPage, nativeManifestPage, offlineFixtures, pagedStatusFixture, wireFixtures } from "./wire-v03-fixtures";
+import { begin, errorData, kernelBegin, kernelManifestPage, nativeManifestPage, offlineFixtures, pagedStatusFixture, wireFixtures } from "./wire-v03-fixtures";
 
 const root = new URL("../../kernel/protocol/schema/", import.meta.url);
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
@@ -232,6 +232,11 @@ function checkExtraPayloads(v: Vector) {
     const cliSteps = new Set(steps.filter(step => isObject(step) &&
       cliStepDirectives.some(directive => Object.hasOwn(step, directive))).map(step => step.name));
     for (const item of checks) {
+      // `error_data` names the exact `data` object of a 0.3 error.
+      if (isObject(item) && Object.hasOwn(item, "error_data")) {
+        check({ name: "error", key: "error_v0_3" }, { code: item.error_code, message: "refused", data: item.error_data },
+          `${id}/${item.name}/error_data`);
+      }
       if (isObject(item) && cliSteps.has(item.name) && Object.hasOwn(item, "result")) {
         check({ name: "authority", key: "handback_record" }, item.result, `${id}/${item.name}/result`);
       }
@@ -338,6 +343,20 @@ function checkVector(v: Vector) {
 }
 
 describe("kernel protocol JSON Schema 2020-12", () => {
+  it("checks the exact error data a vector expects against the error schema", () => {
+    const refused = (error_data: JsonObject): Vector => ({
+      id: "error-data-fixture", spec_section: "14.13", applies_to: "kernel", description: "Exact error data",
+      input: { cases: [{ steps: [{ name: "spawn" }],
+        expected: { step_expectations: [{ name: "spawn", error_code: "forbidden", error_data }] } }] },
+      expected: {},
+    });
+    checkVector(refused({ reason: "not_granted" }));
+    checkVector(refused({ reason: "spawn_refused", reasons: ["disabled", "provider"] }));
+    for (const wrong of [{ reason: "spawn_refused" }, { reason: "not_granted", reasons: ["disabled"] }, { reason: "unknown" }]) {
+      expect(() => checkVector(refused(wrong))).toThrow("/spawn/error_data");
+    }
+  });
+
   it("keeps authority runner controls outside wire params and event frames", () => {
     const [params] = wireFixtures["swarm.mode.get"];
     const request = { name: "read", method: "swarm.mode.get", params, advance_ms: 100 };
@@ -689,13 +708,13 @@ describe("kernel protocol JSON Schema 2020-12", () => {
   });
 
   it("matches the 0.3 error reason sets without extending the 0.1 envelope", () => {
-    for (const [code, codec] of Object.entries(wireReasonsV03)) {
-      const ref = { name: "error", key: "error_v0_3" };
-      for (const reason of codec.shape.reason.options) {
-        const error = { code, message: "Refused", data: { reason } };
-        check(ref, error, `${code}/${reason}`);
-        check({ name: "error" }, error, code, false);
-      }
+    const ref = { name: "error", key: "error_v0_3" };
+    for (const { code, data } of errorData) {
+      const error = { code, message: "Refused", data };
+      check(ref, error, `${code}/${data.reason}`);
+      check({ name: "error" }, error, code, false);
+    }
+    for (const code of Object.keys(wireReasonsV03)) {
       check(ref, { code, message: "Refused", data: { reason: "unknown_reason" } }, code, false);
     }
   });

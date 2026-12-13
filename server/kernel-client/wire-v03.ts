@@ -57,11 +57,21 @@ const authority_authority_record = z.strictObject({
   transition: authority_transition_view.optional(),
 });
 
+const common_handback_id = z.string().regex(new RegExp("^hbk_[0-7][0-9A-HJKMNP-TV-Z]{25}$", "u"));
+
+const common_digest = z.string().regex(new RegExp("^sha256:[0-9a-f]{64}$", "u"));
+
+const authority_handback_ref = z.strictObject({
+  handback_id: common_handback_id,
+  handback_digest: common_digest,
+});
+
 const authority_swarm_mode_get_result = z.strictObject({
   record: authority_authority_record,
   policy_revision: common_uint53,
   lineage_revision: common_uint53,
   last_transition: authority_transition_view.optional(),
+  last_handback: authority_handback_ref.optional(),
 });
 
 const common_team_id = z.string().regex(new RegExp("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "u"));
@@ -105,8 +115,6 @@ const authority_operation_lookup_params = z.strictObject({
   method: z.string().regex(new RegExp("^[a-z][a-z0-9_.]{0,63}$", "u")),
   operation_id: common_operation_id,
 });
-
-const common_digest = z.string().regex(new RegExp("^sha256:[0-9a-f]{64}$", "u"));
 
 const authority_operation_lookup_result = z.xor([
   z.strictObject({
@@ -239,8 +247,6 @@ const common_session_ref = z.strictObject({
 
 const common_settlement_reason = z.enum(["member_terminated","switch_abandoned","downgraded","superseded","expired","never_bound","dependency_failed"]);
 
-const common_handback_id = z.string().regex(new RegExp("^hbk_[0-7][0-9A-HJKMNP-TV-Z]{25}$", "u"));
-
 const authority_swarm_mode_commit_result = z.strictObject({
   mode_revision: common_uint53,
   policy_revision: common_uint53,
@@ -364,6 +370,7 @@ const policy_spawn_policy = z.strictObject({
     window_minutes: z.int().min(1).max(1440),
     max_spawns: z.int().min(0).max(1000),
   }).optional(),
+  out_of_policy: z.enum(["refuse","propose"]).optional(),
 });
 
 const policy_policy = z.strictObject({
@@ -1131,12 +1138,21 @@ const authority_handback_record = z.strictObject({
   ]),
 });
 
-const error_forbidden_data = z.strictObject({
-  reason: z.enum(["approval_required","not_live","not_granted","delegation_exceeds","invalid_chain","not_ancestor","configured_target"]),
+const error_spawn_refused_data = z.strictObject({
+  reason: z.literal("spawn_refused"),
+  reasons: z.array(z.enum(["disabled","count","depth","provider","rate"])).min(1).max(5).refine(values => new Set(values).size === values.length),
+  next_available_at_ms: common_timestamp_ms.optional(),
 });
 
+const error_forbidden_data = z.xor([
+  z.strictObject({
+    reason: z.enum(["approval_required","not_live","not_granted","delegation_exceeds","invalid_chain","not_ancestor","configured_target"]),
+  }),
+  error_spawn_refused_data,
+]);
+
 const error_conflict_data = z.strictObject({
-  reason: z.enum(["not_kernel_primary","not_native","transition_in_progress","transition_closed","already_in_mode","revision_mismatch","not_attached","attachment_revoked","stale_worker","epoch_advanced","launch_unknown","already_consumed","member_exists","member_busy","proposal_exists","proposal_closed","digest_differs","import_mismatch","parentless_member","settlement_incomplete","drain_pending","intent_required","intent_stale","intent_closed","bind_required","replay_key_in_use","operation_conflict","depth_exceeded","accept_duplicate_required"]),
+  reason: z.enum(["not_kernel_primary","not_native","transition_in_progress","transition_closed","already_in_mode","revision_mismatch","not_attached","attachment_revoked","stale_worker","epoch_advanced","launch_unknown","already_consumed","member_exists","member_busy","proposal_exists","proposal_closed","digest_differs","import_mismatch","parentless_member","settlement_incomplete","drain_pending","intent_required","intent_stale","intent_closed","bind_required","replay_key_in_use","operation_conflict","depth_exceeded","accept_duplicate_required","operator_live"]),
 });
 
 const error_invalid_params_data = z.strictObject({

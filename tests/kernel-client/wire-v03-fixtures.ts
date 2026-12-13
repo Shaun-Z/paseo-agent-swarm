@@ -1,4 +1,5 @@
 import type { KernelV03Method, KernelV03Params, KernelV03Result } from "../../server/kernel-client";
+import { wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { admitted, baseSend, deliveryId, nodeId, suffix, swarmId } from "./fake-kernel";
 
 export const scoped = { swarm_id: swarmId };
@@ -17,7 +18,7 @@ const binding = { kind: "paseo", agent_id: "agent-1" } as const;
 const driverId = "drv_" + suffix;
 const intentId = "int_" + suffix;
 const proposalId = "prop_" + suffix;
-const handbackId = "hbk_" + suffix;
+export const handbackId = "hbk_" + suffix;
 const transition = { transition_id: "trn_" + suffix, operation_id: operated.operation_id };
 const launch = { launch_digest: digest, prompt_digest: digest, replay_key: "create-child" };
 const member = {
@@ -69,6 +70,14 @@ export const kernelManifestPage = {
     { item_ref: "outbox-1", kind: "message", disposition: "abandoned", recorded_at_ms: 100 },
   ],
 } satisfies KernelV03Result<"swarm.mode.manifest">;
+
+type ReasonCodec = { shape: { reason: { options: readonly string[] } | { value: string } } };
+const reasonCodecs: [string, readonly ReasonCodec[]][] = [["forbidden", wireReasonsV03.forbidden.options],
+  ["conflict", [wireReasonsV03.conflict]], ["invalid_params", [wireReasonsV03.invalid_params]]];
+/** Every reason of a 0.3 error, with the smallest data that the schema accepts for it. */
+export const errorData = reasonCodecs.flatMap(([code, codecs]) => codecs.flatMap(({ shape: { reason } }) =>
+  ("options" in reason ? reason.options : [reason.value]).map((value): { code: string; data: { reason: string; reasons?: string[] } } =>
+    ({ code, data: { reason: value, ...(value === "spawn_refused" && { reasons: ["disabled"] }) } }))));
 
 export const wireFixtures = {
   "swarm.mode.get": [scoped, { record, policy_revision: 2, lineage_revision: 3 }],

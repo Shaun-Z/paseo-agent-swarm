@@ -1,6 +1,6 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/handback-wire.e2e.test.ts
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
@@ -326,6 +326,57 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
       uncertain: [], failed: [], unlisted: [{ item_ref: delivery_id, reason: "foreign_delivery" }] });
     expect(send).not.toHaveBeenCalled();
     expect((await operator.request("message.get", { message_id })).message).toEqual(before.message);
+  }, 60_000);
+
+  it("hands back a Swarm that another operator adopted, and names the message for the earlier Driver's session as expired", async () => {
+    const x = await cutover();
+    const { kernel, swarm } = x;
+    const { worker, sessions } = await queueMessages(x, 1);
+    const stable = await x.open().fence.read();
+    expect(stable).toMatchObject({ phase: "stable", mode: "kernel_primary" });
+
+    const operator = await kernel.createOperator();
+    const driver = await kernel.createDriver(operator);
+    const passphrase = randomBytes(24).toString("base64url");
+    await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", operator.principalId],
+      ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
+    await kernel.stop();
+    await expect(kernel.revoke(x.operatorId)).resolves.toMatchObject({ revoked: true, orphaned_swarms: [swarm.swarm_id] });
+    const output = join(x.home, "adopted.json");
+    await runKernelPty(x.binary, x.home, ["swarm", "adopt", "--operator", operator.principalId, "--swarm", swarm.swarm_id],
+      ["Passphrase: "], passphrase, output);
+    const adopted = JSON.parse(await readFile(output, "utf8"));
+    expect(adopted).toMatchObject({ adopted: true, ...swarm, operator: operator.principalId, previous_operator: x.operatorId,
+      granted: [driver.principalId], authority: "kernel", mode_revision: stable.revisions.mode });
+    expect(adopted).not.toHaveProperty("closed_transition");
+
+    await kernel.start();
+    const next: Cutover = { ...x, passphrase, operatorId: operator.principalId, driverId: driver.principalId,
+      operator: await kernel.client("operator", operator.token, { versions: ["0.3"] }).openV03(),
+      openDriver: () => kernel.client("driver", driver.token, { versions: ["0.3"], capabilities: ["lifecycle"] }) };
+    const before = await next.operator.request("swarm.mode.get", swarm);
+    expect(before).toMatchObject({ record: { authority: "kernel", mode_revision: stable.revisions.mode } });
+    expect(before).not.toHaveProperty("last_handback");
+
+    const { fence, begun, commit, revision, expected } = await startDrain(next, 5_000);
+    expect(begun.manifest_count).toBe(1);
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
+    const send = vi.fn<DrainHost["messages"]["send"]>();
+    // The old session still runs, but the kernel leases its messages only to the revoked Driver.
+    const drained = await managed.drain(next.operator, next.openDriver(), worker, revision, drainHost(sessions.get("worker")!, send));
+    expect(drained).toMatchObject({ state: "deadline", open: [{ kind: "message", state: "queued" }], uncertain: [], failed: [], dropped: [], unlisted: [] });
+    expect(send).not.toHaveBeenCalled();
+
+    const settling = await managed.transition.prepareHandback(next.operator, revision, digest);
+    const committed = await managed.transition.commit(next.operator, settling.revision, commit);
+    if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+    const { handback, handback_digest } = await managed.transition.consumeHandback(next.operator, committed.record.revision);
+    expect(handback.deliveries.map(item => [item.state, item.reason])).toEqual([[{ before: "queued", after: "expired" }, "switch_abandoned"]]);
+    await expect(managed.transition.finish(next.operator, committed.record.revision, async () => true))
+      .resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+    await expect(next.operator.request("swarm.mode.get", swarm)).resolves.toMatchObject({
+      record: { authority: "native", mode_revision: expected.mode + 1 }, last_handback: { handback_id: handback.header.handback_id, handback_digest } });
   }, 60_000);
 
   it("settles unleased work at the deadline without a Driver, and recovers a lost consume reply across a kernel restart", async () => {

@@ -26,6 +26,7 @@ export type KernelV03WireError = { message: string } & (
     } }[ReasonCode]
   | { code: Exclude<KernelWireErrorCode, ReasonCode | "busy" | "unsupported_version">; data?: never }
 );
+type SpawnRefusal = Extract<ReturnType<(typeof wireReasonsV03)["forbidden"]["parse"]>, { reason: "spawn_refused" }>;
 type ClientErrorCode = "kernel_unavailable" | "handshake_timeout" | "request_timeout" | "client_busy" | "client_closed";
 
 export class KernelClientError extends Error {
@@ -33,9 +34,14 @@ export class KernelClientError extends Error {
   readonly retryAfterMs?: number;
   readonly supportedVersions?: readonly string[];
   declare readonly reason?: KernelV03ErrorReason;
+  /** Only with the reason `spawn_refused`: every reason, in the kernel's order. */
+  declare readonly reasons?: SpawnRefusal["reasons"];
+  /** Only with `spawn_refused` for the rate: when the window has room again. */
+  declare readonly nextAvailableAtMs?: number;
 
   constructor(code: KernelWireErrorCode | ClientErrorCode, message: string,
-    details: { retryAfterMs?: number; supportedVersions?: readonly string[]; reason?: KernelV03ErrorReason } = {},
+    details: { retryAfterMs?: number; supportedVersions?: readonly string[]; reason?: KernelV03ErrorReason;
+      reasons?: SpawnRefusal["reasons"]; nextAvailableAtMs?: number } = {},
   ) {
     super(message);
     this.name = "KernelClientError";
@@ -43,6 +49,8 @@ export class KernelClientError extends Error {
     this.retryAfterMs = details.retryAfterMs;
     this.supportedVersions = details.supportedVersions;
     if (details.reason !== undefined) this.reason = details.reason;
+    if (details.reasons !== undefined) this.reasons = details.reasons;
+    if (details.nextAvailableAtMs !== undefined) this.nextAvailableAtMs = details.nextAvailableAtMs;
   }
 }
 
@@ -99,7 +107,9 @@ export function readWireError(value: unknown, version = "0.1") {
       Object.hasOwn(value, "data")) {
     const parsed = wireReasonsV03[code].safeParse(value.data);
     if (!parsed.success) throw malformed();
-    return new KernelClientError(code, wireMessages[code], { reason: parsed.data.reason });
+    const { data } = parsed;
+    return new KernelClientError(code, wireMessages[code], data.reason === "spawn_refused"
+      ? { reason: data.reason, reasons: data.reasons, nextAvailableAtMs: data.next_available_at_ms } : { reason: data.reason });
   }
   if (Object.hasOwn(value, "data")) throw malformed();
   return new KernelClientError(code, wireMessages[code]);

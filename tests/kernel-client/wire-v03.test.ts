@@ -6,7 +6,7 @@ import {
 import { readWireError } from "../../server/kernel-client/errors";
 import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { baseSend, fakeKernel, signedHello } from "./fake-kernel";
-import { admission, begin, digest, kernelBegin, operated, scoped, session, wireFixtures } from "./wire-v03-fixtures";
+import { admission, begin, digest, errorData, handbackId, kernelBegin, operated, scoped, session, wireFixtures } from "./wire-v03-fixtures";
 import { generateWireV03 } from "./generate-wire-v03";
 
 const methods = Object.keys(wireFixtures) as KernelV03Method[];
@@ -135,20 +135,46 @@ describe("protocol 0.3 wire client", () => {
   });
 
   it("enforces versioned and code-specific error data", () => {
-    for (const [code, schema] of Object.entries(wireReasonsV03)) {
-      const message = "private peer text";
+    const message = "private peer text";
+    for (const { code, data } of errorData) {
+      const error = { code, message, data };
+      const read = readWireError(error, "0.3");
+      expect(read).toMatchObject({ code, ...data });
+      expect(read.message).not.toContain(message);
+      expect(read.reasons).toEqual(data.reasons);
+      expect(read).not.toHaveProperty("nextAvailableAtMs");
+      for (const version of ["0.1", "0.2"]) expect(() => readWireError(error, version)).toThrow();
+    }
+    for (const code of Object.keys(wireReasonsV03)) {
       expect(readWireError({ code, message }, "0.3")).toMatchObject({ code });
-      for (const reason of schema.shape.reason.options) {
-        const error = { code, message, data: { reason } };
-        expect(readWireError(error, "0.3")).toMatchObject({ code, reason });
-        expect(readWireError(error, "0.3").message).not.toContain(message);
-        for (const version of ["0.1", "0.2"]) expect(() => readWireError(error, version)).toThrow();
-      }
       for (const data of [{ reason: "future" }, { reason: "launch_unknown", extra: true }, {}]) {
         expect(() => readWireError({ code, message, data }, "0.3")).toThrow();
       }
     }
     expect(() => readWireError({ code: "forbidden", message: "Refused", data: { reason: "launch_unknown" } }, "0.3")).toThrow();
+  });
+
+  it("keeps every reason of a refused spawn and reads them strictly", () => {
+    const refusal = (data: object, code = "forbidden") => readWireError({ code, message: "Refused", data: { reason: "spawn_refused", ...data } }, "0.3");
+    const reasons = ["disabled", "count", "depth", "provider", "rate"];
+    expect(refusal({ reasons, next_available_at_ms: 1_765_500_000_000 }))
+      .toMatchObject({ code: "forbidden", reason: "spawn_refused", reasons, nextAvailableAtMs: 1_765_500_000_000 });
+    for (const data of [{}, { reasons: [] }, { reasons: ["count", "count"] }, { reasons: ["future"] }, { reasons: "count" },
+      { reasons, next_available_at_ms: -1 }, { reasons, next_available_at_ms: "soon" }, { reasons, extra: true },
+      { reason: "not_granted", reasons }, { reason: "not_granted", next_available_at_ms: 1 }]) {
+      expect(() => refusal(data), JSON.stringify(data)).toThrow();
+    }
+    expect(() => refusal({ reasons }, "conflict")).toThrow();
+  });
+
+  it("reads the optional reference to the last hand-back strictly", () => {
+    const { result } = wireV03["swarm.mode.get"];
+    const mode = wireFixtures["swarm.mode.get"][1];
+    const last_handback = { handback_id: handbackId, handback_digest: digest };
+    expect(result.parse({ ...mode, last_handback })).toEqual({ ...mode, last_handback });
+    for (const invalid of [null, {}, { handback_id: handbackId }, { handback_digest: digest }, { ...last_handback, offline: true }]) {
+      expect(result.safeParse({ ...mode, last_handback: invalid }).success).toBe(false);
+    }
   });
 
   it("enforces conditional fields and closed difference codes", () => {

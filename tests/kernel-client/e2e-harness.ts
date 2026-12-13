@@ -90,6 +90,13 @@ export class KernelHarness {
     return this.#credential(["rotate", "--id", driver.principalId], "drv");
   }
 
+  async revoke(principalId: string) {
+    const { stdout } = await exec(this.binary, ["--home", this.home, "principal", "revoke", "--id", principalId], {
+      cwd: this.home, env: this.#env, timeout: COMMAND_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
+    });
+    return JSON.parse(stdout) as unknown;
+  }
+
   async #credential(args: readonly string[], prefix: "op" | "drv"): Promise<Credential> {
     const tokenFile = join(this.home, `credential-${randomUUID()}.token`);
     try {
