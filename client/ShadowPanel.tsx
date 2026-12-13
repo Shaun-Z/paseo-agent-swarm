@@ -97,6 +97,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
       {current?.lastReceipt !== undefined && <Text style={s.muted}>{t("shadow.lastReceipt", { time: new Date(current.lastReceipt).toLocaleString() })}</Text>}
       {current?.mode === "shadow" && !current.window && <Text style={s.muted}>{t("shadow.awaitingWindow")}</Text>}
       {current?.baselineExpired && <Text style={s.danger}>{t("shadow.baselineExpired")}</Text>}
+      {current?.baselineUnconfirmed && <Text style={s.danger}>{t("shadow.baselineUnconfirmed")}</Text>}
       {notice && <Text style={s.muted}>{t(notice === "pending" ? "shadow.awaitingWindow" : "shadow.starting")}</Text>}
       {!proofReady && <Text style={s.muted}>{t("shadow.proofUnavailable")}</Text>}
       {error && <Text style={s.danger}>{t("shadow.error")}</Text>}

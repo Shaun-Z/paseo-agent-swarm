@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyResearch } from "../../server/research-team";
+import type { ControlIndex } from "../../server/shadow/control-store";
+import { shadowRuntime } from "../../server/shadow/runtime";
 import { teamFixture } from "../fixtures/research";
 import { gatedKernel, gateMethods, shadowFixture, workspaceId } from "./passphrase-fixture";
 
@@ -189,6 +192,75 @@ describe.skipIf(process.platform !== "linux")("Shadow actions of an Operator wit
     // The kernel has no first baseline, and nothing proves here that it will not get one.
     await expect(x.recover()).rejects.toMatchObject({ code: "not_found" });
     expect(x.row()!.pendingBaseline).toBeDefined();
+  });
+
+  describe("recovery without a passphrase", () => {
+    /** The plugin stops after it saved a baseline and before the kernel has it. */
+    async function interrupted() {
+      const x = await fixture(false);
+      await x.act(enrol);
+      await x.act(shadow);
+      await x.settled({ mode: "shadow" });
+      const index = () => {
+        const snapshot = shadowRuntime(x.paseo)!.control.snapshot();
+        if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+        return snapshot.index;
+      };
+      const edit = (change: (next: ControlIndex) => void) =>
+        shadowRuntime(x.paseo)!.control.update(x.paseo, index().revision, { id: randomUUID(), action: "test" }, change);
+      return { ...x, edit, index };
+    }
+    const pending = (patch: object = {}) => ({ operationId: randomUUID(), policyDigest: `sha256:${"a".repeat(64)}`, sourceDigest: `sha256:${"b".repeat(64)}`,
+      observedFrom: Date.now(), ...patch });
+
+    it("settles the other Swarms when one of them fails", async () => {
+      const x = await interrupted();
+      const own = x.row()!;
+      await x.act({ action: "apply", workspaceId });
+      await x.settled({ baseline: true, window: true });
+      const { window: _window, ...settled } = x.row()!;
+      const open = x.kernel.window()!;
+      await x.edit(next => {
+        next.enrolments = [{ ...own, key: randomUUID(), workspaceId: "wks-2", teamId: "other", definition: ".agents/swarms/other.yaml",
+          swarmId: `swarm_${"1".repeat(26)}`, pendingBaseline: pending() },
+          { ...settled, pendingWindow: { operationId: open.open_operation_id as string, open: true, controlRevision: open.control_revision as number,
+            scope: open.scope as never } }];
+      });
+      await expect(x.recover()).rejects.toThrow();
+      expect(x.index().enrolments[1]).toMatchObject({ pendingWindow: undefined, window: { id: open.window_id } });
+      expect(x.index().enrolments[0]).toHaveProperty("pendingBaseline");
+    });
+
+    it("asks for a new Apply when the kernel never got the baseline, and a new Apply ends that", async () => {
+      const x = await interrupted();
+      await x.edit(next => { next.enrolments[0]!.pendingBaseline = pending(); });
+      expect(await x.state()).not.toHaveProperty("baselineUnconfirmed");
+      await expect(x.recover()).rejects.toMatchObject({ code: "not_found" });
+      expect(await x.state()).toMatchObject({ baseline: false, baselineUnconfirmed: true });
+      await x.act({ action: "apply", workspaceId });
+      await x.settled({ baseline: true, window: true });
+      expect(await x.state()).not.toHaveProperty("baselineUnconfirmed");
+    });
+
+    it("keeps the kernel's revision when the Swarm changed after the interrupted Apply, so that the next one works", async () => {
+      const x = await interrupted();
+      await x.act({ action: "apply", workspaceId });
+      await x.settled({ baseline: true, window: true });
+      const { baselineDigest, appliedSourceDigest: _source, window: _window, ...row } = x.row()!;
+      await x.edit(next => {
+        next.enrolments[0] = { ...row, baselineRevision: 0, baselineTrusted: false,
+          pendingBaseline: pending({ policyDigest: baselineDigest, sourceDigest: x.kernel.requests.find(({ method }) => method === "policy.commit")!.params.digest }) };
+      });
+      const team = teamFixture();
+      team.roles[1]!.grants = [{ capability: "team.message" }];
+      await applyResearch({ workspaceId, team, bindings: {} }, x.context);
+      await x.recover();
+      expect(x.row()).toMatchObject({ baselineRevision: 1, baselineTrusted: false, pendingBaseline: undefined });
+      expect(x.row()!.pendingWindow).toBeUndefined();
+      await x.act({ action: "apply", workspaceId });
+      await x.settled({ baseline: true });
+      expect(x.row()).toMatchObject({ baselineRevision: 2 });
+    });
   });
 
   it("uses the approval after the kernel closed the idle connection", async () => {

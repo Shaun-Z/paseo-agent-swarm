@@ -87,6 +87,8 @@ class OperatorActions {
   readonly #approvals: ApprovalStore<Bound>;
   #exclusive: Promise<unknown> = Promise.resolve();
   /** The Operator lane waits for this one. */
+  /** Baselines that a recovery could not settle, by enrolment key. */
+  readonly #unconfirmed = new Map<string, string>();
   #waiting?: { id: string; workspaceId: string; method: string; command: string; expiresAt: number; cancel: AbortController };
   /** How the last approval of a Workspace ended, until its next action. */
   readonly #ended = new Map<string, Ended>();
@@ -112,6 +114,11 @@ class OperatorActions {
     const next = this.#exclusive.then(work, work);
     this.#exclusive = next;
     return next;
+  }
+
+  /** Whether the kernel's answer left this baseline open. */
+  unconfirmed({ key, pendingBaseline }: Readonly<Enrolment>) {
+    return !!pendingBaseline && this.#unconfirmed.get(key) === pendingBaseline.operationId;
   }
 
   /** The lane can stay taken for minutes, so a new request does not queue behind a waiting approval. */
@@ -586,11 +593,26 @@ class OperatorActions {
   async recover(paseo: Api) {
     // The host refresh waits for this.
     if (this.#waiting) return;
+    const snapshot = this.runtime.control.snapshot();
+    if (snapshot.state !== "ready") return;
+    const errors: unknown[] = [];
+    for (const { key } of snapshot.index.enrolments.filter(needsRecovery)) {
+      try { await this.#recoverSwarm(paseo, key); }
+      catch (error) {
+        errors.push(error);
+        // Without the kernel, every Swarm would only wait for the same timeout.
+        if (error instanceof KernelClientError && ["kernel_unavailable", "request_timeout"].includes(error.code)) break;
+      }
+    }
+    if (errors.length) throw errors[0];
+  }
+
+  #recoverSwarm(paseo: Api, key: string) {
     return this.#serialize(async () => {
       const snapshot = this.runtime.control.snapshot();
       if (snapshot.state !== "ready" || !snapshot.index.credentials) return;
       const index = snapshot.index;
-      const item = index.enrolments.find(row => !row.retired && !row.primaryFence && (row.pendingBaseline || row.pendingWindow));
+      const item = index.enrolments.find(row => row.key === key && needsRecovery(row));
       if (!item) return;
       const credentials = requireCredentials(index);
       const interrupted = await interruptedApproval(this.runtime.control.paths.approvals, (item.pendingWindow ?? item.pendingBaseline)!.operationId);
@@ -602,6 +624,8 @@ class OperatorActions {
           return;
         }
         const baseline = item.pendingBaseline;
+        // Nothing sends this baseline again. Only a new Apply can replace it, so the panel asks for one.
+        if (baseline) this.#unconfirmed.set(item.key, baseline.operationId);
         if (!baseline || (item.mode !== "shadow" && !interrupted)) return;
         const committed = await client.request("policy.get", { swarm_id: item.swarmId }).catch((error): Record<string, unknown> => {
           // Before its first baseline, the kernel has no policy to return.
@@ -620,7 +644,17 @@ class OperatorActions {
         if (committed.revision !== item.baselineRevision + 1 || committed.digest !== baseline.sourceDigest ||
             committed.policy_digest !== baseline.policyDigest) return;
         const saved = await resolveSaved(paseo, item.workspaceId, true);
-        if (saved.projectId !== item.projectId || saved.teamId !== item.teamId || saved.policyDigest !== baseline.policyDigest) return;
+        if (saved.projectId !== item.projectId || saved.teamId !== item.teamId) return;
+        if (saved.policyDigest !== baseline.policyDigest) {
+          // The kernel has this baseline, but the Swarm has changed since. Without its revision, no later Apply could succeed.
+          await this.runtime.control.update(paseo, index.revision, { id: baseline.operationId, action: "baseline_outdated", actor: credentials.operator }, next => {
+            const row = next.enrolments.find(row => row.key === item.key)!;
+            row.baselineRevision++;
+            row.baselineDigest = baseline.policyDigest;
+            row.pendingBaseline = undefined;
+          });
+          return;
+        }
         const updated = await this.runtime.control.update(paseo, index.revision, { id: baseline.operationId, action: "baseline_recovered", actor: credentials.operator }, next => {
           const row = next.enrolments.find(row => row.key === item.key)!;
           row.baselineRevision++;
@@ -657,9 +691,11 @@ function actions(paseo: Api) {
   return operatorFor(runtime);
 }
 
+const needsRecovery = (row: Enrolment) => !row.retired && !row.primaryFence && !!(row.pendingBaseline || row.pendingWindow);
+
 export async function recoverShadow(runtime: ShadowRuntime, paseo: Api) {
   const snapshot = runtime.control.snapshot();
-  if (snapshot.state === "ready" && snapshot.index.enrolments.some(row => !row.retired && !row.primaryFence && (row.pendingBaseline || row.pendingWindow))) {
+  if (snapshot.state === "ready" && snapshot.index.enrolments.some(needsRecovery)) {
     await operatorFor(runtime).recover(paseo);
   }
 }
@@ -674,6 +710,7 @@ export async function shadowState({ workspaceId }: RpcInput<typeof shadowStateRp
     enrolled: !!item, baseline: !!item?.baselineTrusted, window: !!item?.window, configured: !!index?.binary,
     baselineExpired: item?.baselineIssue === "baseline_expired" || (!!item && !!runtime?.observer.counters(item.key).baseline_expired && !item.baselineTrusted),
     credentials: !!index?.credentials, ...runtime?.observer.health() ?? { connection: "idle" },
+    ...(item && runtime && operators.get(runtime)?.unconfirmed(item) && { baselineUnconfirmed: true }),
     approval: runtime && operators.get(runtime)?.approval(workspaceId) };
 }
 

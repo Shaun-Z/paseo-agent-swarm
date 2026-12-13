@@ -59,6 +59,8 @@ const passphraseApproval = z.discriminatedUnion("state", [
 export const shadowStateRpc = defineRpc({ name: "shadow.state", input: z.strictObject({ workspaceId }), output: z.object({
   supported: z.boolean(), mode: z.enum(["off", "shadow", "unavailable"]), enrolled: z.boolean(), baseline: z.boolean(), window: z.boolean(),
   configured: z.boolean(), credentials: z.boolean(), connection: z.string(), lastReceipt: z.number().optional(), baselineExpired: z.boolean(),
+  /** The last Apply did not certainly reach the kernel, and nothing repeats it. */
+  baselineUnconfirmed: z.boolean().optional(),
   approval: passphraseApproval.optional(),
 }) });
 
