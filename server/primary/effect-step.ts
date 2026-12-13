@@ -2,8 +2,9 @@ import type { DriverAttachment } from "./attachment";
 import type { DrainPermit } from "./drain-permit";
 import type { EffectGate } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
-import type { IntentExecution } from "./intent-executor";
-import type { MessageExecution } from "./message-executor";
+import type { IntentExecution, IntentExecutor } from "./intent-executor";
+import type { MessageExecution, MessageExecutor } from "./message-executor";
+import type { KernelV03Connection } from "../kernel-client";
 
 export type EffectStep =
   | { state: "idle" }
@@ -12,6 +13,13 @@ export type EffectStep =
   | { state: "paused" | "recovered" | "blocked"; itemRef?: string; reason: string };
 
 type Executor = { runNext(attachment: DriverAttachment, permit?: DrainPermit): Promise<IntentExecution | MessageExecution> };
+
+/** Finish whatever an earlier effect left behind. False means that no further effect may start. */
+export async function recoverEffect({ intents, messages, attachment, driver, operator }: { intents: IntentExecutor; messages: MessageExecutor;
+  attachment: DriverAttachment; driver: KernelV03Connection; operator: KernelV03Connection }) {
+  return await intents.recover(driver) || await intents.settleEnded(attachment) ||
+    await messages.recover(attachment, operator) || await messages.settleUnknown(attachment, operator);
+}
 
 /** Run at most one leased effect, and finish its record if the report was lost. The caller decides how often to try again. */
 export async function runEffect(executor: Executor, { fence, gate, attachment, permit, recover }: {

@@ -14,7 +14,7 @@ import { ManagedPrimary } from "../../server/primary/managed";
 import type { NativeMessageOutcome } from "../../server/primary/message-executor";
 import { deferred } from "../fixtures/async";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
-import { reconcileDelivery, reportDelivery, reportIntent } from "./delivery-rules";
+import { reconcileDelivery, reconcileIntent, reportDelivery, reportIntent } from "./delivery-rules";
 import { enrolmentFixture } from "./enrolment-fixture";
 
 type State = KernelV03Result<"driver.lease">["leases"][number]["message"]["delivery"]["state"];
@@ -35,7 +35,7 @@ const storage = (() => {
 })();
 
 /** A kernel that is in charge of one Swarm, with real lease and attachment rules. */
-async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
+async function fixture(options: { count?: number; cleanup?: boolean; lateEvidence?: boolean } = {}) {
   const root = await mkdtemp(join(storage, "primary-loop-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const expiry = Date.now() + 600_000;
@@ -49,6 +49,7 @@ async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
   const requests: RequestFrame[] = [];
   let attached: { socket: { destroy(): unknown }; event(name: string): void } | undefined;
   let offline = false;
+  let lost: string | undefined;
   const asOf = () => ({ mode_revision: 1, policy_revision: 3, lineage_revision: 2, placement_revision: 1, driver_epoch: record.driver_epoch, read_at_ms: 1 });
   const view = (ref: string) => {
     const row = messages.get(ref)!;
@@ -70,6 +71,10 @@ async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
     },
     request(frame, connection) {
       requests.push(frame);
+      if (frame.method === lost) {
+        lost = undefined;
+        return connection.socket.destroy();
+      }
       const reply = (result: object) => {
         // The client would treat a wrong result like a lost one, so a mistake in this fixture has to fail by itself.
         const checked = wireV03[frame.method as keyof typeof wireV03].result.safeParse(result);
@@ -117,7 +122,12 @@ async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
           const reported = reportDelivery(messages.get(delivery_id)!, lease_epoch, outcome, record.driver_epoch);
           return "code" in reported ? refuse(reported.code, reported.reason) : reply(reported);
         }
-        case "driver.reconcile": return reply({ stale_sessions: [],
+        case "driver.reconcile":
+          // Kernels before P3-34 ignore evidence for an uncertain intent.
+          for (const entry of (frame.params as KernelV03Params<"driver.reconcile">).intents ?? []) {
+            reconcileIntent(intents.get(entry.intent_id)!, entry.lease_epoch, entry.evidence, options.lateEvidence !== false);
+          }
+          return reply({ stale_sessions: [],
           resolved: (frame.params as KernelV03Params<"driver.reconcile">).deliveries.flatMap(entry => {
             const state = reconcileDelivery(messages.get(entry.delivery_id)!, entry.lease_epoch, entry.evidence);
             return state ? [{ delivery_id: entry.delivery_id, state }] : [];
@@ -144,9 +154,11 @@ async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
   const send = vi.fn<DrainHost["messages"]["send"]>(handedOff);
   const find = vi.fn<DrainHost["messages"]["find"]>(async () => undefined);
   const execute = vi.fn<DrainHost["intents"]["execute"]>(async () => ({ kind: "done", evidence: "cleaned" }));
+  const lookup = vi.fn<DrainHost["intents"]["lookup"]>(async () => ({ state: "unknown" }));
+  const ended = vi.fn<NonNullable<DrainHost["intents"]["ended"]>>(async () => undefined);
   const occupancy = vi.fn<DrainHost["occupancy"]>(async () => [{ session, state: "idle" }]);
   const host: DrainHost = { messages: { verify: async () => true, send, find }, occupancy,
-    intents: { verify: async () => true, execute, lookup: async () => ({ state: "unknown" }) },
+    intents: { verify: async () => true, execute, lookup, ended },
     target: () => ({ policyRevision: 3, placementRevision: 1, projectRef: "project", workspaceRef: "workspace" }) };
   // Every call is a new plugin process: a higher worker generation and no shared memory.
   const process = async () => {
@@ -165,7 +177,9 @@ async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
   };
   const first = await process();
   await first.fence.initialize("kernel_primary", { control: 1, mode: 1, driver: 4, worker: 0, placement: 1, policy: 3, lineage: 2 });
-  return { ...first, process, peer, record, messages, intents, requests, queue, host, send, find, execute, occupancy,
+  return { ...first, process, peer, record, messages, intents, requests, queue, host, send, find, execute, lookup, ended, occupancy,
+    intent: () => intents.get(id("int", 1))!,
+    lose(method: string) { lost = method; },
     states: () => [...messages.values()].map(row => row.state),
     /** What `delivery.resolve` with `requeue` does. */
     requeue: (index: number) => Object.assign(messages.get(id("dlv", index))!, { state: "queued", closed: true }),
@@ -270,8 +284,9 @@ it("looks again before it repeats a requeued message: an earlier arrival counts,
   await until(async () => expect(await x.pending()).toBeUndefined());
 });
 
-it("stops at an intent with an unknown outcome and keeps the reason", slow, async () => {
+it("stops at a Workspace change with an unknown outcome and keeps the reason", slow, async () => {
   const x = await fixture({ count: 1, cleanup: true });
+  Object.assign(x.intent(), { kind: "workspace", project_ref: "project" });
   x.execute.mockResolvedValue({ kind: "unknown" });
   x.serve();
   await x.reached("blocked");
@@ -281,6 +296,52 @@ it("stops at an intent with an unknown outcome and keeps the reason", slow, asyn
   expect(x.execute).toHaveBeenCalledTimes(1);
   expect(x.send).not.toHaveBeenCalled();
 });
+
+it("reports a finished cleanup after a lost connection, without a second call", slow, async () => {
+  const x = await fixture({ count: 1, cleanup: true });
+  x.lose("driver.intent_report");
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  expect(x.intent().state).toBe("done");
+  expect(x.execute).toHaveBeenCalledTimes(1);
+  expect(x.ended).not.toHaveBeenCalled();
+  await until(async () => expect(await x.pending()).toBeUndefined());
+});
+
+it.each(["retry", "abandon", "nothing"] as const)("never blocks on a saved cleanup that the kernel does not take; the human does: %s", slow, async action => {
+  const x = await fixture({ count: 1, cleanup: true, lateEvidence: false });
+  x.lose("driver.intent_report");
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  expect(x.intent().state).toBe("uncertain");
+  if (action === "nothing") return;
+  if (action === "abandon") x.intent().state = "failed";
+  else {
+    // Running a cleanup again is harmless, so the retry may do it.
+    x.lookup.mockResolvedValue({ state: "repeatable" });
+    x.intent().state = "pending";
+  }
+  x.event();
+  if (action === "retry") await until(() => expect(x.intent()).toMatchObject({ state: "done", lease_epoch: 2 }));
+  x.queue(2);
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off"]));
+  expect(x.execute).toHaveBeenCalledTimes(action === "retry" ? 2 : 1);
+});
+
+it.each([["has ended", "session_archived", "done"], ["is still there", undefined, "uncertain"]] as const)(
+  "lets go of a cleanup with an unknown outcome if its session %s", slow, async (_label, found, state) => {
+    const x = await fixture({ count: 1, cleanup: true });
+    x.execute.mockResolvedValue({ kind: "unknown" });
+    x.ended.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(found);
+    x.serve();
+    // While the session cannot be read, nothing else starts.
+    await until(() => expect(x.ended).toHaveBeenCalledTimes(1));
+    expect(x.send).not.toHaveBeenCalled();
+    await until(() => expect(x.states()).toEqual(["handed_off"]));
+    expect(x.intent().state).toBe(state);
+    expect(x.execute).toHaveBeenCalledTimes(1);
+  });
 
 it("waits longer after every refusal, without holding up the other kind of work", slow, async () => {
   const x = await fixture({ count: 1, cleanup: true });

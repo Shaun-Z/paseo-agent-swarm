@@ -131,6 +131,19 @@ export class DriverAttachment {
   }
 }
 
+/**
+ * Whether the native call behind a marker has ended. The gate holds the Swarm while this worker calls, so a call of this
+ * worker has returned when anyone can ask. Another worker counts as finished only once the kernel has replaced it. A
+ * superseded worker can still hang inside a call that then arrives late. Nothing can prevent that.
+ */
+export async function callIsOver(marker: { readonly workerGeneration: number }, attachment: DriverAttachment) {
+  attachment.assertLive();
+  if (marker.workerGeneration === attachment.worker.number) return true;
+  const { record } = await attachment.request("swarm.mode.get", { swarm_id: attachment.swarmId });
+  return marker.workerGeneration < attachment.worker.number && record.worker_generation === attachment.worker.number &&
+    record.driver_epoch === attachment.driverEpoch;
+}
+
 export class AttachmentManager {
   #current = new Map<string, DriverAttachment>();
   #attaching = new Set<string>();

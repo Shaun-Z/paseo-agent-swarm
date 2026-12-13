@@ -260,10 +260,26 @@ it("proves an earlier archive only with a session that has ended", async () => {
   x.add("agent-helper", "helper");
   await expect(x.adapter.intents.lookup("key")).resolves.toEqual({ state: "unknown" });
   await x.adapter.intents.verify(intent("archive", { outcome_unknown: true }));
-  await expect(x.adapter.intents.lookup("key")).resolves.toEqual({ state: "unknown" });
+  // The session is still there, and archiving twice is harmless.
+  await expect(x.adapter.intents.lookup("key")).resolves.toEqual({ state: "repeatable" });
   x.agents.get("agent-helper")!.archivedAt = "now";
   await expect(x.adapter.intents.lookup("key")).resolves.toEqual({ state: "completed", fingerprint: digest, outcome: { kind: "done", evidence: "session_archived" } });
   await expect(x.adapter.intents.lookup("another-key")).resolves.toEqual({ state: "unknown" });
+});
+
+it("tells whether the session of an archive has ended, and fails if that cannot be read", async () => {
+  const x = setup();
+  x.add("agent-helper", "helper");
+  const ended = (kind: "archive" | "cleanup" = "archive") => x.adapter.intents.ended!(intent(kind).intent);
+  await expect(ended()).resolves.toBeUndefined();
+  // No record names the session of this cleanup.
+  await expect(ended("cleanup")).resolves.toBeUndefined();
+  x.agents.get("agent-helper")!.archivedAt = "now";
+  await expect(ended()).resolves.toBe("session_archived");
+  x.agents.delete("agent-helper");
+  await expect(ended()).resolves.toBe("session_gone");
+  x.api.refresh.mockRejectedValueOnce(new Error("offline"));
+  await expect(ended()).rejects.toThrow("offline");
 });
 
 it.each<Intent["kind"]>(["create", "reset", "rebind", "publish", "workspace"])("refuses a %s without a guess", async kind => {

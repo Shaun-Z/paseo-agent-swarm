@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { KernelClientError, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
-import { EffectsBlocked, sessionBindingKey, type DriverAttachment } from "./attachment";
+import { callIsOver, EffectsBlocked, sessionBindingKey, type DriverAttachment } from "./attachment";
 import type { DrainPermit } from "./drain-permit";
 import type { EffectGate, EffectMarker, EffectResolution, NativeClaim } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
@@ -190,7 +190,7 @@ export class MessageExecutor {
       if (!decided) return false;
     }
     return this.gate.resumeResolution(this.fence, pending.journalId, async (marker, decision) => {
-      if (!await this.#callIsOver(marker, attachment)) return false;
+      if (!await callIsOver(marker, attachment)) return false;
       if (decision.source !== "native" || decision.disposition !== "accepted") return true;
       // Found natively: the marker stays until the kernel agrees, and every retry offers the same evidence again.
       const own = !foreign(marker, attachment);
@@ -218,7 +218,7 @@ export class MessageExecutor {
     for (let round = 0; round < 3; round++) {
       const state = await readDelivery(operator, marker);
       if (!state || (state === "dispatching" && !reportable(marker, attachment))) return;
-      if (!await this.#callIsOver(marker, attachment)) return;
+      if (!await callIsOver(marker, attachment)) return;
       if (state === "handed_off") return { source: "native", disposition: "accepted", evidence: "kernel_handed_off" };
       // Ended, or queued again by the human or by the kernel itself.
       if (state !== "dispatching" && state !== "uncertain") return held(state);
@@ -251,19 +251,6 @@ export class MessageExecutor {
       }
       throw error;
     }
-  }
-
-  /**
-   * The gate holds the Swarm while this worker calls, so here that call has returned. Another worker counts as finished only
-   * once the kernel has replaced it. A superseded worker can still hang inside a call that then arrives late. Nothing can
-   * prevent that.
-   */
-  async #callIsOver(marker: Readonly<EffectMarker>, attachment: DriverAttachment) {
-    attachment.assertLive();
-    if (marker.workerGeneration === attachment.worker.number) return true;
-    const { record } = await attachment.request("swarm.mode.get", { swarm_id: attachment.swarmId });
-    return marker.workerGeneration < attachment.worker.number && record.worker_generation === attachment.worker.number &&
-      record.driver_epoch === attachment.driverEpoch;
   }
 
   async #reconcile(attachment: DriverAttachment, marker: Readonly<EffectMarker>, evidence: "handed_off" | "refused" | "not_attempted") {

@@ -4,10 +4,10 @@ import { KernelClientError, type KernelV03Connection, type KernelV03Params, type
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { wireV03 } from "../kernel-client/wire-v03";
 import { missing, privateRead, privateWrite } from "../shadow/private-files";
-import { EffectsBlocked, sessionBindingKey, type DriverAttachment } from "./attachment";
+import { callIsOver, EffectsBlocked, sessionBindingKey, type DriverAttachment } from "./attachment";
 import { contentDigest, type ContentBundles, type PublicationFile } from "./content-bundles";
 import type { DrainPermit } from "./drain-permit";
-import type { EffectGate, EffectMarker, NativeClaim, NativeResult } from "./effect-gate";
+import type { EffectGate, EffectMarker, EffectResolution, NativeClaim, NativeResult } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
 
 export type Intent = KernelV03Result<"driver.intents">["intents"][number];
@@ -59,6 +59,8 @@ export interface NativeIntentAdapter {
   execute(command: NativeIntentCommand): Promise<NativeIntentOutcome>;
   /** `not_attempted` requires durable proof that the native request key was never dispatched. */
   lookup(requestKey: string): Promise<Lookup>;
+  /** For an `archive` or `cleanup` whose outcome is unknown: whether its session has ended. Throws if that cannot be read. */
+  ended?(intent: Readonly<Intent>): Promise<string | undefined>;
 }
 
 export type IntentExecution =
@@ -165,6 +167,11 @@ export function endedWithoutBind(intent: Intent) {
  */
 function supersededLease(marker: Readonly<EffectMarker>, live: Intent | undefined) {
   return !!live && endedWithoutBind(live) && live.replay_key === marker.requestKey && live.lease_epoch === marker.leaseEpoch;
+}
+
+/** The kernel no longer counts this exact lease as running. An unknown intent proves nothing. */
+function released(marker: Readonly<EffectMarker>, live: Intent | undefined) {
+  return !!live && (live.state !== "dispatching" || live.lease_epoch !== marker.leaseEpoch);
 }
 
 function expectedReportState(params: ReportParams, idempotent: boolean): IntentState {
@@ -357,6 +364,64 @@ export class IntentExecutor {
         return !connection.signal.aborted;
       });
     } catch { return false; }
+  }
+
+  /**
+   * Let go of an intent that `recover` cannot finish, so that it does not stop the Swarm for good. A report needs the
+   * attachment that leased the intent, so after a reconnect only `driver.reconcile` can still deliver a saved outcome.
+   * Only an `archive` or a `cleanup` may go with an open question, because running it again is harmless. A session that a
+   * `create`, `reset` or `rebind` may have started has no other record than this marker, so it waits for the bind.
+   */
+  async settleEnded(attachment: DriverAttachment): Promise<boolean> {
+    const pending = await this.gate.pending(this.fence);
+    if (!pending) return true;
+    if (pending.kind !== "intent") return false;
+    if (!await this.gate.hasPendingResolution(this.fence, pending)) {
+      const decided = await this.gate.decidePending(this.fence, pending.journalId, marker => this.#decide(marker, attachment));
+      if (!decided) return false;
+    }
+    return this.gate.resumeResolution(this.fence, pending.journalId, async (marker, decision) => {
+      if (!await callIsOver(marker, attachment)) return false;
+      const live = await this.#live(marker, attachment);
+      const evidence = live && archives(live) && (decision.source === "native" ? "done" : await this.#evidence(marker));
+      if (!evidence) return released(marker, live);
+      // The reply does not name intents, and the kernel ignores evidence that comes too late, so the list decides.
+      await attachment.request("driver.reconcile", { sessions: [], deliveries: [],
+        intents: [{ intent_id: marker.claimId, lease_epoch: marker.leaseEpoch, evidence }] });
+      return released(marker, await this.#live(marker, attachment));
+    });
+  }
+
+  async #decide(marker: Readonly<EffectMarker>, attachment: DriverAttachment): Promise<EffectResolution | undefined> {
+    const live = await this.#live(marker, attachment);
+    if (!released(marker, live) || !await callIsOver(marker, attachment)) return;
+    const held: EffectResolution = { source: "kernel", disposition: "uncertain", evidence: `kernel_${live!.state}` };
+    if (!archives(live!)) {
+      // Only the bind of exactly this lease can have completed it.
+      return bindingIntent(live!) && live!.state === "done" && live!.lease_epoch === marker.leaseEpoch
+        ? { source: "native", disposition: "accepted", evidence: "kernel_done" } : undefined;
+    }
+    const saved = await this.gate.savedOutcome(this.fence, marker);
+    if (saved && saved !== "unknown") return held;
+    if (!this.adapter.ended) return;
+    const evidence = await this.adapter.ended(live!);
+    return evidence ? { source: "native", disposition: "accepted", evidence } : held;
+  }
+
+  /** What the saved outcome lets the kernel close. A refusal that can pass leaves the decision to the human. */
+  async #evidence(marker: Readonly<EffectMarker>) {
+    const saved = await this.gate.savedOutcome(this.fence, marker);
+    if (saved === "accepted") return "done" as const;
+    if (saved !== "refused") return;
+    const { completion: { method, params } } = await readCompletionReceipt(this.#receiptPath(marker.operationId));
+    return method === "driver.intent_report" && params.outcome.kind === "refused" && !params.outcome.retryable ? "refused" as const : undefined;
+  }
+
+  async #live(marker: Readonly<EffectMarker>, attachment: DriverAttachment) {
+    for await (const { intents } of intentPages({ swarm_id: marker.swarmId }, params => attachment.request("intent.list", params))) {
+      const found = intents.find(row => row.intent_id === marker.claimId);
+      if (found) return found.replay_key === marker.requestKey ? found : undefined;
+    }
   }
 
   #receiptPath(operationId: string) {

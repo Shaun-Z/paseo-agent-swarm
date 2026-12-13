@@ -4,7 +4,7 @@ import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./atta
 import { ContentBundles } from "./content-bundles";
 import { DrainPermit } from "./drain-permit";
 import type { EffectGate } from "./effect-gate";
-import { runEffect } from "./effect-step";
+import { recoverEffect, runEffect } from "./effect-step";
 import type { FenceStore } from "./fence-store";
 import type { WorkerGeneration } from "./generation";
 import { IntentExecutor, type Intent, type IntentTarget, type NativeIntentAdapter } from "./intent-executor";
@@ -81,8 +81,7 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
   attachment: DriverAttachment, connection: KernelV03Connection, reasons: Map<string, string>): Promise<Outcome> {
   const messages = new MessageExecutor(fence, gate, host.messages);
   const intents = new IntentExecutor(fence, gate, new ContentBundles(fence.root), host.intents, host.target);
-  const recover = async () => await intents.recover(connection) || await messages.recover(attachment, operator) ||
-    await messages.settleUnknown(attachment, operator);
+  const recover = () => recoverEffect({ intents, messages, attachment, driver: connection, operator });
   try {
     if (!await recover()) return { state: "blocked", reason: "pending_effect" };
   } catch (error) {

@@ -4,7 +4,7 @@ import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./atta
 import { ContentBundles } from "./content-bundles";
 import type { DrainHost } from "./drain";
 import type { EffectGate } from "./effect-gate";
-import { runEffect } from "./effect-step";
+import { recoverEffect, runEffect } from "./effect-step";
 import type { FenceStore } from "./fence-store";
 import type { WorkerGeneration } from "./generation";
 import { IntentExecutor } from "./intent-executor";
@@ -170,8 +170,7 @@ export class DriverLoop {
       intent: new IntentExecutor(fence, gate, new ContentBundles(fence.root), host.intents, host.target),
       message: new MessageExecutor(fence, gate, host.messages),
     };
-    const recover = async () => await executors.intent.recover(driver) || await executors.message.recover(attachment, operator) ||
-      await executors.message.settleUnknown(attachment, operator);
+    const recover = () => recoverEffect({ intents: executors.intent, messages: executors.message, attachment, driver, operator });
     if (!await recover()) throw new EffectsBlocked("pending_effect");
     const kinds = { intent: new Backoff(this.#now), message: new Backoff(this.#now) };
     const reasons: Partial<Record<keyof typeof kinds, string>> = {};

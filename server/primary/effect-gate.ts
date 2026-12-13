@@ -50,7 +50,7 @@ const resolution = z.discriminatedUnion("source", [
     source: z.literal("operator"), disposition: z.enum(["uncertain", "abandoned"]), actor: ref,
     approvalId: z.uuid(), reason: ref,
   }),
-  /** Only for a delivery: the kernel holds the doubt, so the marker need not stop the Swarm any longer. */
+  /** Only for a delivery, an `archive` or a `cleanup`: the kernel holds the doubt, so the marker need not stop the Swarm. */
   z.strictObject({ source: z.literal("kernel"), disposition: z.literal("uncertain"), evidence: ref }),
 ]);
 export type EffectResolution = z.input<typeof resolution>;
@@ -102,6 +102,15 @@ export class EffectGate {
       throw new EffectsBlocked("foreign_effect");
     }
     return saved;
+  }
+
+  /** What was saved about the native call of a marker, if anything was. */
+  async savedOutcome(fence: FenceStore, pending: Readonly<EffectMarker>) {
+    const saved = await this.readOutcome(fence, journalName(pending.operationId)).catch(error => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    return saved && JSON.stringify(saved.marker) === JSON.stringify(pending) ? saved.result.outcome : undefined;
   }
 
   async hasPendingResolution(fence: FenceStore, pending: Readonly<EffectMarker>) {

@@ -630,8 +630,27 @@ it("keeps the marker if the Swarm cannot be read, if the kernel's store is older
   await expect(x.settle(next, attachment)).resolves.toBe(true);
 });
 
-it("still stops at an intent with an unknown outcome", slow, async () => {
+it("goes on after an unclear cleanup and lists it, so that the hand-back can look for its session", slow, async () => {
   const x = await fixture({ count: 1, cleanupIntent: true });
+  x.host.intents.ended = async () => undefined;
+  await expect(x.drain(x.host)).resolves.toMatchObject({ state: "drained", open: [], uncertain: [{ item_ref: id("int", 1), kind: "intent" }] });
+  expect(x.states()).toEqual(["handed_off"]);
+  expect(x.execute).toHaveBeenCalledTimes(1);
+});
+
+it("takes a session as bound if the kernel finished the intent under the same lease, also for a replaced Driver", slow, async () => {
+  const x = await fixture({ count: 1, createIntent: true });
+  x.execute.mockResolvedValue({ kind: "bound", binding: { kind: "paseo", agent_id: "agent-new" }, ready: true, evidence: "started" });
+  x.lose("session.bind", true);
+  await expect(x.drain(x.host)).resolves.toMatchObject({ state: "blocked" });
+  expect(x.intents.get(id("int", 1))!.state).toBe("done");
+  x.replaceDriver();
+  await expect((await x.process()).drain(x.host)).resolves.toMatchObject({ state: "drained", open: [], uncertain: [] });
+  expect(x.execute).toHaveBeenCalledTimes(1);
+});
+
+it("still stops at an intent that may have started a session", slow, async () => {
+  const x = await fixture({ count: 1, createIntent: true });
   await expect(x.drain(x.host)).resolves.toMatchObject({ state: "blocked", reason: "outcome_unknown", open: [{ item_ref: id("dlv", 1) }] });
   await expect((await x.process()).drain(x.host)).resolves.toMatchObject({ state: "blocked", reason: "pending_effect" });
   expect(x.send).not.toHaveBeenCalled();

@@ -127,7 +127,13 @@ export class PaseoAdapter implements DrainHost {
       const session = agentId && await this.#session(agentId);
       return session === "gone" || session === "archived"
         ? { state: "completed", fingerprint: command.fingerprint, outcome: { kind: "done", evidence: `session_${session}` } }
-        : { state: "unknown" };
+        // Archiving twice is harmless with every provider (check A).
+        : { state: agentId ? "repeatable" : "unknown" };
+    },
+    ended: async intent => {
+      const agentId = await this.#sessionToEnd(intent);
+      const session = agentId && await this.#session(agentId);
+      return typeof session === "string" && session ? `session_${session}` : undefined;
     },
   };
 
