@@ -65,7 +65,7 @@ carrying the same `replay_key` is issued in the **same transaction**:
 
 ## 2. Acceptance & planned check
 
-- Run `kernel-dev`'s rebased P3-35 v2 patch on `en4226789ul` (`fmt`, `clippy -D warnings`,
+- Run `kernel-dev`'s rebased P3-35 v2 patch on the remote build host (`fmt`, `clippy -D warnings`,
   `intent_evidence`, `vectors`, whole `workspace`, and fault injections covering
   `dispatching` flag check, `uncertain` `lease_epoch > 1` check, `idempotent_lifecycle`,
   kind filter, empty `reason`, multi-cleanup `seq`, and commit fault timer retention),

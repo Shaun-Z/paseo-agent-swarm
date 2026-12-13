@@ -18,7 +18,7 @@ Logs: `/tmp/opencode/p35-36-remote-result.txt` (`x86_64` remote kernel gate), `/
 | P3-36 plugin | `/tmp/handoff/7-p336-plugin.patch` | `5b89aa5ad2264c27a7547193abaeaf6d3dff99e5b6f6454aa1ef4d641b9ab906` |
 | P3-36 plugin tests (verifier) | `/tmp/opencode/verifier-p336-plugin-tests.patch` | `d482e0a14c5ae2141acc86f03d7e314e97a764b442fc1e9ab18d071100b2aaff` |
 
-## Remote kernel gate (`en4226789ul`, `x86_64-unknown-linux-gnu`, `rustc 1.100.1`)
+## Remote kernel gate (the remote build host, `x86_64-unknown-linux-gnu`, `rustc 1.100.1`)
 
 | Step | Scope | Result | Mutations (`CAUGHT`) |
 | --- | --- | --- | --- |
@@ -56,6 +56,6 @@ Logs: `/tmp/opencode/p35-36-remote-result.txt` (`x86_64` remote kernel gate), `/
 
 ## Limits
 
-- Kernel evidence covers `aarch64-unknown-linux-gnu` (`raspi5`) and `x86_64-unknown-linux-gnu` (`en4226789ul`, local IPC tests only). Plugin checks and real-kernel suites ran on `aarch64-unknown-linux-gnu` (`Node v26.15.0`) only. Other platforms remain unverified.
+- Kernel evidence covers `aarch64-unknown-linux-gnu` (`raspi5`) and `x86_64-unknown-linux-gnu` (the remote build host, local IPC tests only). Plugin checks and real-kernel suites ran on `aarch64-unknown-linux-gnu` (`Node v26.15.0`) only. Other platforms remain unverified.
 - `tests/swarm-daemon.e2e.test.ts` (development daemon `PASEO_E2E=1`) and `Check A` were not run in this round.
 - Existing swarms remain on Paseo's native path (`primaryActivationEnabled = false`).

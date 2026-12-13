@@ -23,7 +23,7 @@ Gate logs: `/tmp/opencode/remote-kernel-gate-result.txt` (`x86_64`, `58ac7b3b…
 | P3-32b | `/tmp/p332b-test-root.patch` | `b627282a0bbce5fe99742fc2a4a544efd2307f422946afb616eef450f8f47746` |
 | P3-29t | `/tmp/p329t.patch` | `d214ed783f6dcd1efdd066f100bedd9b8bc1ed4c06d6811eafc34376b80fe720` |
 
-## Remote kernel gate (`en4226789ul`, `x86_64-unknown-linux-gnu`, `rustc 1.100.1`)
+## Remote kernel gate (the remote build host, `x86_64-unknown-linux-gnu`, `rustc 1.100.1`)
 
 | Layer | Tree | Own tests | Mutations |
 | --- | --- | --- | --- |
