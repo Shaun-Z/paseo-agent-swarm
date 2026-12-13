@@ -64,6 +64,8 @@ it("waits only for a limited time, goes on with the next session, and accepts a 
   expect(x.seen.get("agent-lead")).toEqual({ cause: "failed" });
   expect(x.lines).toEqual([`Swarm ${swarmId}: the session of lead was not reloaded within 0.05 seconds. Messages for it wait until the reload has ended.`]);
   expect([...x.reloading]).toEqual(["agent-lead"]);
+  // The other session gets the normal limit, because its reload saves a file.
+  delete x.limit.limitMs;
   // A second reload would only wait behind the first one, also if the user asks for it.
   await x.reloads.request(1, "agent-lead", {});
   expect(await x.pass()).toBe(true);

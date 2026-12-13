@@ -23,6 +23,9 @@ import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import type { Hello } from "../../server/kernel-client/handshake";
 import { fixtureDefinition } from "./enrolment-fixture";
 
+/** These cases save many files with `fsync`, and a busy disk can need seconds for it. */
+const until = (check: () => unknown, options: { timeout: number; interval?: number } = { timeout: 15_000 }) => vi.waitFor(check, options);
+
 const processMethods = vi.hoisted(() => ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const);
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -535,10 +538,10 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       // Some sessions could not be archived. The click stays for the next wake.
       x.nativeStop.mockResolvedValue({ terminated: [], failed: ["helper"] });
       await x.route()["serveSwitched"](x.paseo);
-      await vi.waitFor(() => expect(x.lines.at(-1)).toContain("sessions_not_archived"));
+      await until(() => expect(x.lines.at(-1)).toContain("sessions_not_archived"));
       x.nativeStop.mockResolvedValue({ terminated: ["helper"], failed: [] });
       await x.route()["serveSwitched"](x.paseo);
-      await vi.waitFor(async () => expect(await restarted["savedStop"](x.paseo, place)).toBe(false));
+      await until(async () => expect(await restarted["savedStop"](x.paseo, place)).toBe(false));
       const calls = x.nativeStop.mock.calls.length;
       await restarted["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
       expect(work).toHaveBeenCalledOnce();
@@ -629,7 +632,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       });
       expect(route.cancelSwitch(x.key)).toBe(false);
       const first = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, { confirmedDifferences: ["round_robin_order"] });
-      await vi.waitFor(() => expect(route.switchStep(x.key)).toEqual({ step: "approving", command: "approve", expiresAt: 5, since: expect.any(Number) }));
+      await until(() => expect(route.switchStep(x.key)).toEqual({ step: "approving", command: "approve", expiresAt: 5, since: expect.any(Number) }));
       await expect(route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {})).rejects.toMatchObject({ reason: "transition_in_progress" });
       expect(route.cancelSwitch(x.key)).toBe(true);
       await expect(first).resolves.toEqual({ state: "cancelled", reason: "cancelled" });
@@ -643,7 +646,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       run.mockImplementationOnce(waits);
       const first = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {});
       const ended = expect(first).rejects.toThrow();
-      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      await until(() => expect(run).toHaveBeenCalledOnce());
       await route.stop();
       await ended;
       await expect(route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {})).rejects.toMatchObject({ reason: "kernel_unavailable" });
@@ -651,7 +654,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
 
       run.mockResolvedValueOnce({ state: "switched", messages: [] });
       await x.route()["serveSwitched"](x.paseo);
-      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
       expect(run.mock.calls[1]![0]).toMatchObject({ resume: true, confirmedDifferences: [] });
     });
 
@@ -673,7 +676,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await planned(x, false);
       run.mockResolvedValue({ state: "cancelled", reason: "expired" });
       await x.route()["serveSwitched"](x.paseo);
-      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was cancelled (expired)`));
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was cancelled (expired)`));
     });
 
     it.each(["continue", "cancel"] as const)("waits for the user after a restart once begin may have been sent (%s)", async action => {
@@ -682,7 +685,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       const route = x.route();
       await route["serveSwitched"](x.paseo);
       const waiting = `Swarm ${swarmId}: a restart interrupted the switch to the kernel. It waits for the user.`;
-      await vi.waitFor(() => expect(x.lines).toContain(waiting));
+      await until(() => expect(x.lines).toContain(waiting));
       expect(run).not.toHaveBeenCalled();
       await expect(route.continueSwitch(x.key, x.paseo, action)).rejects.toMatchObject({ reason: "transition_not_wired" });
 
@@ -692,7 +695,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await expect(route["resumeRun"](x.key, x.paseo, action)).rejects.toMatchObject({ reason: "kernel_unavailable" });
       expect(run.mock.calls[0]![0]).toMatchObject({ resume: true });
       expect(run.mock.calls[0]![0].cancel.aborted).toBe(action === "cancel");
-      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
       expect(x.lines.filter(line => line === waiting)).toHaveLength(1);
     });
 
@@ -718,7 +721,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       x.commit();
       run.mockResolvedValue({ state: "switched", messages: [] });
       await x.route()["serveSwitched"](x.paseo);
-      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
       expect(run.mock.calls[0]![0]).toMatchObject({ resume: true });
       expect(run.mock.calls[0]![0].cancel.aborted).toBe(false);
       expect(x.lines).not.toContain(x.waiting);
@@ -734,7 +737,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       change(x);
       const before = x.request.mock.calls.length;
       await x.route()["serveSwitched"](x.paseo);
-      await vi.waitFor(() => expect(x.lines).toContain(x.waiting));
+      await until(() => expect(x.lines).toContain(x.waiting));
       expect(run).not.toHaveBeenCalled();
       // It only read the mode.
       expect(x.request.mock.calls.slice(before).filter(([method]) => method !== "swarm.mode.get")).toEqual([]);
@@ -746,7 +749,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       const route = x.route();
       run.mockRejectedValue(new EffectsBlocked("plan_expired"));
       for (const count of [1, 2]) {
-        await vi.waitFor(async () => {
+        await until(async () => {
           await route["serveSwitched"](x.paseo);
           expect(run.mock.calls.length).toBeGreaterThanOrEqual(count);
         }, { timeout: 12_000, interval: 250 });
@@ -763,7 +766,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
         return { state: "cancelled", reason: "stopped" };
       });
       const first = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {});
-      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      await until(() => expect(run).toHaveBeenCalledOnce());
       await expect(route["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "switch_cancelled", terminated: ["helper"], failed: [] });
       await expect(first).resolves.toEqual({ state: "cancelled", reason: "stopped" });
       expect(x.nativeStop).toHaveBeenCalledOnce();
@@ -1108,7 +1111,7 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     await swarm!.status();
     expect(close).not.toHaveBeenCalled();
     await x.route["runTransition"]("handback", { key: x.key }, x.paseo, async () => {});
-    await vi.waitFor(() => expect(close).toHaveBeenCalled());
+    await until(() => expect(close).toHaveBeenCalled());
     expect(await x.route["findSwitched"](x.paseo, target)).not.toBe(swarm);
   });
 

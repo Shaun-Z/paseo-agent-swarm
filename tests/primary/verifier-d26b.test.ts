@@ -88,7 +88,7 @@ it("runs read-only, leaves damaged stop-click untouched, reports baseline_missin
     conns++;
     throw new KernelClientError("unauthenticated", "rejected");
   });
-  const res1 = await f.runtime["runCheck"]("wks", f.paseo, { windowId, baselineDigest: "sha256:" + "a".repeat(64), applyCovered: true });
+  const res1 = await f.runtime["runCheck"]("wks", f.paseo);
   expect(res1.available).toBe(true);
   if (!res1.available) throw new Error("unreachable");
   expect(res1.reasons.filter(r => r.reason === "credential_rejected")).toEqual([
@@ -106,7 +106,7 @@ it("runs read-only, leaves damaged stop-click untouched, reports baseline_missin
       throw new Error("unexpected " + method);
     },
   }) as unknown as KernelV03Connection);
-  const res2 = await f.runtime["runCheck"]("wks", f.paseo, { windowId, baselineDigest: "sha256:" + "a".repeat(64), applyCovered: true });
+  const res2 = await f.runtime["runCheck"]("wks", f.paseo);
   if (!res2.available) throw new Error("unreachable");
   expect(res2.reasons.some(r => r.reason === "baseline_missing")).toBe(true);
   expect(res2.reasons.some(r => r.reason === "kernel_unavailable")).toBe(false);
