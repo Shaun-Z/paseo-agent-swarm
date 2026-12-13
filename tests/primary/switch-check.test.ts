@@ -10,18 +10,22 @@ import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { PrimaryRuntime } from "../../server/primary/runtime";
+import { repeatedBy } from "../../server/primary/switch-check";
+import type { SwitchReason } from "../../shared/kernel-rpc";
 import { StopClicks } from "../../server/primary/stop-click";
-import type { ComparisonConfirmation } from "../../server/primary/switch-check";
 import { openMessageOutbox } from "../../server/provider-queue";
+import { saveConfirmation, type Confirmation } from "../../server/shadow/confirmation";
 import { ControlStore, type Enrolment } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
 import { projectSpawnPolicy } from "../../server/shadow/policy";
-import { ResearchTeamSchema } from "../../shared/research-team";
+import { MEMBER_LABEL, ResearchTeamSchema, TEAM_LABEL } from "../../shared/research-team";
+import { GENERATED_LABEL } from "../../server/generated-layer";
 import { parseTeamConfig } from "../../server/team-config";
 import { nativeMessaging } from "./native-fixture";
 
 /** Generated members that the approval records name. Their parents cannot be verified. */
-const generated = vi.hoisted(() => ({ members: [] as { id: string; depth: number }[] }));
+const generated = vi.hoisted(() => ({ members: [] as { id: string; depth: number }[],
+  spawns: [] as { status: string; memberId: string; agentId: string }[] }));
 vi.mock("../../server/generated-layer", async importOriginal => {
   const original = await importOriginal<typeof import("../../server/generated-layer")>();
   return { ...original, effectiveGenerated: ((team, entries) => {
@@ -29,19 +33,25 @@ vi.mock("../../server/generated-layer", async importOriginal => {
     for (const { id, depth } of generated.members) effective.launch.set(id, { key: `key-${id}`, orchestratorMemberId: "lead", sessions: new Map(),
       member: { ...team.members[0]!, id }, parent: { memberId: "lead", agentId: "gone", depth } } as never);
     return effective;
-  }) satisfies typeof original.effectiveGenerated };
+  }) satisfies typeof original.effectiveGenerated,
+  generatedApprovalState: (async (root, projectId, team, workspaceId) => {
+    const state = await original.generatedApprovalState(root, projectId, team, workspaceId);
+    return { ...state, history: [...state.history, ...generated.spawns.map(({ status, memberId, agentId }) => ({ key: `spawn-${memberId}`, status,
+      intent: { workspaceId, teamId: team.id }, removed: [], sessions: new Map([[agentId, memberId]]) }) as never)] };
+  }) satisfies typeof original.generatedApprovalState };
 });
 
 vi.setConfig({ testTimeout: 20_000 });
 const suffix = "0".repeat(26);
 const [nodeId, swarmId, windowId] = [`node_${suffix}`, `swarm_${suffix}`, `win_${suffix}`];
 const baselineDigest = `sha256:${"a".repeat(64)}`;
-const confirmed: ComparisonConfirmation = { windowId, baselineDigest, applyCovered: true };
+const confirmed: Confirmation = { format: 1, windowId, baselineDigest, confirmedAt: 5, operator: `op_${suffix}`, differences: [], unpaired: [], accepted: [] };
 const executable = "fixture executable";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   generated.members = [];
+  generated.spawns = [];
   vi.restoreAllMocks();
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 });
@@ -120,13 +130,25 @@ async function ready() {
     await editRuntime(saved => { saved.members.push(...members.map(({ id }) => ({ id, agentId: `agent-${id}`, fingerprint: "f" }))); });
     for (const { id } of members) x.f.addAgent({ id: `agent-${id}`, workspaceId: "wks" });
   };
-  const check = async (confirmation: ComparisonConfirmation | undefined = confirmed, workspaceId = "wks") => {
-    const result = await runtime["runCheck"](workspaceId, paseo, confirmation);
+  const spawn = (status: "applying" | "failed" | "approved") => {
+    generated.spawns = [{ status, memberId: "helper", agentId: "agent-helper" }];
+    x.f.addAgent({ id: "agent-helper", workspaceId: "wks",
+      labels: { [TEAM_LABEL]: x.team.id, [MEMBER_LABEL]: "helper", [GENERATED_LABEL]: "spawn-helper" } });
+  };
+  const savedRow = async () => {
+    const snapshot = await store.refresh(paseo);
+    if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+    return { index: snapshot.index, row: snapshot.index.enrolments[0]! };
+  };
+  const confirm = (value: Partial<Confirmation>) => saveConfirmation(paths, row.key, { ...confirmed, ...value });
+  await confirm({});
+  const check = async () => {
+    const result = await runtime["runCheck"]("wks", paseo);
     if (!result.available) throw new Error("The private check is always available.");
     return result;
   };
   const reasons = async () => (await check()).reasons;
-  return { ...x, enrolmentKey: row.key, home, paths, values, storage, kernel, ports, runtime, fence, makeFence, edit, editRuntime, generate, definition, text, check, reasons };
+  return { ...x, enrolmentKey: row.key, home, paths, values, storage, kernel, ports, runtime, fence, makeFence, edit, editRuntime, generate, spawn, definition, text, check, reasons, confirm, savedRow };
 }
 type Fixture = Awaited<ReturnType<typeof ready>>;
 
@@ -208,6 +230,8 @@ const cases: [string, (x: Fixture) => unknown, object[]][] = [
   ["an update that waits", x => x.editRuntime(saved => { saved.members[0]!.reloadPending = true; }), [{ reason: "update_pending", members: ["lead"] }]],
   ["a model changed by hand", x => { x.agent("coder-b").model = "alternative"; }, [{ reason: "settings_changed", members: ["coder-b"] }]],
   ["a generated member without its parent", x => x.generate([{ id: "helper", depth: 1 }]), [{ reason: "member_without_parent", members: ["helper"] }]],
+  ["a spawn that stopped halfway", x => x.spawn("applying"), [{ reason: "spawn_unfinished", members: ["helper"] }]],
+  ["a failed spawn whose session still runs", x => x.spawn("failed"), [{ reason: "spawn_unfinished", members: ["helper"] }]],
   ["message numbers that cannot be read", x => { x.ports.native = { ...x.ports.native, lastSeq: async () => { throw new Error("damaged"); } }; },
     [{ reason: "message_numbers_unreadable" }]],
   ["message numbers that are used up", x => { x.ports.native = { ...x.ports.native, lastSeq: async () => Number.MAX_SAFE_INTEGER }; },
@@ -225,6 +249,19 @@ it.each(cases)("names one reason for %s", async (_label, prepare, expected) => {
   const x = await ready();
   await prepare(x);
   expect(await x.reasons()).toEqual(expected);
+  // Begin must find every one of these again that only this host knows.
+  const row = await x.savedRow();
+  const reviewed = expected.filter(item => repeatedBy[(item as SwitchReason).reason] === "review");
+  if (reviewed.length) expect(await x.ports.review(row.index, row.row)).toEqual(reviewed);
+});
+
+it("lets a stopped spawn pass once its session has ended, and one that is approved", async () => {
+  const x = await ready();
+  x.spawn("applying");
+  x.agent("helper").archivedAt = "now";
+  expect(await x.reasons()).toEqual([]);
+  x.spawn("approved");
+  expect(await x.reasons()).toEqual([]);
 });
 
 it("names the spawn setting and its limit", async () => {
@@ -244,20 +281,30 @@ it("counts the members that run, whatever the settings allow", async () => {
 });
 
 it.each([
-  ["nothing", undefined], ["another window", { windowId: `win_${"1".repeat(26)}`, baselineDigest, applyCovered: true }],
-  ["another baseline", { windowId, baselineDigest: `sha256:${"b".repeat(64)}`, applyCovered: true }],
+  ["nothing", undefined], ["another window", { windowId: `win_${"1".repeat(26)}` }], ["another baseline", { baselineDigest: `sha256:${"b".repeat(64)}` }],
 ])("wants a confirmed comparison when the user confirmed %s", async (_label, confirmation) => {
   const x = await ready();
-  const result = await x.runtime["runCheck"]("wks", x.f.ctx.paseo, confirmation) as Awaited<ReturnType<Fixture["check"]>>;
+  if (confirmation) await x.confirm(confirmation);
+  else await rm(join(x.paths.control, `comparison-${x.enrolmentKey}.json`));
+  const result = await x.check();
   expect(result.reasons).toEqual([{ reason: "comparison_unconfirmed" }]);
   expect(result.confirmation).toBeUndefined();
 });
 
-it.each([true, false])("says whether the confirmed report covers Apply (%s)", async applyCovered => {
+it("refuses a damaged confirmation", async () => {
   const x = await ready();
-  const result = await x.check({ ...confirmed, applyCovered });
+  await writeFile(join(x.paths.control, `comparison-${x.enrolmentKey}.json`), "{}", { mode: 0o600 });
+  expect(await x.reasons()).toEqual([{ reason: "comparison_unconfirmed" }]);
+});
+
+it("refuses unexplained differences, whatever was accepted, and operations that nobody accepted", async () => {
+  const x = await ready();
+  await x.confirm({ differences: ["spawn"], unpaired: ["apply", "reset"], accepted: ["apply", "spawn"] });
+  expect(await x.reasons()).toEqual([{ reason: "comparison_differs", operations: ["spawn"] }, { reason: "comparison_incomplete", operations: ["reset"] }]);
+  await x.confirm({ unpaired: ["apply"], accepted: ["apply"] });
+  const result = await x.check();
   expect(result.reasons).toEqual([]);
-  expect(result.confirmation).toEqual({ applyCovered });
+  expect(result.confirmation).toEqual({ confirmedAt: 5, accepted: ["apply"] });
 });
 
 it("names every reason at once", async () => {

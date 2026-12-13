@@ -7,6 +7,7 @@ import { EffectsBlocked } from "./attachment";
 import { controlEnrolmentWriter, type EnrolmentPorts, type PlacementReader } from "./enrolment";
 import { NativeMirror, paseoMirrorReader, paseoMirrorWriter } from "./native-mirror";
 import { paseoNativeReader } from "./native-reader";
+import { checkNativeSide, SwitchReasons } from "./switch-check";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -30,13 +31,20 @@ export function paseoPlacementReader(paseo: Api): PlacementReader {
 }
 
 /** The native side of a switch. Building it reads and changes nothing. */
-export function paseoEnrolmentPorts(paseo: Api, control?: Pick<ControlStore, "refresh" | "update">): EnrolmentPorts {
-  return {
+export function paseoEnrolmentPorts(paseo: Api, control?: Pick<ControlStore, "refresh" | "update" | "paths">): EnrolmentPorts {
+  const ports: EnrolmentPorts = {
     writer: control ? controlEnrolmentWriter(control, paseo)
       : { publish: async () => { throw new EffectsBlocked("control_unavailable"); } },
     placement: paseoPlacementReader(paseo),
     native: paseoNativeReader(paseo),
+    async review(index, row) {
+      if (!control) throw new EffectsBlocked("control_unavailable");
+      const reasons = new SwitchReasons();
+      await checkNativeSide(reasons, paseo, index, row, ports, control.paths);
+      return reasons.found;
+    },
     // Stage 1 has no work that publishes files, so nobody can tell whether such work has finished.
     mirror: new NativeMirror(paseoMirrorReader(paseo), paseoMirrorWriter(paseo), async () => ({ state: "unknown" })),
   };
+  return ports;
 }

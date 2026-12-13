@@ -18,6 +18,8 @@ export type DriverLoopInput = {
   fence: FenceStore; gate: EffectGate; worker: WorkerGeneration; host: DrainHost;
   /** Fresh clients for every connection. `wake` belongs to the Driver client's events. */
   connect(wake: () => void): Promise<{ operator: Client; driver: Client }>;
+  /** Work that must not run beside an effect, such as reloading a session. Called when the kernel has nothing to do. */
+  maintain?(attachment: DriverAttachment): Promise<unknown>;
   /** One line for each change of state, never for each attempt. */
   log(line: string): void;
   now?: () => number;
@@ -281,6 +283,9 @@ export class DriverLoop {
         restMs = firstRetryMs;
         continue;
       }
+      if (this.#stopping) return;
+      // It is never worth the connection: a failure here comes again in the next pass, and messages go on.
+      await this.input.maintain?.(attachment).catch(() => {});
       // Work without a lease waits for a free provider or a session. Every look at it reads all sessions, so look less often.
       restMs = this.#woken ? firstRetryMs : Math.min(idleMs, work.intent || work.message ? restMs * 2 : idleMs);
       await this.#rest(restMs, true);

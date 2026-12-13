@@ -5,6 +5,7 @@ import type { KernelV03Connection } from "../kernel-client";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { identifier } from "../kernel-client/handshake";
 import type { ControlIndex, ControlStore, Enrolment } from "../shadow/control-store";
+import type { SwitchReason } from "../../shared/kernel-rpc";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
 import type { HandbackRecord } from "./downgrade";
@@ -110,7 +111,18 @@ export interface HandbackMirror {
   /** Read-only proof that `apply` finished for this record. Throw when the user has to act first. */
   verify(fence: FenceStore, record: HandbackRecord): Promise<boolean>;
 }
-export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader; mirror: HandbackMirror };
+/** Every reason on this host against a switch to the kernel. `kernel.check` and begin use the same one. */
+export type SwitchReview = (index: Readonly<ControlIndex>, row: Readonly<Enrolment>) => Promise<readonly SwitchReason[]>;
+export type EnrolmentPorts = { writer: EnrolmentWriter; placement: PlacementReader; native: NativeReader; mirror: HandbackMirror;
+  review: SwitchReview };
+
+/** Begin found something that the check did not show, or that nobody repaired. */
+export class SwitchRefused extends EffectsBlocked {
+  constructor(readonly reasons: readonly SwitchReason[]) {
+    super(reasons[0]!.reason);
+    this.message = `This Swarm cannot switch to the kernel now: ${reasons.map(item => item.reason).join(", ")}. Nothing was switched.`;
+  }
+}
 
 export class NativeNotReady extends EffectsBlocked {
   constructor(reason: "update_pending" | "member_without_session" | "settings_changed", readonly members: readonly string[]) {

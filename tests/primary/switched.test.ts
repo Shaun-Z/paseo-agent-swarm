@@ -123,6 +123,15 @@ it("keeps the last confirmed messages during an outage and says that they are no
   await expect(x.swarm.feed()).resolves.toMatchObject({ live: false, confirmedAt: 77, messages: [{ seq: 1, deliveryStatus: "queued" }] });
 });
 
+it("names unclear messages by number and recipient alone, and never from an old answer", async () => {
+  const x = fixture();
+  x.add("handed_off", "uncertain", "queued");
+  const { toMemberId } = (await x.swarm.feed()).messages[1]!;
+  await expect(x.swarm.unclear()).resolves.toEqual([{ seq: 2, toMemberId }]);
+  x.kernel.online = false;
+  await expect(x.swarm.unclear()).rejects.toThrow();
+});
+
 it("starts again once when the kernel no longer takes a saved cursor", async () => {
   const x = fixture();
   x.add("handed_off", "handed_off", "handed_off", "handed_off", "queued");

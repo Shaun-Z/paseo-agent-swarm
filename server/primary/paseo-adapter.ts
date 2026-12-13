@@ -60,6 +60,35 @@ export async function readSwarmView(swarmId: string,
     }) };
 }
 
+/** A live session, or why there is none. */
+export async function readSession(paseo: Pick<PluginHandlerContext["paseo"], "agents">, agentId: string) {
+  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+  // Paseo also resolves names, so an unknown ID can answer with another session.
+  if (!agent || agent.id !== agentId) return "gone";
+  return agent.archivedAt ? "archived" : agent;
+}
+
+/**
+ * Where Paseo shows this delivery. Undefined proves nothing: the message can be between both places, and some providers
+ * drop the ID. The queue comes first, because a message moves from there to the timeline. Throws when Paseo could not
+ * answer, so that nobody takes a failed look for "not there".
+ */
+export async function findDelivery(paseo: Pick<PluginHandlerContext["paseo"], "agents">, agentId: string,
+  deliveryId: string): Promise<"queue" | "timeline" | undefined> {
+  const agent = paseo.agents.ref(agentId);
+  const queue = await agent.queue.list().catch(() => undefined);
+  if (queue?.items.some(item => item.id === deliveryId)) return "queue";
+  const timeline = await agent.timeline.refetch({ direction: "tail", limit: timelinePage }).catch(() => undefined);
+  if (timeline?.entries.some(({ item }) => item.type === "user_message"
+    ? item.clientMessageId === deliveryId || item.messageId === deliveryId
+    : item.type === "tool_call" && item.callId === agentMessageCall + deliveryId)) return "timeline";
+  if (queue && timeline) return undefined;
+  // An archive clears the queue, and Paseo then refuses to list it. A session that is gone has neither, and takes no message again.
+  const session = await readSession(paseo, agentId);
+  if (session === "gone" || (session === "archived" && timeline)) return undefined;
+  throw new EffectsBlocked("delivery_unreadable");
+}
+
 const archives = (intent: Readonly<Intent>) => intent.kind === "archive" || intent.kind === "cleanup";
 
 /**
@@ -161,36 +190,13 @@ export class PaseoAdapter implements DrainHost {
     return observed.flat();
   };
 
-  /**
-   * Where Paseo shows this delivery. Undefined proves nothing: the message can be between both places, and some providers
-   * drop the ID. The queue comes first, because a message moves from there to the timeline. Throws when Paseo could not
-   * answer, so that nobody takes a failed look for "not there".
-   */
-  async findDelivery(agentId: string, deliveryId: string): Promise<"queue" | "timeline" | undefined> {
-    const agent = this.paseo.agents.ref(agentId);
-    const queue = await agent.queue.list().catch(() => undefined);
-    if (queue?.items.some(item => item.id === deliveryId)) return "queue";
-    const timeline = await agent.timeline.refetch({ direction: "tail", limit: timelinePage }).catch(() => undefined);
-    if (timeline?.entries.some(({ item }) => item.type === "user_message"
-      ? item.clientMessageId === deliveryId || item.messageId === deliveryId
-      : item.type === "tool_call" && item.callId === agentMessageCall + deliveryId)) return "timeline";
-    if (queue && timeline) return undefined;
-    // An archive clears the queue, and Paseo then refuses to list it. A session that is gone has neither, and takes no message again.
-    const session = await this.#session(agentId);
-    if (session === "gone" || (session === "archived" && timeline)) return undefined;
-    throw new EffectsBlocked("delivery_unreadable");
-  }
+  findDelivery(agentId: string, deliveryId: string) { return findDelivery(this.paseo, agentId, deliveryId); }
 
   async #refresh() {
     return this.#view = await this.sources.view();
   }
 
-  async #session(agentId: string) {
-    const agent = (await this.paseo.agents.ref(agentId).refresh())?.agent;
-    // Paseo also resolves names, so an unknown ID can answer with another session.
-    if (!agent || agent.id !== agentId) return "gone";
-    return agent.archivedAt ? "archived" : agent;
-  }
+  #session(agentId: string) { return readSession(this.paseo, agentId); }
 
   #member(memberId: string) {
     return this.#view?.members.find(member => member.memberId === memberId);

@@ -22,11 +22,15 @@ export interface SwitchedSwarms {
   stopWhileSwitching(paseo: PluginHandlerContext["paseo"], target: NativeTarget, request: StopRequest): Promise<SwitchStopAnswer | undefined>;
   /** Whether a saved Stop All has not chosen its sessions yet. A member that starts now could be ended by it. */
   stopPending(paseo: PluginHandlerContext["paseo"], target: NativeTarget): Promise<boolean>;
+  /** This session opens now with the instructions for a switched Swarm, so it needs no reload. */
+  opened(paseo: PluginHandlerContext["paseo"], target: NativeTarget, agentId: string): Promise<void>;
 }
 
 export type NativeStopResult = { terminated: string[]; failed: string[] };
 /** As `SwitchStop`, but a Stop All that returned to Paseo has run. */
 export type SwitchStopAnswer = Exclude<SwitchStop, { state: "native" | "outdated" }> | ({ state: "switch_cancelled" } & NativeStopResult);
+
+export type UnclearMessage = { seq: number; toMemberId: string };
 
 export type OutgoingMessage = Pick<SendParams, "thread_id" | "thread_title" | "summary" | "tag" | "body"> & {
   senderMemberId: string; senderAgentId: string; toMemberId: string; replyToSeq?: number;
@@ -101,7 +105,7 @@ export class SwitchedSwarm {
 
   /** The kernel's messages. If it cannot answer, the last confirmed ones with `live: false`. */
   async feed(): Promise<{ messages: StructuredFeedMessage[]; live: boolean; confirmedAt?: number }> {
-    const live = await (this.#reading ??= this.#refresh().finally(() => { this.#reading = undefined; })).then(() => true, () => false);
+    const live = await this.#read().then(() => true, () => false);
     const agent = (memberId: string) => this.#agents.get(memberId) ?? `kernel:${memberId}`;
     return { live, ...(this.#confirmedAt !== undefined && { confirmedAt: this.#confirmedAt }),
       messages: this.#pages.flatMap(({ page }) => page.messages.map(({ message_id, reply_to, delivery, ...message }) => ({
@@ -113,6 +117,16 @@ export class SwitchedSwarm {
         timestamp: message.admitted_at_ms, deliveryStatus: deliveryStatus[delivery.state],
       }))) };
   }
+
+  /** Every message that may or may not have arrived, until the user decides about it. Throws without a current answer. No text leaves here. */
+  async unclear(): Promise<UnclearMessage[]> {
+    await this.#read();
+    return this.#pages.flatMap(({ page }) => page.messages.flatMap(({ message_id, to_member_id, delivery }) =>
+      delivery.state === "uncertain" ? [{ seq: message_id.origin_seq, toMemberId: to_member_id }] : []));
+  }
+
+  /** One read at a time, shared by everyone who asks meanwhile. */
+  #read() { return this.#reading ??= this.#refresh().finally(() => { this.#reading = undefined; }); }
 
   async #view() {
     const view = await readSwarmView(this.swarmId, params => this.status(params), this.ports.bindings);

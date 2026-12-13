@@ -17,6 +17,8 @@ import type { FenceScope, FenceStore } from "./fence-store";
 const budgetMs = 60_000;
 const pageSize = 256;
 const maximumItems = 16_384;
+const waitingPollMs = 1_000;
+const finalAnswerMs = 1_000;
 const manifestLimit = 32 * 1024 * 1024;
 const number = z.int().min(0);
 const ref = z.string().min(1).max(256);
@@ -28,15 +30,17 @@ const scopeSchema = z.strictObject({
 });
 const timing = z.strictObject({ boot: opaque, wallMs: number, monotonicMs: number });
 const wireItem = wireV03["swarm.mode.settle"].params.shape.items.element;
-const frozenItem = z.strictObject({
+export const frozenItem = z.strictObject({
   item_ref: wireItem.shape.item_ref, kind: wireItem.shape.kind,
   state: z.enum(["queued", "direct_pending", "sending", "accepted", "uncertain", "pending_proposal", "reserved"]),
   originalId: ref, requestKey: ref, workspaceRef: opaque, sourceRevision: number,
   deadlineMs: number.optional(), evidence: ref.optional(),
+  /** Items with the same queue keep their order. Different queues do not wait for each other. */
+  queue: ref.optional(),
 });
 const manifest = z.strictObject({
   scope: scopeSchema, operatorId: ref, transitionId: ref, operationId: ref, fenceRevision: number, controlRevision: number,
-  manifestDigest: digest, sample: timing, cutoffMs: number, cutoffMonotonicMs: number,
+  manifestDigest: digest, closedAtMs: number, sample: timing, cutoffMs: number, cutoffMonotonicMs: number,
   items: z.array(frozenItem).max(maximumItems),
 });
 const record = wireItem.extend({
@@ -52,6 +56,8 @@ const observation = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("ready"), evidence: ref }),
   z.strictObject({ state: z.literal("cleaned"), evidence: ref }),
   z.strictObject({ state: z.literal("unknown"), evidence: ref.optional() }),
+  // Proof that nothing was sent yet. The item may still be sent within its time.
+  z.strictObject({ state: z.literal("waiting"), evidence: ref }),
 ]);
 export type SettlementItem = z.infer<typeof frozenItem>;
 type Manifest = z.infer<typeof manifest>;
@@ -218,14 +224,18 @@ export class SettlementLane {
 
   readonly transitionId: string;
 
+  /**
+   * `answered` is when this host first knew the answer to begin. The drain starts there and not at the barrier, because the
+   * human approves begin while the native path is already closed. The first call saves the cutoff; no later call moves it.
+   */
   async freeze(connection: KernelV03Connection, begin: KernelV03Result<"swarm.mode.begin">,
-    effectiveBarrier: SettlementTime, input: readonly SettlementItem[]) {
+    answered: SettlementTime, input: readonly SettlementItem[]) {
     return this.gate.withSwarms([this.fence.scope.swarmId], async () => {
       const operatorId = pinnedOperator(this.fence, connection);
       const local = await this.fence.read();
-      const sample = timing.parse(effectiveBarrier);
+      const sample = timing.parse(answered);
       if (local.phase !== "blocking" || local.mode === "kernel_primary" || local.plan.target !== "kernel_primary" ||
-          local.barrier.closedAt !== sample.wallMs || begin.phase !== "fencing_in" || begin.transition_id !== this.transitionId) {
+          sample.wallMs < local.barrier.closedAt || begin.phase !== "fencing_in" || begin.transition_id !== this.transitionId) {
         throw new Error("The native fence does not match the settlement barrier.");
       }
       const items = z.array(frozenItem).max(maximumItems).parse(input).sort((left, right) =>
@@ -239,11 +249,12 @@ export class SettlementLane {
         throw new Error("The frozen settlement items do not match the approved manifest.");
       }
       const cutoffMs = Math.min(sample.wallMs + budgetMs, local.barrier.deadline, local.plan.approvalExpiresAt, begin.drain_deadline_ms);
-      if (cutoffMs < sample.wallMs) throw new Error("The settlement cutoff predates the barrier.");
+      // An answer that arrives after the deadline leaves no time to deliver anything. Every waiting item is then given up.
+      const cutoff = Math.max(sample.wallMs, cutoffMs);
       const value = manifest.parse({
         scope: this.fence.scope, operatorId, transitionId: this.transitionId, operationId: local.plan.operationId,
         fenceRevision: local.revision, controlRevision: this.fence.controlRevision(), manifestDigest: begin.manifest_digest,
-        sample, cutoffMs, cutoffMonotonicMs: sample.monotonicMs + cutoffMs - sample.wallMs, items,
+        closedAtMs: local.barrier.closedAt, sample, cutoffMs: cutoff, cutoffMonotonicMs: sample.monotonicMs + cutoff - sample.wallMs, items,
       });
       if (Buffer.byteLength(JSON.stringify(value)) > manifestLimit) throw new Error("The settlement manifest is too large.");
       await privateDirectory(this.fence.directory);
@@ -252,19 +263,30 @@ export class SettlementLane {
       });
       await privateDirectory(this.directory);
       await syncDirectory(this.fence.directory);
-      await publishOnce(join(this.directory, "manifest.json"), value);
-      return { cutoffMs, manifestDigest: value.manifestDigest, count: items.length };
+      const saved = await this.#saved();
+      if (saved) {
+        const { sample, cutoffMs, cutoffMonotonicMs } = saved;
+        if (JSON.stringify(manifest.parse({ ...value, sample, cutoffMs, cutoffMonotonicMs })) !== JSON.stringify(saved)) {
+          throw new Error("The durable settlement record conflicts with another result.");
+        }
+      } else await publishOnce(join(this.directory, "manifest.json"), value);
+      return { cutoffMs: (saved ?? value).cutoffMs, manifestDigest: value.manifestDigest, count: items.length };
     });
+  }
+
+  async #saved() {
+    const bytes = await optionalRead(join(this.directory, "manifest.json"), manifestLimit);
+    return bytes === undefined ? undefined : manifest.parse(JSON.parse(bytes));
   }
 
   async #load(connection: KernelV03Connection) {
     const principal = pinnedOperator(this.fence, connection);
     await privateDirectory(this.directory);
-    const value = manifest.parse(JSON.parse(await privateRead(join(this.directory, "manifest.json"), manifestLimit)));
-    if (!sameScope(value.scope, this.fence.scope) || value.operatorId !== principal ||
+    const value = await this.#saved();
+    if (!value || !sameScope(value.scope, this.fence.scope) || value.operatorId !== principal ||
         value.transitionId !== this.transitionId || value.manifestDigest !== settlementManifestDigest(value.items) ||
         value.cutoffMs - value.sample.wallMs !== value.cutoffMonotonicMs - value.sample.monotonicMs ||
-        value.cutoffMs < value.sample.wallMs || value.cutoffMs - value.sample.wallMs > budgetMs ||
+        value.sample.wallMs < value.closedAtMs || value.cutoffMs < value.sample.wallMs || value.cutoffMs - value.sample.wallMs > budgetMs ||
         value.items.some((item, index) => index > 0 && value.items[index - 1].item_ref >= item.item_ref)) {
       throw new Error("The frozen settlement manifest is invalid or belongs to another scope.");
     }
@@ -275,12 +297,12 @@ export class SettlementLane {
     const local = await this.fence.read();
     if ((local.phase !== "blocking" && local.phase !== "settling") || local.plan.operationId !== value.operationId ||
         local.revision < value.fenceRevision || this.fence.controlRevision() < value.controlRevision ||
-        local.barrier.closedAt !== value.sample.wallMs || local.barrier.deadline < value.cutoffMs ||
-        local.plan.approvalExpiresAt < value.cutoffMs) throw new Error("The settlement fence changed.");
+        local.barrier.closedAt !== value.closedAtMs ||
+        Math.max(value.sample.wallMs, Math.min(local.barrier.deadline, local.plan.approvalExpiresAt)) < value.cutoffMs) throw new Error("The settlement fence changed.");
     const { record: kernel } = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
     if (kernel.authority !== "native" || kernel.transition?.phase !== "fencing_in" ||
         kernel.transition.transition_id !== value.transitionId || kernel.mode_revision !== local.plan.expected.mode ||
-        kernel.transition.drain_deadline_ms < value.cutoffMs) throw new Error("The kernel settlement fence changed.");
+        Math.max(value.sample.wallMs, kernel.transition.drain_deadline_ms) < value.cutoffMs) throw new Error("The kernel settlement fence changed.");
   }
 
   async #remaining(value: Manifest, deadlineMs?: number) {
@@ -316,11 +338,13 @@ export class SettlementLane {
     const left = await this.#remaining(value, item.deadlineMs);
     if (!left) return;
     const controller = new AbortController();
+    const running = work(controller.signal).then(result => observation.parse(result));
     try {
-      return await Promise.race([
-        this.clock.wait(left, controller.signal).then(() => undefined),
-        work(controller.signal).then(result => observation.parse(result)),
-      ]);
+      const result = await Promise.race([this.clock.wait(left, controller.signal).then(() => undefined), running]);
+      if (result) return result;
+      // Nothing may start after the abort. A call that is already running gets a moment to say what it did.
+      controller.abort();
+      return await Promise.race([running, sleep(finalAnswerMs, undefined)]);
     } finally { controller.abort(); }
   }
 
@@ -334,18 +358,26 @@ export class SettlementLane {
     if (item.state === "uncertain") return outcome("uncertain", "prior_uncertainty", item.evidence, item.kind !== "message");
     if (item.state === "pending_proposal") return outcome("superseded", "proposal_retired", item.evidence);
     const reservation = item.state === "reserved";
-    const canExecute = item.state === "queued" || reservation;
     const attemptPath = join(this.directory, `attempt-${hash(item.item_ref)}.json`);
     let evidence: SettlementObservation | undefined;
     if (attempted || item.state !== "queued") {
       evidence = await this.#within(value, item, signal => adapter.lookup(structuredClone(item), signal))
         .catch(() => ({ state: "unknown" } as const));
     }
-    if (canExecute && !attempted && (item.state === "queued" || evidence?.state === "prepared") &&
-        stillFenced() && await this.#remaining(value, item.deadlineMs)) {
+    // A power failure can lose the write that came before a send, so a record of "not sent yet" counts only in the same boot.
+    if (evidence?.state === "waiting" && this.clock.sample().boot !== value.sample.boot) evidence = { state: "unknown" };
+    const mayStart = () => item.state === "queued" ? !attempted || evidence?.state === "waiting"
+      : reservation && !attempted && evidence?.state === "prepared";
+    while (mayStart() && stillFenced() && await this.#remaining(value, item.deadlineMs)) {
+      if (evidence?.state === "waiting") {
+        const left = await this.#remaining(value, item.deadlineMs);
+        await this.clock.wait(Math.min(waitingPollMs, left), new AbortController().signal);
+        if (!stillFenced() || !await this.#remaining(value, item.deadlineMs)) break;
+      }
       await this.#checkFence(value, connection);
-      let acquired = false;
-      try {
+      // The marker of the first try also covers the later ones.
+      let acquired = attempted;
+      if (!attempted) try {
         await privateWrite(attemptPath, JSON.stringify({ at: this.#at(value), originalId: item.originalId, requestKey: item.requestKey }), false);
         acquired = true;
       } catch (error) {
@@ -375,7 +407,9 @@ export class SettlementLane {
     }
     if (evidence?.state === "accepted") return outcome("delivered", "native_handoff", evidence.evidence);
     if (evidence?.state === "not_attempted") return outcome("abandoned", "native_unattempted", evidence.evidence);
-    if (!attempted && item.state === "queued") return outcome("abandoned", "deadline", item.evidence);
+    if (item.state === "queued" && (!attempted || evidence?.state === "waiting")) {
+      return outcome("abandoned", "deadline", evidence?.evidence ?? item.evidence);
+    }
     return outcome("uncertain", "native_outcome_unknown", evidence?.evidence);
   }
 
@@ -394,18 +428,29 @@ export class SettlementLane {
       const value = await this.#load(connection);
       await this.#checkFence(value, connection);
       if (!stillFenced()) throw new Error("The old worker has not been fenced.");
-      const records = [];
+      const records: Record[] = [];
+      const queues = new Map<string | undefined, SettlementItem[]>();
       for (const item of value.items) {
-        let entry = await this.#outcome(item);
-        if (!entry) {
-          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
-          const attempt = await optionalRead(join(this.directory, `attempt-${hash(item.item_ref)}.json`), 16 * 1024);
-          entry = await this.#settleItem(value, item, attempt !== undefined, connection, adapter, stillFenced);
-          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
-          await publishOnce(this.#recordPath(item), entry);
-        }
-        records.push(entry);
+        const queue = queues.get(item.queue);
+        if (queue) queue.push(item);
+        else queues.set(item.queue, [item]);
       }
+      const settled = await Promise.allSettled([...queues.values()].map(async items => {
+        for (const item of items) {
+          let entry = await this.#outcome(item);
+          if (!entry) {
+            if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+            const attempt = await optionalRead(join(this.directory, `attempt-${hash(item.item_ref)}.json`), 16 * 1024);
+            entry = await this.#settleItem(value, item, attempt !== undefined, connection, adapter, stillFenced);
+            if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+            await publishOnce(this.#recordPath(item), entry);
+          }
+          records.push(entry);
+        }
+      }));
+      // Every queue has ended here, so no native call outlives the lock of this drain.
+      const failed = settled.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
       return { complete: records.every(row => !row.blocksCutover) && stillFenced(), count: records.length };
     });
   }
@@ -447,6 +492,16 @@ export class SettlementLane {
       if (total !== items.length) throw new Error("The kernel settlement count does not match the manifest.");
       return { manifestDigest: value.manifestDigest, count: total, dispositions: items };
     });
+  }
+
+  /** Every frozen item with its durable outcome. Throws while one is missing, so that nobody closes the native side too early. */
+  async outcomes(connection: KernelV03Connection) {
+    const value = await this.#load(connection);
+    return Promise.all(value.items.map(async item => {
+      const entry = await this.#outcome(item);
+      if (!entry) throw new Error("Settlement is incomplete.");
+      return { item, outcome: entry };
+    }));
   }
 
   async list(connection: KernelV03Connection, kind: "abandoned" | "uncertain", limit = 50, cursor?: string) {

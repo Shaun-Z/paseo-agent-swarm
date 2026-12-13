@@ -7,6 +7,7 @@ import type { KernelV03Params, KernelV03Result } from "../../server/kernel-clien
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
 import { contentDigest } from "../../server/primary/content-bundles";
+import type { DriverAttachment } from "../../server/primary/attachment";
 import type { DrainHost } from "../../server/primary/drain";
 import type { LoopStatus } from "../../server/primary/driver-loop";
 import { EffectGate } from "../../server/primary/effect-gate";
@@ -203,7 +204,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
     const log: string[] = [];
     const connect = vi.fn(async (wake: () => void) => ({ operator: peer.client({ versions: ["0.3"], role: "operator" }),
       driver: peer.client({ versions: ["0.3"], capabilities: ["lifecycle"], onEvent: wake }) }));
-    const serve = () => managed.serve({ worker, host, connect, now: () => clock.stopped ?? Date.now(), log: line => log.push(line) });
+    const serve = (maintain?: (attachment: DriverAttachment) => Promise<unknown>) => managed.serve({ worker, host, connect, maintain, now: () => clock.stopped ?? Date.now(), log: line => log.push(line) });
     onTestFinished(() => managed.stopServing(1_000).then(() => {}));
     const clock: { stopped?: number } = {};
     const reached = (state: LoopStatus["state"], reason?: string) => until(() =>
@@ -247,6 +248,24 @@ it("delivers what is queued, then rests without reading any session until the ke
   x.event();
   await until(() => expect(x.states()[2]).toBe("handed_off"));
   expect(x.log).toEqual([expect.stringContaining("connecting"), expect.stringContaining("running")]);
+});
+
+it("does other work only when nothing is due, and goes on when that fails", slow, async () => {
+  const x = await fixture({ count: 2 });
+  const states: State[][] = [];
+  const maintain = vi.fn(async (attachment: DriverAttachment) => {
+    attachment.assertLive();
+    states.push(x.states());
+    throw new Error("no session");
+  });
+  x.serve(maintain);
+  await until(() => expect(maintain).toHaveBeenCalled());
+  expect(states[0]).toEqual(["handed_off", "handed_off"]);
+  x.queue(3);
+  x.event();
+  await until(() => expect(x.states()[2]).toBe("handed_off"));
+  expect(x.managed.loopStatus).toMatchObject({ state: "running" });
+  expect(x.connect).toHaveBeenCalledOnce();
 });
 
 it("waits while the kernel is away, says so once, and goes on after it returns", slow, async () => {

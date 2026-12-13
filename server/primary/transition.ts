@@ -7,7 +7,7 @@ import { saveDefinitionCopy } from "./definition-copies";
 import { consumeOfflineDowngrade, consumeUnplannedDowngrade, offlineReceipt, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
-import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type NativeReader, type RowWrite } from "./enrolment";
+import { assertNativeReady, readMovedWorkspace, SwitchRefused, type EnrolmentPorts, type NativeReader, type RowWrite } from "./enrolment";
 import { maximumNativeSeq, switchOutcome, type FencePlan, type FenceRecord, type FenceStore } from "./fence-store";
 import { finishImportedMembers, saveImportedMembers } from "./generated-sessions";
 import { consumeOnlineHandback } from "./online-handback";
@@ -112,6 +112,15 @@ export class PrimaryTransition {
     return this.#ports().native.exclusive(row, () => this.#readLastSeq(row));
   }
 
+  /**
+   * Everything that begin names about the native side, read in one exclusive section. The protected row keeps it from
+   * changing afterwards.
+   */
+  async freezeNative<T>(read: (row: Readonly<Enrolment>) => Promise<T>) {
+    const row = await this.#assertPlacement();
+    return this.#ports().native.exclusive(row, async () => ({ row, lastNativeSeq: await this.#readLastSeq(row), frozen: await read(row) }));
+  }
+
   #readLastSeq(row: Readonly<Enrolment>) { return assertNativeSeq(this.#ports().native, row); }
 
   async #assertLastSeq(row: Readonly<Enrolment>, plan: FencePlan) {
@@ -170,12 +179,16 @@ export class PrimaryTransition {
       if (!await this.fence.mayHaveBegun(plan.operationId, connection.session.instanceId) &&
           !await this.#beginReceipt(connection, plan.operationId)) {
         if (cutover && this.quietRemaining() > 0) throw new EffectsBlocked("quiet_period");
-        const { native, mirror } = this.#ports();
+        const { native, mirror, review } = this.#ports();
         return native.exclusive(row, async () => {
           if (cutover) {
             await assertNativeReady(native, row, "pending and settings");
             await this.#acceptedDefinition(connection, row);
             await this.#assertLastSeq(row, plan);
+            // Last, because the checks above explain their reason better. This one also finds what only the host knows.
+            const { index, row: current } = await this.fence.enrolment();
+            const reasons = await review(index, current);
+            if (reasons.length) throw new SwitchRefused(reasons);
           } else await mirror.check(this.fence, connection, row);
           return this.#begin(connection, revision, params);
         });
@@ -210,13 +223,13 @@ export class PrimaryTransition {
   }
 
   async settleNative(connection: KernelV03Connection, revision: number, begin: KernelV03Result<"swarm.mode.begin">,
-    barrier: SettlementTime, items: readonly SettlementItem[], adapter: NativeSettlementAdapter, stillFenced: () => boolean,
+    answered: SettlementTime, items: readonly SettlementItem[], adapter: NativeSettlementAdapter, stillFenced: () => boolean,
     quiescenceProof: string) {
     this.#assertOperator(connection);
     await this.#local(connection, revision);
     if (!stillFenced() || await this.gate.pending(this.fence)) throw new EffectsBlocked("fence_changed");
     const lane = new SettlementLane(this.fence, begin.transition_id, this.gate);
-    await lane.freeze(connection, begin, barrier, items);
+    await lane.freeze(connection, begin, answered, items);
     if (!(await lane.drain(connection, adapter, stillFenced)).complete) throw new EffectsBlocked("settlement_incomplete");
     const { manifestDigest, dispositions } = await lane.submit(connection, stillFenced);
     return this.#exclusive(connection, async () => {
@@ -226,6 +239,18 @@ export class PrimaryTransition {
         dispositions: dispositions.map(({ item_ref, kind, disposition }) => ({ itemRef: item_ref, kind, disposition })),
       } });
     });
+  }
+
+  /** The durable outcome of every frozen item of a switch, for the native records and the user. */
+  settledItems(connection: KernelV03Connection, transitionId: string) {
+    this.#assertOperator(connection);
+    return new SettlementLane(this.fence, transitionId, this.gate).outcomes(connection);
+  }
+
+  /** The answer to begin, if the kernel has one. */
+  beginReceipt(connection: KernelV03Connection, operationId: string) {
+    this.#assertOperator(connection);
+    return this.#beginReceipt(connection, operationId);
   }
 
   prepareHandback(connection: KernelV03Connection, revision: number, quiescenceProof: string) {

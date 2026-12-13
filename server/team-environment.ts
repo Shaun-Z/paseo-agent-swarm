@@ -170,6 +170,8 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       provider: request.provider, wake_source: "open", placement_known: true });
     // Every call checks again who is in charge. This only decides what the session reads at its start.
     const managed = !!await nativeFence(paseo, { ...custody, definition: file });
+    // Without this record, the session is reloaded once more. It never stops a session from opening.
+    if (managed) await kernel?.opened(paseo, { ...custody, definition: file }, request.agentId).catch(() => {});
     return {
       ...request,
       ...(wrap ? { wrap } : {}),

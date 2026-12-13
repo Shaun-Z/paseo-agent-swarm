@@ -1,3 +1,5 @@
+import { repeatedBy } from "../../server/primary/switch-check";
+import { switchRefusals } from "../../shared/kernel-rpc";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1130,6 +1132,32 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     expect((await readdir(x.fence.directory)).filter(name => name.startsWith("begin-"))).toEqual([]);
     await expect(x.planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable" });
     expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  });
+
+  it.each(switchRefusals.filter(reason => repeatedBy[reason] === "review"))("does not begin when the review under the lock finds %s", async reason => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    x.enrolment.ports.review.mockResolvedValue([{ reason }, { reason: "comparison_differs", operations: ["spawn"] }]);
+    await expect(x.planner.begin(connection, record.revision, x.begin(record.plan))).rejects.toMatchObject({ reason,
+      reasons: [{ reason }, { reason: "comparison_differs" }], message: expect.stringContaining(reason) });
+    expect(beginCount(x)).toBe(0);
+    await expect(x.planner.cancel(connection, record.revision)).resolves.toMatchObject({ phase: "stable" });
+  });
+
+  it("reviews while nothing native can act, with the protected row", async () => {
+    const x = await fixture();
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    let held = false;
+    x.enrolment.ports.native.exclusive = async (_row, work) => {
+      held = true;
+      try { return await work(); } finally { held = false; }
+    };
+    const seen: unknown[] = [];
+    x.enrolment.ports.review.mockImplementation((async (_index: unknown, row: unknown) => { seen.push([held, (row as Enrolment).primaryFence]); return []; }) as never);
+    await x.planner.begin(connection, record.revision, x.begin(record.plan));
+    expect(seen).toEqual([[true, true]]);
   });
 
   it("retries an unanswered begin after a plugin restart without repeating the checks", async () => {

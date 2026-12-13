@@ -585,6 +585,94 @@ describe("frozen settlement lane", { timeout: 15_000 }, () => {
     await expect(restarted.submit(x.connection, fenced)).rejects.toThrow("incomplete");
   });
 
+  it("tries an item again while nothing was sent, and gives it up at the cutoff without calling it uncertain", async () => {
+    const x = await fixture();
+    const lane = await x.freeze([item("a-busy", "queued", { queue: "claude" }), item("b-later", "queued", { queue: "claude" }),
+      item("c-free", "queued", { queue: "codex" })]);
+    const native = adapter();
+    native.execute.mockImplementation(async row => {
+      if (row.item_ref === "c-free") return { state: "accepted", evidence: "native" };
+      x.clock.set({ wallMs: x.clock.clock.sample().wallMs + 20_000, monotonicMs: x.clock.clock.sample().monotonicMs + 20_000 });
+      return { state: "waiting", evidence: "outbox_not_sent" };
+    });
+    const draining = lane.drain(x.connection, native, fenced);
+    const ticking = setInterval(() => x.clock.set({ monotonicMs: x.clock.clock.sample().monotonicMs + 1_000 }), 5);
+    try { await expect(draining).resolves.toEqual({ complete: true, count: 3 }); } finally { clearInterval(ticking); }
+    // The second claude item never starts, because the first keeps its place. The codex item does not wait for either.
+    const tried = native.execute.mock.calls.map(([row]) => row.item_ref);
+    expect(tried.filter(ref => ref === "a-busy").length).toBeGreaterThan(1);
+    expect(tried).not.toContain("b-later");
+    expect((await lane.list(x.connection, "uncertain")).rows).toEqual([]);
+    expect((await lane.list(x.connection, "abandoned")).rows).toMatchObject([
+      { item_ref: "a-busy", reason: "deadline", evidence: "outbox_not_sent" }, { item_ref: "b-later", reason: "deadline" }]);
+    expect((await lane.outcomes(x.connection)).map(({ outcome }) => outcome.disposition)).toEqual(["abandoned", "abandoned", "delivered"]);
+  });
+
+  it.each([["boot-1", "delivered", 1], ["boot-2", "uncertain", 0]] as const)(
+    "after an interrupted try, trusts \"not sent yet\" only in the same boot (%s)", async (boot, disposition, calls) => {
+      const x = await fixture();
+      const waiting = item("interrupted", "queued");
+      const lane = await x.freeze([waiting]);
+      await writeFile(join(lane.directory, `attempt-${hash(waiting.item_ref)}.json`), "{}", { mode: 0o600 });
+      x.clock.set({ boot });
+      const native = adapter();
+      native.lookup.mockResolvedValue({ state: "waiting", evidence: "outbox_not_sent" });
+      const draining = x.lane().drain(x.connection, native, fenced);
+      const ticking = setInterval(() => x.clock.set({ monotonicMs: x.clock.clock.sample().monotonicMs + 1_000 }), 5);
+      try { await draining; } finally { clearInterval(ticking); }
+      expect(native.execute).toHaveBeenCalledTimes(calls);
+      expect((await x.lane().outcomes(x.connection))[0]!.outcome.disposition).toBe(disposition);
+    });
+
+  it("reports no outcomes while one is missing", async () => {
+    const x = await fixture();
+    await expect((await x.freeze([item("open", "queued")])).outcomes(x.connection)).rejects.toThrow("incomplete");
+  });
+
+  it("starts the drain at the first answer to begin and saves its cutoff once", async () => {
+    const x = await fixture();
+    // The human needed 25 seconds to approve begin while the native path was closed.
+    x.clock.set({ wallMs: 26_000, monotonicMs: 25_100 });
+    const waiting = [item("waiting", "queued")];
+    const lane = await x.freeze(waiting);
+    const saved = () => readFile(join(lane.directory, "manifest.json"), "utf8");
+    const first = await saved();
+    expect(JSON.parse(first)).toMatchObject({ closedAtMs: 1000, sample: { wallMs: 26_000 }, cutoffMs: 86_000 });
+
+    // A restart freezes again with a later answer. It continues the same period.
+    x.clock.set({ wallMs: 60_000, monotonicMs: 59_100 });
+    await x.freeze(waiting);
+    expect(await saved()).toBe(first);
+    x.clock.set({ wallMs: 86_000, monotonicMs: 85_100 });
+    const native = adapter();
+    await expect(x.lane().drain(x.connection, native, fenced)).resolves.toMatchObject({ complete: true });
+    expect(native.execute).not.toHaveBeenCalled();
+  });
+
+  it("gives a late answer only the time left until the kernel's deadline", async () => {
+    const x = await fixture();
+    x.clock.set({ wallMs: 80_000, monotonicMs: 79_100 });
+    const lane = await x.freeze([item("waiting", "queued")]);
+    expect(JSON.parse(await readFile(join(lane.directory, "manifest.json"), "utf8"))).toMatchObject({ cutoffMs: 90_000 });
+  });
+
+  it("gives up every waiting item if the answer comes after the deadline", async () => {
+    const x = await fixture();
+    x.clock.set({ wallMs: 95_000, monotonicMs: 94_100 });
+    const lane = await x.freeze([item("waiting", "queued")]);
+    const native = adapter();
+    await expect(lane.drain(x.connection, native, fenced)).resolves.toMatchObject({ complete: true });
+    expect(native.execute).not.toHaveBeenCalled();
+    expect((await lane.list(x.connection, "abandoned")).rows).toMatchObject([{ item_ref: "waiting", reason: "deadline" }]);
+    await expect(lane.submit(x.connection, fenced)).resolves.toMatchObject({ count: 1 });
+  });
+
+  it("refuses an answer from before the barrier", async () => {
+    const x = await fixture();
+    x.clock.set({ wallMs: 999 });
+    await expect(x.freeze([item("waiting", "queued")])).rejects.toThrow("does not match the settlement barrier");
+  });
+
   it("restarts with the remaining budget and refuses an unfenced worker", async () => {
     const x = await fixture();
     await x.freeze([item("done-before-cutoff", "queued")]);

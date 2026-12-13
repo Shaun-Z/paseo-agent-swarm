@@ -49,6 +49,7 @@ const deliveryKey = (seq: number, deliveryId: string) => JSON.stringify([seq, de
 const ExpiryNoticeSchema = z.object({
   seq: z.number().int().positive(), deliveryId: z.string(), senderAgentId: z.string(),
   recipient: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/), minutes: z.number().int().positive().optional(),
+  switched: z.boolean().optional(),
 });
 type ExpiryNotice = z.infer<typeof ExpiryNoticeSchema>;
 
@@ -572,10 +573,12 @@ function expiryNotice(item: QueueItem) {
 function queueExpiryNotice(item: QueueItem): ExpiryNotice {
   const { seq, deliveryId, fromAgentId, toMemberId, timestamp } = item.message;
   return { seq, deliveryId, senderAgentId: fromAgentId, recipient: toMemberId,
-    ...(item.expiryReason === "timeout" ? { minutes: Math.max(1, Math.round((item.expiresAt - timestamp) / 60_000)) } : {}) };
+    ...(item.expiryReason === "timeout" ? { minutes: Math.max(1, Math.round((item.expiresAt - timestamp) / 60_000)) } : {}),
+    ...(item.settled && item.expiryReason !== "timeout" ? { switched: true } : {}) };
 }
 
-function formatExpiryNotice({ seq, recipient, minutes }: ExpiryNotice) {
+function formatExpiryNotice({ seq, recipient, minutes, switched }: ExpiryNotice) {
+  if (switched) return `Your message #${seq} to ${recipient} was not delivered before this Swarm switched to the kernel.`;
   return minutes ? `Your message #${seq} to ${recipient} expired after ${minutes} min.`
     : `Your message #${seq} to ${recipient} expired because its session or permissions changed.`;
 }
@@ -634,21 +637,14 @@ async function projectOutboxStatus(scope: QueueScope, outbox: Awaited<ReturnType
   }
 }
 
-async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effective: Effective,
-  outbox: Awaited<ReturnType<typeof openMessageOutbox>>, agents: readonly Agent[],
-) {
-  const observer = shadowRuntime(paseo)?.observer;
-  const capture = observer?.active(scope) ?? false;
-  const sessions = countableSessions(scope, effective, agents, capture);
-  await drainMessageOutbox(outbox, own.team.concurrency, {
-    sessions,
-    capture: capture && observer ? operation => observer.attempt(scope, operation) : undefined,
-    occupancy: capture && observer ? data => observer.fact(scope, "occupancy", data) : undefined,
-    async authorized(item) {
+/** The checks and the Paseo calls behind one outbox item. `owned` throws unless this caller may send for the Swarm now. */
+function nativeDelivery(scope: QueueScope, paseo: Api, effective: Effective, owned: () => Promise<void>, capture = false) {
+  return {
+    async authorized(item: QueueItem) {
       const { fromAgentId, fromMemberId, toAgentId, toMemberId } = item.message;
       await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
       // Throwing keeps the item queued. Another worker may have protected the swarm since this drain started.
-      await assertNativeOwned(paseo, scope);
+      await owned();
       const resolution = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
       const { own: current, errors } = resolveProjectTeam(resolution.listing, scope.teamId);
       if (errors.length) throw new Error("The Swarm definition is changing.");
@@ -664,16 +660,125 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
       return !await checkSender({ ...scope, paseo, senderAgentId: fromAgentId, senderMemberId: fromMemberId,
         generatedKey: item.generatedKey }, scope.root, current, live, toMemberId, { id: fromAgentId, workspaceId: scope.workspaceId }, true);
     },
-    send: item => paseo.agents.ref(item.message.toAgentId).send(formatDeliveredEnvelope(item.message),
+    send: (item: QueueItem) => paseo.agents.ref(item.message.toAgentId).send(formatDeliveredEnvelope(item.message),
       { sourceAgentId: item.message.fromAgentId, activeTurnBehavior: "queue", messageId: item.message.deliveryId }),
-    async settled(item) {
+    async settled(item: QueueItem) {
       const ref = paseo.agents.ref(item.message.toAgentId);
       if ((await ref.queue.list()).items.some(entry => entry.id === item.message.deliveryId)) return;
       const agent = (await ref.refresh())?.agent;
       if (agent && isSwarmSession(scope, effective, agent)) return sessionActivity(agent, capture);
     },
+  };
+}
+
+async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effective: Effective,
+  outbox: Awaited<ReturnType<typeof openMessageOutbox>>, agents: readonly Agent[],
+) {
+  const observer = shadowRuntime(paseo)?.observer;
+  const capture = observer?.active(scope) ?? false;
+  await drainMessageOutbox(outbox, own.team.concurrency, {
+    ...nativeDelivery(scope, paseo, effective, () => assertNativeOwned(paseo, scope), capture),
+    sessions: countableSessions(scope, effective, agents, capture),
+    capture: capture && observer ? operation => observer.attempt(scope, operation) : undefined,
+    occupancy: capture && observer ? data => observer.fact(scope, "occupancy", data) : undefined,
   });
   await projectOutboxStatus(scope, outbox, paseo);
+}
+
+export type OpenNativeMessage = { message: StructuredFeedMessage; provider?: string; expiresAt?: number;
+  state: "queued" | "sending" | "uncertain" | "accepted" | "direct_pending" };
+
+/**
+ * Every message whose delivery the native path has not finished, by number. Messages that an earlier switch settled are
+ * left out. Call this with messaging stopped, so that no send is running.
+ */
+export async function openNativeMessages(scope: QueueScope): Promise<OpenNativeMessage[]> {
+  const { items } = await openMessageOutbox(scope, true);
+  const found = items.flatMap((item): OpenNativeMessage[] => {
+    const state = isWaiting(item) || item.status === "uncertain" ? item.status as "queued" | "sending" | "uncertain"
+      : item.status === "delivered" && item.reserved ? "accepted" : undefined;
+    return state && !item.settled ? [{ message: item.message, provider: item.provider, expiresAt: item.expiresAt, state }] : [];
+  });
+  const known = new Set(items.map(item => item.message.deliveryId));
+  const { references } = await readLedger(scope.root, teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId)));
+  // Messaging is stopped, so a direct send without an outcome was interrupted or lost its confirmation.
+  for (const { message, status } of references.values()) {
+    if (status === "pending" && !known.has(message.deliveryId)) found.push({ message, state: "direct_pending" });
+  }
+  return found.sort((a, b) => a.message.seq - b.message.seq);
+}
+
+/** The outbox status of one native message, or `direct` with its recipient if only the Feed knows it. */
+export async function nativeMessage(scope: QueueScope, deliveryId: string) {
+  const item = (await openMessageOutbox(scope, true)).items.find(({ message }) => message.deliveryId === deliveryId);
+  if (item) return { status: item.status, toAgentId: item.message.toAgentId };
+  const { references } = await readLedger(scope.root, teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId)));
+  const found = [...references.values()].find(({ message }) => message.deliveryId === deliveryId);
+  return found && { status: "direct" as const, toAgentId: found.message.toAgentId };
+}
+
+/**
+ * Try one waiting outbox message for a switch, with the checks of the normal queue. `owned` stands for the native
+ * ownership, because the Swarm is already protected. Returns the outbox status; `queued` means that nothing was sent yet.
+ */
+export function sendWaitingMessage(scope: QueueScope, paseo: Api, deliveryId: string, owned: () => Promise<void>) {
+  return exclusive(outboxLock(scope), async () => {
+    const outbox = await openMessageOutbox(scope, true);
+    const item = outbox.items.find(entry => entry.message.deliveryId === deliveryId);
+    if (item?.status !== "queued") return item;
+    const { listing, byWorkspaceId } = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
+    const { own, errors } = resolveProjectTeam(listing, scope.teamId);
+    if (errors.length || !own || byWorkspaceId.get(scope.workspaceId)?.file !== own.file) return item;
+    const effective = effectiveGenerated(own.team, await activeGenerated(scope.root, scope.projectId, own.team, scope.workspaceId));
+    const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
+    const sessions = countableSessions(scope, effective, agents.map(entry => entry.agent));
+    // An interrupted send may still start a turn, so its recipient counts as busy. Settlement looks for that send itself.
+    for (const { status, message } of outbox.items) {
+      const session = status === "sending" && sessions.get(message.toAgentId);
+      if (session) sessions.set(message.toAgentId, { ...session, occupied: true });
+    }
+    await drainMessageOutbox({ items: outbox.items.filter(entry => entry === item || (entry.reserved && !isWaiting(entry))), save: outbox.save },
+      own.team.concurrency, { ...nativeDelivery(scope, paseo, effective, owned), sessions });
+    return item;
+  });
+}
+
+/**
+ * After the switch, end what the native side still shows as open. Then a later hand-back sends none of it again, and the
+ * senders see what did not arrive. It can be repeated. Returns the messages of `settled`, by number.
+ */
+export function closeNativeMessages(scope: QueueScope, paseo: Api, settled: ReadonlyMap<string, "delivered" | "expired" | "uncertain">) {
+  return exclusive(outboxLock(scope), async () => {
+    const outbox = await openMessageOutbox(scope, true);
+    for (const item of outbox.items) {
+      const status = settled.get(item.message.deliveryId);
+      if (!status) continue;
+      if (isWaiting(item)) {
+        item.status = status;
+        if (status === "expired") item.expiryReason = "inactive";
+      }
+      item.reserved = false;
+      item.settled = true;
+    }
+    await outbox.save();
+    const closed = outbox.items.map(item => item.message);
+    await exclusive(`${scope.root}:${scope.teamId}:feed`, async () => {
+      const rel = teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId));
+      const { references, needsNewline } = await readLedger(scope.root, rel);
+      const queued = new Set(outbox.items.map(item => item.message.deliveryId));
+      let newline = needsNewline;
+      for (const { message, status } of references.values()) {
+        const { seq, deliveryId } = message;
+        if (queued.has(deliveryId)) continue;
+        closed.push({ ...message, threadId: message.threadId ?? "" });
+        if (status !== "pending" || settled.get(deliveryId) !== "delivered") continue;
+        await appendLedger(scope.root, rel, { seq, deliveryId, status: "delivered" }, newline);
+        newline = false;
+      }
+    });
+    await projectOutboxStatus(scope, outbox, paseo);
+    return closed.filter(({ deliveryId }) => settled.has(deliveryId)).sort((a, b) => a.seq - b.seq);
+  });
 }
 
 export async function drainTeamQueue(scope: QueueScope, paseo: Api) {

@@ -62,6 +62,7 @@ const unguardedRpcs: Record<string, string> = {
   "research.member-migration.cancel": "marks an unpublished legacy record; it changes no definition or session",
   "shadow.state": READ_ONLY,
   "kernel.check": READ_ONLY,
+  "kernel.confirm-comparison": SHADOW,
   "shadow.operator.prepare": SHADOW,
   "shadow.operator.consume": SHADOW,
   "shadow.operator.cancel": SHADOW,

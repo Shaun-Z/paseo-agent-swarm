@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { expect, onTestFinished, vi } from "vitest";
 import { applyResearch } from "../../server/research-team";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
-import { cancelShadowApproval, consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowState } from "../../server/shadow/operator";
+import { cancelShadowApproval, confirmComparison, consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowState } from "../../server/shadow/operator";
 import { digest } from "../../server/shadow/policy";
 import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
+import type { RpcInput } from "@getpaseo/plugin";
+import type { kernelConfirmRpc } from "../../shared/kernel-rpc";
 import type { ShadowAction } from "../../shared/shadow-rpc";
 import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
@@ -58,6 +60,7 @@ export async function shadowFixture(root = tmpdir()) {
       return snapshot.state === "ready" ? snapshot.index.enrolments[0] : undefined;
     },
     recover: () => recoverShadow(shadowRuntime(paseo)!, paseo),
+    confirm: (continuation: string, accept: RpcInput<typeof kernelConfirmRpc>["accept"] = []) => confirmComparison({ workspaceId, continuation, accept }, context),
     cancel: (id: string) => cancelShadowApproval({ workspaceId, id }, context),
     diagnostics: (continuation: string) => shadowDiagnostics({ workspaceId, continuation }, context),
     async restart() {
@@ -73,7 +76,7 @@ export async function gatedKernel(x: Awaited<ReturnType<typeof shadowFixture>>, 
   // By method too, as the kernel does: a baseline and its window share one operation ID.
   const stored = new Map<string, Record<string, unknown>>();
   const requests: { method: string; params: Record<string, unknown>; refused: boolean }[] = [];
-  const control = { passphrase, readable: false, loseAnswer: "", drop: () => {} };
+  const control = { passphrase, readable: false, loseAnswer: "", drop: () => {}, report: {} as Record<string, unknown> };
   const observerToken = Buffer.alloc(32, 0x44).toString("base64url");
   let window: Record<string, unknown> | undefined;
   let committed: Record<string, unknown> | undefined;
@@ -98,7 +101,7 @@ export async function gatedKernel(x: Awaited<ReturnType<typeof shadowFixture>>, 
         window = { ...window, state: "closed", closed_at: Date.now(), close_operation_id: params.operation_id };
         return {};
       case "shadow.windows": return { windows: window ? [window] : [] };
-      case "shadow.report": return { window, rows: [], gaps: [], gaps_truncated: false };
+      case "shadow.report": return { window, rows: [], gaps: [], gaps_truncated: false, ...control.report };
       case "shadow.submit": return { results: (params.observations as { observation_id: string }[]).map(row => ({ observation_id: row.observation_id, status: "recorded" })) };
       default: return {};
     }

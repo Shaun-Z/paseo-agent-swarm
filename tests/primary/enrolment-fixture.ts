@@ -1,3 +1,4 @@
+import type { SwitchReason } from "../../shared/kernel-rpc";
 import { vi } from "vitest";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { controlEnrolmentWriter, type EnrolmentPorts, type NativeMember, type SavedPlacement } from "../../server/primary/enrolment";
@@ -68,6 +69,7 @@ export function enrolmentFixture(scope: Scope, patch: Partial<Enrolment> = {}) {
       definition: vi.fn(async () => fixtureDefinition),
       lastSeq: vi.fn(async () => 7),
     },
+    review: vi.fn(async (): Promise<SwitchReason[]> => []),
     mirror: {
       check: vi.fn(async (): Promise<unknown> => undefined),
       apply: vi.fn(async (): Promise<unknown> => undefined),

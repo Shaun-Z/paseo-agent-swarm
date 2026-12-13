@@ -21,6 +21,8 @@ const ItemSchema = z.object({
   notified: z.boolean().optional(),
   expiryReported: z.boolean().optional(),
   expiryReason: z.enum(["timeout", "inactive"]).optional(),
+  // A switch to the kernel settled this item. Older plugin versions ignore the field.
+  settled: z.boolean().optional(),
   timelineStatus: z.enum(["queued", "delivered", "expired", "uncertain"]).optional(),
 });
 const QueueSchema = z.array(ItemSchema);

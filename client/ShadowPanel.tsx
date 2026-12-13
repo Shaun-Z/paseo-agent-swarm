@@ -4,7 +4,8 @@ import { useRpc, useTranslation, type PluginWorkspacePanelProps } from "@getpase
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useQuery } from "@tanstack/react-query";
-import { shadowCancelRpc, shadowClassifications, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowOperations, shadowPrepareRpc,
+import { judgeReport } from "../shared/shadow-evidence";
+import { shadowCancelRpc, shadowClassifications, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowPrepareRpc,
   shadowStagesRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
 import { messages } from "./i18n";
 import { Button, styles } from "./ui";
@@ -83,10 +84,8 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
   const proofReady = proofAvailable();
   const action = (label: string, request: ShadowAction, disabled = false) => <Button s={s} label={label}
     onPress={() => begin(request)} disabled={busy || held || disabled || !proofReady} secondary />;
-  const operationsWithPairs = new Set(report?.rows.filter(row => !row.counts.no_evidence).map(row => row.operation));
-  const eligible = !!report && report.window.baseline_trusted && report.window.trust.operator_approved_baseline &&
-    !report.window.control_rollback && report.window.state !== "discarded" && !!report.window.captures?.length &&
-    shadowOperations.every(operation => operationsWithPairs.has(operation));
+  const judged = report && judgeReport(report);
+  const eligible = !!judged?.usable && !judged.unpaired.length;
 
   if (current && !current.supported) return <View style={s.body}><Text style={s.text}>{t("shadow.unsupported")}</Text></View>;
 
@@ -189,7 +188,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
           {inspectRow?.operation === operation && inspectRow.stage === stage && <StageDetails workspaceId={workspaceId}
             windowId={report.window.window_id} continuation={view.continuation} until={view.until} row={inspectRow} theme={theme} />}
         </View>)}
-        {shadowOperations.filter(operation => !operationsWithPairs.has(operation)).map(operation => <Text key={operation} style={s.muted}>
+        {judged?.unpaired.map(operation => <Text key={operation} style={s.muted}>
           {t("shadow.noEvidence", { operation })}
         </Text>)}
       </>}

@@ -363,7 +363,7 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
         status: vi.fn(async (): Promise<object> => ({ as_of: { read_at_ms: 5 }, providers: [{ provider: "test", occupied: 1, queued: 2, dispatching: 1, uncertain: 0 }] })),
       };
       const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined), stopWhileSwitching: async () => undefined,
-        stopPending: async () => false };
+        stopPending: async () => false, opened: vi.fn(async (..._args: unknown[]) => {}) };
       const lead = x.f.agents.find(item => item.id === x.agentId)!;
       const tool = (patch: object = {}) => createTeamSendMessageTool({ projectRoot: x.f.root, projectId: "prj_1", projectName: "Demo", workspaceId: "wks",
         teamId: x.team.id, teamFile: x.file, senderMemberId: "lead", senderAgentId: lead.id, paseo: x.f.ctx.paseo, kernel,
@@ -460,6 +460,15 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
       await x.protect(false);
       const again = await teamSessionEnvironment({ request } as never, x.f.ctx as never, x.kernel) as { appendSystemPrompt: string[] };
       expect(again.appendSystemPrompt).not.toContain(KERNEL_MESSAGING_PROMPT);
+      // Only a session that got the new text needs no reload.
+      expect(x.kernel.opened).toHaveBeenCalledExactlyOnceWith(expect.anything(), { projectId: "prj_1", workspaceId: "wks", teamId: x.team.id,
+        definition: x.file }, x.lead.id);
+    });
+
+    it("opens a session also when the record for its reload cannot be written", async () => {
+      const x = await switched();
+      x.kernel.opened.mockRejectedValueOnce(new Error("disk full"));
+      expect((await x.open()).prompt.at(-1)).toBe(KERNEL_MESSAGING_PROMPT);
     });
   });
 });

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { RpcInput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type { kernelConfirmRpc } from "../../shared/kernel-rpc";
+import { judgeReport } from "../../shared/shadow-evidence";
 import { shadowReport, shadowScope, shadowStagesRpc, shadowWindowPage, shadowWindowReceipt, type ShadowAction, type shadowCancelRpc, type shadowConsumeRpc, type shadowDiagnosticsRpc, type shadowPrepareRpc, type shadowStateRpc } from "../../shared/shadow-rpc";
 import { UnsupportedShadowPlatform } from "../guarded-files";
 import { applyResearch, researchContext, type AppliedPlacement } from "../research-team";
@@ -14,6 +16,7 @@ import { KernelClientError, type KernelClient } from "../kernel-client";
 import { ApprovalStore } from "./approvals";
 import { ApprovalEnded, approvalGiven, approvalWaitMs, interruptedApproval, requestApproval, type KernelApproval } from "./kernel-approval";
 import type { ControlIndex, Enrolment, NativeScope } from "./control-store";
+import { saveConfirmation } from "./confirmation";
 import { checkKernelBinary, startKernel } from "./kernel";
 import { NativeFenced, protectedEnrolment } from "./native-guard";
 import { validateHomes } from "./paths";
@@ -516,6 +519,36 @@ class OperatorActions {
     });
   }
 
+  confirm(input: RpcInput<typeof kernelConfirmRpc>, paseo: Api) {
+    this.#assertIdle();
+    return this.#serialize(() => this.#confirm(input, paseo));
+  }
+
+  /** Read the report of the current window here, and save only what it says. The client chooses nothing but the waivers. */
+  async #confirm(input: RpcInput<typeof kernelConfirmRpc>, paseo: Api): Promise<RpcOutput<typeof kernelConfirmRpc>> {
+    const { snapshot, credentials, item } = await this.#diagnosticsContext(input, paseo);
+    const { window, baselineDigest } = item;
+    if (item.primaryFence || item.mode !== "shadow" || !item.baselineTrusted || !baselineDigest || !window) return { state: "unusable" };
+    return this.runtime.kernel.operator(credentials, async client => {
+      await this.#scope(client, item);
+      let found: Record<string, unknown>;
+      try { found = await client.request("shadow.report", { swarm_id: item.swarmId, window_id: window.id }); }
+      catch (error) {
+        if (!needsApproval(error)) throw error;
+        return { state: "approval", ...await this.#readApproval(snapshot.index, credentials, item) };
+      }
+      await this.#forgetRead(item.key);
+      const report = shadowReport.parse(found);
+      if (report.window.window_id !== window.id) throw new Error("The kernel returned the report of another window.");
+      const { usable, differences, unpaired } = judgeReport(report);
+      if (!usable) return { state: "unusable" };
+      const accepted = unpaired.filter(operation => input.accept.includes(operation));
+      await saveConfirmation(this.runtime.control.paths, item.key, { format: 1, windowId: window.id, baselineDigest, confirmedAt: Date.now(),
+        operator: credentials.operator, differences, unpaired, accepted });
+      return { state: "saved", differences, missing: unpaired.filter(operation => !accepted.includes(operation)) };
+    });
+  }
+
   async #forgetRead(key: string) {
     const read = this.#reads.get(key);
     this.#reads.delete(key);
@@ -649,3 +682,4 @@ export const consumeShadow = (input: RpcInput<typeof shadowConsumeRpc>, context:
 export const shadowDiagnostics = (input: RpcInput<typeof shadowDiagnosticsRpc>, { paseo }: PluginHandlerContext) => actions(paseo).diagnostics(input, paseo);
 export const shadowStages = (input: RpcInput<typeof shadowStagesRpc>, { paseo }: PluginHandlerContext) => actions(paseo).stages(input, paseo);
 export const cancelShadowApproval = (input: RpcInput<typeof shadowCancelRpc>, { paseo }: PluginHandlerContext) => actions(paseo).cancel(input);
+export const confirmComparison = (input: RpcInput<typeof kernelConfirmRpc>, { paseo }: PluginHandlerContext) => actions(paseo).confirm(input, paseo);

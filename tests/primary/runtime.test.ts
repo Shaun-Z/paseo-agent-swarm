@@ -5,12 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
+import { EffectsBlocked } from "../../server/primary/attachment";
 import { DriverLoop } from "../../server/primary/driver-loop";
 import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { PrimaryRuntime } from "../../server/primary/runtime";
+import { SessionReloads } from "../../server/primary/session-reload";
 import { StopClicks, type StopClick } from "../../server/primary/stop-click";
+import { switchToKernel, type SwitchRunInput } from "../../server/primary/switch-run";
 import { applyResearch, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
 import { ControlStore } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
@@ -27,6 +30,12 @@ vi.mock("node:child_process", async importOriginal => {
     throw new Error(`The Reset route invoked child_process.${method}`);
   })]));
   return { ...actual, ...spies, default: { ...actual, ...spies } };
+});
+
+// Only the tests of a run replace it.
+vi.mock("../../server/primary/switch-run", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../server/primary/switch-run")>();
+  return { ...actual, switchToKernel: vi.fn(actual.switchToKernel) };
 });
 
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -435,7 +444,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     const lines: string[] = [];
     const nativeStop = vi.fn(async (..._args: unknown[]): Promise<{ terminated: string[]; failed: string[] }> => ({ terminated: ["helper"], failed: [] }));
     const route = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
-      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } },
+      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, review: async () => [], mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } },
       undefined, line => { lines.push(line); }, nativeStop);
     const row = async () => {
       const snapshot = await x.store.refresh(paseo);
@@ -581,6 +590,91 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "after_handback" });
       expect(x.nativeStop).not.toHaveBeenCalled();
       expect(await x.row()).toMatchObject({ primaryFence: true });
+    });
+  });
+
+  describe("a switch that runs in this process", () => {
+    const all = { scope: "stop_all" } as const;
+    const place = { projectId: "prj_1", workspaceId: "wks", teamId: "team", definition: ".agents/swarms/research.yaml" };
+    const run = vi.mocked(switchToKernel);
+    const waits = ({ cancel, stop }: SwitchRunInput) => new Promise<never>((_resolve, reject) => {
+      for (const signal of [cancel, stop]) signal.addEventListener("abort", () => reject(new EffectsBlocked(signal === stop ? "stopped" : "cancelled")));
+    });
+    afterEach(() => { run.mockReset(); });
+
+    it("does not start or continue before activation", async () => {
+      const x = await transitionFixture("shadow");
+      await expect(x.route().startSwitch("wks", x.paseo, { confirmedDifferences: [] })).rejects.toMatchObject({ reason: "transition_not_wired" });
+      expect(run).not.toHaveBeenCalled();
+      expect(x.open).not.toHaveBeenCalled();
+      expect(await x.row()).not.toHaveProperty("primaryFence");
+    });
+
+    it("runs once at a time, shows its step, and gives up when the user cancels", async () => {
+      const x = await transitionFixture("shadow");
+      const route = x.route();
+      run.mockImplementation(async input => {
+        expect(input).toMatchObject({ resume: false, confirmedDifferences: ["round_robin_order"], workerRef: "worker:1",
+          approvals: { directory: x.paths.approvals, kernelHome: x.values.kernelHome, binary: x.values.binaryPath } });
+        expect(input.stillFenced()).toBe(true);
+        input.progress({ step: "approving", command: "approve", expiresAt: 5 });
+        await waits(input).catch(() => {});
+        return { state: "cancelled", reason: "cancelled" };
+      });
+      expect(route.cancelSwitch(x.key)).toBe(false);
+      const first = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, { confirmedDifferences: ["round_robin_order"] });
+      await vi.waitFor(() => expect(route.switchStep(x.key)).toEqual({ step: "approving", command: "approve", expiresAt: 5, since: expect.any(Number) }));
+      await expect(route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {})).rejects.toMatchObject({ reason: "transition_in_progress" });
+      expect(route.cancelSwitch(x.key)).toBe(true);
+      await expect(first).resolves.toEqual({ state: "cancelled", reason: "cancelled" });
+      expect(route.switchStep(x.key)).toBeUndefined();
+      expect(run).toHaveBeenCalledOnce();
+    });
+
+    it("ends with the plugin, and the next process continues without a new choice of the user", async () => {
+      const x = await transitionFixture("shadow");
+      const route = x.route();
+      run.mockImplementationOnce(waits);
+      const first = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {});
+      const ended = expect(first).rejects.toThrow();
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      await route.stop();
+      await ended;
+
+      run.mockResolvedValueOnce({ state: "switched", messages: [] });
+      await x.route()["serveSwitched"](x.paseo);
+      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+      expect(run.mock.calls[1]![0]).toMatchObject({ resume: true, confirmedDifferences: [] });
+    });
+
+    it("says once why an interrupted switch is still open", async () => {
+      const x = await transitionFixture("shadow");
+      await x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      const route = x.route();
+      run.mockRejectedValue(new EffectsBlocked("plan_expired"));
+      for (const count of [1, 2]) {
+        await vi.waitFor(async () => {
+          await route["serveSwitched"](x.paseo);
+          expect(run.mock.calls.length).toBeGreaterThanOrEqual(count);
+        }, { timeout: 12_000, interval: 250 });
+      }
+      await route.stop();
+      expect(x.lines.filter(line => line.includes("still open"))).toEqual([`Swarm ${swarmId}: the switch to the kernel is still open (plan_expired)`]);
+    });
+
+    it("gives up when Stop All returned the Swarm to Paseo", async () => {
+      const x = await transitionFixture("shadow");
+      const route = x.route();
+      run.mockImplementation(async input => {
+        await waits(input).catch(() => {});
+        return { state: "cancelled", reason: "stopped" };
+      });
+      const first = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {});
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      await expect(route["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "switch_cancelled", terminated: ["helper"], failed: [] });
+      await expect(first).resolves.toEqual({ state: "cancelled", reason: "stopped" });
+      expect(x.nativeStop).toHaveBeenCalledOnce();
+      expect(await x.row()).not.toHaveProperty("primaryFence");
     });
   });
 
@@ -756,6 +850,38 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     await x.later();
     expect(x.start).toHaveBeenCalledOnce();
     expect(x.f.sends).toEqual([]);
+  });
+
+  it("takes a session off the reload list when it opens, and reads nothing before activation", async () => {
+    const x = await loopFixture();
+    const row = await x.store.refresh(x.paseo);
+    if (row.state !== "ready") throw new Error("Fixture control unavailable.");
+    const { projectId, workspaceId, teamId, definition } = row.index.enrolments[0]!;
+    const target = { projectId, workspaceId, teamId, definition };
+    const { revisions } = await x.fence!.read();
+    const reloads = new SessionReloads(x.fence!);
+    await reloads.start(revisions.mode, [{ memberId: "lead", agentId: "agent-a" }, { memberId: "worker", agentId: "agent-b" }]);
+    const left = async () => (await reloads.open(revisions.mode)).map(({ agentId }) => agentId);
+    await x.route.opened(x.paseo, target, "agent-a");
+    expect(await left()).toEqual(["agent-a", "agent-b"]);
+    await x.route["recordOpened"](x.paseo, target, "agent-a");
+    expect(await left()).toEqual(["agent-b"]);
+    await x.route["recordOpened"](x.paseo, target, "agent-other");
+    expect(await left()).toEqual(["agent-b"]);
+
+    // The panel's list, and the user's click.
+    const now = (agentId: string, choice = {}) => x.route["requestReload"](x.key, agentId, choice, x.paseo);
+    const waiting = () => x.route.waitingReloads(x.key, x.paseo);
+    expect(await waiting()).toEqual([{ memberId: "worker", agentId: "agent-b", cause: { cause: "not_checked" } }]);
+    await expect(x.route.reloadNow(x.key, "agent-b", {}, x.paseo)).rejects.toMatchObject({ reason: "transition_not_wired" });
+    expect(await now("agent-b")).toEqual({ state: "refused", cause: { cause: "not_checked" } });
+    expect(await now("agent-a")).toEqual({ state: "not_waiting" });
+    // What the Driver loop found.
+    x.route["causes"].set(x.key, new Map([["agent-b", { cause: "message_unclear", own: [], others: [7] }]]));
+    expect((await waiting())[0]!.cause).toEqual({ cause: "message_unclear", own: [], others: [7] });
+    expect(await now("agent-b")).toMatchObject({ state: "refused" });
+    expect(await now("agent-b", { acceptedUnclear: [7] })).toEqual({ state: "requested" });
+    expect(await reloads.open(revisions.mode)).toEqual([{ memberId: "worker", agentId: "agent-b", acceptedUnclear: [7] }]);
   });
 
   it("does not start a loop when the plugin stops during the checks", async () => {
