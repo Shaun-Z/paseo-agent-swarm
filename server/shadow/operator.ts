@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
-import { shadowReport, shadowScope, shadowStagesRpc, shadowWindowPage, shadowWindowReceipt, type ShadowAction, type shadowConsumeRpc, type shadowDiagnosticsRpc, type shadowPrepareRpc, type shadowStateRpc } from "../../shared/shadow-rpc";
+import { shadowReport, shadowScope, shadowStagesRpc, shadowWindowPage, shadowWindowReceipt, type ShadowAction, type shadowCancelRpc, type shadowConsumeRpc, type shadowDiagnosticsRpc, type shadowPrepareRpc, type shadowStateRpc } from "../../shared/shadow-rpc";
 import { UnsupportedShadowPlatform } from "../guarded-files";
 import { applyResearch, researchContext, type AppliedPlacement } from "../research-team";
 import { teamFileErrors } from "../team-directory";
@@ -12,6 +12,7 @@ import { swarmPackageDirectory } from "../../shared/swarm-paths";
 import { identifier } from "../kernel-client/handshake";
 import { KernelClientError, type KernelClient } from "../kernel-client";
 import { ApprovalStore } from "./approvals";
+import { ApprovalEnded, approvalGiven, approvalWaitMs, interruptedApproval, requestApproval, type KernelApproval } from "./kernel-approval";
 import type { ControlIndex, Enrolment, NativeScope } from "./control-store";
 import { checkKernelBinary, startKernel } from "./kernel";
 import { NativeFenced, protectedEnrolment } from "./native-guard";
@@ -22,8 +23,25 @@ import { shadowRuntime, type ShadowRuntime } from "./runtime";
 type Api = PluginHandlerContext["paseo"];
 type Saved = Awaited<ReturnType<typeof resolveSaved>>;
 type Bound = { request: ShadowAction; enrolment?: Enrolment; saved?: Saved; key?: string };
-type OperatorOutcome = { outcome: "complete" | "starting" | "pending"; viewExpiresAt?: number };
+type OperatorOutcome = { outcome: "complete" | "starting" | "pending" | "approval"; viewExpiresAt?: number };
 type OperatorAction = OperatorOutcome & { followThrough?: () => Promise<void> };
+type Credentials = NonNullable<ControlIndex["credentials"]>;
+type Ended = Exclude<ApprovalEnded["reason"], "stopped">;
+/** What a request needs to wait for the passphrase. Without it, the kernel's refusal is final. */
+type Approval = {
+  index: ControlIndex; credentials: Credentials; workspaceId: string;
+  /** The wait can be long, so this checks again what the request is about. */
+  check(): Promise<void>;
+  waiting?(): void;
+  approved?(): void;
+};
+
+/** Protocol 0.2 gives no reason. For the Operator's own requests, only a missing grant is refused this way. */
+const needsApproval = (error: unknown) => error instanceof KernelClientError && error.code === "forbidden";
+/** The kernel did not open or close a window, and the same request would fail again. */
+const windowRefusals = ["forbidden", "conflict", "invalid_params", "not_found"];
+/** The kernel accepts a window that starts at most this long before it opens (SPEC §13). */
+const observedFromMs = 600_000;
 
 const usesLivePolicy = (request: ShadowAction) => request.action === "apply" || (request.action === "mode" && request.mode === "shadow");
 
@@ -65,6 +83,11 @@ function requireEnrolment(enrolment?: Enrolment) {
 class OperatorActions {
   readonly #approvals: ApprovalStore<Bound>;
   #exclusive: Promise<unknown> = Promise.resolve();
+  /** The Operator lane waits for this one. */
+  #waiting?: { id: string; workspaceId: string; method: string; command: string; expiresAt: number; cancel: AbortController };
+  /** How the last approval of a Workspace ended, until its next action. */
+  readonly #ended = new Map<string, Ended>();
+  readonly #reads = new Map<string, KernelApproval>();
 
   constructor(readonly runtime: ShadowRuntime) { this.#approvals = new ApprovalStore(runtime.control.paths); }
 
@@ -88,19 +111,107 @@ class OperatorActions {
     return next;
   }
 
+  /** The lane can stay taken for minutes, so a new request does not queue behind a waiting approval. */
+  #assertIdle() {
+    if (this.#waiting) throw new Error("Another kernel approval is waiting.");
+  }
+
+  approval(workspaceId: string) {
+    if (this.#waiting) {
+      const { workspaceId: owner, cancel: _, ...shown } = this.#waiting;
+      return owner === workspaceId ? { state: "waiting" as const, ...shown } : { state: "elsewhere" as const };
+    }
+    const state = this.#ended.get(workspaceId);
+    return state && { state };
+  }
+
+  cancel({ workspaceId, id }: RpcInput<typeof shadowCancelRpc>) {
+    const waiting = this.#waiting;
+    if (waiting?.id !== id || waiting.workspaceId !== workspaceId) return { cancelled: false };
+    waiting.cancel.abort();
+    return { cancelled: true };
+  }
+
+  /**
+   * Send a request. If the kernel asks for the passphrase, wait for the approval on the host and send the same request again.
+   * `ApprovalEnded` means that the kernel carried out nothing.
+   */
+  async #approved(client: KernelClient, method: "swarm.register" | "policy.commit" | "shadow.window.open" | "shadow.window.close",
+    params: Record<string, unknown>, approval?: Approval) {
+    try {
+      const result = await client.request(method, params);
+      // A repeated request can succeed after an approval whose answer was lost.
+      if (approval) this.#ended.delete(approval.workspaceId);
+      return result;
+    } catch (error) { if (!approval || !needsApproval(error)) throw error; }
+    const { index, credentials, workspaceId } = approval;
+    const { paths } = this.runtime.control;
+    try {
+      const request = await requestApproval({ directory: paths.approvals, kernelHome: paths.kernel, binary: index.binary?.path },
+        { operator: credentials.operator, kind: "operation", method, params });
+      const cancel = new AbortController();
+      this.#waiting = { id: randomUUID(), workspaceId, method, command: request.command, expiresAt: request.expiresAt, cancel };
+      approval.waiting?.();
+      try { await approvalGiven(request, cancel.signal, this.runtime.stopping); }
+      catch (error) {
+        // After a stop, the file tells the next start that the kernel has nothing.
+        if (!(error instanceof ApprovalEnded) || error.reason !== "stopped") await request.discard();
+        throw error;
+      } finally { this.#waiting = undefined; }
+      await request.discard();
+      await approval.check();
+      approval.approved?.();
+    } catch (error) { throw this.#end(workspaceId, error); }
+    try {
+      const result = await client.request(method, params);
+      this.#ended.delete(workspaceId);
+      return result;
+    } catch (error) {
+      const ended = this.#end(workspaceId, error);
+      throw needsApproval(error) ? ended : error;
+    }
+  }
+
+  #end(workspaceId: string, error: unknown) {
+    const ended = error instanceof ApprovalEnded ? error : new ApprovalEnded("failed", { cause: error });
+    if (ended.reason !== "stopped") this.#ended.set(workspaceId, ended.reason);
+    return ended;
+  }
+
+  /** The newest index after a wait, if the Operator and the Swarm are still the same. */
+  async #latest(paseo: Api, before: ControlIndex, key?: string) {
+    const snapshot = await this.runtime.control.refresh(paseo);
+    if (snapshot.state !== "ready" || snapshot.index.installation !== before.installation ||
+        snapshot.index.credentials?.generation !== before.credentials?.generation) {
+      throw new Error("The kernel control state changed during the approval.");
+    }
+    const row = key === undefined ? undefined : snapshot.index.enrolments.find(row => row.key === key && !row.retired && !row.primaryFence);
+    if (key !== undefined && !row) throw new Error("The Swarm enrolment changed during the approval.");
+    return { index: snapshot.index, row };
+  }
+
   consume(input: RpcInput<typeof shadowConsumeRpc>, context: PluginHandlerContext) {
+    this.#assertIdle();
     return new Promise<OperatorOutcome>((resolve, reject) => {
+      let waited: string | undefined;
       void this.#serialize(async () => {
-        const { followThrough, ...result } = await this.#consume(input, context);
+        const { followThrough, ...result } = await this.#consume(input, context, workspaceId => {
+          waited = workspaceId;
+          resolve({ outcome: "approval" });
+        });
         // Return native Apply to its caller. Retain the Operator lane until its authorized kernel work settles.
         resolve(result);
         await followThrough?.();
-      }).catch(reject);
+      }).catch(error => {
+        // The caller already has its answer, so the panel reads this from the state.
+        if (waited !== undefined) this.#end(waited, error);
+        reject(error);
+      });
     });
   }
 
-  async #consume({ operationId, continuation }: RpcInput<typeof shadowConsumeRpc>, context: PluginHandlerContext):
-    Promise<OperatorAction> {
+  async #consume({ operationId, continuation }: RpcInput<typeof shadowConsumeRpc>, context: PluginHandlerContext,
+    onWaiting: (workspaceId: string) => void): Promise<OperatorAction> {
     const { paseo } = context;
     const store = this.runtime.control, kernel = this.runtime.kernel;
     const snapshot = await store.refresh(paseo);
@@ -109,6 +220,7 @@ class OperatorActions {
     const { payload, expiresAt } = await this.#approvals.consume(operationId, continuation, index.installation, index.revision);
     const { request, saved, enrolment } = payload;
     if (saved) {
+      this.#ended.delete(saved.workspaceId);
       const current = await resolveSaved(paseo, saved.workspaceId, usesLivePolicy(request));
       if (current.projectId !== saved.projectId || current.teamId !== saved.teamId || current.file !== saved.file || current.sourceDigest !== saved.sourceDigest) {
         throw new Error("The saved Swarm changed after preparing the approval.");
@@ -120,7 +232,7 @@ class OperatorActions {
       throw new Error("The kernel control revision changed after the host approved this action.");
     }
     assertNotProtected(current.index, request, saved);
-    const write = (action: string, edit: (next: ControlIndex) => void) => store.update(paseo, index.revision,
+    const write = (action: string, edit: (next: ControlIndex) => void, revision = index.revision) => store.update(paseo, revision,
       { id: operationId, action, actor: index.credentials?.operator }, edit);
     if (request.action === "configure") {
       const binary = { path: request.path, sha256: request.sha256 };
@@ -145,11 +257,22 @@ class OperatorActions {
     } else if (request.action === "enrol" && saved && payload.key) {
       const key = payload.key, credentials = requireCredentials(index);
       const locator = digest(`${index.installation}\n${saved.projectId}`);
-      const result = await kernel.operator(credentials, client => client.request("swarm.register", { locator, team_id: key, operation_id: operationId }));
+      let revision = index.revision;
+      const approval: Approval = { index, credentials, workspaceId: saved.workspaceId, waiting: () => onWaiting(saved.workspaceId), check: async () => {
+        const latest = await this.#latest(paseo, index);
+        const now = await resolveSaved(paseo, saved.workspaceId, false);
+        if (now.projectId !== saved.projectId || now.teamId !== saved.teamId || now.file !== saved.file || checkedEnrolment(this.runtime, now, now.file)) {
+          throw new Error("The saved Swarm changed during the approval.");
+        }
+        assertNotProtected(latest.index, request, saved);
+        revision = latest.index.revision;
+      } };
+      const result = await kernel.operator(credentials, client =>
+        this.#approved(client, "swarm.register", { locator, team_id: key, operation_id: operationId }, approval));
       if (!identifier(result.project_id, "proj") || !identifier(result.swarm_id, "swarm")) throw new Error("The kernel returned an invalid Swarm registration.");
       await write("enrol", next => { next.enrolments.push({ key, projectId: saved.projectId, workspaceId: saved.workspaceId, teamId: saved.teamId,
         definition: saved.file, placementRevision: 0, mode: "off", modeRevision: 0, nodeId: credentials.nodeId,
-        kernelProjectId: result.project_id as string, swarmId: result.swarm_id as string, baselineRevision: 0, baselineTrusted: false }); });
+        kernelProjectId: result.project_id as string, swarmId: result.swarm_id as string, baselineRevision: 0, baselineTrusted: false }); }, revision);
     } else if (request.action === "mode") {
       const item = requireEnrolment(enrolment), credentials = requireCredentials(index);
       await kernel.operator(credentials, async client => {
@@ -165,7 +288,7 @@ class OperatorActions {
               scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } } : undefined) :
             (row.window ? { operationId, open: false, controlRevision: index.revision + 1 } : undefined);
         });
-        await this.#publishWindow(paseo, client, updated, item.key).catch(() => {});
+        await this.#publishWindow(paseo, client, updated, item.key, { credentials, waiting: () => onWaiting(item.workspaceId) }).catch(() => {});
       });
     } else if (request.action === "apply" && saved) {
       const item = requireEnrolment(enrolment), credentials = requireCredentials(index);
@@ -178,7 +301,9 @@ class OperatorActions {
       const appliedAt = Date.now();
       return { outcome: "pending", followThrough: () =>
         this.#commit(paseo, index, item, credentials, saved, operationId, observedFrom, appliedAt, placements, source, expiresAt)
-          .catch(() => { this.runtime.observer.gap(item, "baseline_commit_unconfirmed"); }) };
+          .catch(error => {
+            this.runtime.observer.gap(item, error instanceof ApprovalEnded ? "operator_approval_ended" : "baseline_commit_unconfirmed");
+          }) };
     } else if (request.action === "diagnostics") {
       const item = requireEnrolment(enrolment), credentials = requireCredentials(index);
       await kernel.operator(credentials, client => this.#scope(client, item));
@@ -192,24 +317,42 @@ class OperatorActions {
     if (session.nodeId !== item.nodeId || !session.scopes.includes(item.swarmId)) throw new Error("The Operator does not control this Swarm.");
   }
 
-  async #publishWindow(paseo: Api, client: KernelClient, index: ControlIndex, key: string) {
+  /** With `approval`, this may wait for the passphrase. If that ends without one, the kernel has no such window. */
+  async #publishWindow(paseo: Api, client: KernelClient, index: ControlIndex, key: string, approval?: Pick<Approval, "credentials" | "waiting">) {
     const item = index.enrolments.find(row => row.key === key)!, pending = item.pendingWindow;
     if (!pending) return;
+    let current = index;
+    const gate: Approval | undefined = approval && { ...approval, index, workspaceId: item.workspaceId, check: async () => {
+      const latest = await this.#latest(paseo, index, key);
+      if (latest.row!.pendingWindow?.operationId !== pending.operationId || latest.row!.workspaceId !== item.workspaceId ||
+          (pending.open && latest.row!.baselineTrusted !== item.baselineTrusted)) {
+        throw new Error("The Swarm changed during the approval.");
+      }
+      current = latest.index;
+    } };
     let window: Enrolment["window"];
-    if (pending.open) {
-      const credentials = requireCredentials(index);
-      const scope = pending.scope && shadowScope.parse(pending.scope);
-      const { window_id, opened_at } = shadowWindowReceipt.parse(await client.request("shadow.window.open", { swarm_id: item.swarmId, observer: credentials.observer,
-        operation_id: pending.operationId, policy_revision: item.baselineRevision, control_revision: pending.controlRevision, mode_revision: item.modeRevision,
-        trust: { host: item.trust?.host ?? "unknown", members_sandboxed: item.trust?.membersSandboxed ?? false, operator_approved_baseline: item.baselineTrusted },
-        ...(pending.observedFrom !== undefined && { observed_from: pending.observedFrom }),
-        ...(scope && { scope }),
-      }));
-      window = { id: window_id, openedAt: opened_at, controlRevision: pending.controlRevision };
-    } else if (item.window) {
-      await client.request("shadow.window.close", { window_id: item.window.id, operation_id: pending.operationId, reason: "shadow_disabled" });
+    try {
+      if (pending.open) {
+        const credentials = requireCredentials(index);
+        const scope = pending.scope && shadowScope.parse(pending.scope);
+        const { window_id, opened_at } = shadowWindowReceipt.parse(await this.#approved(client, "shadow.window.open", { swarm_id: item.swarmId, observer: credentials.observer,
+          operation_id: pending.operationId, policy_revision: item.baselineRevision, control_revision: pending.controlRevision, mode_revision: item.modeRevision,
+          trust: { host: item.trust?.host ?? "unknown", members_sandboxed: item.trust?.membersSandboxed ?? false, operator_approved_baseline: item.baselineTrusted },
+          ...(pending.observedFrom !== undefined && { observed_from: pending.observedFrom }),
+          ...(scope && { scope }),
+        }, gate));
+        window = { id: window_id, openedAt: opened_at, controlRevision: pending.controlRevision };
+      } else if (item.window) {
+        await this.#approved(client, "shadow.window.close", { window_id: item.window.id, operation_id: pending.operationId, reason: "shadow_disabled" }, gate);
+      }
+    } catch (error) {
+      if (error instanceof ApprovalEnded && error.reason !== "stopped") {
+        const { index: latest, row } = await this.#latest(paseo, index, key);
+        if (row!.pendingWindow?.operationId === pending.operationId) await this.#settleWindow(paseo, latest, key, pending.open ? undefined : row!.window);
+      }
+      throw error;
     }
-    await this.#settleWindow(paseo, index, key, window);
+    return this.#settleWindow(paseo, current, key, window);
   }
 
   async #settleWindow(paseo: Api, index: ControlIndex, key: string, window: Enrolment["window"]) {
@@ -226,8 +369,13 @@ class OperatorActions {
     const cursors = new Set<string>();
     let cursor: string | undefined;
     do {
-      const page = shadowWindowPage.parse(await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 50,
-        ...(cursor && { cursor }) }));
+      let listed: Record<string, unknown>;
+      try { listed = await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 50, ...(cursor && { cursor }) }); }
+      catch (error) {
+        if (!needsApproval(error)) throw error;
+        return this.#repeatWindow(paseo, client, index, item);
+      }
+      const page = shadowWindowPage.parse(listed);
       const found = page.windows.find(row => row[receipt] === pending.operationId);
       if (found) {
         const window = pending.open && found.state === "open"
@@ -243,7 +391,19 @@ class OperatorActions {
     return this.#settleWindow(paseo, index, item.key, pending.open ? undefined : item.window);
   }
 
-  async #commit(paseo: Api, index: ControlIndex, item: Enrolment, credentials: NonNullable<ControlIndex["credentials"]>, saved: Saved,
+  /** An Operator with a passphrase needs an approval to list the windows, but not to repeat a request that the kernel carried out. */
+  async #repeatWindow(paseo: Api, client: KernelClient, index: ControlIndex, item: Enrolment) {
+    try {
+      const settled = await this.#publishWindow(paseo, client, index, item.key);
+      this.#ended.delete(item.workspaceId);
+      return settled ?? index;
+    } catch (error) {
+      if (!(error instanceof KernelClientError) || !windowRefusals.includes(error.code)) throw error;
+      return this.#settleWindow(paseo, index, item.key, item.pendingWindow!.open ? undefined : item.window);
+    }
+  }
+
+  async #commit(paseo: Api, index: ControlIndex, item: Enrolment, credentials: Credentials, saved: Saved,
     operationId: string, observedFrom: number, appliedAt: number, placements: AppliedPlacement[], appliedSourceDigest: string | undefined, expiresAt: number) {
     const recordExpiry = async (revision: number) => {
       this.runtime.observer.gap(item, "baseline_expired");
@@ -266,28 +426,54 @@ class OperatorActions {
       if (Date.now() >= expiresAt) { await recordExpiry(pending.revision); return; }
       const params = { swarm_id: item.swarmId, expected_revision: item.baselineRevision,
         digest: saved.sourceDigest, policy: saved.policy, operation_id: operationId };
-      const commit = () => client.request("policy.commit", params);
+      let revision = pending.revision, approved = false;
+      const commit = () => this.#approved(client, "policy.commit", params, { index: pending, credentials, workspaceId: item.workspaceId,
+        check: async () => {
+          const { index: latest, row } = await this.#latest(paseo, pending, item.key);
+          const now = await resolveSaved(paseo, item.workspaceId, true);
+          if (row!.mode !== "shadow" || row!.pendingBaseline?.operationId !== operationId || row!.workspaceId !== item.workspaceId ||
+              now.projectId !== saved.projectId || now.teamId !== saved.teamId || now.policyDigest !== saved.policyDigest) {
+            throw new Error("The effective Policy changed during the approval.");
+          }
+          revision = latest.revision;
+        },
+        approved: () => { approved = true; } });
       const result = await commit().catch(error => {
-        if (Date.now() >= expiresAt || !(error instanceof KernelClientError) ||
+        // The passphrase approved exactly this request, so the first approval's time no longer matters.
+        if ((!approved && Date.now() >= expiresAt) || !(error instanceof KernelClientError) ||
             !["kernel_unavailable", "request_timeout"].includes(error.code)) throw error;
         return commit();
+      }).catch(async error => {
+        if (!(error instanceof ApprovalEnded) || error.reason === "stopped") throw error;
+        // The kernel has no such baseline, so there is nothing to recover.
+        const { index: latest } = await this.#latest(paseo, pending, item.key);
+        await this.runtime.control.update(paseo, latest.revision, { id: operationId, action: "baseline_unapproved", actor: credentials.operator }, next => {
+          const row = next.enrolments.find(row => row.key === item.key)!;
+          if (row.pendingBaseline?.operationId === operationId) row.pendingBaseline = undefined;
+        });
+        throw error;
       });
+      // The window needs an approval too, and the kernel refuses it if it then starts too far in the past.
+      const fromApply = !approved || Date.now() - observedFrom < observedFromMs - approvalWaitMs - 30_000;
       if (result.revision !== item.baselineRevision + 1 || result.policy_digest !== saved.policyDigest) {
         throw new Error("The kernel Policy receipt does not match the approved baseline.");
       }
-      const updated = await this.runtime.control.update(paseo, pending.revision, { id: operationId, action: "apply_baseline", actor: credentials.operator }, next => {
+      const updated = await this.runtime.control.update(paseo, revision, { id: operationId, action: "apply_baseline", actor: credentials.operator }, next => {
         const row = next.enrolments.find(row => row.key === item.key)!;
         row.baselineRevision++;
         row.baselineDigest = saved.policyDigest;
         row.appliedSourceDigest = appliedSourceDigest;
         row.baselineTrusted = true;
         row.pendingBaseline = undefined;
-        row.pendingWindow = { operationId, open: true, observedFrom, controlRevision: pending.revision + 1,
+        row.pendingWindow = { operationId, open: true, ...(fromApply && { observedFrom }), controlRevision: revision + 1,
           scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } };
       });
-      await this.#publishWindow(paseo, client, updated, item.key);
+      await this.#publishWindow(paseo, client, updated, item.key, { credentials });
       const observe = this.runtime.observer.attempt(item, "apply");
-      if (observe) {
+      if (!fromApply) {
+        this.runtime.observer.gap(item, "apply_before_window");
+        this.runtime.observer.fact(item, "snapshot", { provenance: "window_open", placements });
+      } else if (observe) {
         observe("submit", "allow", { candidate_digest: saved.policyDigest, validation: "passed", candidate: saved.policy }, observedFrom);
         observe("outcome", "allow", { candidate_digest: saved.policyDigest, validation: "passed", committed_revision: item.baselineRevision + 1 }, appliedAt);
         this.runtime.observer.fact(item, "snapshot", { provenance: "window_open", placements });
@@ -296,6 +482,7 @@ class OperatorActions {
   }
 
   diagnostics(input: RpcInput<typeof shadowDiagnosticsRpc>, paseo: Api) {
+    this.#assertIdle();
     return this.#serialize(() => this.#diagnostics(input, paseo));
   }
 
@@ -314,8 +501,14 @@ class OperatorActions {
     return this.runtime.kernel.operator(credentials, async client => {
       await this.#scope(client, item);
       const current = item.pendingWindow && !item.primaryFence ? await this.#recoverWindow(paseo, client, snapshot.index, item) : snapshot.index;
-      const windows = shadowWindowPage.parse(await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 10,
-        ...(input.cursor && { cursor: input.cursor }) }));
+      let listed: Record<string, unknown>;
+      try { listed = await client.request("shadow.windows", { swarm_id: item.swarmId, limit: 10, ...(input.cursor && { cursor: input.cursor }) }); }
+      catch (error) {
+        if (!needsApproval(error)) throw error;
+        return { localDrops: this.runtime.observer.counters(item.key), approval: await this.#readApproval(current, credentials, item) };
+      }
+      await this.#forgetRead(item.key);
+      const windows = shadowWindowPage.parse(listed);
       const windowId = input.windowId ?? current.enrolments.find(row => row.key === item.key)?.window?.id;
       const report = windowId ? shadowReport.parse(await client.request("shadow.report", { swarm_id: item.swarmId, window_id: windowId })) : undefined;
       return { windows, report, localDrops: this.runtime.observer.counters(item.key),
@@ -323,7 +516,28 @@ class OperatorActions {
     });
   }
 
+  async #forgetRead(key: string) {
+    const read = this.#reads.get(key);
+    this.#reads.delete(key);
+    await read?.discard();
+  }
+
+  /** One approval covers every Shadow read of the Swarm for its lifetime, so nothing waits for it. The panel asks again. */
+  async #readApproval(index: ControlIndex, credentials: Credentials, item: Enrolment) {
+    let read = this.#reads.get(item.key);
+    // After a restart, the kernel no longer knows an approval that has a receipt.
+    if (!read || read.expiresAt <= Date.now() || await read.granted().catch(() => true)) {
+      await this.#forgetRead(item.key);
+      const { paths } = this.runtime.control;
+      read = await requestApproval({ directory: paths.approvals, kernelHome: paths.kernel, binary: index.binary?.path },
+        { operator: credentials.operator, kind: "read", method: "shadow.windows", params: { swarm_id: item.swarmId } });
+      this.#reads.set(item.key, read);
+    }
+    return { command: read.command, expiresAt: read.expiresAt };
+  }
+
   stages(input: RpcInput<typeof shadowStagesRpc>, paseo: Api) {
+    this.#assertIdle();
     return this.#serialize(async () => {
       const { credentials, item } = await this.#diagnosticsContext(input, paseo);
       const { workspaceId, continuation, windowId, ...filters } = input;
@@ -336,7 +550,9 @@ class OperatorActions {
     });
   }
 
-  recover(paseo: Api) {
+  async recover(paseo: Api) {
+    // The host refresh waits for this.
+    if (this.#waiting) return;
     return this.#serialize(async () => {
       const snapshot = this.runtime.control.snapshot();
       if (snapshot.state !== "ready" || !snapshot.index.credentials) return;
@@ -344,12 +560,30 @@ class OperatorActions {
       const item = index.enrolments.find(row => !row.retired && !row.primaryFence && (row.pendingBaseline || row.pendingWindow));
       if (!item) return;
       const credentials = requireCredentials(index);
+      const interrupted = await interruptedApproval(this.runtime.control.paths.approvals, (item.pendingWindow ?? item.pendingBaseline)!.operationId);
       await this.runtime.kernel.operator(credentials, async client => {
         await this.#scope(client, item);
-        if (item.pendingWindow) { await this.#recoverWindow(paseo, client, index, item); return; }
+        if (item.pendingWindow) {
+          await this.#recoverWindow(paseo, client, index, item);
+          await interrupted?.discard();
+          return;
+        }
         const baseline = item.pendingBaseline;
-        if (!baseline || item.mode !== "shadow") return;
-        const committed = await client.request("policy.get", { swarm_id: item.swarmId });
+        if (!baseline || (item.mode !== "shadow" && !interrupted)) return;
+        const committed = await client.request("policy.get", { swarm_id: item.swarmId }).catch((error): Record<string, unknown> => {
+          // Before its first baseline, the kernel has no policy to return.
+          if (interrupted && !item.baselineRevision && error instanceof KernelClientError && error.code === "not_found") return { revision: 0 };
+          throw error;
+        });
+        if (interrupted && committed.revision === item.baselineRevision) {
+          await this.runtime.control.update(paseo, index.revision, { id: baseline.operationId, action: "baseline_unapproved", actor: credentials.operator }, next => {
+            next.enrolments.find(row => row.key === item.key)!.pendingBaseline = undefined;
+          });
+          await interrupted.discard();
+          this.runtime.observer.gap(item, "operator_approval_ended");
+          return;
+        }
+        if (item.mode !== "shadow") return;
         if (committed.revision !== item.baselineRevision + 1 || committed.digest !== baseline.sourceDigest ||
             committed.policy_digest !== baseline.policyDigest) return;
         const saved = await resolveSaved(paseo, item.workspaceId, true);
@@ -406,10 +640,12 @@ export async function shadowState({ workspaceId }: RpcInput<typeof shadowStateRp
   return { supported, mode: snapshot?.state === "unavailable" ? "unavailable" as const : item?.mode ?? "off" as const,
     enrolled: !!item, baseline: !!item?.baselineTrusted, window: !!item?.window, configured: !!index?.binary,
     baselineExpired: item?.baselineIssue === "baseline_expired" || (!!item && !!runtime?.observer.counters(item.key).baseline_expired && !item.baselineTrusted),
-    credentials: !!index?.credentials, ...runtime?.observer.health() ?? { connection: "idle" } };
+    credentials: !!index?.credentials, ...runtime?.observer.health() ?? { connection: "idle" },
+    approval: runtime && operators.get(runtime)?.approval(workspaceId) };
 }
 
 export const prepareShadow = (input: RpcInput<typeof shadowPrepareRpc>, { paseo }: PluginHandlerContext) => actions(paseo).prepare(input, paseo);
 export const consumeShadow = (input: RpcInput<typeof shadowConsumeRpc>, context: PluginHandlerContext) => actions(context.paseo).consume(input, context);
 export const shadowDiagnostics = (input: RpcInput<typeof shadowDiagnosticsRpc>, { paseo }: PluginHandlerContext) => actions(paseo).diagnostics(input, paseo);
 export const shadowStages = (input: RpcInput<typeof shadowStagesRpc>, { paseo }: PluginHandlerContext) => actions(paseo).stages(input, paseo);
+export const cancelShadowApproval = (input: RpcInput<typeof shadowCancelRpc>, { paseo }: PluginHandlerContext) => actions(paseo).cancel(input);

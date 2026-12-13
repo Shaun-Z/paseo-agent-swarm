@@ -48,9 +48,18 @@ export const shadowAction = z.discriminatedUnion("action", [
 ]);
 export type ShadowAction = z.infer<typeof shadowAction>;
 
+/** What the panel shows about a kernel request that needs the Operator's passphrase. */
+const passphraseApproval = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("waiting"), id: z.uuid(), method: z.string(), command: z.string(), expiresAt: z.number() }),
+  // One approval at a time waits on the host. This one belongs to another Workspace.
+  z.strictObject({ state: z.literal("elsewhere") }),
+  z.strictObject({ state: z.enum(["expired", "cancelled", "too_large", "failed"]) }),
+]);
+
 export const shadowStateRpc = defineRpc({ name: "shadow.state", input: z.strictObject({ workspaceId }), output: z.object({
   supported: z.boolean(), mode: z.enum(["off", "shadow", "unavailable"]), enrolled: z.boolean(), baseline: z.boolean(), window: z.boolean(),
   configured: z.boolean(), credentials: z.boolean(), connection: z.string(), lastReceipt: z.number().optional(), baselineExpired: z.boolean(),
+  approval: passphraseApproval.optional(),
 }) });
 
 export const shadowPrepareRpc = defineRpc({ name: "shadow.operator.prepare", input: z.strictObject({ action: shadowAction, commitment: continuation }),
@@ -58,13 +67,19 @@ export const shadowPrepareRpc = defineRpc({ name: "shadow.operator.prepare", inp
 });
 
 export const shadowConsumeRpc = defineRpc({ name: "shadow.operator.consume", input: z.strictObject({ operationId: z.uuid(), continuation }),
-  output: z.object({ viewExpiresAt: z.number().optional(), outcome: z.enum(["complete", "starting", "pending"]) }),
+  output: z.object({ viewExpiresAt: z.number().optional(), outcome: z.enum(["complete", "starting", "pending", "approval"]) }),
+});
+
+export const shadowCancelRpc = defineRpc({ name: "shadow.operator.cancel", input: z.strictObject({ workspaceId, id: z.uuid() }),
+  output: z.object({ cancelled: z.boolean() }),
 });
 
 export const shadowDiagnosticsRpc = defineRpc({ name: "shadow.operator.diagnostics", input: z.strictObject({ workspaceId, continuation,
   windowId: windowId.optional(), cursor: cursor.optional(),
-}), output: z.object({ windows: shadowWindowPage, report: shadowReport.optional(), localDrops: z.record(identifier, number),
+}), output: z.object({ windows: shadowWindowPage.optional(), report: shadowReport.optional(), localDrops: z.record(identifier, number),
   instrumented: number.optional(),
+  /** The kernel shows its records only after this command. Then ask again. */
+  approval: z.strictObject({ command: z.string(), expiresAt: z.number() }).optional(),
 }) });
 
 export const shadowClassifications = ["match", "expected_difference", "mismatch", "incomplete", "recorded_only"] as const;

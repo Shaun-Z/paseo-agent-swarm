@@ -4,7 +4,7 @@ import { useRpc, useTranslation, type PluginWorkspacePanelProps } from "@getpase
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useQuery } from "@tanstack/react-query";
-import { shadowClassifications, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowOperations, shadowPrepareRpc,
+import { shadowCancelRpc, shadowClassifications, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowOperations, shadowPrepareRpc,
   shadowStagesRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
 import { messages } from "./i18n";
 import { Button, styles } from "./ui";
@@ -24,7 +24,7 @@ export function ShadowPanel(props: PluginWorkspacePanelProps) {
 function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps) {
   const { t } = useTranslation(messages);
   const s = styles(theme.colors, true);
-  const read = useRpc(shadowStateRpc), prepare = useRpc(shadowPrepareRpc), consume = useRpc(shadowConsumeRpc), diagnostics = useRpc(shadowDiagnosticsRpc);
+  const read = useRpc(shadowStateRpc), prepare = useRpc(shadowPrepareRpc), consume = useRpc(shadowConsumeRpc), diagnostics = useRpc(shadowDiagnosticsRpc), cancel = useRpc(shadowCancelRpc);
   const state = useQuery({ queryKey: ["shadow-state", workspaceId], queryFn: () => read({ workspaceId }), refetchInterval: 5_000, retry: false });
   const [binary, setBinary] = useState("");
   const [pin, setPin] = useState("");
@@ -62,7 +62,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
     if (!pending) return;
     const result = await consume({ operationId: pending.operationId, continuation: pending.continuation });
     setPending(undefined);
-    if (result.outcome !== "complete") setNotice(result.outcome);
+    if (result.outcome === "starting" || result.outcome === "pending") setNotice(result.outcome);
     if (result.viewExpiresAt !== undefined) {
       setInspectRow(undefined);
       setView({ until: result.viewExpiresAt, continuation: pending.continuation });
@@ -76,11 +76,13 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
   });
 
   const current = state.data;
+  const approval = current?.approval;
+  const held = approval?.state === "waiting" || approval?.state === "elsewhere";
   const windows = page?.windows;
   const report = page?.report;
   const proofReady = proofAvailable();
   const action = (label: string, request: ShadowAction, disabled = false) => <Button s={s} label={label}
-    onPress={() => begin(request)} disabled={busy || disabled || !proofReady} secondary />;
+    onPress={() => begin(request)} disabled={busy || held || disabled || !proofReady} secondary />;
   const operationsWithPairs = new Set(report?.rows.filter(row => !row.counts.no_evidence).map(row => row.operation));
   const eligible = !!report && report.window.baseline_trusted && report.window.trust.operator_approved_baseline &&
     !report.window.control_rollback && report.window.state !== "discarded" && !!report.window.captures?.length &&
@@ -99,7 +101,21 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
       {notice && <Text style={s.muted}>{t(notice === "pending" ? "shadow.awaitingWindow" : "shadow.starting")}</Text>}
       {!proofReady && <Text style={s.muted}>{t("shadow.proofUnavailable")}</Text>}
       {error && <Text style={s.danger}>{t("shadow.error")}</Text>}
+      {approval?.state === "elsewhere" && <Text style={s.muted}>{t("shadow.passphraseElsewhere")}</Text>}
+      {approval && approval.state !== "waiting" && approval.state !== "elsewhere" && <>
+        <Text style={s.danger}>{t(`shadow.passphraseEnded.${approval.state}`)}</Text>
+        {current?.mode === "shadow" && current.baseline && !current.window && <Text style={s.text}>{t("shadow.passphraseWindow")}</Text>}
+      </>}
     </View>
+    {approval?.state === "waiting" && <View style={s.card}>
+      <Text style={s.title}>{t("shadow.passphrase")}</Text>
+      <Text style={s.text}>{t("shadow.passphraseHelp", { method: approval.method, time: new Date(approval.expiresAt).toLocaleTimeString() })}</Text>
+      <Text selectable style={s.text}>{approval.command}</Text>
+      <Button s={s} label={t("shadow.cancel")} disabled={busy} secondary onPress={() => void run(async () => {
+        await cancel({ workspaceId, id: approval.id });
+        await state.refetch();
+      })} />
+    </View>}
     <View style={s.card}>
       <TextInput accessibilityLabel={t("shadow.binary")} placeholder={t("shadow.binary")} value={binary} onChangeText={setBinary}
         autoCapitalize="none" style={s.input} placeholderTextColor={theme.colors.foregroundMuted} />
@@ -140,6 +156,11 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
     </View>}
     {view && <View style={s.card}>
       <Text style={s.title}>{t("shadow.windows")}</Text>
+      {page?.approval && <>
+        <Text style={s.text}>{t("shadow.passphraseRead")}</Text>
+        <Text selectable style={s.text}>{page.approval.command}</Text>
+        <Button s={s} label={t("shadow.passphraseCheck")} disabled={busy} onPress={() => inspect()} />
+      </>}
       {windows?.windows.map(window => <Button key={window.window_id} s={s} label={`${new Date(window.opened_at).toLocaleString()} · ${window.state}`}
         onPress={() => inspect(window.window_id)} disabled={busy} secondary />)}
       {!!windows?.next_cursor && <Button s={s} label={t("shadow.more")} onPress={() => inspect(undefined, windows.next_cursor)} disabled={busy} secondary />}
@@ -157,6 +178,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
         {report.window.captures?.filter(run => !!run.ordinal_duplicates).map(run => <Text key={run.run_id} style={s.muted}>
           {t("shadow.duplicates", { count: run.ordinal_duplicates ?? 0 })}
         </Text>)}
+        {report.gaps.some(gap => gap.reason === "apply_before_window") && <Text style={s.danger}>{t("shadow.applyUncovered")}</Text>}
         {report.window.captures_truncated && <Text style={s.muted}>{t("shadow.truncated")}</Text>}
         {report.rows.map(({ operation, stage, counts }) => <View key={`${operation}:${stage}`} style={s.card}>
           <Text style={s.text}>{operation} · {stage}</Text>

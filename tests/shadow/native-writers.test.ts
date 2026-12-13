@@ -63,6 +63,7 @@ const unguardedRpcs: Record<string, string> = {
   "shadow.state": READ_ONLY,
   "shadow.operator.prepare": SHADOW,
   "shadow.operator.consume": SHADOW,
+  "shadow.operator.cancel": SHADOW,
   "shadow.operator.diagnostics": READ_ONLY,
   "shadow.operator.stages": READ_ONLY,
 };

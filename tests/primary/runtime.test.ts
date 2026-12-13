@@ -271,7 +271,8 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
       return Promise.all(files.map(async file => ({ file, bytes: await readFile(join(directory, file), "utf8") })));
     }));
     const before = await generationEvidence();
-    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject({ reason: "kernel_unavailable" });
+    await expect(resetResearchMember(input, x.f.ctx, x.runtime())).rejects.toMatchObject(failure === "auth-refused"
+      ? { reason: "credential_rejected", message: expect.stringContaining("the operator token") } : { reason: "kernel_unavailable" });
     expect(await generationEvidence()).toEqual(before);
     expect(peer.received).toHaveLength(1);
     expect(peer.received[0]!.frames.map(frame => frame.method)).toEqual(frames);
@@ -786,6 +787,20 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     refuse();
     await x.later();
     expect(x.lines).toEqual([`Swarm ${swarmId}: kernel delivery not started (kernel_unavailable)`]);
+    expect(x.start).not.toHaveBeenCalled();
+    await x.later();
+    expect(x.start).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["unauthenticated", "credential_rejected"], ["not_found", "foreign_operator"],
+  ] as const)("names a kernel that refuses the Operator (%s)", async (code, reason) => {
+    const x = await loopFixture();
+    const refused = new KernelClientError(code, "fixture refusal");
+    if (code === "unauthenticated") x.open.mockRejectedValueOnce(refused);
+    else x.request.mockRejectedValueOnce(refused);
+    await x.pass();
+    expect(x.lines).toContain(`Swarm ${swarmId}: kernel delivery not started (${reason})`);
     expect(x.start).not.toHaveBeenCalled();
     await x.later();
     expect(x.start).toHaveBeenCalledOnce();

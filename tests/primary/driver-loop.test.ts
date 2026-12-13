@@ -15,7 +15,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import { ManagedPrimary } from "../../server/primary/managed";
 import type { NativeMessageOutcome } from "../../server/primary/message-executor";
 import { deferred } from "../fixtures/async";
-import { fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
+import { fakeKernel, nodeId, principal, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
 import { reconcileDelivery, reconcileIntent, reportDelivery, reportIntent } from "./delivery-rules";
 import { enrolmentFixture } from "./enrolment-fixture";
 
@@ -51,6 +51,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   const requests: RequestFrame[] = [];
   let attached: { socket: { destroy(): unknown }; event(name: string): void } | undefined;
   let offline = false;
+  let rejected: "operator" | "driver" | undefined;
   let lost: string | undefined;
   let lostAnswer: string | undefined;
   const admitted = new Map<unknown, number>();
@@ -76,6 +77,11 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
       if (offline) return connection.socket.destroy();
       connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0], {
         version: "0.3", capabilities: [...frame.params.capabilities as string[]].sort() }) });
+    },
+    auth(frame, connection) {
+      const role = connection.frames[0]!.params.role as "operator" | "driver";
+      connection.reply({ id: frame.id, ...(role === rejected ? { error: { code: "unauthenticated", message: "Fixture refusal" } }
+        : { result: principal(role) }) });
     },
     request(frame, connection) {
       requests.push(frame);
@@ -218,7 +224,8 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
     requeue: (index: number) => Object.assign(messages.get(id("dlv", index))!, { state: "queued", closed: true }),
     event: () => attached!.event("delivery.available"),
     disconnect() { attached?.socket.destroy(); },
-    setOffline(value: boolean) { offline = value; } };
+    setOffline(value: boolean) { offline = value; },
+    reject(role?: "operator" | "driver") { rejected = role; } };
 }
 
 it("delivers what is queued, then rests without reading any session until the kernel has news", slow, async () => {
@@ -258,6 +265,17 @@ it("waits while the kernel is away, says so once, and goes on after it returns",
   await until(() => expect(x.states()).toEqual(["handed_off"]));
   expect(x.log.filter(line => line.includes("(kernel_unavailable)"))).toHaveLength(1);
   expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it.each(["operator", "driver"] as const)("names a rejected %s token instead of a missing kernel, and goes on with a new one", slow, async role => {
+  const x = await fixture({ count: 1 });
+  x.reject(role);
+  x.serve();
+  await x.reached("blocked", "credential_rejected");
+  expect(x.log.at(-1)).toContain(`(credential_rejected): ${role} token`);
+  expect(x.requests).toEqual([]);
+  x.reject();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
 });
 
 it("goes on after one unclear message, and sends it again only after the human's requeue", slow, async () => {

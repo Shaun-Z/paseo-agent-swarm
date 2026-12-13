@@ -1,6 +1,6 @@
 import type { KernelClient, KernelV03Connection, KernelV03Params, KernelV03Result } from "../kernel-client";
 import { KernelClientError } from "../kernel-client";
-import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./attachment";
+import { AttachmentManager, CredentialRejected, EffectsBlocked, openAs, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
 import type { DrainHost } from "./drain";
 import type { EffectGate } from "./effect-gate";
@@ -29,7 +29,7 @@ const maximumRetryMs = 30_000;
 const sendRetryMs = 250;
 /** These do not pass with time alone. */
 const blocking = new Set(["pending_effect", "outcome_unknown", "unresolved_effect", "fence_changed", "authority_changed", "stale_worker",
-  "invalid_driver_connection", "release_pending", "release_owner_unknown"]);
+  "invalid_driver_connection", "credential_rejected", "release_pending", "release_owner_unknown"]);
 
 function reasonOf(error: unknown) {
   if (error instanceof EffectsBlocked) return error.reason;
@@ -190,7 +190,8 @@ export class DriverLoop {
         const reason = reasonOf(error);
         if (this.#stopping) return;
         // An unexpected error has no reason of its own, so the log has to name it.
-        this.#pause(reason, reason === "driver_loop_failed" && error instanceof Error ? error.message : undefined);
+        this.#pause(reason, error instanceof CredentialRejected ? `${error.role} token`
+          : reason === "driver_loop_failed" && error instanceof Error ? error.message : undefined);
         // A newer worker has the Swarm now. This one must never take it back.
         if (reason === "stale_worker") return this.#rest(Infinity, false);
       }
@@ -213,7 +214,7 @@ export class DriverLoop {
     };
     try {
       if (this.#stopping) return;
-      const [operator, driver] = [await clients.operator.openV03(), await clients.driver.openV03()];
+      const [operator, driver] = [await openAs("operator", clients.operator), await openAs("driver", clients.driver)];
       const { capabilities } = driver.session;
       if (capabilities.includes("idempotent_deliver") || capabilities.includes("idempotent_lifecycle")) {
         // The kernel would queue an uncertain item again, and this loop would send it a second time.

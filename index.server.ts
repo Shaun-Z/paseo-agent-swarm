@@ -26,8 +26,8 @@ import { removeGeneratedMember } from "./server/swarm-spawn";
 import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTeamConcurrency } from "./server/team-messenger";
 import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
 import { PrimaryRuntime, primarySettings } from "./server/primary/runtime";
-import { consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
-import { shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
+import { cancelShadowApproval, consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
+import { shadowCancelRpc, shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(server: PluginServerContext) {
@@ -36,6 +36,7 @@ export default function contribute(server: PluginServerContext) {
   // These RPCs enforce host approval themselves. Agent tools receive only the observation sink.
   server.handle(shadowPrepareRpc, prepareShadow);
   server.handle(shadowConsumeRpc, consumeShadow);
+  server.handle(shadowCancelRpc, cancelShadowApproval);
   server.handle(shadowDiagnosticsRpc, shadowDiagnostics);
   server.handle(shadowStagesRpc, shadowStages);
   server.handle(researchCreateDraftReadRpc, readCreateDraft);

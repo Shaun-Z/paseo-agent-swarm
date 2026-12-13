@@ -91,6 +91,10 @@ export class KernelHarness {
     return this.#credential(["create", "--kind", "driver", "--operator", operator.principalId], "drv");
   }
 
+  createObserver(operator: Credential) {
+    return this.#credential(["create", "--kind", "observer", "--operator", operator.principalId], "obs");
+  }
+
   rotateDriver(driver: Credential) {
     return this.#credential(["rotate", "--id", driver.principalId], "drv");
   }
@@ -106,7 +110,7 @@ export class KernelHarness {
     return JSON.parse(stdout) as unknown;
   }
 
-  async #credential(args: readonly string[], prefix: "op" | "drv"): Promise<Credential> {
+  async #credential(args: readonly string[], prefix: "op" | "drv" | "obs"): Promise<Credential> {
     const tokenFile = join(this.home, `credential-${randomUUID()}.token`);
     try {
       const { stdout } = await exec(this.binary, ["--home", this.home, "principal", ...args, "--token-file", tokenFile], {

@@ -19,6 +19,8 @@ export class ShadowRuntime {
   readonly kernel: KernelAccess;
   readonly observer: ObserverQueue;
   readonly protection: ReturnType<typeof createProtectedPaths>;
+  readonly #stopping = new AbortController();
+  readonly stopping = this.#stopping.signal;
   #timer?: NodeJS.Timeout;
   #closed = false;
   #paseo?: Api;
@@ -89,6 +91,7 @@ export class ShadowRuntime {
   async close() {
     if (this.#closed) return;
     this.#closed = true;
+    this.#stopping.abort();
     if (this.#timer) clearTimeout(this.#timer);
     this.kernel.close();
     this.protection.close();

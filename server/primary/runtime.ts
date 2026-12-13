@@ -11,7 +11,7 @@ import { checkKernelBinary } from "../shadow/kernel";
 import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/native-guard";
 import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
-import { EffectsBlocked } from "./attachment";
+import { CredentialRejected, EffectsBlocked, openAs } from "./attachment";
 import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
 import { processIdentity } from "./effect-release";
@@ -75,6 +75,8 @@ const unavailableMessages = {
   generation_mismatch: "The kernel-primary worker generation cannot be verified.",
   revision_mismatch: "The kernel-primary authority or placement has changed.",
   kernel_unavailable: "The kernel is unavailable.",
+  credential_rejected: "The kernel runs, but it rejected a saved token. The token was replaced or its principal was revoked.",
+  foreign_operator: "The kernel does not let this Operator control the Swarm.",
   unsupported_version: "Kernel-primary requires protocol 0.3.",
   reset_not_wired: "Kernel-primary Reset is unavailable.",
   transition_not_wired: "Switching Swarm authority is unavailable.",
@@ -166,7 +168,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       if (!host || host.target.workspaceRef !== workspaceId) throw new PrimaryUnavailable("reset_not_wired");
       return this.#withoutLoop(trusted, async operations => {
         const driver = await this.#driver(trusted, paseo);
-        try { return await operations.reset(connection, await driver.openV03(), worker, memberId, host); }
+        try { return await operations.reset(connection, await openAs("driver", driver), worker, memberId, host); }
         finally { driver.close(); }
       });
     });
@@ -656,10 +658,13 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const token = await this.#credentials({ ...this.paths, kernel: kernelHome }, paseo, binaryPath, binarySha256, operatorTokenPath);
     const client = new KernelClient({ kernelHome, role: "operator", token, versions: ["0.3"], expectedNodeId: scope.nodeId });
     try {
-      const connection = await client.openV03();
+      const connection = await openAs("operator", client);
       if (connection.session.version !== "0.3") throw new PrimaryUnavailable("unsupported_version");
       if (connection.session.nodeId !== scope.nodeId) throw new PrimaryUnavailable("node_mismatch");
-      const authority = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId });
+      const authority = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId }).catch(error => {
+        // The kernel answers the same for a Swarm of another Operator and for one that it does not have.
+        throw error instanceof KernelClientError && error.code === "not_found" ? new PrimaryUnavailable("foreign_operator") : error;
+      });
       const current = authority.record;
       if (record) {
         if (current.transition) throw new PrimaryUnavailable("transition_in_progress");
@@ -690,6 +695,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
       }
       return await work({ connection, connect: () => client.openV03(), fence, worker, values, paths: this.paths });
     } catch (error) {
+      if (error instanceof CredentialRejected) {
+        this.log(`Swarm ${scope.swarmId}: kernel access failed: the kernel rejected the ${error.role} token`);
+        throw new PrimaryUnavailable("credential_rejected", ` Rejected: the ${error.role} token.`);
+      }
       if (error instanceof PrimaryUnavailable || (!switched && error instanceof EffectsBlocked)) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
       // The caller only learns that the kernel is unavailable. Without the cause, a person would look for a fault in the kernel.

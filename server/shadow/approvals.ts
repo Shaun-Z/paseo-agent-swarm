@@ -1,6 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { shellQuote } from "./kernel-approval";
 import type { ShadowPaths } from "./paths";
 import { privateDirectory, privateRead, privateWrite } from "./private-files";
 
@@ -10,7 +11,6 @@ const APPROVAL_TTL_MS = 5 * 60_000;
 const VIEW_TTL_MS = 15 * 60_000;
 const RETENTION_MS = 30 * 24 * 60 * 60_000;
 const fingerprint = (value: string) => createHash("sha256").update(value).digest("hex");
-const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 type BoundAction<T> = {
   payload: T;

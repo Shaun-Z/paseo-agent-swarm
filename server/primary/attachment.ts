@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { KernelClientError, type KernelV03Connection, type KernelV03Method, type KernelV03Params, type KernelV03Result } from "../kernel-client";
+import { type KernelClient, KernelClientError, type KernelV03Connection, type KernelV03Method, type KernelV03Params, type KernelV03Result } from "../kernel-client";
 import type { DrainPermit } from "./drain-permit";
 import type { WorkerGeneration } from "./generation";
 
@@ -20,6 +20,17 @@ export class EffectsBlocked extends Error {
   constructor(readonly reason: string) {
     super("The worker cannot start a native effect.");
   }
+}
+
+/** The kernel runs, but it refused the token of one role. */
+export class CredentialRejected extends EffectsBlocked {
+  constructor(readonly role: "operator" | "driver") { super("credential_rejected"); }
+}
+
+export function openAs(role: CredentialRejected["role"], client: Pick<KernelClient, "openV03">) {
+  return client.openV03().catch(error => {
+    throw error instanceof KernelClientError && error.code === "unauthenticated" ? new CredentialRejected(role) : error;
+  });
 }
 
 function refusal(error: unknown) {

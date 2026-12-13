@@ -2,6 +2,13 @@
 
 export const en = {
   shadow: {
+    "passphrase": "Passphrase needed",
+    "passphraseHelp": "Run this command in a terminal on the daemon host and enter the Operator passphrase. It approves only the request {{method}}. This goes on by itself afterwards. Waiting until {{time}}.",
+    "passphraseRead": "This Operator has a passphrase. Run this command in a terminal on the daemon host to read the comparison records for 15 minutes, then check again.",
+    "passphraseCheck": "Check again",
+    "passphraseElsewhere": "A passphrase approval for another Workspace is waiting. Finish or cancel it there first.",
+    "passphraseWindow": "No comparison window is open. Turn shadow off and on again to ask for one.",
+    "passphraseEnded": {"expired": "Nobody approved the request in time. The kernel did not carry it out.", "cancelled": "The approval was cancelled. The kernel did not carry out the request.", "too_large": "The request is too large to be approved with a passphrase. The kernel did not carry it out.", "failed": "The approved request did not complete. Check the saved Swarm and the kernel, then start the action again."},
     "baselineExpired": "The Apply approval expired before the kernel could commit the baseline. Approve Apply again.",
     "lastReceipt": "Last kernel receipt {{time}}",
     "attestation": "All members sandboxed {{sandbox}} · Operator-approved baseline {{operator}} · comparator {{version}}",
@@ -43,6 +50,7 @@ export const en = {
     "ineligible": "This window is incomplete or ineligible as evidence.",
     "bypass": "Native sends bypass capture. Total bypass volume is unknown.",
     "capture": "Capture {{count}} · ordinals {{min}}–{{max}} · gaps {{gaps}}",
+    "applyUncovered": "This window opened after the approved Apply. The report does not cover that Apply.",
     "counts": "Paired {{paired}} · matches {{match}} · expected differences {{expected_difference}} · mismatches {{mismatch}} · incomplete {{incomplete}} · missing {{missing}} · late {{late}} · expired {{expired}} · dropped {{dropped}} · recorded only {{recorded_only}}",
     "localDrop": "Host drop {{reason}} · {{count}}",
     "closeView": "Close diagnostics",
@@ -720,6 +728,13 @@ type Shape<T> = { readonly [K in keyof T]: T[K] extends string ? string : Shape<
 
 export const ko: Shape<typeof en> = {
   shadow: {
+    "passphrase": "암호 문구 필요",
+    "passphraseHelp": "데몬 호스트의 터미널에서 이 명령을 실행하고 운영자 암호 문구를 입력하세요. {{method}} 요청만 승인합니다. 승인하면 자동으로 계속됩니다. {{time}}까지 기다립니다.",
+    "passphraseRead": "이 운영자에게는 암호 문구가 있습니다. 데몬 호스트의 터미널에서 이 명령을 실행하면 15분 동안 비교 기록을 읽을 수 있습니다. 실행한 후 다시 확인하세요.",
+    "passphraseCheck": "다시 확인",
+    "passphraseElsewhere": "다른 워크스페이스의 암호 문구 승인이 대기 중입니다. 먼저 그곳에서 완료하거나 취소하세요.",
+    "passphraseWindow": "열린 비교 구간이 없습니다. 다시 요청하려면 섀도를 껐다가 켜세요.",
+    "passphraseEnded": {"expired": "제시간에 요청이 승인되지 않았습니다. 커널은 요청을 실행하지 않았습니다.", "cancelled": "승인이 취소되었습니다. 커널은 요청을 실행하지 않았습니다.", "too_large": "요청이 너무 커서 암호 문구로 승인할 수 없습니다. 커널은 요청을 실행하지 않았습니다.", "failed": "승인된 요청을 완료하지 못했습니다. 저장된 스웜과 커널을 확인한 후 작업을 다시 시작하세요."},
     "baselineExpired": "커널이 기준 정책을 확정하기 전에 적용 승인이 만료되었습니다. 적용을 다시 승인하세요.",
     "lastReceipt": "마지막 커널 응답 {{time}}",
     "attestation": "모든 멤버에 샌드박스 적용 {{sandbox}} · 운영자 승인 기준 {{operator}} · 비교기 {{version}}",
@@ -761,6 +776,7 @@ export const ko: Shape<typeof en> = {
     "ineligible": "이 비교 구간은 불완전하거나 증거로 사용할 수 없습니다.",
     "bypass": "기본 메시지는 관측을 우회합니다. 우회한 전체 메시지 수는 알 수 없습니다.",
     "capture": "수집 {{count}} · 순번 {{min}}–{{max}} · 누락 {{gaps}}",
+    "applyUncovered": "이 구간은 승인된 적용 이후에 열렸습니다. 이 보고서에는 해당 적용이 포함되지 않습니다.",
     "counts": "비교 {{paired}} · 일치 {{match}} · 예상 차이 {{expected_difference}} · 불일치 {{mismatch}} · 불완전 {{incomplete}} · 누락 {{missing}} · 지연 {{late}} · 만료 {{expired}} · 폐기 {{dropped}} · 기록만 함 {{recorded_only}}",
     "localDrop": "호스트 폐기 {{reason}} · {{count}}",
     "closeView": "진단 닫기",
@@ -1432,6 +1448,13 @@ export const ko: Shape<typeof en> = {
 
 export const ja: Shape<typeof en> = {
   shadow: {
+    "passphrase": "パスフレーズが必要です",
+    "passphraseHelp": "デーモンホストの端末でこのコマンドを実行し、オペレーターのパスフレーズを入力してください。承認されるのは {{method}} のリクエストだけです。承認後は自動的に続行します。{{time}} まで待機します。",
+    "passphraseRead": "このオペレーターにはパスフレーズが設定されています。デーモンホストの端末でこのコマンドを実行すると、比較記録を 15 分間読み取れます。実行後にもう一度確認してください。",
+    "passphraseCheck": "もう一度確認",
+    "passphraseElsewhere": "別のワークスペースのパスフレーズ承認が待機中です。先にそちらで完了またはキャンセルしてください。",
+    "passphraseWindow": "開いている比較期間がありません。もう一度要求するには、シャドウを無効にしてから有効にしてください。",
+    "passphraseEnded": {"expired": "時間内にリクエストが承認されませんでした。カーネルはリクエストを実行していません。", "cancelled": "承認はキャンセルされました。カーネルはリクエストを実行していません。", "too_large": "リクエストが大きすぎるため、パスフレーズで承認できません。カーネルはリクエストを実行していません。", "failed": "承認されたリクエストは完了しませんでした。保存済みのスウォームとカーネルを確認してから、操作をやり直してください。"},
     "baselineExpired": "カーネルがベースラインを確定する前に Apply の承認期限が切れました。もう一度承認してください。",
     "lastReceipt": "カーネルの最終応答 {{time}}",
     "attestation": "全メンバーがサンドボックス内 {{sandbox}} · オペレーター承認済みベースライン {{operator}} · 比較器 {{version}}",
@@ -1473,6 +1496,7 @@ export const ja: Shape<typeof en> = {
     "ineligible": "この期間は不完全か、証拠として使用できません。",
     "bypass": "ネイティブ送信は観測を経由しません。迂回した総件数は不明です。",
     "capture": "取得 {{count}} · 順序 {{min}}–{{max}} · 欠落 {{gaps}}",
+    "applyUncovered": "この区間は承認された適用の後に開かれました。このレポートにその適用は含まれません。",
     "counts": "比較 {{paired}} · 一致 {{match}} · 想定内の差 {{expected_difference}} · 不一致 {{mismatch}} · 不完全 {{incomplete}} · 欠落 {{missing}} · 遅延 {{late}} · 期限切れ {{expired}} · 破棄 {{dropped}} · 記録のみ {{recorded_only}}",
     "localDrop": "ホストで破棄 {{reason}} · {{count}}",
     "closeView": "診断を閉じる",
@@ -2144,6 +2168,13 @@ export const ja: Shape<typeof en> = {
 
 export const zh: Shape<typeof en> = {
   shadow: {
+    "passphrase": "需要口令",
+    "passphraseHelp": "请在守护进程主机的终端中运行此命令，并输入操作员口令。它只批准 {{method}} 这一个请求。批准后会自动继续。等待至 {{time}}。",
+    "passphraseRead": "此操作员设有口令。请在守护进程主机的终端中运行此命令，即可在 15 分钟内读取比较记录，然后重新检查。",
+    "passphraseCheck": "重新检查",
+    "passphraseElsewhere": "另一个工作区的口令批准正在等待。请先在那里完成或取消。",
+    "passphraseWindow": "当前没有打开的比较窗口。如需再次请求，请先关闭再开启影子模式。",
+    "passphraseEnded": {"expired": "请求未在规定时间内获得批准。内核没有执行该请求。", "cancelled": "批准已取消。内核没有执行该请求。", "too_large": "请求过大，无法用口令批准。内核没有执行该请求。", "failed": "已批准的请求未能完成。请检查已保存的蜂群和内核，然后重新开始操作。"},
     "baselineExpired": "在内核提交基线前，应用审批已过期。请重新批准应用。",
     "lastReceipt": "内核上次回执 {{time}}",
     "attestation": "所有成员受沙箱约束 {{sandbox}} · 操作员批准的基线 {{operator}} · 比较器 {{version}}",
@@ -2185,6 +2216,7 @@ export const zh: Shape<typeof en> = {
     "ineligible": "此窗口不完整或不能作为证据。",
     "bypass": "原生发送绕过观测。绕过流量总量未知。",
     "capture": "采集 {{count}} · 序号 {{min}}–{{max}} · 缺口 {{gaps}}",
+    "applyUncovered": "此窗口在获批准的应用之后才打开。报告不包含该次应用。",
     "counts": "配对 {{paired}} · 一致 {{match}} · 预期差异 {{expected_difference}} · 不一致 {{mismatch}} · 不完整 {{incomplete}} · 缺失 {{missing}} · 迟到 {{late}} · 过期 {{expired}} · 丢弃 {{dropped}} · 仅记录 {{recorded_only}}",
     "localDrop": "主机丢弃 {{reason}} · {{count}}",
     "closeView": "关闭诊断",
