@@ -128,7 +128,7 @@ export class KernelHarness {
     }
   }
 
-  client(role: "operator" | "driver", token: string, options?: Pick<KernelClientOptions, "versions" | "capabilities">) {
+  client(role: "operator" | "driver", token: string, options?: Pick<KernelClientOptions, "versions" | "capabilities" | "onEvent">) {
     const client = new KernelClient({
       kernelHome: this.home, role, token, capabilities: role === "driver" ? ["ack"] : [], ...options,
     });
@@ -158,6 +158,9 @@ export class KernelHarness {
     }
     throw new Error("swarm-kernel serve did not publish fresh discovery before the startup deadline.");
   }
+
+  /** `SIGSTOP` makes a kernel that accepts connections and answers nothing, until `SIGCONT`. */
+  signal(signal: "SIGSTOP" | "SIGCONT") { this.#server?.child.kill(signal); }
 
   async stop(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
     const server = this.#server;

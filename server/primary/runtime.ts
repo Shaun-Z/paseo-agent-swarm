@@ -19,10 +19,13 @@ import { FenceInstallationMismatch, FenceStore, type FenceRecord } from "./fence
 import { WorkerGeneration } from "./generation";
 import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
+import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
+import { unboundSessions } from "./stop";
+import { swarmBindings, type SwarmBindings } from "./swarm-host";
 import type { PrimaryTransition } from "./transition";
 
 type Api = PluginHandlerContext["paseo"];
-type Purpose = "reset" | "cutover" | "handback";
+type Purpose = "reset" | "serve" | "cutover" | "handback";
 type Target = { workspaceId: string } | { key: string };
 type Trusted = { connection: KernelV03Connection; fence: FenceStore; worker: WorkerGeneration;
   values: PrimarySettingsValues; paths: ShadowPaths };
@@ -33,6 +36,11 @@ type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => P
 
 // Activation requires a later change. There is no setting or environment override.
 const primaryActivationEnabled: boolean = false;
+
+/** Between two looks for Swarms whose loop does not run. Every turn and every opened session asks for one. */
+const startIntervalMs = 5_000;
+/** How long the plugin's cleanup, a hand-back or a Reset waits for a native call that still runs. */
+const stopLimitMs = 5_000;
 
 export const primarySettings = defineSettings({
   id: "kernel-primary", scope: "host", version: 1,
@@ -119,10 +127,18 @@ export class PrimaryRuntime {
   #gate?: EffectGate;
   #paseo?: Api;
   readonly #managed = new Map<FenceStore, ManagedPrimary>();
+  /** Swarms whose loop must stay off, because a transition or a Reset runs. */
+  readonly #held = new Set<string>();
+  #starting?: Promise<void>;
+  #nextStart = 0;
+  #stopped = false;
+  /** Why a loop did not start, by enrolment key. Each reason is logged once. */
+  readonly #refused = new Map<string, string>();
 
   constructor(private readonly settings: Pick<Settings, "read">, private readonly paths = shadowPaths(process.env.PASEO_HOME),
     private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost,
-    private readonly enrolment?: EnrolmentPorts) {
+    private readonly enrolment?: EnrolmentPorts, private readonly bindings: (paseo: Api) => SwarmBindings = swarmBindings,
+    private readonly log: (line: string) => void = line => console.info(line)) {
     if (paths) this.#control = new ControlStore(paths);
   }
 
@@ -132,11 +148,106 @@ export class PrimaryRuntime {
       if (!primaryActivationEnabled || !memberId || !this.resolveResetHost) throw new PrimaryUnavailable("reset_not_wired");
       const host = await this.resolveResetHost(paseo, workspaceId, memberId);
       if (!host || host.target.workspaceRef !== workspaceId) throw new PrimaryUnavailable("reset_not_wired");
-      const driver = await this.#driver(trusted, paseo);
-      try {
-        return await this.#operations(fence, worker).reset(connection, await driver.openV03(), worker, memberId, host);
-      } finally { driver.close(); }
+      return this.#withoutLoop(trusted, async operations => {
+        const driver = await this.#driver(trusted, paseo);
+        try { return await operations.reset(connection, await driver.openV03(), worker, memberId, host); }
+        finally { driver.close(); }
+      });
     });
+  }
+
+  /**
+   * A turn ended, a session opened or the app read a Swarm: wake the running loops, and start those that should run. Delivery
+   * also starts again this way after a plugin or daemon restart. This never fails and never waits.
+   */
+  wake(paseo: Api) {
+    if (!primaryActivationEnabled) return;
+    void this.serveSwitched(paseo);
+  }
+
+  /** For the plugin's cleanup. A native call that still runs at the limit keeps its record for the next worker. */
+  async stop() {
+    this.#stopped = true;
+    await Promise.all([...this.#managed.values()].map(operations => operations.stopServing(stopLimitMs)));
+  }
+
+  private async serveSwitched(paseo: Api) {
+    for (const operations of this.#managed.values()) operations.wake();
+    if (this.#stopped || this.#starting || Date.now() < this.#nextStart) return this.#starting;
+    this.#nextStart = Date.now() + startIntervalMs;
+    this.#starting = this.#startLoops(paseo).catch(() => {}).finally(() => { this.#starting = undefined; });
+    return this.#starting;
+  }
+
+  async #startLoops(paseo: Api) {
+    this.#paseo = paseo;
+    const snapshot = await this.#witness();
+    if (snapshot.state !== "ready") return;
+    for (const { key, swarmId, primaryFence, retired } of snapshot.index.enrolments) {
+      if (!primaryFence || retired || this.#held.has(swarmId)) continue;
+      if (this.#serving(swarmId).length) continue;
+      try {
+        await this.#withFence({ key }, paseo, "serve", async trusted => this.#serve(trusted, key, paseo));
+        this.#refused.delete(key);
+      } catch (error) {
+        // The next wake tries again.
+        const reason = error instanceof PrimaryUnavailable ? error.reason : "kernel_unavailable";
+        if (this.#refused.get(key) !== reason) this.log(`Swarm ${swarmId}: kernel delivery not started (${reason})`);
+        this.#refused.set(key, reason);
+      }
+    }
+  }
+
+  async #serve(trusted: Trusted, key: string, paseo: Api) {
+    const { fence, worker } = trusted;
+    const { swarmId } = fence.scope;
+    if (this.#stopped || this.#held.has(swarmId)) return;
+    const row = () => {
+      const found = this.#ready().enrolments.find(item => item.key === key && item.primaryFence && !item.retired);
+      if (!found) throw new EffectsBlocked("enrolment_changed");
+      return found;
+    };
+    let operator: KernelClient | undefined;
+    const bindings = this.bindings(paseo);
+    const adapter = new PaseoAdapter(paseo, row().teamId, {
+      view: () => readSwarmView(swarmId, async params => {
+        if (!operator) throw new EffectsBlocked("kernel_unavailable");
+        return (await operator.openV03()).request("swarm.status", params);
+      }, members => bindings(fence, row(), members)),
+      created: () => unboundSessions(fence),
+    });
+    this.#operations(fence, worker).serve({ worker, host: adapter, log: this.log, connect: async wake => {
+      // Every connection reads the settings again, so a new token needs no restart.
+      const settings = await this.settings.read();
+      if (settings.status !== "ready") throw new PrimaryUnavailable("kernel_configuration_invalid");
+      const current = { ...trusted, values: settings.values };
+      operator = await this.#client("operator", current, paseo);
+      return { operator, driver: await this.#client("driver", current, paseo, wake) };
+    } });
+  }
+
+  /** By Swarm and not by fence, because the settings can name another kernel home while a loop still runs on the old one. */
+  #serving(swarmId: string) {
+    return [...this.#managed].flatMap(([fence, operations]) => fence.scope.swarmId === swarmId && operations.serving ? [operations] : []);
+  }
+
+  /** End the loop before work that needs the Swarm for itself, and keep it off until that work has ended. */
+  async #withoutLoop<T>({ connection, fence, worker }: Trusted, work: (operations: ManagedPrimary) => Promise<T>) {
+    const { swarmId } = fence.scope;
+    const operations = this.#operations(fence, worker);
+    if (this.#held.has(swarmId)) throw new EffectsBlocked("transition_in_progress");
+    this.#held.add(swarmId);
+    try {
+      const loops = this.#serving(swarmId);
+      // `quiesce` ends the loop of this fence.
+      const ended = await Promise.all(loops.filter(loop => loop !== operations).map(loop => loop.stopServing(stopLimitMs)));
+      if (ended.includes(false)) throw new EffectsBlocked("driver_not_quiesced");
+      if (loops.length) await operations.quiesce(connection, stopLimitMs);
+      return await work(operations);
+    } finally {
+      this.#held.delete(swarmId);
+      this.#nextStart = 0;
+    }
   }
 
   /** Protect the enrolment, then create or reuse its fence. Nothing calls this before activation. */
@@ -153,18 +264,21 @@ export class PrimaryRuntime {
 
   private async runTransition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
     return this.#withFence(target, paseo, purpose, async trusted => {
-      const { connection, fence, worker } = trusted;
-      const operations = this.#operations(fence, worker);
-      return work(operations.transition, connection, async (revision, host) =>
-        operations.drain(connection, await this.#driver(trusted, paseo), worker, revision, host));
+      const { connection, worker } = trusted;
+      return this.#withoutLoop(trusted, operations => work(operations.transition, connection, async (revision, host) =>
+        operations.drain(connection, await this.#driver(trusted, paseo), worker, revision, host)));
     });
   }
 
-  async #driver({ fence, values, paths }: Trusted, paseo: Api) {
+  #driver(trusted: Trusted, paseo: Api) { return this.#client("driver", trusted, paseo); }
+
+  async #client(role: "operator" | "driver", { fence, values, paths }: Pick<Trusted, "fence" | "values" | "paths">, paseo: Api,
+    onEvent?: () => void) {
     const { kernelHome, nodeId } = fence.scope;
-    const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo,
-      values.binaryPath, values.binarySha256, values.driverTokenPath);
-    return new KernelClient({ kernelHome, role: "driver", token, versions: ["0.3"], expectedNodeId: nodeId, capabilities: ["lifecycle"] });
+    const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo, values.binaryPath, values.binarySha256,
+      role === "driver" ? values.driverTokenPath : values.operatorTokenPath);
+    return new KernelClient({ kernelHome, role, token, versions: ["0.3"], expectedNodeId: nodeId,
+      ...(role === "driver" && { capabilities: ["lifecycle"] }), ...(onEvent && { onEvent }) });
   }
 
   #gateFor(worker: WorkerGeneration) {
@@ -261,13 +375,16 @@ export class PrimaryRuntime {
       throw new PrimaryUnavailable(missing(error) ? "fence_missing" : "fence_untrusted");
     });
     // A transition may need to repair an interrupted publication or inspect a changed row after it connects.
-    const record = purpose === "reset" ? await fence.read().catch(error => {
+    const switched = purpose === "reset" || purpose === "serve";
+    const record = switched ? await fence.read().catch(error => {
       if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
       if (error instanceof EffectsBlocked) {
         throw new PrimaryUnavailable(error.reason === "binding_missing" ? "transition_in_progress" : "revision_mismatch");
       }
       throw new PrimaryUnavailable("fence_untrusted");
     }) : undefined;
+    // A protected Swarm that Paseo serves, or one in a transition, has no loop. That is no fault.
+    if (purpose === "serve" && record && (record.phase !== "stable" || record.mode !== "kernel_primary" || record.release)) return;
     if (record && record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");
     if (record && (record.mode !== "kernel_primary" || record.release)) throw new PrimaryUnavailable("revision_mismatch");
 
@@ -307,8 +424,12 @@ export class PrimaryRuntime {
       }
       return await work({ connection, fence, worker, values, paths: this.paths });
     } catch (error) {
-      if (error instanceof PrimaryUnavailable || (purpose !== "reset" && error instanceof EffectsBlocked)) throw error;
+      if (error instanceof PrimaryUnavailable || (!switched && error instanceof EffectsBlocked)) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
+      // The caller only learns that the kernel is unavailable. Without the cause, a person would look for a fault in the kernel.
+      const cause = !(error instanceof KernelClientError) ? error instanceof EffectsBlocked ? error.reason : String(error)
+        : error.code === "kernel_unavailable" ? undefined : error.code;
+      if (cause) this.log(`Swarm ${scope.swarmId}: kernel access failed: ${cause.replace(/\s+/g, " ").slice(0, 300)}`);
       throw new PrimaryUnavailable(error instanceof KernelClientError && error.code === "unsupported_version"
         ? "unsupported_version" : "kernel_unavailable");
     } finally { client.close(); }

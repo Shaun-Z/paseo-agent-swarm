@@ -49,13 +49,20 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
-  const stopConcurrency = registerConcurrencyHooks(server, reloadAfterTurn);
+  const stopConcurrency = registerConcurrencyHooks(server, (agent, paseo) => {
+    primary.wake(paseo);
+    return reloadAfterTurn(agent, paseo);
+  });
   server.addHook("agent.open.before", (input, context) => {
     shadowRuntime(context.paseo);
+    primary.wake(context.paseo);
     void resumeConcurrencyOnOpen(input.request, context.paseo).catch(() => {});
     return teamSessionEnvironment(input, context);
   });
-  server.handle(researchReadRpc, readResearch);
+  server.handle(researchReadRpc, (input, context) => {
+    primary.wake(context.paseo);
+    return readResearch(input, context);
+  });
   server.handle(researchDismissHintRpc, dismissResearchHint);
   server.handle(researchProposalsRpc, readSwarmProposals);
   server.handle(researchModelGuideReviewRpc, reviewModelGuideProposal);
@@ -91,5 +98,5 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamDeleteRpc, deleteTeam);
   server.handle(teamReconnectRpc, reconnectTeam);
   server.handle(teamRestoreRpc, restoreTeam);
-  return async () => { stopConcurrency(); await stopShadow(); await cleanupGitImports(); };
+  return async () => { stopConcurrency(); await primary.stop(); await stopShadow(); await cleanupGitImports(); };
 }

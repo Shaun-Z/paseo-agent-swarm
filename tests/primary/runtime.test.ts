@@ -113,9 +113,15 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     const x = await fixture("primary");
     const resolveResetHost = vi.fn(async () => { throw new Error("The disabled route resolved a native target."); });
     const loop = vi.spyOn(DriverLoop.prototype, "start");
-    const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: {
+    const read = vi.fn(async () => ({ status: "ready" as const, revision: "1", values: {
       ...x.values, driverTokenPath: join(x.home, "absent-driver.token"),
-    } }) }, x.paths, x.storage, resolveResetHost);
+    } }));
+    const runtime = new PrimaryRuntime({ read }, x.paths, x.storage, resolveResetHost);
+    runtime.wake(x.f.ctx.paseo);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(read).not.toHaveBeenCalled();
+    expect(x.storage).not.toHaveBeenCalled();
+    expect(await readdir(join(x.paths.control, "worker-generations"))).toEqual(["identity"]);
     await expect(resetResearchMember(input, x.f.ctx, runtime)).rejects.toMatchObject({ reason: "reset_not_wired" });
     const plan = vi.fn();
     await expect(runtime.withCutover("wks", x.f.ctx.paseo, plan)).rejects.toMatchObject({ reason: "transition_not_wired" });
@@ -595,5 +601,117 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     x.authority.record.placement = { project_ref: "prj_1", workspace_ref: "elsewhere" };
     await expect(x.route().beforeReset("wks", x.paseo, "lead")).rejects.toMatchObject({ reason: "revision_mismatch" });
     await expect(x.route()["runTransition"]("handback", { key: x.key }, x.paseo, vi.fn())).rejects.toMatchObject({ reason: "revision_mismatch" });
+  });
+});
+
+// `wake` stays disabled. These tests reach the private implementation behind its activation check.
+describe("kernel delivery loops", { timeout: 20_000 }, () => {
+  async function loopFixture() {
+    const x = await fixture("primary");
+    const driverTokenPath = join(x.home, "driver.token");
+    await writeFile(driverTokenPath, token, { mode: 0o600 });
+    const { paseo } = x.f.ctx;
+    const lines: string[] = [];
+    const route = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: { ...x.values, driverTokenPath } }) },
+      x.paths, x.storage, undefined, undefined, undefined, line => { lines.push(line); });
+    cleanups.push(() => route.stop());
+    const start = vi.spyOn(DriverLoop.prototype, "start");
+    const stop = vi.spyOn(DriverLoop.prototype, "stop");
+    let ahead = 0;
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+    const pass = () => route["serveSwitched"](paseo);
+    /** Past the limit that keeps frequent turns from reading the host records each time. */
+    const later = () => { ahead += 6_000; return pass(); };
+    return { ...x, paseo, route, lines, start, stop, pass, later };
+  }
+
+  it("starts one loop for a switched Swarm, and none after the plugin stops", async () => {
+    const x = await loopFixture();
+    await Promise.all([x.pass(), x.pass()]);
+    expect(x.start).toHaveBeenCalledOnce();
+    await x.later();
+    expect(x.start).toHaveBeenCalledOnce();
+    // One worker generation serves every loop of this plugin process.
+    expect((await readdir(join(x.paths.control, "worker-generations"))).sort()).toEqual(["1.slot", "identity"]);
+
+    await x.route.stop();
+    expect(x.stop).toHaveBeenCalledWith(5_000);
+    await x.later();
+    expect(x.start).toHaveBeenCalledOnce();
+    expect(x.f.sends).toEqual([]);
+  });
+
+  it("does not start a loop when the plugin stops during the checks", async () => {
+    const x = await loopFixture();
+    x.request.mockImplementationOnce(async () => { await x.route.stop(); return x.authority; });
+    await x.pass();
+    expect(x.request).toHaveBeenCalledOnce();
+    expect(x.start).not.toHaveBeenCalled();
+  });
+
+  it("leaves a Swarm in a transition alone, without a log line or a kernel request", async () => {
+    const x = await loopFixture();
+    const record = await x.fence!.read();
+    const digest = `sha256:${hash("plan")}`;
+    await x.fence!.advance(record.revision, { phase: "requested", operatorId: `op_${suffix}`, plan: { operationId: randomUUID(), paramsDigest: digest,
+      target: "shadow", expected: record.revisions, approvalExpiresAt: Date.now() + 60_000, policyDigest: digest,
+      lineageDigest: digest, differencesDigest: digest } });
+    await x.pass();
+    expect(x.start).not.toHaveBeenCalled();
+    expect(x.open).not.toHaveBeenCalled();
+    expect(x.lines).toEqual([]);
+  });
+
+  it("logs an outage once and starts after the kernel is back", async () => {
+    const x = await loopFixture();
+    const refuse = () => x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+    refuse();
+    await x.pass();
+    refuse();
+    await x.later();
+    expect(x.lines).toEqual([`Swarm ${swarmId}: kernel delivery not started (kernel_unavailable)`]);
+    expect(x.start).not.toHaveBeenCalled();
+    await x.later();
+    expect(x.start).toHaveBeenCalledOnce();
+  });
+
+  it("ends the loop before a transition, keeps it off meanwhile and starts it again afterwards", async () => {
+    const x = await loopFixture();
+    x.request.mockImplementation(async method => (method === "swarm.status" ? { ...x.authority, attached: false } : x.authority) as never);
+    await x.pass();
+    await x.route["runTransition"]("handback", { key: x.key }, x.paseo, async () => {
+      expect(x.stop).toHaveBeenCalledOnce();
+      expect(x.request).toHaveBeenCalledWith("swarm.status", { swarm_id: swarmId });
+      await x.later();
+      expect(x.start).toHaveBeenCalledOnce();
+      const second = x.route["runTransition"]("handback", { key: x.key }, x.paseo, vi.fn());
+      await expect(second).rejects.toMatchObject({ reason: "transition_in_progress" });
+    });
+    // The next wake does not have to wait for the limit.
+    await x.pass();
+    expect(x.start).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs the cause of an unexpected error, which the caller only sees as an unavailable kernel", async () => {
+    const x = await loopFixture();
+    x.request.mockImplementation(async method => (method === "swarm.status" ? { ...x.authority, attached: false } : x.authority) as never);
+    const run = x.route["runTransition"]("handback", { key: x.key }, x.paseo, async () => { throw new TypeError("fixture\ndefect"); });
+    await expect(run).rejects.toMatchObject({ reason: "kernel_unavailable" });
+    expect(x.lines).toEqual([`Swarm ${swarmId}: kernel access failed: TypeError: fixture defect`]);
+  });
+
+  it("ends a loop that still runs on an earlier kernel home before a transition", async () => {
+    const x = await loopFixture();
+    x.request.mockImplementation(async method => (method === "swarm.status" ? { ...x.authority, attached: false } : x.authority) as never);
+    await x.pass();
+    x.values.kernelHome = join(x.home, "other-kernel");
+    await mkdir(x.values.kernelHome, { mode: 0o700 });
+    const work = vi.fn(async () => {
+      expect(x.start).toHaveBeenCalledOnce();
+      expect(x.stop).toHaveBeenCalled();
+    });
+    await x.route["runTransition"]("handback", { key: x.key }, x.paseo, work);
+    expect(work).toHaveBeenCalledOnce();
   });
 });

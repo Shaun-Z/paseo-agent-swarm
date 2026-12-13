@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, onTestFinished } from "vitest";
-import type { KernelV03Params } from "../../server/kernel-client";
+import type { KernelClientOptions, KernelV03Params } from "../../server/kernel-client";
 import { contentDigest } from "../../server/primary/content-bundles";
 import { settlementManifestDigest } from "../../server/primary/settlement";
 import { createKernelHome, KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
@@ -33,13 +33,13 @@ export async function controlDirectory() {
   return directory;
 }
 
-async function registerFixture() {
+async function registerFixture(leaseMs: number) {
   if (!binary) throw new Error("Set SWARM_KERNEL_BIN to an executable swarm-kernel binary.");
   const home = await createKernelHome("reset-wire-");
   const kernel = new KernelHarness(binary, home);
   onTestFinished(() => kernel.dispose(), 15_000);
   await kernel.prepare();
-  await writeFile(join(home, "config.json"), JSON.stringify({ format: 1, lease_ttl_ms: leaseTtlMs }),
+  await writeFile(join(home, "config.json"), JSON.stringify({ format: 1, lease_ttl_ms: leaseMs }),
     { mode: 0o600, flag: "wx" });
 
   const operatorCredential = await kernel.createOperator();
@@ -52,16 +52,17 @@ async function registerFixture() {
     registration: { ...placement, team_title: "Reset fixture" },
   });
   expect(registration.created).toBe(true);
-  const openDriver = () => kernel.client("driver", driverCredential.token, {
-    versions: ["0.3"], capabilities: ["lifecycle"],
+  const openDriver = (onEvent?: KernelClientOptions["onEvent"]) => kernel.client("driver", driverCredential.token, {
+    versions: ["0.3"], capabilities: ["lifecycle"], onEvent,
   });
   const driver = await openDriver().openV03();
   return { binary, home, kernel, registration, operator, driver, openDriver, openOperator,
+    operatorToken: operatorCredential.token, driverToken: driverCredential.token,
     operatorId: operatorCredential.principalId, driverId: driverCredential.principalId };
 }
 
-export async function baselineFixture(approved = policy, approvedDigest = digest) {
-  const fixture = await registerFixture();
+export async function baselineFixture(approved = policy, approvedDigest = digest, leaseMs = leaseTtlMs) {
+  const fixture = await registerFixture(leaseMs);
   const { operator, driver, registration } = fixture;
   const swarm = { swarm_id: registration.swarm_id };
   const baseline = await operator.request("policy.commit", {
@@ -84,7 +85,7 @@ export async function baselineFixture(approved = policy, approvedDigest = digest
 }
 
 export type Fixture = Awaited<ReturnType<typeof baselineFixture>>;
-type GatedMethod = "swarm.mode.begin" | "policy.commit" | "swarm.register" | "placement.change";
+type GatedMethod = "swarm.mode.begin" | "policy.commit" | "swarm.register" | "placement.change" | "delivery.resolve";
 
 export async function approve<Method extends GatedMethod>(fixture: Fixture, method: Method,
   params: KernelV03Params<NoInfer<Method>>, passphrase: string,
