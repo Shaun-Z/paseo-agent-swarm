@@ -7,7 +7,7 @@ import { privateDirectory, privateRead, privateWrite, syncDirectory, missing } f
 import { finalizerName, releaseReceipt } from "./effect-release";
 import type { EffectGate, EffectMarker } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
-import { readCompletionReceipt } from "./intent-executor";
+import { endedWithoutBind, readCompletionReceipt } from "./intent-executor";
 import { archivedByMirror } from "./mirror-record";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -113,8 +113,8 @@ async function verifiedSettled(connection: KernelV03Connection, marker: EffectMa
             intent.lease_epoch < marker.leaseEpoch ||
             (intent.state !== "done" && intent.state !== "failed" && intent.state !== "cancelled")) return false;
         const binds = intent.kind === "create" || intent.kind === "reset" || intent.kind === "rebind";
-        // The cleanup of a superseded intent also settles an earlier attempt whose outcome is unknown.
-        if (intent.outcome_unknown && !(binds && intent.state === "failed" && intent.reason === "superseded")) return false;
+        // The cleanup of a superseded or expired intent also settles an earlier attempt whose outcome is unknown.
+        if (intent.outcome_unknown && !endedWithoutBind(intent)) return false;
         // This attempt started a session that the kernel never bound. Its receipt is the only record of the agent ID,
         // so keep it until the cleanup of that session is done.
         if (!binds || intent.state === "done" || (outcome !== "accepted" && !intent.outcome_unknown)) return true;

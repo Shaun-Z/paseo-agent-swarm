@@ -147,13 +147,19 @@ async function findIntent(intent: Intent, list: ListIntents) {
 }
 
 /**
- * A termination or a replaced session closed this exact lease. The state is final, so no completion can follow.
- * The kernel then issues a cleanup intent under the same replay key for whatever native session an attempt left.
- * That also covers an earlier attempt, so `outcome_unknown` does not matter here.
+ * The kernel ended this create, reset or rebind: a termination or a replaced session superseded it, or it expired.
+ * Only an attempt that may have run gets a cleanup intent under the same replay key.
+ */
+export function endedWithoutBind(intent: Intent) {
+  return bindingIntent(intent) && intent.state === "failed" && (intent.reason === "superseded" || intent.reason === "expired");
+}
+
+/**
+ * The kernel closed this exact lease. The state is final, so no completion can follow.
+ * The cleanup covers whatever native session this or an earlier attempt left, so `outcome_unknown` does not matter here.
  */
 function supersededLease(marker: Readonly<EffectMarker>, live: Intent | undefined) {
-  return !!live && bindingIntent(live) && live.replay_key === marker.requestKey && live.lease_epoch === marker.leaseEpoch &&
-    live.state === "failed" && live.reason === "superseded";
+  return !!live && endedWithoutBind(live) && live.replay_key === marker.requestKey && live.lease_epoch === marker.leaseEpoch;
 }
 
 function expectedReportState(params: ReportParams, idempotent: boolean): IntentState {

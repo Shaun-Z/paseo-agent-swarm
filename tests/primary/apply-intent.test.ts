@@ -211,10 +211,10 @@ async function fixture(options: FixtureOptions = {}) {
     expire() { time = 1000; },
     switchWhileWorking() { transition = true; },
     commitSwitch() { switched = true; modeRevision++; epoch++; },
-    stopMember() { const item = rows.get(intentId)!; item.state = "failed"; item.reason = "superseded"; },
-    /** A termination closes the running lease and issues a cleanup under the same replay key. */
-    supersede() {
-      this.stopMember();
+    stopMember(reason: "superseded" | "expired" = "superseded") { const item = rows.get(intentId)!; item.state = "failed"; item.reason = reason; },
+    /** A termination or an expiry closes the lease and issues a cleanup under the same replay key. */
+    supersede(reason?: "superseded" | "expired") {
+      this.stopMember(reason);
       const { member_id, generation, replay_key, issued_at_ms, expires_at_ms } = rows.get(intentId)!;
       rows.set(dependentId, { intent_id: dependentId, swarm_id: swarmId, kind: "cleanup", origin: "terminate", member_id, generation,
         replay_key, state: "pending", lease_epoch: 0, outcome_unknown: false, issued_at_ms, expires_at_ms });
@@ -549,6 +549,33 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
     expect(x.adapter.execute).toHaveBeenCalledTimes(1);
   });
 
+  it.each([["create", "superseded"], ["create", "expired"], ["reset", "superseded"], ["reset", "expired"]] as const)(
+    "recovers a %s whose lapsed lease ended as %s, and keeps its receipt until the cleanup is done", async (kind, reason) => {
+    const options: FixtureOptions = { kind, refuse: { method: "session.bind", code: "conflict", reason: "epoch_advanced" } };
+    const x = await fixture(options);
+    if (kind === "reset") await requestReset(await x.operator.openV03(), resetParams);
+    await expect(x.executor().runNext(x.attachment)).resolves.toMatchObject({ state: "paused", reason: "epoch_advanced" });
+    options.refuse = undefined;
+    // An idempotent lease lapses to `pending` and keeps its doubt. Only such an intent can expire.
+    Object.assign(x.rows.get(intentId)!, { state: "pending", outcome_unknown: true });
+    const driver = await x.client.openV03();
+    await expect(x.executor().recover(driver)).resolves.toBe(false);
+    x.supersede(reason);
+    expect(x.rows.get(intentId)).toMatchObject({ state: "failed", reason, outcome_unknown: true });
+    await expect(x.executor().recover(driver)).resolves.toBe(true);
+    expect(await x.gate.pending(x.fence)).toBeUndefined();
+    expect(x.adapter.execute).toHaveBeenCalledTimes(1);
+
+    const compact = () => new JournalRetention(x.gate, 0).compact(x.fence, driver);
+    await expect(compact()).resolves.toMatchObject({ removedOutcomes: 0 });
+    x.rows.get(dependentId)!.state = "done";
+    // Any other reason leaves the doubt open, even with a finished cleanup.
+    Object.assign(x.rows.get(intentId)!, { reason: "switch_abandoned" });
+    await expect(compact()).resolves.toMatchObject({ removedOutcomes: 0 });
+    Object.assign(x.rows.get(intentId)!, { reason });
+    await expect(compact()).resolves.toMatchObject({ removedOutcomes: 1 });
+  });
+
   it.each([true, false])("recovers a superseded create that the native side refused (retryable=%s)", async retryable => {
     const x = await fixture();
     x.adapter.execute.mockImplementationOnce(async () => {
@@ -564,7 +591,9 @@ describe("primary Apply intent executor", { timeout: 15_000 }, () => {
   });
 
   it.each([
-    ["a newer lease", { lease_epoch: 2 }], ["another reason", { reason: "expired" }],
+    ["a newer lease", { lease_epoch: 2 }], ["a newer expired lease", { lease_epoch: 2, reason: "expired" }],
+    ["the reason never_bound", { reason: "never_bound" }], ["the reason switch_abandoned", { reason: "switch_abandoned" }],
+    ["the reason member_terminated", { reason: "member_terminated" }], ["the reason dependency_failed", { reason: "dependency_failed" }],
     ["no reason", { reason: undefined }], ["another state", { state: "cancelled" }], ["another replay key", { replay_key: "foreign-key" }],
     ["no listed intent", undefined],
   ] as const)("keeps the marker when the kernel shows %s instead of the superseded lease", async (_case, change) => {
