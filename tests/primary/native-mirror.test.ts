@@ -124,3 +124,30 @@ it("after the commit continues without lost local evidence and names it, but not
   await expect(x.after()).rejects.toMatchObject({ reason: "definition_copy_missing", fields: ["orchestratorMemberId"],
     kernelValues: { orchestratorMemberId: "coder-a" } });
 });
+
+
+it("recordEnded writes one generated-member-ended Feed entry per member, and logs without throwing on error", async () => {
+  const x = await setup();
+  const writer = paseoMirrorWriter(x.f.ctx.paseo);
+  const row = { ...x.row, swarmId: "swm_record_ended" };
+  await writer.recordEnded(row, [
+    { eventId: "end_1", at: "2026-12-13T00:00:00.000Z", memberId: "helper-1", agentId: "agt_1" },
+    { eventId: "end_2", at: "2026-12-13T00:00:01.000Z", memberId: "helper-2", agentId: "agt_2" },
+  ]);
+  const dir = join(x.f.root, ".agents/paseo-agent-swarm", row.teamId, "generated-events");
+  const e1 = JSON.parse(await readFile(join(dir, "end_1.json"), "utf8"));
+  const e2 = JSON.parse(await readFile(join(dir, "end_2.json"), "utf8"));
+  expect(e1).toMatchObject({ kind: "generated-member-ended", memberId: "helper-1", agentId: "agt_1" });
+  expect(e2).toMatchObject({ kind: "generated-member-ended", memberId: "helper-2", agentId: "agt_2" });
+
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  try {
+    await expect(writer.recordEnded({ ...row, projectId: "missing-project" }, [
+      { eventId: "end_3", at: "2026-12-13T00:00:02.000Z", memberId: "helper-3", agentId: "agt_3" },
+    ])).resolves.toBeUndefined();
+    expect(info).toHaveBeenCalledOnce();
+    expect(info.mock.calls[0]?.[0]).toContain("swm_record_ended");
+  } finally {
+    info.mockRestore();
+  }
+});

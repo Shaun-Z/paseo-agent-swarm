@@ -539,6 +539,17 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await expect(x.route()["savedStop"](x.paseo, place)).resolves.toBe(true);
     });
 
+    it("allows spawning once a saved click has written its targets, and refuses while targets are missing", async () => {
+      const x = await openSwitch();
+      x.nativeStop.mockRejectedValueOnce(new Error("fixture"));
+      await x.first["stopOpenSwitch"](x.paseo, place, all);
+      const pending = await x.clicks.read();
+      expect(pending).toBeDefined();
+      await expect(x.first["savedStop"](x.paseo, place)).resolves.toBe(true);
+      await x.clicks.saveTargets(pending!, [{ receiptKey: "r1", memberId: "helper", agentIds: ["a1"] }]);
+      await expect(x.first["savedStop"](x.paseo, place)).resolves.toBe(false);
+    });
+
     it("names the sessions that keep a new switch from starting", async () => {
       const x = await openSwitch();
       x.f.agents.push({ id: "agent-live", labels: {} } as never);
