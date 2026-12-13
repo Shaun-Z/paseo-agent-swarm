@@ -73,26 +73,28 @@ export function kernelCommand(paths: ShadowPaths, paseo: Api, binary: { path: st
       const child = spawn("/proc/self/fd/3", ["--home", paths.kernel, ...args], {
         cwd: paths.control, stdio: ["ignore", "pipe", "pipe", executable.fd], env: { PATH: "/usr/bin:/bin" },
       });
+      // At once. Without free descriptors, `spawn` makes no pipes and reports the error only on the next tick.
+      const closed = new Promise<number | null>((resolve, reject) => {
+        child.once("close", resolve);
+        child.once("error", reject);
+      });
       const output: Buffer[] = [], errors: Buffer[] = [];
-      let size = 0, errorSize = 0, ended: CommandResult["ended"];
+      let size = 0, errorSize = 0, ended: CommandResult["ended"], timer: ReturnType<typeof setTimeout> | undefined;
       const end = (reason: NonNullable<CommandResult["ended"]>) => { ended ??= reason; child.kill("SIGKILL"); };
       const stop = () => end("stopped");
-      const timer = setTimeout(() => end("time_limit"), limitMs);
-      signal.addEventListener("abort", stop, { once: true });
-      child.stdout!.on("data", (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > maximumBytes) end("too_large"); else output.push(chunk);
-      });
-      // The refusal is the first line. The rest is read, so that the process does not wait, and dropped.
-      child.stderr!.on("data", (chunk: Buffer) => {
-        if (errorSize < refusalBytes) errors.push(chunk.subarray(0, refusalBytes - errorSize));
-        errorSize += chunk.length;
-      });
       try {
-        const status = await new Promise<number | null>((resolve, reject) => {
-          child.once("close", resolve);
-          child.once("error", reject);
+        timer = setTimeout(() => end("time_limit"), limitMs);
+        signal.addEventListener("abort", stop, { once: true });
+        child.stdout?.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > maximumBytes) end("too_large"); else output.push(chunk);
         });
+        // The refusal is the first line. The rest is read, so that the process does not wait, and dropped.
+        child.stderr?.on("data", (chunk: Buffer) => {
+          if (errorSize < refusalBytes) errors.push(chunk.subarray(0, refusalBytes - errorSize));
+          errorSize += chunk.length;
+        });
+        const status = await closed;
         return { status, stdout: Buffer.concat(output), stderr: Buffer.concat(errors).toString("utf8"), ...(ended && { ended }) };
       } finally {
         clearTimeout(timer);

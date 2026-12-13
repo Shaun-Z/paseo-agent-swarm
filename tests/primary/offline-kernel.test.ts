@@ -1,7 +1,10 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { kernelCommand } from "../../server/primary/offline-kernel";
 import { shadowPaths } from "../../server/shadow/paths";
@@ -80,5 +83,16 @@ describe.skipIf(process.platform !== "linux")("a command of the kernel binary", 
     const x = await fixture(hang);
     await expect(x.run(["swarm", "show"], { sha256: "0".repeat(64) })).rejects.toThrow("does not match the configured SHA-256");
     await expect(readFile(join(x.paths.kernel, "pid"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("fails alone if the plugin has no file descriptor left, and works again afterwards", async () => {
+    const x = await fixture("exit 0");
+    const sha256 = createHash("sha256").update(await readFile(x.path)).digest("hex");
+    const script = `import { runnerImport } from "vite";
+      const { module } = await runnerImport(${JSON.stringify(fileURLToPath(new URL("./spawn-limit-process.ts", import.meta.url)))}, { configFile: false, logLevel: "error" });
+      console.log(JSON.stringify(await module.runWithoutDescriptors(${JSON.stringify([x.paths, { path: x.path, sha256 }])})));`;
+    const { stdout } = await promisify(execFile)("sh", ["-c", 'ulimit -n 256; exec "$0" --input-type=module --eval "$1"', process.execPath, script],
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)) });
+    expect(JSON.parse(stdout)).toEqual({ first: 0, failure: "spawn /proc/self/fd/3 EMFILE", left: [0, 0], again: 0 });
   });
 });
