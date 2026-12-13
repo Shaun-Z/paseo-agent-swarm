@@ -13,7 +13,7 @@ import { ApplySessionConflictError, codexLimits, isAgy, generatedHarnessName, ge
 import { existingRuntimeFile } from "./swarm-paths";
 
 type Api = PluginHandlerContext["paseo"];
-const currentAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({
+export const currentAgents = (paseo: Api) => allPages(cursor => paseo.agents.list({
   filter: { includeArchived: true, includeBackground: true }, page: { limit: 100, cursor },
 }));
 

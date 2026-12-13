@@ -135,7 +135,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   #nextStart = 0;
   #stopped = false;
   readonly #switched = new Map<FenceStore, SwitchedSwarm>();
-  /** One Operator connection for each Swarm, only for reads. */
+  /** One Operator connection for each Swarm, for reads, Remove and Stop All. The daily effects have their own. */
   readonly #readers = new Map<FenceStore, Promise<KernelClient>>();
   /** Why a loop did not start, by enrolment key. Each reason is logged once. */
   readonly #refused = new Map<string, string>();
@@ -203,6 +203,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
     if (!swarm) {
       const { key, swarmId, nodeId } = row;
       const bindings = this.bindings(paseo);
+      const served = async () => {
+        await this.serveSwitched(paseo);
+        const operations = this.#managed.get(fence);
+        if (!operations) throw new EffectsBlocked("kernel_unavailable");
+        return operations;
+      };
       swarm = new SwitchedSwarm(swarmId, nodeId, {
         reader: () => this.#reader(fence, key, paseo),
         bindings: members => {
@@ -210,12 +216,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
           if (!current) throw new EffectsBlocked("enrolment_changed");
           return bindings(fence, current, members);
         },
-        send: async (params, limitMs) => {
-          await this.serveSwitched(paseo);
-          const operations = this.#managed.get(fence);
-          if (!operations) throw new EffectsBlocked("kernel_unavailable");
-          return operations.send(params, limitMs);
-        },
+        send: async (params, limitMs) => (await served()).send(params, limitMs),
+        terminate: async (params, limitMs) => (await served()).terminate(params, limitMs),
+        fence,
       });
       this.#switched.set(fence, swarm);
     }

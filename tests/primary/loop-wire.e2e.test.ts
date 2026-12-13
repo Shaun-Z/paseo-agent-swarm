@@ -128,7 +128,8 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
     const loop = startLoop(x, worker, sessions.get("worker")!, send);
     let reader = x.operator;
     const swarm = new SwitchedSwarm(x.swarm.swarm_id, x.scope.nodeId, { reader: async () => reader,
-      send: (params, limitMs) => loop.managed.send(params, limitMs),
+      send: (params, limitMs) => loop.managed.send(params, limitMs), fence: x.open().fence,
+      terminate: (params, limitMs) => loop.managed.terminate(params, limitMs),
       bindings: async members => new Map(members.map(({ memberId }) => [memberId, { agentId: `agent-${memberId}`, provider: "claude" }])) });
     const message = { senderMemberId: "lead", senderAgentId: "agent-lead", toMemberId: "worker", thread_id: "thread", summary: "Through the loop", body: "Hello.", key: "one" };
     await expect(swarm.send(message)).resolves.toEqual({ seq: 2, toAgentId: "agent-worker" });

@@ -66,7 +66,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchDismissHintRpc, dismissResearchHint);
   server.handle(researchProposalsRpc, readSwarmProposals);
   server.handle(researchModelGuideReviewRpc, reviewModelGuideProposal);
-  server.handle(researchGeneratedRemoveRpc, removeGeneratedMember);
+  server.handle(researchGeneratedRemoveRpc, (input, context) => removeGeneratedMember(input, context, primary));
   server.handle(researchPromotionPreviewRpc, previewMemberPromotion);
   server.handle(researchPromotionConfirmRpc, confirmMemberPromotion);
   server.handle(researchMigrationTargetsRpc, memberMigrationTargets);
@@ -75,7 +75,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMigrationCancelRpc, cancelLegacyMemberMigration);
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
   server.handle(researchConcurrencySetRpc, setTeamConcurrency);
-  server.handle(researchStopGeneratedRpc, stopGenerated);
+  server.handle(researchStopGeneratedRpc, (input, context) => stopGenerated(input, context, primary));
   server.handle(researchFeedRpc, (input, context) => readTeamFeed(input, context, primary));
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, (input, context) => resetResearchMember(input, context, primary));

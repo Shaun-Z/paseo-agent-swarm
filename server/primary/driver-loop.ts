@@ -1,4 +1,4 @@
-import type { KernelClient, KernelV03Connection, KernelV03Params } from "../kernel-client";
+import type { KernelClient, KernelV03Connection, KernelV03Params, KernelV03Result } from "../kernel-client";
 import { KernelClientError } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
@@ -9,6 +9,7 @@ import type { FenceStore } from "./fence-store";
 import type { WorkerGeneration } from "./generation";
 import { IntentExecutor } from "./intent-executor";
 import { MessageExecutor } from "./message-executor";
+import { committedStop, unanswered } from "./stop";
 
 type Client = Pick<KernelClient, "openV03" | "close">;
 /** `waiting` tries again by itself. `blocked` does too, but usually needs somebody or something else to change first. */
@@ -29,9 +30,6 @@ const sendRetryMs = 250;
 /** These do not pass with time alone. */
 const blocking = new Set(["pending_effect", "outcome_unknown", "unresolved_effect", "fence_changed", "authority_changed", "stale_worker",
   "invalid_driver_connection", "release_pending", "release_owner_unknown"]);
-
-/** The kernel may have done what was asked, but its answer did not arrive. */
-const unanswered = new Set(["kernel_unavailable", "request_timeout", "protocol_error", "client_closed", "internal"]);
 
 function reasonOf(error: unknown) {
   if (error instanceof EffectsBlocked) return error.reason;
@@ -85,20 +83,37 @@ export class DriverLoop {
    * the message. Every other error means that it does not.
    */
   async send(params: KernelV03Params<"message.send">, limitMs: number) {
+    const admitted = await this.#ask("message.send", params, limitMs);
+    this.wake();
+    return admitted;
+  }
+
+  /** End a member for another member. `outcome_unknown` means that it may have ended: ask again with the same operation ID. */
+  async terminate(params: KernelV03Params<"member.terminate"> & { scope: "one" }, limitMs: number) {
+    const ended = await this.#ask("member.terminate", params, limitMs, async attachment => {
+      const found = await attachment.request("operation.lookup", { method: "member.terminate", operation_id: params.operation_id });
+      return committedStop(found, params);
+    });
+    this.wake();
+    return ended;
+  }
+
+  async #ask<M extends "message.send" | "member.terminate">(method: M, params: KernelV03Params<M>, limitMs: number,
+    committed?: (attachment: DriverAttachment) => Promise<KernelV03Result<M> | undefined>): Promise<KernelV03Result<M>> {
     const until = this.#now() + limitMs;
     let mayHaveIt = false;
     for (;;) {
       const attachment = await this.#attached(until);
       if (!attachment) throw new EffectsBlocked(mayHaveIt ? "outcome_unknown" : "kernel_unavailable");
-      try {
-        const admitted = await attachment.request("message.send", params);
-        this.wake();
-        return admitted;
-      } catch (error) {
+      try { return await attachment.request(method, params); }
+      catch (error) {
         if (error instanceof KernelClientError && !unanswered.has(error.code)) {
-          // The kernel checks the session, the recipient, the grants and an open switch before it looks for a repeated key
-          // (SPEC §7.1). So a refusal says nothing about an earlier request without an answer.
-          throw mayHaveIt ? new EffectsBlocked("outcome_unknown") : error;
+          if (!mayHaveIt) throw error;
+          // The kernel can check the session, the grants and an open switch before it looks for a repeated request (SPEC §7.1).
+          // So a refusal says nothing about an earlier request without an answer.
+          const earlier = await committed?.(attachment).catch(() => undefined);
+          if (earlier) return earlier;
+          throw new EffectsBlocked("outcome_unknown");
         }
         // Also when the attachment was lost: that can happen after the kernel answered.
         mayHaveIt = true;

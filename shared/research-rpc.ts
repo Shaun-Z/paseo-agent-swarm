@@ -48,9 +48,18 @@ export const researchSpawnPolicyRpc = defineRpc({ name: "research.spawn-policy.s
 export const researchConcurrencySetRpc = defineRpc({ name: "research.concurrency.set", input: z.object({
   workspaceId: z.string(), policy: ConcurrencyPolicySchema.nullable(),
 }), output: ConcurrencyPolicySchema.nullable() });
+/**
+ * Present only if the swarm kernel is involved. `unknown`: the members may have ended, and the same click checks again.
+ * `unavailable`: nothing was changed. The sessions may still be running.
+ */
+const KernelStopSchema = z.object({ state: z.enum(["stopped", "unknown", "unavailable"]),
+  sessions: z.array(z.object({ memberId: ResearchIdSchema.optional(), agentId: z.string().optional() })),
+  /** Paseo could not list its sessions, so an empty list proves nothing. */
+  unlisted: z.literal(true).optional() });
+export type KernelStop = z.infer<typeof KernelStopSchema>;
 export const researchStopGeneratedRpc = defineRpc({ name: "research.generated.stop-all", input: z.object({
   workspaceId: z.string(),
-}), output: z.object({ terminated: z.array(ResearchIdSchema), failed: z.array(ResearchIdSchema) }) });
+}), output: z.object({ terminated: z.array(ResearchIdSchema), failed: z.array(ResearchIdSchema), kernel: KernelStopSchema.optional() }) });
 const promotionSelection = z.array(z.strictObject({
   memberId: ResearchIdSchema, specMemberId: ResearchIdSchema.optional(), specRoleId: ResearchIdSchema.optional(),
 })).min(1).max(32);
@@ -71,7 +80,7 @@ export const researchPromotionConfirmRpc = defineRpc({
 });
 export const researchGeneratedRemoveRpc = defineRpc({ name: "research.generated-member.remove", input: z.object({
   workspaceId: z.string(), memberId: ResearchIdSchema,
-}), output: z.object({ memberId: ResearchIdSchema }) });
+}), output: z.object({ memberId: ResearchIdSchema, kernel: KernelStopSchema.optional() }) });
 export const researchModelGuideReviewRpc = defineRpc({ name: "research.model-guide.review", input: z.object({
   workspaceId: z.string(), proposalId: z.uuid(), decision: z.enum(["approve", "reject"]),
 }), output: z.object({ status: z.enum(["approved", "rejected"]) }) });

@@ -140,7 +140,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
     const maySpawn = allowsSwarmTool(role, "swarm.spawn");
     const lifecycleTools = [
       ...(maySpawn ? [createSpawnMemberTool(scope)] : []),
-      ...(maySpawn || isOrchestrator ? [createTerminateMemberTool(scope)] : []),
+      ...(maySpawn || isOrchestrator ? [createTerminateMemberTool({ ...scope, kernel })] : []),
     ];
     const ownedTools = [tool.name, SWARM_PROPOSAL_TOOL, MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL, SWARM_SPAWN_TOOL, SWARM_TERMINATE_TOOL];
     let wrap = request.wrap;

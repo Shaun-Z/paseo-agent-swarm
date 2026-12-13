@@ -3,7 +3,10 @@ import type { StructuredFeedMessage } from "../../shared/team-feed";
 import { KernelClientError, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
 import type { NativeTarget } from "../shadow/native-guard";
 import { EffectsBlocked } from "./attachment";
+import type { FenceStore } from "./fence-store";
+import { settleStop, stopAsOperator } from "./kernel-stop";
 import { readSwarmView } from "./paseo-adapter";
+import type { StopRequest } from "./stop";
 
 type Page = KernelV03Result<"message.list">;
 type Message = Page["messages"][number];
@@ -23,6 +26,8 @@ export type OutgoingMessage = Pick<SendParams, "thread_id" | "thread_title" | "s
 };
 
 const pageSize = 200;
+/** How long a click or an agent waits for a stop. */
+const stopLimitMs = 10_000;
 /** How long a sender waits for a Driver connection, or for the answer after a lost one. */
 const sendLimitMs = 10_000;
 const final = new Set<Message["delivery"]["state"]>(["handed_off", "failed", "expired"]);
@@ -41,6 +46,8 @@ export class SwitchedSwarm {
     reader(): Promise<KernelV03Connection>;
     bindings: Parameters<typeof readSwarmView>[2];
     send(params: SendParams, limitMs: number): Promise<KernelV03Result<"message.send">>;
+    terminate(params: KernelV03Params<"member.terminate"> & { scope: "one" }, limitMs: number): Promise<KernelV03Result<"member.terminate">>;
+    fence: FenceStore;
   }) {}
 
   async status(params: KernelV03Params<"swarm.status"> = { swarm_id: this.swarmId }) {
@@ -60,6 +67,27 @@ export class SwitchedSwarm {
       ...(replyToSeq !== undefined && { reply_to: { swarm_id: this.swarmId, origin_node: this.nodeId, origin_seq: replyToSeq } }),
       idempotency_key: key }, sendLimitMs);
     return { seq: message_id.origin_seq, toAgentId: recipient.binding.agentId };
+  }
+
+  /**
+   * Remove or Stop All, for the user. `outcome_unknown` means that the members may have ended: the same click asks for the same
+   * operation again. `kernel_unavailable` means that nothing was changed. The sessions end later, through the kernel's intents.
+   */
+  stop(request: StopRequest) { return stopAsOperator(this.ports.fence, () => this.ports.reader(), request, stopLimitMs); }
+
+  /** End a member for another one. The caller has checked identity and grants, and the kernel checks them by its own records. */
+  async terminate(actorMemberId: string, actorAgentId: string, memberId: string) {
+    const { members } = await this.#view().catch(error => {
+      throw error instanceof KernelClientError ? new EffectsBlocked("kernel_unavailable") : error;
+    });
+    const actor = members.find(member => member.memberId === actorMemberId);
+    if (!actor?.session || actor.binding?.agentId !== actorAgentId) throw new EffectsBlocked("sender_changed");
+    const { session_id, epoch } = actor.session;
+    const { terminated } = await settleStop(this.ports.fence, { scope: "one", memberId, actor: { session_id, epoch } },
+      async operation_id => this.ports.terminate({ swarm_id: this.swarmId, scope: "one", actor: { session_id, epoch },
+        target_member_id: memberId, operation_id }, stopLimitMs),
+      async () => (await this.#view()).members.some(member => member.memberId === memberId));
+    return terminated;
   }
 
   /** The kernel's messages. If it cannot answer, the last confirmed ones with `live: false`. */

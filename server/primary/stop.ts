@@ -17,6 +17,9 @@ type Terminated = KernelV03Result<"member.terminate">["terminated"];
 /** `running` is absent if the stop took effect but the list could not be read. Read it again with `runningSessions`. */
 export type StopResult = { terminated: Terminated; running?: RunningSession[] };
 
+/** The kernel may have done what was asked, but its answer did not arrive. */
+export const unanswered: ReadonlySet<string> = new Set(["kernel_unavailable", "request_timeout", "protocol_error", "client_closed", "internal"]);
+
 /** Read by state, because a busy Swarm has more finished intents than one full listing covers. `pending` comes twice: a lease can be given back meanwhile. */
 const unconfirmed = ["pending", "dispatching", "uncertain", "failed", "pending"] as const;
 const archives = (intent: Intent) => intent.kind === "archive" || intent.kind === "cleanup";
@@ -42,15 +45,20 @@ async function terminate(fence: FenceStore, operator: KernelV03Connection, param
   }
   // The stop may have committed before a hand-back did. The kernel then refuses the repeat, but keeps the result.
   const found = await operator.request("operation.lookup", { method: "member.terminate", operation_id: params.operation_id });
-  if (found.status === "committed") {
-    if (found.params_digest !== contentDigest(serializeObject({ method: "member.terminate", params }, FRAME_MAX, true))) {
-      throw new EffectsBlocked("operation_changed");
-    }
-    return wireV03["member.terminate"].result.parse(found.result);
-  }
+  const committed = committedStop(found, params);
+  if (committed) return committed;
   const { record } = await operator.request("swarm.mode.get", { swarm_id: params.swarm_id });
   if (record.transition) throw new EffectsBlocked("switch_in_progress");
   throw new EffectsBlocked((await fence.inspect()).phase === "stable" ? "not_kernel_primary" : "handback_unfinished");
+}
+
+/** The saved result of this exact request, or undefined if it never committed. */
+export function committedStop(found: KernelV03Result<"operation.lookup">, params: KernelV03Params<"member.terminate">) {
+  if (found.status !== "committed") return;
+  if (found.params_digest !== contentDigest(serializeObject({ method: "member.terminate", params }, FRAME_MAX, true))) {
+    throw new EffectsBlocked("operation_changed");
+  }
+  return wireV03["member.terminate"].result.parse(found.result);
 }
 
 /**

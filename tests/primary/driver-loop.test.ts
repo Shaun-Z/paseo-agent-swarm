@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
+import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
+import { contentDigest } from "../../server/primary/content-bundles";
 import type { DrainHost } from "../../server/primary/drain";
 import type { LoopStatus } from "../../server/primary/driver-loop";
 import { EffectGate } from "../../server/primary/effect-gate";
@@ -53,6 +55,9 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   let lostAnswer: string | undefined;
   const admitted = new Map<unknown, number>();
   let refusal: readonly [code: string, reason?: string] | undefined;
+  let stopped: { params_digest: string; result: KernelV03Result<"member.terminate"> } | undefined;
+  let stopRefusal: string | undefined;
+  let laterStopRefusal: string | undefined;
   const asOf = () => ({ mode_revision: 1, policy_revision: 3, lineage_revision: 2, placement_revision: 1, driver_epoch: record.driver_epoch, read_at_ms: 1 });
   const view = (ref: string) => {
     const row = messages.get(ref)!;
@@ -92,7 +97,14 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
       if (driverOnly && attached?.socket !== connection.socket) return refuse("conflict", "not_attached");
       switch (frame.method) {
         case "swarm.mode.get": return reply({ record, policy_revision: 3, lineage_revision: 2 });
-        case "operation.lookup": return reply({ status: "absent" });
+        case "operation.lookup": return reply(stopped ? { status: "committed", ...stopped } : { status: "absent" });
+        case "member.terminate": {
+          if (stopRefusal) return refuse(stopRefusal);
+          stopped ??= { params_digest: contentDigest(serializeObject({ method: frame.method, params: frame.params }, FRAME_MAX, true)),
+            result: { terminated: [{ member_id: "helper", generation: 1, reason: "terminated" }], intents: [], lineage_revision: 3, policy_revision: 3 } };
+          stopRefusal = laterStopRefusal;
+          return reply(stopped.result);
+        }
         case "swarm.status": return reply({ record, policy_revision: 3, lineage_revision: 2, members: [],
           providers: [{ provider: "claude", occupied: 0, dispatching: count("dispatching"), queued: count("queued"), uncertain: count("uncertain") }],
           intents: { pending: [...intents.values()].filter(row => row.state === "pending").length, dispatching: 0, uncertain: 0 },
@@ -199,6 +211,8 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
     lose(method: string) { lost = method; },
     loseAnswer(method: string) { lostAnswer = method; },
     refuseSends(...value: [code: string, reason?: string]) { refusal = value; },
+    /** Refuse at once, or only after a first stop has committed. */
+    refuseStops(code: string, when: "now" | "later") { if (when === "now") stopRefusal = code; else laterStopRefusal = code; },
     states: () => [...messages.values()].map(row => row.state),
     /** What `delivery.resolve` with `requeue` does. */
     requeue: (index: number) => Object.assign(messages.get(id("dlv", index))!, { state: "queued", closed: true }),
@@ -485,3 +499,36 @@ it.each([["forbidden", "not_live"], ["forbidden"], ["not_found"], ["conflict", "
     // The refusal ended it, not the time limit.
     expect(x.requests.filter(frame => frame.params.idempotency_key === "one")).toHaveLength(2);
   });
+
+const ending = (operation_id: string): KernelV03Params<"member.terminate"> & { scope: "one" } => ({ swarm_id: swarmId, scope: "one",
+  actor: session, target_member_id: "helper", operation_id });
+
+it.each(["lose", "loseAnswer"] as const)("ends a member once for another member when the connection breaks (%s)", slow, async how => {
+  const x = await fixture();
+  x.serve();
+  await x.reached("running");
+  x[how]("member.terminate");
+  await expect(x.managed.terminate(ending("stop-one"), 15_000)).resolves.toMatchObject({ terminated: [{ member_id: "helper" }] });
+  expect(x.requests.filter(frame => frame.method === "member.terminate").map(frame => frame.params.operation_id)).toEqual(["stop-one", "stop-one"]);
+});
+
+it("finds the first result of an ended member when the repeat is refused", slow, async () => {
+  const x = await fixture();
+  x.serve();
+  await x.reached("running");
+  x.refuseStops("not_found", "later");
+  x.loseAnswer("member.terminate");
+  await expect(x.managed.terminate(ending("stop-one"), 15_000)).resolves.toMatchObject({ terminated: [{ member_id: "helper" }] });
+});
+
+it("says whether a member can have ended when nothing confirmed it", slow, async () => {
+  const x = await fixture();
+  await expect(x.managed.terminate(ending("early"), 300)).rejects.toMatchObject({ reason: "kernel_unavailable" });
+  x.serve();
+  await x.reached("running");
+  x.refuseStops("forbidden", "now");
+  await expect(x.managed.terminate(ending("refused"), 5_000)).rejects.toMatchObject({ code: "forbidden" });
+  // The request was lost before the kernel took it, so a later refusal and an absent operation prove nothing.
+  x.lose("member.terminate");
+  await expect(x.managed.terminate(ending("unclear"), 15_000)).rejects.toMatchObject({ reason: "outcome_unknown" });
+});

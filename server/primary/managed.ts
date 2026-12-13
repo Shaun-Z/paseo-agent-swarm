@@ -50,6 +50,12 @@ export class ManagedPrimary {
     return this.#loop.send(params, limitMs);
   }
 
+  /** See `DriverLoop.terminate`. */
+  async terminate(params: KernelV03Params<"member.terminate"> & { scope: "one" }, limitMs: number) {
+    if (!this.#loop || !this.serving) throw new EffectsBlocked("kernel_unavailable");
+    return this.#loop.terminate(params, limitMs);
+  }
+
   /** For the plugin's cleanup: never longer than the limit, and without proof. */
   async stopServing(limitMs: number) { return await this.#loop?.stop(limitMs) ?? true; }
 

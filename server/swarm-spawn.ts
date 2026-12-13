@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "./guarded-files";
 import { join } from "node:path";
-import type { RpcInput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { defineAgentTool, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { canonical, MEMBER_LABEL, TEAM_LABEL, ResearchIdSchema } from "../shared/research-team";
@@ -14,6 +14,7 @@ import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED
   generatedApprovalState, generatedEntries, generatedHash, generatedPromptFile, generatedStore, promotedSession, spawnRateStatus, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
 import { recordGeneratedEvent, recordSpawnPlacement } from "./generated-events";
 import { assertNoPendingMigration } from "./migration-guard";
+import { agentKernelSide, stopThroughKernel, terminateThroughKernel } from "./kernel-stops";
 import { launchCatalog } from "./launch-catalog";
 import { applyGeneratedIntent, generatedAgents, generatedAgentsByReceipt, generatedMemberProfile, pruneGeneratedRuntime } from "./generated-members";
 import { validateSelectedLaunch } from "./launch-validation";
@@ -23,6 +24,7 @@ import { researchContext, withProjectWriteLock } from "./research-team";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { serializeTeamConfig } from "./team-config";
 import { projectOf, teamFileErrors } from "./team-directory";
+import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
 import { assertNativeOwned } from "./shadow/native-guard";
 import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
 import type { ObservationData } from "./shadow/observer";
@@ -32,7 +34,7 @@ type Proposal = z.infer<typeof SpawnProposalSchema>;
 
 type PolicyState = { own: NonNullable<Awaited<ReturnType<typeof researchContext>>["own"]>; root: string };
 async function inSwarm<T>(workspaceId: string, paseo: Api, action: (state: SwarmState) => Promise<T>,
-  expected?: { root: string; teamId: string }, beforeLayer?: (state: PolicyState) => Promise<void>) {
+  expected?: { root: string; teamId: string }, beforeLayer?: (state: PolicyState) => Promise<void>, mayRun = assertNativeOwned) {
   const project = await projectOf(paseo, { workspaceId });
   const root = await realpath(project.root);
   if (expected && root !== expected.root) throw new Error("The caller's Project changed.");
@@ -43,8 +45,8 @@ async function inSwarm<T>(workspaceId: string, paseo: Api, action: (state: Swarm
       throw new Error("The Workspace has no valid Swarm definition.");
     }
     if (await realpath(workspace.workspaceDirectory).catch(() => null) !== root) throw new Error("Manage generated members only in the Project checkout.");
-    // Every spawn, termination, Stop All, removal and spawn policy change passes here.
-    await assertNativeOwned(paseo, { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file });
+    // Every native spawn, termination, Stop All, removal and spawn policy change passes here.
+    await mayRun(paseo, { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file });
     await assertNoPendingMigration(root, project.id, own.team.id);
     await beforeLayer?.({ own, root });
     const { active: receipts, history } = await generatedApprovalState(root, project.id, own.team, workspaceId);
@@ -363,22 +365,24 @@ function descendsFrom(nodes: Nodes, target: string, ancestor: string, agentId?: 
   return false;
 }
 
+async function assertMayTerminate(state: SwarmState, nodes: Nodes, target: string, byMemberId: string, agentId: string) {
+  const { own } = state;
+  if (target === byMemberId) throw new Error("Cannot terminate yourself.");
+  if (own.team.members.some(member => member.id === target)) throw new Error("Spec members cannot be terminated.");
+  if (!nodes.has(target)) throw new Error("Unknown generated member in this Swarm.");
+  const caller = await swarmActor(state, byMemberId, agentId);
+  if (byMemberId !== own.team.orchestratorMemberId &&
+    (!caller.chain.every(({ role }) => allowsSwarmTool(role, "swarm.spawn")) || !descendsFrom(nodes, target, byMemberId, agentId))) {
+    throw new Error("Only the Orchestrator or an ancestor with swarm.spawn can terminate this member.");
+  }
+}
+
 async function terminate(state: SwarmState, target: string | undefined, byMemberId?: string, agentId?: string) {
   const { paseo, root, own, context } = state;
   const observe = observeNative(paseo, nativeScope(state), "terminate");
   const data = { scope: !target ? "stop_all" : byMemberId ? "one" : "remove", actor_member_id: byMemberId, target_member_id: target };
   const nodes = generatedNodes(state);
-  if (target !== undefined && byMemberId && agentId) {
-    if (target === byMemberId) throw new Error("Cannot terminate yourself.");
-    if (own.team.members.some(member => member.id === target)) throw new Error("Spec members cannot be terminated.");
-    const node = nodes.get(target);
-    if (!node) throw new Error("Unknown generated member in this Swarm.");
-    const caller = await swarmActor(state, byMemberId, agentId);
-    if (byMemberId !== own.team.orchestratorMemberId &&
-      (!caller.chain.every(({ role }) => allowsSwarmTool(role, "swarm.spawn")) || !descendsFrom(nodes, target, byMemberId, agentId))) {
-      throw new Error("Only the Orchestrator or an ancestor with swarm.spawn can terminate this member.");
-    }
-  }
+  if (target !== undefined && byMemberId && agentId) await assertMayTerminate(state, nodes, target, byMemberId, agentId);
   const store = await generatedStore(root, context.project.id, own.team.id);
   const { terminated, failed } = { terminated: [] as string[], failed: [] as string[] };
   if (!store) {
@@ -447,7 +451,10 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
   return { terminated, failed };
 }
 
-export function removeGeneratedMember({ workspaceId, memberId }: RpcInput<typeof researchGeneratedRemoveRpc>, { paseo }: PluginHandlerContext) {
+export async function removeGeneratedMember({ workspaceId, memberId }: RpcInput<typeof researchGeneratedRemoveRpc>, { paseo }: PluginHandlerContext,
+  kernel?: SwitchedSwarms): Promise<RpcOutput<typeof researchGeneratedRemoveRpc>> {
+  const ended = await stopThroughKernel(kernel, paseo, workspaceId, { scope: "remove", memberId });
+  if (ended) return { memberId, kernel: ended.kernel };
   return inSwarm(workspaceId, paseo, async state => {
     if (!generatedNodes(state).has(memberId)) throw new Error("Unknown generated member.");
     if (state.own.team.members.some(member => member.id === memberId)) throw new Error("Spec members cannot be terminated.");
@@ -457,7 +464,10 @@ export function removeGeneratedMember({ workspaceId, memberId }: RpcInput<typeof
   });
 }
 
-export function stopGenerated({ workspaceId }: RpcInput<typeof researchStopGeneratedRpc>, { paseo }: PluginHandlerContext) {
+export async function stopGenerated({ workspaceId }: RpcInput<typeof researchStopGeneratedRpc>, { paseo }: PluginHandlerContext,
+  kernel?: SwitchedSwarms): Promise<RpcOutput<typeof researchStopGeneratedRpc>> {
+  const ended = await stopThroughKernel(kernel, paseo, workspaceId, { scope: "stop_all" });
+  if (ended) return { ...ended, failed: [] };
   return inSwarm(workspaceId, paseo, state => terminate(state, undefined), undefined, async state => {
     const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
     if (policy.autoApprove) await savePolicy(state, { ...policy, autoApprove: false });
@@ -489,7 +499,7 @@ export function createSpawnMemberTool(scope: OrchestratorToolScope, clock = Date
   });
 }
 
-export function createTerminateMemberTool(scope: OrchestratorToolScope) {
+export function createTerminateMemberTool(scope: OrchestratorToolScope & { kernel?: SwitchedSwarms }) {
   return defineAgentTool({
     name: SWARM_TERMINATE_TOOL, title: "Terminate a generated Swarm member",
     description: "Archive a generated descendant and its descendants. The Orchestrator may terminate any generated member.",
@@ -498,8 +508,20 @@ export function createTerminateMemberTool(scope: OrchestratorToolScope) {
       try {
         const project = await toolProject(scope, context);
         if (!project) throw new Error("The caller's Swarm session could not be verified.");
-        const outcome = await inSwarm(scope.workspaceId, scope.paseo, state =>
-          terminate(state, memberId, scope.senderMemberId, scope.senderAgentId), { root: project.root, teamId: scope.teamId });
+        const { senderMemberId, senderAgentId } = scope;
+        const expected = { root: project.root, teamId: scope.teamId };
+        const kernel: { swarm?: SwitchedSwarm } = {};
+        const outcome = await inSwarm(scope.workspaceId, scope.paseo, async state => {
+          if (!kernel.swarm) return terminate(state, memberId, senderMemberId, senderAgentId);
+          await assertMayTerminate(state, generatedNodes(state), memberId, senderMemberId, senderAgentId);
+          return undefined;
+        }, expected, undefined, async (paseo, target) => { kernel.swarm = await agentKernelSide(scope.kernel, paseo, target); });
+        // The kernel decides and waits without the Project lock.
+        if (!outcome) {
+          const status = await terminateThroughKernel(kernel.swarm!, senderMemberId, senderAgentId, memberId);
+          const result = { status, memberId };
+          return { text: JSON.stringify(result), structuredContent: result };
+        }
         if (outcome.failed.length) throw new Error(`Could not terminate: ${outcome.failed.join(", ")}. Retry to finish cleanup.`);
         const result = { status: outcome.terminated.length ? "terminated" : "already terminated", memberId };
         return { text: JSON.stringify(result), structuredContent: result };

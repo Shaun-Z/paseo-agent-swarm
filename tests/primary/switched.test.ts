@@ -1,5 +1,10 @@
-import { expect, it, vi } from "vitest";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { KernelClientError, type KernelV03Params, type KernelV03Result } from "../../server/kernel-client";
+import { EffectsBlocked } from "../../server/primary/attachment";
+import type { FenceStore } from "../../server/primary/fence-store";
 import { SwitchedSwarm } from "../../server/primary/switched";
 import { nodeId, suffix, swarmId } from "../kernel-client/fake-kernel";
 
@@ -28,11 +33,16 @@ function fixture(pageLength = 2) {
   });
   const send = vi.fn(async (params: KernelV03Params<"message.send">, _limitMs: number) =>
     ({ message_id: { swarm_id: params.swarm_id, origin_node: nodeId, origin_seq: 8 }, state: "admitted" as const }));
-  const swarm = new SwitchedSwarm(swarmId, nodeId, { reader: async () => ({ request }) as never, send: send as never,
+  const directory = mkdtempSync(join(tmpdir(), "switched-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const terminate = vi.fn(async (_params: KernelV03Params<"member.terminate">, _limitMs: number) =>
+    ({ terminated: [{ member_id: "coder", generation: 1, reason: "terminated" as const }], intents: [], lineage_revision: 2, policy_revision: 1 }));
+  const swarm = new SwitchedSwarm(swarmId, nodeId, { reader: async () => ({ request }) as never, send: send as never, terminate,
+    fence: { directory } as FenceStore,
     bindings: async current => new Map(current.map(({ memberId }) => [memberId, { agentId: `agent-${memberId}`, provider: "test" }])) });
   const add = (...states: State[]) => { for (const state of states) rows.push({ state, summary: `Message ${rows.length + 1}` }); };
   const listed = () => request.mock.calls.filter(([method]) => method === "message.list").map(([, params]) => params.cursor ?? "start");
-  return { kernel, rows, add, request, listed, send, swarm };
+  return { kernel, members, rows, add, request, listed, send, terminate, swarm, directory };
 }
 const message = { senderMemberId: "lead", senderAgentId: "agent-lead", toMemberId: "coder", thread_id: "thread", summary: "Hello", body: "Hello.", key: "key" };
 
@@ -59,6 +69,30 @@ it("sends nothing once the kernel is not in charge any more", async () => {
   x.kernel.authority = "native";
   await expect(x.swarm.send(message)).rejects.toMatchObject({ reason: "authority_changed" });
   expect(x.send).not.toHaveBeenCalled();
+});
+
+it("ends a member as the session that the kernel has bound, and repeats the same operation after a lost answer", async () => {
+  const x = fixture();
+  x.terminate.mockRejectedValueOnce(new EffectsBlocked("outcome_unknown"));
+  await expect(x.swarm.terminate("lead", "agent-lead", "coder")).rejects.toMatchObject({ reason: "outcome_unknown" });
+  x.terminate.mockImplementationOnce(async () => {
+    x.members.splice(x.members.findIndex(member => member.member_id === "coder"), 1);
+    return { terminated: [{ member_id: "coder", generation: 1, reason: "terminated" as const }], intents: [], lineage_revision: 2, policy_revision: 1 };
+  });
+  await expect(x.swarm.terminate("lead", "agent-lead", "coder")).resolves.toMatchObject([{ member_id: "coder" }]);
+  const [first, second] = x.terminate.mock.calls.map(([params]) => params);
+  expect(first).toEqual({ swarm_id: swarmId, scope: "one", actor: session("lead"), target_member_id: "coder", operation_id: expect.any(String) });
+  expect(second).toEqual(first);
+  expect(readdirSync(x.directory)).toEqual([]);
+});
+
+it("ends nobody for a session that the kernel has not bound, or without an answer", async () => {
+  const x = fixture();
+  await expect(x.swarm.terminate("lead", "agent-old", "coder")).rejects.toMatchObject({ reason: "sender_changed" });
+  x.kernel.online = false;
+  await expect(x.swarm.terminate("lead", "agent-lead", "coder")).rejects.toMatchObject({ reason: "kernel_unavailable" });
+  expect(x.terminate).not.toHaveBeenCalled();
+  expect(readdirSync(x.directory)).toEqual([]);
 });
 
 it("shows every state, and reads only pages again that can still change", async () => {
