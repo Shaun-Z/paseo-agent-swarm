@@ -15,6 +15,7 @@ import { readResearchRuntime } from "../team-runtime";
 import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
 import { CredentialRejected, EffectsBlocked, openAs } from "./attachment";
+import { DecisionMaker, listDecisions, type DecisionPlace } from "./decisions";
 import { downgradeCommands, type DowngradeChoice } from "./downgrade-commands";
 import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
@@ -28,12 +29,14 @@ import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
 import { paseoCutoverHost } from "./native-outbox";
 import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
-import { kernelCommand, OfflineKernel } from "./offline-kernel";
+import { kernelCommand, OfflineKernel, OfflineRefused } from "./offline-kernel";
 import { mayReloadNow, reloadNextSession, SessionReloads, type ReloadCause, type ReloadChoice } from "./session-reload";
 import { unboundSessions, type StopRequest } from "./stop";
 import { StopClicks, type StopClick } from "./stop-click";
 import { checkKernelSide, checkNativeSide, SwitchReasons, type SwitchDetails } from "./switch-check";
-import type { kernelConfirmRpc, SwitchCheck } from "../../shared/kernel-rpc";
+import { decisionRefusals, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions, type kernelConfirmRpc, type kernelStateRpc, type SwitchCheck } from "../../shared/kernel-rpc";
+import { settleKernelMessage, uncertainKernelMessages } from "../kernel-feed";
+import { ApprovalStore } from "../shadow/approvals";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
 import { stopAfterRecordedHandback, stopDuringSwitch, waitingFor, type SwitchStop } from "./switch-stop";
 import { SwitchedSwarm, type NativeStopResult, type SwitchedSwarms, type SwitchStopAnswer } from "./switched";
@@ -43,7 +46,7 @@ import type { PrimaryTransition } from "./transition";
 import { PrimaryUnavailable } from "./unavailable";
 
 type Api = PluginHandlerContext["paseo"];
-type Purpose = "reset" | "serve" | "cutover" | "handback" | "stop" | "feed";
+type Purpose = "reset" | "serve" | "cutover" | "handback" | "stop" | "feed" | "decide";
 type Target = { workspaceId: string } | { key: string };
 type Trusted = { connection: KernelV03Connection; connect: () => Promise<KernelV03Connection>; fence: FenceStore; worker: WorkerGeneration;
   values: PrimarySettingsValues; paths: ShadowPaths };
@@ -86,6 +89,15 @@ export { PrimaryUnavailable };
 /** Whether an open run gives the Swarm back to Paseo. The last step of every other run also leaves it there. */
 const handsBack = (record: FenceRecord) => "plan" in record ? record.plan.target !== "kernel_primary"
   : record.mode !== "kernel_primary" && !!record.release && record.revisions.mode > 0;
+
+/** With one of these, the loop has tried to settle an earlier action and could not. */
+const settlesNothing = new Set(["pending_effect", "release_pending", "release_owner_unknown"]);
+
+/** An unexpected refusal reads as a kernel that does not answer. */
+function refusalOf(error: unknown): DecisionRefusal {
+  if (!(error instanceof EffectsBlocked) && !(error instanceof KernelClientError) && !(error instanceof PrimaryUnavailable)) throw error;
+  return decisionRefusals.find(item => item === error.reason) ?? "kernel_unavailable";
+}
 
 /** The kernel answers the same for a Swarm of another Operator and for one that it does not have. */
 function modeOf(connection: KernelV03Connection, swarmId: string) {
@@ -163,6 +175,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   readonly #stopping = new AbortController();
   /** When the kernel's messages may be copied again, by enrolment key. */
   readonly #nextCopy = new Map<string, number>();
+  #decisions?: DecisionMaker;
   /** Why sessions still wait for their reload, by enrolment key and agent ID. */
   private readonly causes = new Map<string, Map<string, ReloadCause>>();
 
@@ -248,6 +261,105 @@ export class PrimaryRuntime implements SwitchedSwarms {
         } finally { client.close(); }
       }, "kernel_unavailable");
     }
+  }
+
+  /** What the user has to decide about after a switch or a hand-back. Changes nothing and needs no approval. */
+  async decisions(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelStateRpc>> {
+    return primaryActivationEnabled ? { available: true, decisions: await this.listDecisions(workspaceId, paseo) } : { available: false };
+  }
+
+  /** Carry out one choice for one item, or name the command that approves it. */
+  async decide(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
+    return primaryActivationEnabled ? this.runDecision(input, paseo) : { state: "unavailable" };
+  }
+
+  private async listDecisions(workspaceId: string, paseo: Api): Promise<Decisions> {
+    let refusal: DecisionRefusal | undefined;
+    try {
+      const located = await this.#decisionRow(workspaceId, paseo);
+      if (!located) return { items: [] };
+      const list = async (trusted?: Trusted) => {
+        const place = { ...await this.#decisionPlace(located, paseo, trusted), offline: refusal === "kernel_unavailable" };
+        const unsaved = place.charge === "paseo" ? await unsavedMessages(located.fence) : undefined;
+        return { items: await listDecisions(place), ...(unsaved && { unsaved }) };
+      };
+      const found = await this.#withFence({ key: located.row.key }, paseo, "decide", list).catch(error => {
+        refusal = refusalOf(error);
+        return undefined;
+      });
+      // What this host knows is worth showing also without the kernel.
+      return found ?? { ...await list(), ...(refusal && { refusal }) };
+    } catch (error) { return { items: [], refusal: refusal ?? refusalOf(error) }; }
+  }
+
+  private async runDecision(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
+    let located: { row: Enrolment; fence: FenceStore } | undefined;
+    try {
+      located = await this.#decisionRow(input.workspaceId, paseo);
+      if (!located || !this.paths) return { state: "changed" };
+      const maker = this.#decisions ??= new DecisionMaker(new ApprovalStore(this.paths)), found = located;
+      const result = await this.#withFence({ key: found.row.key }, paseo, "decide", async trusted =>
+        maker.decide(await this.#decisionPlace(found, paseo, trusted), input));
+      if (result?.state === "decided") this.wakeDelivery(found.fence);
+      return result ?? { state: "changed" };
+    } catch (error) {
+      const reason = refusalOf(error);
+      if (reason !== "kernel_unavailable" || !located || !this.#decisions) return { state: "refused", reason };
+      return this.#decideOffline(this.#decisions, located, input, paseo).catch(failed => ({ state: "refused" as const, reason: refusalOf(failed),
+        ...(failed instanceof OfflineRefused && failed.command && { command: failed.command }) }));
+    }
+  }
+
+  /** The marker of a dead kernel blocks the hand-back, and nobody can check a passphrase. The ledger says whether that is so. */
+  async #decideOffline(maker: DecisionMaker, located: { row: Enrolment; fence: FenceStore }, input: DecisionInput, paseo: Api): Promise<DecisionResult> {
+    const { row: { key }, fence } = located;
+    const place = { ...await this.#decisionPlace(located, paseo), offline: true };
+    const marker = await maker.offlineMarker(place, input);
+    if (!marker) return { state: "refused", reason: "kernel_unavailable" };
+    const trusted = await this.#trustedFence({ key }, paseo, "handback");
+    if (!trusted) return { state: "changed" };
+    // As a run, because only one command at a time can use the ledger. It starts nothing that a restart would go on with.
+    return this.#oneRun(key, paseo, false, async run => {
+      const authority = await (await this.#offlineKernel(trusted, run, paseo)).mode(), { record } = authority;
+      // Only the human at the terminal can have done that, with the passphrase. An earlier hand-back does not count.
+      const outcome = switchOutcome(authority, await this.#readFence(fence));
+      if (outcome?.kind === "unchanged") throw new EffectsBlocked("downgrade_required");
+      if (outcome?.kind !== "downgraded" || record.mode_revision <= marker.modeRevision) throw new PrimaryUnavailable("revision_mismatch");
+      const worker = await this.#workerFor(trusted.paths.control, { state: "ready", index: this.#ready() }, record.worker_generation);
+      return maker.recordOffline({ ...place, gate: this.#gateFor(worker) }, marker);
+    }, false);
+  }
+
+  private wakeDelivery(fence: FenceStore) { this.#managed.get(fence)?.wake(); }
+
+  /** Undefined for a Swarm that has never been switched. */
+  async #decisionRow(workspaceId: string, paseo: Api) {
+    const located = await this.#located(paseo, rows => {
+      const found = rows.filter(row => !row.retired && row.workspaceId === workspaceId);
+      return found.find(row => row.primaryFence) ?? found[0];
+    });
+    return located && await lstat(located.fence.directory).then(() => located, error => { if (missing(error)) return undefined; throw error; });
+  }
+
+  async #decisionPlace({ row, fence }: { row: Enrolment; fence: FenceStore }, paseo: Api, trusted?: Trusted): Promise<DecisionPlace> {
+    const record = await this.#readFence(fence);
+    // After a downgrade in the terminal, the hand-back on this host comes first.
+    const returned = trusted && record.mode === "kernel_primary" && (await modeOf(trusted.connection, fence.scope.swarmId)).record.authority !== "kernel";
+    const charge = this.#runs.has(row.key) || record.phase !== "stable" || (row.primaryFence && record.release) || returned ? undefined
+      : record.mode === "kernel_primary" ? "kernel" : "paseo";
+    const loop = this.#managed.get(fence);
+    const status = loop?.serving ? loop.loopStatus : undefined;
+    const root = async () => realpath((await projectOf(paseo, row)).root);
+    return { fence, gate: trusted ? this.#gateFor(trusted.worker) : this.#gate ?? new EffectGate(), ...(charge && { charge }),
+      ...(trusted && { kernel: { connection: trusted.connection, workerNumber: trusted.worker.number } }),
+      // A loop gives up a record only after it has tried to settle it itself.
+      ...(this.#runs.has(row.key) ? { busy: "switch_running" as const }
+        : status && !(status.state === "blocked" && status.reason && settlesNothing.has(status.reason)) ? { busy: "recovering" as const } : {}),
+      messages: async () => charge !== "kernel" ? uncertainKernelMessages(await root(), row.teamId)
+        : trusted ? this.#swarmOf(fence, row, paseo).uncertain() : [],
+      live: agentId => paseo.agents.ref(agentId).refresh().then(found => !!found && !found.agent.archivedAt, () => true),
+      settled: async deliveryId => settleKernelMessage(await root(), row.teamId, deliveryId),
+      approvals: { directory: this.paths!.approvals, kernelHome: fence.scope.kernelHome, ...(trusted?.values.binaryPath && { binary: trusted.values.binaryPath }) } };
   }
 
   async beforeReset(workspaceId: string, paseo: Api, memberId?: string): Promise<{ agentId: string } | undefined> {
@@ -757,16 +869,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
   async #finishOffline(run: ActiveSwitch, key: string, paseo: Api): Promise<HandbackResult> {
     const trusted = await this.#trustedFence({ key }, paseo, "handback");
     if (!trusted) throw new PrimaryUnavailable("fence_missing");
-    const { fence, paths, values: { binaryPath, binarySha256 } } = trusted;
-    const { kernelHome } = fence.scope;
-    if (!absolutePath(binaryPath) || !binarySha256 || !/^[a-f0-9]{64}$/.test(binarySha256)) throw new PrimaryUnavailable("kernel_configuration_invalid");
-    await this.#checkPlatform([kernelHome]);
-    const { binding } = await this.#readFence(fence);
-    if (!binding) throw new EffectsBlocked("binding_missing");
-    const kernel = new OfflineKernel(fence.scope, binding.operatorId, { binary: binaryPath,
-      run: this.offlineCommand({ ...paths, kernel: kernelHome }, paseo, { path: binaryPath, sha256: binarySha256 }),
-      signal: AbortSignal.any([run.cancel.signal, this.#stopping.signal]),
-      progress: command => { run.step = { step: "reading", command }; run.since = Date.now(); } });
+    const { fence, paths } = trusted;
+    const kernel = await this.#offlineKernel(trusted, run, paseo);
     try {
       const { record } = await kernel.mode();
       const worker = await this.#workerFor(paths.control, { state: "ready", index: this.#ready() }, record.worker_generation);
@@ -780,13 +884,26 @@ export class PrimaryRuntime implements SwitchedSwarms {
     }
   }
 
+  /** The ledger of a stopped kernel, through the configured binary. */
+  async #offlineKernel({ fence, paths, values: { binaryPath, binarySha256 } }: Pick<Trusted, "fence" | "paths" | "values">, run: ActiveSwitch, paseo: Api) {
+    const { kernelHome } = fence.scope;
+    if (!absolutePath(binaryPath) || !binarySha256 || !/^[a-f0-9]{64}$/.test(binarySha256)) throw new PrimaryUnavailable("kernel_configuration_invalid");
+    await this.#checkPlatform([kernelHome]);
+    const { binding } = await this.#readFence(fence);
+    if (!binding) throw new EffectsBlocked("binding_missing");
+    return new OfflineKernel(fence.scope, binding.operatorId, { binary: binaryPath,
+      run: this.offlineCommand({ ...paths, kernel: kernelHome }, paseo, { path: binaryPath, sha256: binarySha256 }),
+      signal: AbortSignal.any([run.cancel.signal, this.#stopping.signal]),
+      progress: command => { run.step = { step: "reading", command }; run.since = Date.now(); } });
+  }
+
   switchStep(key: string) {
     const run = this.#runs.get(key);
     return run?.step && { ...run.step, since: run.since };
   }
 
   /** One run at a time for each Swarm. */
-  async #oneRun<T>(key: string, paseo: Api, cancelled: boolean, work: (run: ActiveSwitch) => Promise<T>) {
+  async #oneRun<T>(key: string, paseo: Api, cancelled: boolean, work: (run: ActiveSwitch) => Promise<T>, continues = true) {
     // A wake can still be on its way here when the plugin stops.
     if (this.#stopped) throw new PrimaryUnavailable("kernel_unavailable");
     if (this.#runs.has(key)) throw new PrimaryUnavailable("transition_in_progress");
@@ -795,7 +912,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const run: ActiveSwitch = { cancel: new AbortController(), since: Date.now(), ended };
     if (cancelled) run.cancel.abort();
     this.#runs.set(key, run);
-    this.#started.add(key);
+    if (continues) this.#started.add(key);
     try {
       const result = await work(run);
       this.#nextStart = 0;
@@ -974,7 +1091,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   /** Find the protected row, or the unprotected row that a cutover may protect. */
   #locate(rows: readonly Enrolment[], target: Target, purpose: Purpose) {
     if ("key" in target) {
-      const row = rows.find(item => item.key === target.key && (item.primaryFence || purpose === "feed"));
+      const row = rows.find(item => item.key === target.key && (item.primaryFence || purpose === "feed" || purpose === "decide"));
       if (!row) throw new PrimaryUnavailable("fence_missing");
       if (row.retired) throw new PrimaryUnavailable("fence_untrusted");
       return row;

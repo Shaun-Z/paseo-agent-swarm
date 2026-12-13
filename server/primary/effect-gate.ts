@@ -5,7 +5,7 @@ import { missing, privateDirectory, privateRead, privateWrite } from "../shadow/
 import { EffectsBlocked, type DriverAttachment, type DriverLease } from "./attachment";
 import type { DrainPermit } from "./drain-permit";
 import type { FenceStore } from "./fence-store";
-import { assertReleaseQuiesced, finishEffectRelease, hasReleaseReceipt, releaseRecoveryTarget, type ApprovedRelease } from "./effect-release";
+import { assertReleaseQuiesced, finishEffectRelease, hasReleaseReceipt, processEnded, processIdentity, processRecord, releaseRecoveryTarget, type ApprovedRelease } from "./effect-release";
 import type { WorkerGeneration } from "./generation";
 import { hasCompactedOperation } from "./journal-retention";
 
@@ -25,6 +25,8 @@ const claimRecord = z.strictObject({
 const marker = claimRecord.extend({
   status: z.literal("may_have_run"), journalId: z.uuid(), swarmId: ref, workerGeneration: number.min(1),
   driverEpoch: number, modeRevision: number, startedAt: number, principalId: ref.optional(),
+  /** Who made the call. While no kernel can replace a worker, only the end of its process proves that the call is over. */
+  process: processRecord.optional(),
 });
 const resultRecord = z.strictObject({
   outcome: z.enum(["accepted", "refused", "not_attempted", "unknown"]), evidence: ref.optional(),
@@ -50,6 +52,8 @@ const resolution = z.discriminatedUnion("source", [
     source: z.literal("operator"), disposition: z.enum(["uncertain", "abandoned"]), actor: ref,
     approvalId: z.uuid(), reason: ref,
   }),
+  /** A click while no kernel could check a passphrase. It names nobody, and it can only record the doubt. */
+  z.strictObject({ source: z.literal("unverified"), disposition: z.literal("uncertain"), reason: ref }),
   /** Only for a delivery, an `archive` or a `cleanup`: the kernel holds the doubt, so the marker need not stop the Swarm. */
   z.strictObject({ source: z.literal("kernel"), disposition: z.literal("uncertain"), evidence: ref }),
 ]);
@@ -81,6 +85,19 @@ export class EffectGate {
       for (const release of releases.reverse()) release();
     }
   }
+
+  /**
+   * Whether the call behind a marker certainly runs no more, whatever a kernel says. The caller holds the gate of this Swarm
+   * or has seen it free, so no call of this worker runs.
+   */
+  async callEnded(pending: Readonly<EffectMarker>) {
+    if (pending.workerGeneration === this.recoveryWorker?.number) return true;
+    const { process } = pending;
+    return !!process && processIdentity().then(current => processEnded(process, current)).catch(() => false);
+  }
+
+  /** Whether somebody in this process works on the Swarm now, for example in a native call. */
+  busy(swarmId: string) { return this.#tails.has(swarmId); }
 
   /** Reentrant hooks may inspect the published reservation without acquiring the gate. */
   async pending(fence: FenceStore): Promise<EffectMarker | undefined> {
@@ -258,9 +275,11 @@ export class EffectGate {
       finalCheck();
       if (await this.pending(fence)) throw new EffectsBlocked("unresolved_effect");
       const outcomePath = join(fence.directory, journalName(claim.operationId));
+      // Without it, a marker of a dead worker can only be settled once a kernel has replaced that worker.
+      const process = await processIdentity().catch(() => undefined);
       const reserved = marker.parse({
         ...claim, status: "may_have_run", journalId: randomUUID(), swarmId: attachment.swarmId, workerGeneration: attachment.worker.number,
-        driverEpoch: attachment.driverEpoch, modeRevision: attachment.modeRevision, startedAt: this.now(), principalId: attachment.principalId,
+        driverEpoch: attachment.driverEpoch, modeRevision: attachment.modeRevision, startedAt: this.now(), principalId: attachment.principalId, ...(process && { process }),
       });
       const pendingPath = join(fence.directory, "pending-effect.json");
       await privateWrite(pendingPath, JSON.stringify(reserved), false);

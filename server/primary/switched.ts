@@ -10,7 +10,7 @@ import type { StopRequest } from "./stop";
 import type { SwitchStop } from "./switch-stop";
 
 type Page = KernelV03Result<"message.list">;
-type Message = Page["messages"][number];
+export type Message = Page["messages"][number];
 type CachedPage = { cursor?: string; page: Page };
 type SendParams = KernelV03Params<"message.send">;
 
@@ -147,6 +147,13 @@ export class SwitchedSwarm {
     await this.#read();
     return this.#pages.flatMap(({ page }) => page.messages.flatMap(({ message_id, to_member_id, delivery }) =>
       delivery.state === "uncertain" ? [{ seq: message_id.origin_seq, toMemberId: to_member_id }] : []));
+  }
+
+  /** The same messages, as the kernel shows them, with the session of each recipient. */
+  async uncertain() {
+    await this.#read();
+    return this.#pages.flatMap(({ page }) => page.messages.flatMap(message =>
+      message.delivery.state === "uncertain" ? [{ message, agentId: this.#agents.get(message.to_member_id) }] : []));
   }
 
   /** One read at a time, shared by everyone who asks meanwhile. */

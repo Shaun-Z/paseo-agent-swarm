@@ -1,15 +1,19 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/runtime.e2e.test.ts
-import { createHash, randomBytes } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import type { SwitchedSwarms } from "../../server/primary/switched";
+import { shadowPaths } from "../../server/shadow/paths";
 import { nativeFence } from "../../server/shadow/native-guard";
 import { shadowRuntime } from "../../server/shadow/runtime";
 import { ensureTeamStorage } from "../../server/team-environment";
 import { createTeamSendMessageTool, readTeamFeed } from "../../server/team-messenger";
+import type { DecisionChoice, DecisionItem } from "../../shared/kernel-rpc";
 import { MEMBER_LABEL } from "../../shared/research-team";
 import { shadowOperations } from "../../shared/shadow-rpc";
 import { teamFeedFile, teamKernelFeedFile } from "../../shared/team-storage";
@@ -26,7 +30,17 @@ async function plugin() {
   const x = await shadowFixture("/tmp");
   const { paseo, context, fixture } = x;
   const ref = paseo.agents.ref.bind(paseo.agents);
-  paseo.agents.ref = ((id: string) => ({ ...ref(id), queue: { list: async () => ({ items: [] }) } })) as never;
+  /** Paseo takes the message, but its answer is lost. */
+  const lose: { answers: boolean; during?: () => Promise<unknown> } = { answers: false };
+  paseo.agents.ref = ((id: string) => {
+    const agent = ref(id);
+    return { ...agent, queue: { list: async () => ({ items: [] }) }, send: async (...args: Parameters<typeof agent.send>) => {
+      const answer = await agent.send(...args);
+      await lose.during?.();
+      if (lose.answers) throw new Error("The fixture lost the answer.");
+      return answer;
+    } };
+  }) as never;
   const kernel = new KernelHarness(binary!, x.paths.kernel);
   onTestFinished(() => kernel.dispose(), 15_000);
   await kernel.prepare();
@@ -99,7 +113,7 @@ async function plugin() {
     await approve(command);
   };
   const feed = () => readTeamFeed({ workspaceId }, context, switched);
-  return { ...x, kernel, runtime, key, teamId, agent, send, approveRun, feed, lines, sends: fixture.sends, root: fixture.root };
+  return { ...x, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
 }
 
 describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped: ${skip})` : ""}`, () => {
@@ -138,4 +152,132 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     expect(feed.kernel).toBeUndefined();
     await vi.waitFor(async () => expect((await x.feed()).kernelHistory).toBeUndefined());
   }, 180_000);
+
+  it("lets the user decide about unclear messages with the kernel and after the hand-back", async () => {
+    const x = await plugin();
+    const list = () => x.runtime["listDecisions"](workspaceId, x.paseo);
+    const decide = ({ id, state }: DecisionItem, choice: DecisionChoice) =>
+      x.runtime["runDecision"]({ workspaceId, id, state, choice, continuation: "a".repeat(64) }, x.paseo);
+    const approved = async (item: DecisionItem, choice: DecisionChoice) => {
+      const asked = await decide(item, choice);
+      if (asked.state !== "approval") throw new Error(`No approval was asked: ${JSON.stringify(asked)}`);
+      await x.approve(asked.command);
+      return decide(item, choice);
+    };
+    const waiting = (seq: number) => vi.waitFor(async () => {
+      const { items } = await list();
+      expect(items).toMatchObject([{ kind: "message", seq, known: "unknown", agentId: x.agent("coder-a").id }]);
+      return items[0]!;
+    }, { timeout: 30_000, interval: 200 });
+    // Before the first switch there is nothing to read, and the entry points stay behind the activation check.
+    expect(await list()).toEqual({ items: [] });
+    expect(await x.runtime.decisions(workspaceId, x.paseo)).toEqual({ available: false });
+    expect(await x.runtime.decide({ workspaceId, id: "message:1:d", state: "0".repeat(64), choice: "settled", continuation: "a".repeat(64) }, x.paseo))
+      .toEqual({ state: "unavailable" });
+
+    const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), there]);
+    await expect(there).resolves.toMatchObject({ state: "switched" });
+    x.lose.answers = true;
+    await x.send("Sent again");
+    const first = await waiting(1);
+    x.lose.answers = false;
+    expect(first.choices).toEqual(["settled", "send_again"]);
+    expect(x.sends).toHaveLength(1);
+    expect(await approved(first, "send_again")).toEqual({ state: "decided" });
+    await vi.waitFor(async () => expect(await x.feed()).toMatchObject({ messages: [{ seq: 1, deliveryStatus: "delivered" }] }), { timeout: 20_000, interval: 200 });
+    expect(x.sends).toHaveLength(2);
+
+    x.lose.answers = true;
+    await x.send("Settled later");
+    const second = await waiting(2);
+    x.lose.answers = false;
+    const back = x.runtime["runHandback"](x.key, x.paseo, {});
+    await Promise.race([x.approveRun(), back]);
+    await expect(back).resolves.toMatchObject({ state: "returned" });
+    // What was shown before the hand-back no longer holds.
+    expect(await decide(second, "send_again")).toEqual({ state: "changed" });
+    const kept = await waiting(2);
+    expect(kept.choices).toEqual(["settled"]);
+
+    await x.kernel.stop();
+    expect(await list()).toMatchObject({ refusal: "kernel_unavailable", items: [{ seq: 2, choices: [] }] });
+    expect(await decide(kept, "settled")).toEqual({ state: "refused", reason: "kernel_unavailable" });
+    await x.kernel.start();
+    const shown = await waiting(2);
+    expect(await approved(shown, "settled")).toEqual({ state: "decided" });
+    expect(await list()).toEqual({ items: [] });
+    expect((await x.feed()).messages).toMatchObject([{ seq: 1, deliveryStatus: "delivered" }, { seq: 2, deliveryStatus: "failed" }]);
+    expect(x.sends).toHaveLength(3);
+  }, 240_000);
+
+  it.each([["a saved outcome", "a running kernel"], ["a saved outcome", "no kernel"], ["no outcome", "a running kernel"], ["no outcome", "no kernel"]] as const)(
+    "gives a Swarm back after a downgrade although its kernel died during a send, with %s and %s", async (outcome, after) => {
+    const x = await plugin();
+    const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), there]);
+    await expect(there).resolves.toMatchObject({ state: "switched" });
+    let end = () => {};
+    onTestFinished(() => end());
+    x.lose.during = async () => {
+      await x.kernel.stop("SIGKILL");
+      if (outcome === "no outcome") await new Promise<void>(resolve => { end = resolve; });
+    };
+    await x.send("Sent while the kernel died");
+    await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 20_000, interval: 50 });
+    let runtime = x.runtime;
+    if (outcome === "no outcome") {
+      // The plugin ends during the call too.
+      await runtime.stop();
+      runtime = x.start();
+    }
+    const list = () => runtime["listDecisions"](workspaceId, x.paseo);
+    if (outcome === "no outcome") {
+      expect((await list()).items).toMatchObject([{ waits: "process_running", owner: { pid: process.pid }, choices: [] }]);
+      // Here, both plugins share one process. Let the marker say that the first one ended with an earlier start of this host.
+      const control = shadowPaths(x.home)!.control, name = (await readdir(control)).find(entry => entry.startsWith("fence-"))!;
+      const path = join(control, name, "pending-effect.json"), marker = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({ ...marker, process: { ...marker.process, boot: randomUUID() } }));
+    }
+    const decide = ({ id, state }: DecisionItem) =>
+      runtime["runDecision"]({ workspaceId, id, state, choice: "record_unknown", continuation: "a".repeat(64) }, x.paseo);
+    // While the loop still looks for the kernel, the item takes 30 s to appear.
+    const offered = (offline: boolean) => vi.waitFor(async () => {
+      const { items } = await list();
+      expect(items).toMatchObject([{ kind: "earlier", action: "message", choices: ["record_unknown"], ...(offline && { offline }),
+        outcome: outcome === "no outcome" ? "unknown" : "accepted" }]);
+      return items[0]!;
+    }, { timeout: 45_000, interval: 500 });
+    expect(await decide(await offered(true))).toEqual({ state: "refused", reason: "downgrade_required" });
+
+    const terminal = async (command: string, passphrase: boolean) => {
+      const script = join(x.home, `command-${randomBytes(8).toString("hex")}.sh`);
+      await writeFile(script, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
+      await runKernelPty(script, x.paths.kernel, [], passphrase ? ["Passphrase: "] : [], x.passphrase);
+    };
+    const commands = await runtime["offlineCommands"](x.key, x.paseo, { nativeMode: "shadow" });
+    await terminal(commands.prepare, false);
+    await terminal(commands.downgrade, true);
+    if (after === "a running kernel") await x.kernel.start();
+    await expect(runtime["resumeRun"](x.key, x.paseo, "continue")).rejects.toMatchObject({ reason: "pending_effect" });
+
+    const item = await offered(after === "no kernel");
+    if (after === "a running kernel") {
+      const asked = await decide(item);
+      if (asked.state !== "approval") throw new Error(`No approval was asked: ${JSON.stringify(asked)}`);
+      expect(asked.passphrase).toBe(false);
+      await promisify(execFile)("sh", ["-c", asked.command]);
+    }
+    expect(await decide(item)).toEqual({ state: "decided" });
+    await expect(runtime["resumeRun"](x.key, x.paseo, "continue")).resolves.toMatchObject({ state: "returned" });
+    expect(x.row()).not.toHaveProperty("primaryFence");
+    // The message stays in doubt, and nobody sends it again.
+    x.lose.during = undefined;
+    await x.send("After the hand-back");
+    expect(x.sends.map(({ text }) => /Summary: (.*)/.exec(text)?.[1])).toEqual(["Sent while the kernel died", "After the hand-back"]);
+    if (after === "a running kernel") {
+      await vi.waitFor(async () => expect((await list()).items).toMatchObject([{ kind: "message", choices: ["settled"],
+        known: outcome === "no outcome" ? "unknown" : "paseo_accepted" }]), { timeout: 10_000, interval: 200 });
+    }
+  }, 240_000);
 });

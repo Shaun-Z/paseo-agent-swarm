@@ -13,16 +13,20 @@ import type { EffectMarker } from "./effect-gate";
 
 export const releaseReceipt = z.strictObject({ operationId: z.string().min(1).max(512) });
 export const finalizerName = /^release-owner-([0-9a-f-]{36})-[1-9][0-9]*\.json$/;
+export const processRecord = z.strictObject({
+  boot: z.uuid(),
+  namespace: z.string().regex(/^pid:\[[0-9]+\]$/),
+  pid: z.int().positive(),
+  started: z.string().regex(/^[0-9]+$/),
+});
+export type ProcessIdentity = z.infer<typeof processRecord>;
 const finalizer = z.strictObject({
   journalId: z.uuid(),
   workerGeneration: z.int().positive(),
   markerDigest: z.string().regex(/^[0-9a-f]{64}$/),
   attempt: z.uuid(),
   instance: z.uuid(),
-  boot: z.uuid(),
-  namespace: z.string().regex(/^pid:\[[0-9]+\]$/),
-  pid: z.int().positive(),
-  started: z.string().regex(/^[0-9]+$/),
+  ...processRecord.shape,
 });
 const instance = randomUUID();
 const active = new Set<string>();
@@ -68,13 +72,16 @@ export async function processIdentity() {
   return { boot: boot.trim(), namespace, pid: process.pid, started };
 }
 
-async function stopped(previous: z.infer<typeof finalizer>, current: Awaited<ReturnType<typeof processIdentity>>) {
+async function stopped(previous: z.infer<typeof finalizer>, current: ProcessIdentity) {
+  // Another module instance in this process may still own the release.
+  return processEnded(previous, current, previous.instance === instance && !active.has(previous.attempt));
+}
+
+/** Only a proof counts. A process of another PID namespace cannot be looked up. */
+export async function processEnded(previous: ProcessIdentity, current: ProcessIdentity, ifSame = false) {
   if (previous.boot !== current.boot) return true;
   if (previous.namespace !== current.namespace) return false;
-  if (previous.pid === current.pid && previous.started === current.started) {
-    // Another module instance in this process may still own the release.
-    return previous.instance === instance && !active.has(previous.attempt);
-  }
+  if (previous.pid === current.pid && previous.started === current.started) return ifSame;
   try { return await processStart(previous.pid) !== previous.started; }
   catch (error) {
     if (!missing(error)) throw error;

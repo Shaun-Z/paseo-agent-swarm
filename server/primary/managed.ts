@@ -1,4 +1,4 @@
-import type { KernelClient, KernelV03Connection, KernelV03Params } from "../kernel-client";
+import { KernelClientError, type KernelClient, type KernelV03Connection, type KernelV03Params } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, sessionBindingKey } from "./attachment";
 import { ContentBundles, contentDigest } from "./content-bundles";
 import { assertDetached, drainManifest, type DrainHost } from "./drain";
@@ -62,7 +62,10 @@ export class ManagedPrimary {
   /** Before a hand-back or a Reset: the loop has ended, and the kernel shows no attached Driver. */
   async quiesce(operator: KernelV03Connection, limitMs: number) {
     if (!await this.stopServing(limitMs)) throw new EffectsBlocked("driver_not_quiesced");
-    await assertDetached(operator, this.fence.scope.swarmId);
+    // After a downgrade in the terminal, the kernel answers no Driver of this Swarm any more and refuses to show its status.
+    await assertDetached(operator, this.fence.scope.swarmId).catch(error => {
+      if (!(error instanceof KernelClientError) || error.reason !== "not_kernel_primary") throw error;
+    });
   }
 
   async reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,

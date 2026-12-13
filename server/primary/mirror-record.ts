@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { missing, privateDirectory, privateRead, privateWrite } from "../shadow/private-files";
@@ -55,4 +55,13 @@ export async function archivedByMirror(fence: FenceStore, replayKey: string, age
     if (saved?.done && saved.sessions.archive.some(item => item.agentId === agentId && item.replayKeys.includes(replayKey))) return true;
   }
   return false;
+}
+
+/** What the last finished hand-back left to the user. */
+export async function lastMirrorRecord(fence: FenceStore) {
+  const names = (await readdir(fence.directory)).filter(name => recordName.test(name));
+  const files = await Promise.all(names.map(async name => ({ path: join(fence.directory, name), at: (await lstat(join(fence.directory, name))).mtimeMs })));
+  const newest = files.sort((left, right) => right.at - left.at)[0];
+  const saved = newest && await read(newest.path);
+  return saved?.done ? saved : undefined;
 }

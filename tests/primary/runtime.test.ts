@@ -8,6 +8,7 @@ import { KernelClient, KernelClientError, type KernelSession, type KernelV03Conn
 import { EffectsBlocked } from "../../server/primary/attachment";
 import { DriverLoop } from "../../server/primary/driver-loop";
 import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
+import { processIdentity } from "../../server/primary/effect-release";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { approveHandback, finishOffline, handBack, settleAuthority } from "../../server/primary/handback-run";
@@ -501,6 +502,49 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 8 });
   });
 
+  it("offers only an earlier action while a switch is open, and not while its run goes on", async () => {
+    const x = await transitionFixture("shadow");
+    const route = x.route();
+    const list = () => route["listDecisions"]("wks", x.paseo);
+    const decide = (item: { id: string; state: string }) =>
+      route["runDecision"]({ workspaceId: "wks", id: item.id, state: item.state, choice: "record_unknown", continuation: hash("window") }, x.paseo);
+    // A Swarm that was never switched has nothing to decide, and nobody asks the kernel.
+    expect(await list()).toEqual({ items: [] });
+    expect(await decide({ id: "earlier:x", state: hash("shown") })).toEqual({ state: "changed" });
+    expect(x.request).not.toHaveBeenCalled();
+
+    await route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+    const directory = join(x.paths.control, (await readdir(x.paths.control)).find(entry => entry.startsWith("fence-"))!);
+    const journalId = randomUUID();
+    await writeFile(join(directory, "pending-effect.json"), JSON.stringify({ kind: "delivery", claimId: `dlv_${suffix}`, leaseEpoch: 1, operationId: "op-1",
+      requestKey: `dlv_${suffix}`, nativeHandle: "agent-a", expectedBinding: "sess:1", expiresAt: 9, fenceRevision: 1, controlRevision: 1, placementRevision: 1,
+      status: "may_have_run", journalId, swarmId, workerGeneration: 1, driverEpoch: 1, modeRevision: 1, startedAt: 1_000, process: { ...await processIdentity(), boot: randomUUID() } }), { mode: 0o600 });
+    const { items } = await list();
+    expect(items).toMatchObject([{ kind: "earlier", action: "message", agentId: "agent-a", choices: ["record_unknown"] }]);
+    const asked = await decide(items[0]!);
+    expect(asked).toMatchObject({ state: "approval", passphrase: false });
+
+    // A run of this process may still settle it.
+    let end = () => {};
+    vi.mocked(switchToKernel).mockImplementationOnce(() => new Promise(resolve => { end = () => resolve({ state: "cancelled", reason: "user" } as never); }));
+    const run = route["runSwitch"]({ workspaceId: "wks" }, x.paseo, { resume: true }).catch(() => {});
+    await until(async () => expect((await list()).items).toMatchObject([{ waits: "switch_running", choices: [] }]));
+    // Its approval outlasts that run.
+    expect(await decide(items[0]!)).toEqual(asked);
+    end();
+    await run;
+    await route.stop();
+
+    // Without the kernel, the item stays on the list, and what was shown before cannot be decided.
+    x.open.mockRejectedValue(new KernelClientError("kernel_unavailable", "fixture outage"));
+    const restarted = x.route();
+    await expect(restarted["listDecisions"]("wks", x.paseo)).resolves.toMatchObject({ refusal: "kernel_unavailable",
+      items: [{ id: `earlier:${journalId}`, offline: true }] });
+    await expect(restarted["runDecision"]({ workspaceId: "wks", id: items[0]!.id, state: items[0]!.state, choice: "record_unknown", continuation: hash("window") }, x.paseo))
+      .resolves.toEqual({ state: "refused", reason: "kernel_unavailable" });
+    expect(await readdir(directory)).toContain("pending-effect.json");
+  });
+
   describe("Stop All while a switch is open", () => {
     const place = { projectId: "prj_1", workspaceId: "wks" };
     const all = { scope: "stop_all" } as const;
@@ -970,6 +1014,107 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
         await route.stop();
         expect(ended).toBe(true);
         await run;
+      });
+
+      describe("an earlier action that no kernel can settle", () => {
+        const printed = (mode: object, handback = true) => ({ status: 0, stderr: "", stdout: Buffer.from(JSON.stringify({ format: 1, policy: null,
+          mode: { record: { authority: "native", native_mode: "shadow", mode_revision: 2, driver_epoch: 2, worker_generation: 0, placement_revision: 1, ...mode },
+            policy_revision: 1, lineage_revision: 1, ...(handback && { last_handback: { handback_id: `hbk_${suffix}`, handback_digest: `sha256:${hash("h")}` } }) } })) });
+        const refused = (line: string) => ({ status: 1, stderr: line, stdout: Buffer.alloc(0) });
+        /** The kernel died during a send, and the plugin was started again. */
+        async function blocked(answer: ReturnType<typeof printed>, outcome?: "accepted" | "unknown", process?: object) {
+          const x = await stopped(async () => answer);
+          const directory = x.fence!.directory, journalId = randomUUID();
+          const marker = { kind: "delivery", claimId: `dlv_${suffix}`, leaseEpoch: 1, operationId: "op-1", requestKey: `dlv_${suffix}`, nativeHandle: "agent-a",
+            expectedBinding: "sess:1", expiresAt: 9, fenceRevision: 1, controlRevision: 1, placementRevision: 1, status: "may_have_run", journalId, swarmId,
+            workerGeneration: 1, driverEpoch: 1, modeRevision: 1, startedAt: 1_000, process: process ?? { ...await processIdentity(), boot: randomUUID() } };
+          await writeFile(join(directory, "pending-effect.json"), JSON.stringify(marker), { mode: 0o600 });
+          const effect = join(directory, `effect-${hash("op-1")}.json`);
+          if (outcome) await writeFile(effect, JSON.stringify({ marker, result: { outcome } }), { mode: 0o600 });
+          const route = x.route();
+          const items = async () => (await route["listDecisions"]("wks", x.paseo)).items;
+          const decide = (item: { id: string; state: string }) =>
+            route["runDecision"]({ workspaceId: "wks", id: item.id, state: item.state, choice: "record_unknown", continuation: hash("window") }, x.paseo);
+          const files = async () => (await readdir(directory)).filter(name => /^(pending|resolution)/.test(name));
+          return { ...x, directory, journalId, route, items, decide, files, effect };
+        }
+
+        it.each(["accepted", "unknown", undefined] as const)("is recorded as unknown by one click after the downgrade, and a saved outcome stays (%s)", async outcome => {
+          const x = await blocked(printed({}), outcome);
+          const [item] = await x.items();
+          expect(item).toMatchObject({ kind: "earlier", id: `earlier:${x.journalId}`, offline: true, outcome: outcome ?? "unknown", choices: ["record_unknown"] });
+          expect(item).not.toHaveProperty("waits");
+          // Looking at the list must not hold the ledger.
+          expect(x.command).not.toHaveBeenCalled();
+          expect(await x.decide(item!)).toEqual({ state: "decided" });
+          expect(x.command.mock.calls.map(([args]) => args)).toEqual([["swarm", "show", "--swarm", swarmId]]);
+          expect(await x.files()).toEqual([`resolution-${x.journalId}.json`]);
+          const saved = JSON.parse(await readFile(join(x.directory, `resolution-${x.journalId}.json`), "utf8"));
+          expect(saved.decision).toEqual({ source: "unverified", disposition: "uncertain", reason: "user_recorded_unknown_without_kernel" });
+          expect(JSON.parse(await readFile(x.effect, "utf8")).result.outcome).toBe(outcome ?? "unknown");
+          expect(await x.items()).toEqual([]);
+          expect(await x.decide(item!)).toEqual({ state: "refused", reason: "kernel_unavailable" });
+        });
+
+        it.each<[string, Parameters<typeof blocked>[0], object]>([
+          ["the kernel is still in charge", printed({ authority: "kernel", mode_revision: 1, placement: { project_ref: "prj_1", workspace_ref: "wks" } }), { reason: "downgrade_required" }],
+          ["it was given back before this action", printed({ mode_revision: 1 }), { reason: "revision_mismatch" }],
+          ["another switch and hand-back came in between", printed({ mode_revision: 4 }), { reason: "revision_mismatch" }],
+          ["nothing records a hand-back", printed({}, false), { reason: "revision_mismatch" }],
+          ["a kernel runs but does not answer", refused("swarm-kernel: kernel_running: x"), { reason: "kernel_running" }],
+          ["the ledger is damaged", refused("swarm-kernel: corrupt_store: x"), { reason: "corrupt_store" }],
+          ["the ledger has to be upgraded", refused("swarm-kernel: ledger_older: x"), { reason: "ledger_older", command: expect.stringContaining("principal list") }],
+        ])("stays if %s", async (_label, answer, refusal) => {
+          const x = await blocked(answer);
+          const [item] = await x.items();
+          expect(await x.decide(item!)).toEqual({ state: "refused", ...refusal });
+          expect(await x.files()).toEqual(["pending-effect.json"]);
+          // The click did not ask for anything else to go on.
+          expect(finish).not.toHaveBeenCalled();
+          expect(settle).not.toHaveBeenCalled();
+        });
+
+        it("stays while the process of the call still runs", async () => {
+          const own = await processIdentity();
+          const x = await blocked(printed({}), undefined, own);
+          const [item] = await x.items();
+          expect(item).toMatchObject({ waits: "process_running", owner: { pid: own.pid }, choices: [] });
+          expect(item).not.toHaveProperty("offline");
+          expect(await x.decide(item!)).toEqual({ state: "refused", reason: "process_running" });
+          expect(x.command).not.toHaveBeenCalled();
+          expect(await x.files()).toEqual(["pending-effect.json"]);
+        });
+
+        it("refuses another marker than the one that was shown", async () => {
+          const x = await blocked(printed({}));
+          const [item] = await x.items();
+          const path = join(x.directory, "pending-effect.json"), saved = JSON.parse(await readFile(path, "utf8"));
+          // Between the click and the answer of the ledger.
+          x.command.mockImplementation(async () => {
+            await writeFile(path, JSON.stringify({ ...saved, journalId: randomUUID() }));
+            return printed({});
+          });
+          expect(await x.decide(item!)).toEqual({ state: "changed" });
+          const [next] = await x.items();
+          expect(next!.id).not.toBe(item!.id);
+          expect(await x.decide(item!)).toEqual({ state: "refused", reason: "kernel_unavailable" });
+          expect(x.command).toHaveBeenCalledOnce();
+          expect(await x.files()).toEqual(["pending-effect.json"]);
+        });
+
+        it("needs a new click if the item was shown while the kernel answered, or has changed", async () => {
+          const x = await blocked(printed({}));
+          const [item] = await x.items();
+          x.open.mockResolvedValue({ kernelHome: x.values.kernelHome!, session: x.session, request: x.request, signal: new AbortController().signal } as never);
+          const [online] = await x.items();
+          expect(online).not.toHaveProperty("offline");
+          expect(online!.state).not.toBe(item!.state);
+          expect(await x.decide(item!)).toEqual({ state: "changed" });
+          x.open.mockRejectedValue(new KernelClientError("kernel_unavailable", "The fixture kernel is stopped."));
+          expect(await x.decide(online!)).toEqual({ state: "refused", reason: "kernel_unavailable" });
+          expect(x.command).not.toHaveBeenCalled();
+          expect(await x.files()).toEqual(["pending-effect.json"]);
+        });
       });
 
       it("does not start before activation", async () => {

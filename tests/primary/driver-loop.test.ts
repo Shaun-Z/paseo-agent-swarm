@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
+import { KernelClientError, type KernelV03Params, type KernelV03Result } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
 import { contentDigest } from "../../server/primary/content-bundles";
@@ -524,6 +524,17 @@ it("keeps a hand-back, a drain and a Reset out until the loop has ended and no D
   await x.managed.quiesce(operator, 5_000);
   expect(x.managed.serving).toBe(false);
   expect((await operator.request("swarm.status", { swarm_id: swarmId })).attached).toBe(false);
+});
+
+it("counts as ended once the kernel has given the Swarm back, and no other refusal proves that", slow, async () => {
+  const x = await fixture();
+  const answers = (reason: "not_kernel_primary" | "transition_in_progress") =>
+    ({ request: async () => { throw new KernelClientError("conflict", "fixture", { reason }); } }) as never;
+  x.serve();
+  await x.reached("running");
+  await expect(x.managed.quiesce(answers("transition_in_progress"), 5_000)).rejects.toMatchObject({ reason: "transition_in_progress" });
+  await x.managed.quiesce(answers("not_kernel_primary"), 5_000);
+  expect(x.managed.serving).toBe(false);
 });
 
 it("opens no connection for a Swarm whose fence is not stable", slow, async () => {

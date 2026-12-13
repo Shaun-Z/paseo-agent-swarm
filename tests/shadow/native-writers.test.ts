@@ -62,6 +62,8 @@ const unguardedRpcs: Record<string, string> = {
   "research.member-migration.cancel": "marks an unpublished legacy record; it changes no definition or session",
   "shadow.state": READ_ONLY,
   "kernel.check": READ_ONLY,
+  "kernel.state": READ_ONLY,
+  "kernel.decide": "answers unavailable until activation; it changes the kernel's records or the effect journal, never a definition or a session",
   "kernel.confirm-comparison": SHADOW,
   "shadow.operator.prepare": SHADOW,
   "shadow.operator.consume": SHADOW,
@@ -284,6 +286,8 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     expect(await uses(/\breadEveryMessage\(/g)).toEqual(expect.arrayContaining(["primary/kernel-period.ts", "primary/switched.ts"]));
     expect(await uses(/\breadEveryMessage\(/g)).toHaveLength(2);
     expect((await uses(/\breadKernelFeed\(/g)).sort()).toEqual(["kernel-feed.ts", "team-messenger.ts"]);
+    // Only the decisions of the user read the uncertain ones.
+    expect((await uses(/\buncertainKernelMessages\(/g)).sort()).toEqual(["kernel-feed.ts", "kernel-feed.ts", "primary/runtime.ts"]);
   });
 
   it.each(cases)("%s changes nothing while the swarm is protected", async (name, prepare) => {

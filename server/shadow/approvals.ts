@@ -43,6 +43,12 @@ export class ApprovalStore<T> {
     return { operationId, expiresAt, command: `(umask 077; set -C; printf '%s\\n' ${shellQuote(receipt)} > ${shellQuote(destination)})` };
   }
 
+  /** Whether the user ran the command. This uses nothing up, and `consume` checks everything again. */
+  async given(operationId: string) {
+    const action = this.#pending.get(operationId);
+    return !!action && await privateRead(join(this.paths.approvals, `${operationId}.json`), 4096).catch(() => "") === `${action.receipt}\n`;
+  }
+
   async consume(operationId: string, continuation: string, installation: string, indexRevision: number) {
     this.#pruneMemory();
     const action = this.#pending.get(operationId);

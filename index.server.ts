@@ -27,7 +27,7 @@ import { readTeamFeed, registerConcurrencyHooks, resumeConcurrencyOnOpen, setTea
 import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
 import { PrimaryRuntime, primarySettings } from "./server/primary/runtime";
 import { paseoEnrolmentPorts } from "./server/primary/enrolment-ports";
-import { kernelCheckRpc, kernelConfirmRpc } from "./shared/kernel-rpc";
+import { kernelCheckRpc, kernelConfirmRpc, kernelDecideRpc, kernelStateRpc } from "./shared/kernel-rpc";
 import { cancelShadowApproval, confirmComparison, consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
 import { shadowCancelRpc, shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
@@ -50,6 +50,8 @@ export default function contribute(server: PluginServerContext) {
   const primary = new PrimaryRuntime(server.registerSettings(primarySettings), undefined, undefined, undefined,
     paseo => paseoEnrolmentPorts(paseo, shadowRuntime(paseo)?.control), undefined, undefined, runSavedStop);
   server.handle(kernelCheckRpc, ({ workspaceId }, { paseo }) => primary.check(workspaceId, paseo));
+  server.handle(kernelStateRpc, ({ workspaceId }, { paseo }) => primary.decisions(workspaceId, paseo));
+  server.handle(kernelDecideRpc, (input, { paseo }) => primary.decide(input, paseo));
   server.handle(kernelConfirmRpc, (input, context) => primary.confirmComparison(() => confirmComparison(input, context)));
   server.handle(researchDraftContextRpc, swarmDraftContext);
   server.handle(researchDraftStartRpc, startSwarmDraft);

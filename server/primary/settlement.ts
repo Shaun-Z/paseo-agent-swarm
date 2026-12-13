@@ -634,6 +634,12 @@ export class PendingMarkerSettlement {
     });
   }
 
+  /** For the user's click while no kernel can run. `quiesced` has to prove that the kernel has given the Swarm back. */
+  recordUnverified(journalId: string, reason: string) {
+    return this.gate.resolvePending(this.fence, journalId, async pending =>
+      await this.quiesced(pending) ? { source: "unverified", disposition: "uncertain", reason } : undefined);
+  }
+
   async prepareReleaseRecovery(connection: KernelV03Connection, reason: string, commitment: string) {
     const actor = pinnedOperator(this.fence, connection);
     const revision = this.fence.controlRevision();

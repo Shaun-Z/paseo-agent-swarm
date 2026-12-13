@@ -51,3 +51,14 @@ export async function saveKernelFeed(root: string, teamId: string, messages: rea
     await writeProjectFile(root, rel, `${lines.join("\n")}\n`);
   });
 }
+
+/** The saved messages that the hand-back left as uncertain. */
+export async function uncertainKernelMessages(root: string, teamId: string) {
+  return (await read(root, teamKernelFeedFile(teamId, await resolveTeamStorageRoot(root, teamId)))).filter(message => message.deliveryStatus === "uncertain");
+}
+
+/** The user has settled this message, and the kernel has ended it as failed. */
+export async function settleKernelMessage(root: string, teamId: string, deliveryId: string) {
+  const message = (await uncertainKernelMessages(root, teamId)).find(item => item.deliveryId === deliveryId);
+  if (message) await saveKernelFeed(root, teamId, [{ ...message, deliveryStatus: "failed" }]);
+}
