@@ -34,12 +34,12 @@ async function fixture() {
   const updatePending = vi.fn(async (_agentId: string) => false);
   const unclear = vi.fn(async (): Promise<{ seq: number; toMemberId: string }[]> => []);
   const seen = new Map<string, ReloadCause>();
-  const gate = new EffectGate(), lines: string[] = [], limit: { limitMs?: number } = {};
-  const pass = () => reloadNextSession({ ...limit, teamId: "team", fence, gate, paseo, updatePending, unclear, seen, log: (line: string) => lines.push(line),
+  const gate = new EffectGate(), lines: string[] = [], limit: { limitMs?: number } = {}, reloading = new Set<string>();
+  const pass = () => reloadNextSession({ ...limit, reloading, teamId: "team", fence, gate, paseo, updatePending, unclear, seen, log: (line: string) => lines.push(line),
     bindings: async () => new Map([...bound].map(([id, agentId]) => [id, { agentId, provider: agents.get(agentId)?.provider }])) } as never, attachment as never);
   await reloads.start(1, [{ memberId: "lead", agentId: "agent-lead" }, { memberId: "worker", agentId: "agent-worker" }]);
   const left = async () => (await reloads.open(1)).map(({ agentId, tried }) => tried ? `${agentId} tried` : agentId);
-  return { unclear, seen, directory, fence, record, reloads, agents, members, bound, providers, queued, reload, checkAuthority, updatePending, gate, lines, limit, pass, left };
+  return { unclear, seen, directory, fence, record, reloads, agents, members, bound, providers, queued, reload, checkAuthority, updatePending, gate, lines, limit, reloading, pass, left };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -62,12 +62,18 @@ it("waits only for a limited time, goes on with the next session, and accepts a 
   x.reload.mockImplementationOnce(() => promise);
   expect(await x.pass()).toBe(true);
   expect(x.seen.get("agent-lead")).toEqual({ cause: "failed" });
-  expect(x.lines).toEqual([`Swarm ${swarmId}: the session of lead was not reloaded within 0.05 seconds. Its messages go on.`]);
+  expect(x.lines).toEqual([`Swarm ${swarmId}: the session of lead was not reloaded within 0.05 seconds. Messages for it wait until the reload has ended.`]);
+  expect([...x.reloading]).toEqual(["agent-lead"]);
+  // A second reload would only wait behind the first one, also if the user asks for it.
+  await x.reloads.request(1, "agent-lead", {});
   expect(await x.pass()).toBe(true);
-  expect(await x.left()).toEqual(["agent-lead tried"]);
+  expect(x.seen.get("agent-lead")).toEqual({ cause: "failed" });
+  expect(await x.left()).toEqual(["agent-lead"]);
+  expect([...x.reloading]).toEqual(["agent-lead"]);
   // The hook of the late reload.
   await x.reloads.update(1, "agent-lead", () => undefined);
   resolve();
+  await vi.waitFor(() => expect(x.reloading.size).toBe(0));
   expect(await x.pass()).toBe(false);
   expect([x.reload.mock.calls.length, await x.left(), x.lines.length]).toEqual([2, [], 1]);
 });
@@ -82,7 +88,7 @@ it("ignores a late failure of a reload", async () => {
   reject(new Error("too late"));
   await new Promise(resolve => setTimeout(resolve, 20));
   expect(await x.left()).toEqual(["agent-lead tried", "agent-worker"]);
-  expect(x.lines).toHaveLength(1);
+  expect([x.lines.length, x.reloading.size]).toEqual([1, 0]);
 });
 
 it.each<[string, (x: Fixture) => unknown, ReloadCause]>([

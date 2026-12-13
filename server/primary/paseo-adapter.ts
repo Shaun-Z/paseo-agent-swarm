@@ -104,6 +104,8 @@ export class PaseoAdapter implements DrainHost {
       view(): Promise<SwarmView>;
       /** Agent IDs from completion receipts, by replay key. See `unboundSessions`. */
       created(): Promise<ReadonlyMap<string, string>>;
+      /** Agent IDs with a reload that has not ended. Paseo can show such a session as idle, or not at all. */
+      reloading?: ReadonlySet<string>;
     }) {}
 
   readonly messages: NativeMessageAdapter = {
@@ -138,6 +140,7 @@ export class PaseoAdapter implements DrainHost {
       }
     },
     find: (agentId, deliveryId) => this.findDelivery(agentId, deliveryId),
+    closed: agentId => this.sources.reloading?.has(agentId) ?? false,
   };
 
   readonly intents: NativeIntentAdapter = {

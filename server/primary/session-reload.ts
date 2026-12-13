@@ -128,7 +128,9 @@ export type ReloadPorts = {
   unclear(): Promise<UnclearMessage[]>;
   /** Receives the cause of every open reload, by agent ID. */
   seen?: Map<string, ReloadCause>;
-  /** How long one reload may hold up the messages of this Swarm. */
+  /** Agent IDs with a reload that has not ended. Messages for them wait, because a reload could hide whether one arrived. */
+  reloading: Set<string>;
+  /** How long one reload may hold up the messages of the other sessions. */
   limitMs?: number;
 };
 
@@ -136,7 +138,7 @@ export type ReloadPorts = {
  * Look at every open reload, and reload the first session that may be reloaded now. The Driver loop calls this between two
  * effects, so this worker sends nothing meanwhile. A session keeps its ID, so the kernel's binding stays as it is.
  */
-export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindings, updatePending, unclear, seen = new Map(), limitMs = 60_000 }: ReloadPorts,
+export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindings, updatePending, unclear, reloading, seen = new Map(), limitMs = 60_000 }: ReloadPorts,
   attachment: DriverAttachment) {
   const reloads = new SessionReloads(fence);
   const { swarmId, modeRevision } = attachment;
@@ -173,7 +175,8 @@ export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindi
       // A member that ended or got another session needs no reload: every new session opens with the new text.
       if (typeof agent === "string" || !member?.session || (member.binding && member.binding.agentId !== agentId)) return;
       if (!member.binding || !isMember(agent, memberId)) return { cause: "binding_unverified" };
-      if (tried) return { cause: "failed" };
+      // A second reload would only wait behind the first one.
+      if (tried || reloading.has(agentId)) return { cause: "failed" };
       if (await updatePending(agentId)) return { cause: "apply_pending" };
       if (occupancyState(agent) !== "idle") return { cause: "turn_running" };
       const queue = await paseo.agents.ref(agentId).queue.list().catch(() => undefined);
@@ -210,10 +213,12 @@ export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindi
     };
     try {
       const limit = new AbortController();
-      const ended = await Promise.race([paseo.agents.ref(agentId).reload().then(() => true),
+      reloading.add(agentId);
+      const reload = (async () => paseo.agents.ref(agentId).reload())().finally(() => reloading.delete(agentId));
+      const ended = await Promise.race([reload.then(() => true),
         delay(limitMs, false, { signal: limit.signal }).catch(() => false)]).finally(() => limit.abort());
       // A reload that finishes later is harmless: it is the same session, and the open hook takes it off the list.
-      if (!ended) log(`Swarm ${swarmId}: the session of ${memberId} was not reloaded within ${limitMs / 1_000} seconds. Its messages go on.`);
+      if (!ended) log(`Swarm ${swarmId}: the session of ${memberId} was not reloaded within ${limitMs / 1_000} seconds. Messages for it wait until the reload has ended.`);
       // Every delivery checks the labels too, so nothing more goes to a session that lost them. Nobody binds it again by itself.
       const after = ended ? await readSession(paseo, agentId).catch(() => undefined) : undefined;
       if (after && !isMember(after, memberId)) {

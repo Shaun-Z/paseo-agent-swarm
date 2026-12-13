@@ -161,6 +161,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
   #nextStart = 0;
   #stopped = false;
   readonly #switched = new Map<FenceStore, SwitchedSwarm>();
+  /** Agent IDs with a reload that has not ended. It outlives the loop that started the reload. */
+  readonly #reloading = new Set<string>();
   /** One Operator connection for each Swarm, for reads, Remove and Stop All. The daily effects have their own. */
   readonly #readers = new Map<FenceStore, Promise<KernelClient>>();
   /** Why a loop did not start, by enrolment key. Each reason is logged once. */
@@ -608,7 +610,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
         if (!operator) throw new EffectsBlocked("kernel_unavailable");
         return (await operator.openV03()).request("swarm.status", params);
       }, members => bindings(fence, row(), members)),
-      created: () => unboundSessions(fence),
+      created: () => unboundSessions(fence), reloading: this.#reloading,
     });
     const updatePending = async (agentId: string) => {
       const { projectId, teamId } = row();
@@ -618,7 +620,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     };
     this.#operations(fence, worker).serve({ worker, host: adapter, log: this.log,
       maintain: attachment => reloadNextSession({ teamId: row().teamId, fence, gate: this.#gateFor(worker), paseo, log: this.log, updatePending,
-        seen: this.#reloadCauses(key), unclear: () => this.#swarmOf(fence, row(), paseo).unclear(),
+        reloading: this.#reloading, seen: this.#reloadCauses(key), unclear: () => this.#swarmOf(fence, row(), paseo).unclear(),
         bindings: members => bindings(fence, row(), members) }, attachment), connect: async wake => {
       // Every connection reads the settings again, so a new token needs no restart.
       const settings = await this.settings.read();

@@ -47,6 +47,8 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   for (let index = 1; index <= (options.count ?? 0); index++) queue(index);
   const intents = new Map<string, Intent>(options.cleanup ? [[id("int", 1), { intent_id: id("int", 1), swarm_id: swarmId, kind: "cleanup",
     origin: "restore", replay_key: "cleanup-key", state: "pending", lease_epoch: 0, outcome_unknown: false, issued_at_ms: 1, expires_at_ms: expiry } as Intent]] : []);
+  /** Messages for another session than the usual one. */
+  const recipients = new Map<string, string>();
   const record = { authority: "kernel", native_mode: "off", mode_revision: 1, driver_epoch: 4, worker_generation: 0, placement_revision: 1,
     placement: { project_ref: "project", workspace_ref: "workspace" } };
   const requests: RequestFrame[] = [];
@@ -138,7 +140,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
           const [ref, row] = next;
           Object.assign(row, { state: "dispatching", epoch: row.epoch + 1, leasedUnder: record.driver_epoch, closed: false });
           return reply({ leases: [{ delivery_id: ref, lease_epoch: row.epoch, lease_ttl_ms: 120_000, message: view(ref),
-            recipient: { member_id: "lead", session, binding: { kind: "paseo", agent_id: "agent-lead" } } }] });
+            recipient: { member_id: "lead", session, binding: { kind: "paseo", agent_id: recipients.get(ref) ?? "agent-lead" } } }] });
         }
         case "message.send": {
           const { idempotency_key, to } = frame.params as KernelV03Params<"message.send">;
@@ -189,11 +191,12 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   await initializeWorkerGenerations(root, installation);
   const send = vi.fn<DrainHost["messages"]["send"]>(handedOff);
   const find = vi.fn<DrainHost["messages"]["find"]>(async () => undefined);
+  const reloading = new Set<string>();
   const execute = vi.fn<DrainHost["intents"]["execute"]>(async () => ({ kind: "done", evidence: "cleaned" }));
   const lookup = vi.fn<DrainHost["intents"]["lookup"]>(async () => ({ state: "unknown" }));
   const ended = vi.fn<NonNullable<DrainHost["intents"]["ended"]>>(async () => undefined);
   const occupancy = vi.fn<DrainHost["occupancy"]>(async () => [{ session, state: "idle" }]);
-  const host: DrainHost = { messages: { verify: async () => true, send, find }, occupancy,
+  const host: DrainHost = { messages: { verify: async () => true, send, find, closed: agentId => reloading.has(agentId) }, occupancy,
     intents: { verify: async () => true, execute, lookup, ended },
     target: () => ({ policyRevision: 3, placementRevision: 1, projectRef: "project", workspaceRef: "workspace" }) };
   // Every call is a new plugin process: a higher worker generation and no shared memory.
@@ -213,7 +216,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   };
   const first = await process();
   await first.fence.initialize("kernel_primary", { control: 1, mode: 1, driver: 4, worker: 0, placement: 1, policy: 3, lineage: 2 });
-  return { ...first, process, peer, record, messages, intents, requests, queue, host, send, find, execute, lookup, ended, occupancy,
+  return { ...first, process, peer, record, messages, intents, requests, queue, recipients, reloading, host, send, find, execute, lookup, ended, occupancy,
     intent: () => intents.get(id("int", 1))!,
     lose(method: string) { lost = method; },
     loseAnswer(method: string) { lostAnswer = method; },
@@ -451,6 +454,27 @@ it("waits longer after every refusal, without holding up the other kind of work"
   expect([...x.intents.values()].map(row => row.state)).toEqual(["done"]);
   x.send.mockImplementation(handedOff);
   await until(() => expect(x.states()).toEqual(["handed_off"]));
+  await x.reached("running");
+});
+
+it("keeps the messages for a session that reloads, and delivers all others meanwhile", slow, async () => {
+  const x = await fixture({ count: 3 });
+  for (const index of [1, 2]) x.recipients.set(id("dlv", index), "agent-other");
+  x.reloading.add("agent-other");
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["queued", "queued", "handed_off"]));
+  await until(() => expect(x.managed.loopStatus).toMatchObject({ state: "waiting", reason: "session_reloading" }));
+  // After several passes without anything to send, a new message still has not to wait long.
+  const passes = () => x.requests.filter(({ method, params }) => method === "driver.report" &&
+    (params as KernelV03Params<"driver.report">).outcome.kind === "refused").length;
+  await until(() => expect(passes()).toBeGreaterThanOrEqual(8));
+  const at = Date.now();
+  x.queue(4);
+  await until(() => expect(x.states()).toEqual(["queued", "queued", "handed_off", "handed_off"]));
+  expect(Date.now() - at).toBeLessThan(6_000);
+  x.reloading.clear();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off", "handed_off", "handed_off"]));
+  expect(x.send.mock.calls.map(([command]) => command.delivery_id)).toEqual([3, 4, 1, 2].map(index => id("dlv", index)));
   await x.reached("running");
 });
 

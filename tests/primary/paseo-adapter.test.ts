@@ -43,9 +43,9 @@ function setup() {
     { memberId: "lead", session: ref(1), binding: { agentId: "agent-lead", provider: "claude" } },
     { memberId: "coder", session: ref(2), binding: { agentId: "agent-coder", provider: "codex" } },
   ] };
-  const created = new Map<string, string>();
-  const adapter = new PaseoAdapter(paseo as never, "team", { view: async () => view, created: async () => created });
-  return { agents, queues, timelines, add, calls, api, adapter, created,
+  const created = new Map<string, string>(), reloading = new Set<string>();
+  const adapter = new PaseoAdapter(paseo as never, "team", { view: async () => view, created: async () => created, reloading });
+  return { agents, queues, timelines, add, calls, api, adapter, created, reloading,
     get view() { return view; }, change: (patch: Partial<SwarmView>) => { view = { ...view, ...patch }; } };
 }
 
@@ -162,6 +162,14 @@ it.each<[string, (x: ReturnType<typeof setup>) => unknown, string | undefined | 
   const found = x.adapter.findDelivery("agent-coder", deliveryId);
   if (expected instanceof Error) await expect(found).rejects.toThrow();
   else await expect(found).resolves.toBe(expected);
+});
+
+it("takes no message for a session while its reload has not ended", () => {
+  const x = setup();
+  x.reloading.add("agent-coder");
+  expect([x.adapter.messages.closed!("agent-coder"), x.adapter.messages.closed!("agent-lead")]).toEqual([true, false]);
+  x.reloading.clear();
+  expect(x.adapter.messages.closed!("agent-coder")).toBe(false);
 });
 
 it("sends nothing and keeps the message while the queue of a live session cannot be read", async () => {

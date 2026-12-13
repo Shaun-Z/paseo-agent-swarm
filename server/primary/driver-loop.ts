@@ -44,8 +44,8 @@ class Backoff {
   #delay = 0;
   until = 0;
   constructor(private readonly now: () => number) {}
-  fail() {
-    this.#delay = Math.min(maximumRetryMs, this.#delay * 2 || firstRetryMs);
+  fail(maximumMs = maximumRetryMs) {
+    this.#delay = Math.min(maximumMs, this.#delay * 2 || firstRetryMs);
     this.until = this.now() + this.#delay;
   }
   reset() { this.#delay = this.until = 0; }
@@ -288,7 +288,8 @@ export class DriverLoop {
           progressed = true;
         } else {
           reasons[kind] = step.reason;
-          kinds[kind].fail();
+          // Only one session is closed, so a message for another one must not wait long.
+          kinds[kind].fail(step.reason === "session_reloading" ? idleMs : undefined);
         }
       }
       // Only a whole pass proves that the connection is of use.

@@ -30,6 +30,8 @@ export interface NativeMessageAdapter {
   send(command: NativeMessageCommand, confirm: () => Promise<void>): Promise<NativeMessageOutcome>;
   /** Where the native side shows this delivery. Undefined proves nothing. */
   find(agentId: string, deliveryId: string): Promise<string | undefined>;
+  /** Whether this session can take no message now, while other sessions can. Its messages go back to the kernel unsent. */
+  closed?(agentId: string): boolean;
 }
 
 /** `paused` with no pending effect proves that nothing was sent. The delivery was then offered back to the kernel. */
@@ -78,9 +80,22 @@ export class MessageExecutor {
         throw new EffectsBlocked("fence_changed");
       }
       if (await this.gate.pending(this.fence)) throw new EffectsBlocked("pending_effect");
-      const { leases } = await attachment.request("driver.lease", { max: 1 });
-      [lease] = leases;
-      if (!lease) return { state: "idle" };
+      // The kernel offers the oldest message first, so a closed session would hold up all others. Keep its messages until
+      // another one is found, and return them before anything is sent, so that their leases cannot lapse.
+      const held: Lease[] = [];
+      let leases: Lease[];
+      try {
+        for (;;) {
+          ({ leases } = await attachment.request("driver.lease", { max: 1 }));
+          [lease] = leases;
+          if (!lease || !this.adapter.closed?.(lease.recipient.binding.agent_id)) break;
+          held.push(lease);
+          lease = undefined;
+        }
+      } finally {
+        for (const item of held) await this.#giveBack(attachment, item, "session_reloading");
+      }
+      if (!lease) return held[0] ? { state: "paused", deliveryId: held[0].delivery_id, reason: "session_reloading" } : { state: "idle" };
       const { delivery_id: deliveryId, lease_epoch: leaseEpoch, message, recipient } = lease;
       // Each Swarm has its own Driver credential, so a lease for another Swarm is a configuration error. The kernel grants
       // one here only for a Swarm that never switched. A kernel-primary Swarm leases only to its own attached connection.
@@ -151,8 +166,7 @@ export class MessageExecutor {
     } catch (error) {
       if (lease && !invoked) {
         // Nothing was sent. Without this report the lease would lapse and the message would wrongly end as uncertain.
-        await attachment.request("driver.report", { delivery_id: lease.delivery_id, lease_epoch: lease.lease_epoch,
-          outcome: { kind: "refused", retryable: true, reason: "not_attempted" } }).catch(() => {});
+        await this.#giveBack(attachment, lease, "not_attempted");
       }
       return { state: "paused", ...(lease && { deliveryId: lease.delivery_id }), reason: error instanceof EffectsBlocked ? error.reason
         : error instanceof KernelClientError ? error.reason ?? error.code : "delivery_unavailable" };
@@ -264,6 +278,12 @@ export class MessageExecutor {
     const check = () => confirm().catch(error => { superseded = true; throw error; });
     try { return nativeOutcome.parse(await this.adapter.send(structuredClone(command), check)); }
     catch { return superseded ? { kind: "refused", reason: "worker_unconfirmed", retryable: true, evidence: "nothing_sent" } : { kind: "unknown" }; }
+  }
+
+  /** Return a message that was certainly not sent. If this fails too, the lease lapses, and the message ends as uncertain. */
+  async #giveBack(attachment: DriverAttachment, lease: Lease, reason: string) {
+    await attachment.request("driver.report", { delivery_id: lease.delivery_id, lease_epoch: lease.lease_epoch,
+      outcome: { kind: "refused", retryable: true, reason } }).catch(() => {});
   }
 
   async #report(attachment: DriverAttachment, lease: Lease, outcome: Report) {
