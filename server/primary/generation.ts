@@ -30,6 +30,29 @@ export async function initializeWorkerGenerations(root: string, installation: st
   await syncDirectory(root);
 }
 
+/**
+ * For the first switch on this host, and only while it has no fence. Repeats what a crash or another worker left half done.
+ * A namespace that lost one side after it was used is not repaired.
+ */
+export async function provisionWorkerGenerations(root: string, installation: string) {
+  await privateDirectory(root);
+  const namespace = directories(root);
+  const found = await Promise.all(namespace.map(path => readdir(path).catch(error => {
+    if (missing(error)) return undefined;
+    throw error;
+  })));
+  if (found.some(names => names?.some(name => slot.test(name))) && found.some(names => !names?.includes("identity"))) {
+    throw new Error("Worker generation records were lost.");
+  }
+  for (const path of namespace) {
+    await mkdir(path, { mode: 0o700 }).catch(error => { if (!exists(error)) throw error; });
+    await privateWrite(join(path, "identity"), record(installation, 0), false).catch(async error => {
+      if (!exists(error) || await privateRead(join(path, "identity"), 512) !== record(installation, 0)) throw error;
+    });
+  }
+  await syncDirectory(root);
+}
+
 async function slots(path: string, installation: string) {
   await privateDirectory(path);
   if (await privateRead(join(path, "identity"), 512) !== record(installation, 0)) throw new Error("Foreign generation namespace.");

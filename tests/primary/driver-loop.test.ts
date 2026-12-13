@@ -7,7 +7,7 @@ import type { KernelV03Params, KernelV03Result } from "../../server/kernel-clien
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
 import { contentDigest } from "../../server/primary/content-bundles";
-import type { DriverAttachment } from "../../server/primary/attachment";
+import { EffectsBlocked, type DriverAttachment } from "../../server/primary/attachment";
 import type { DrainHost } from "../../server/primary/drain";
 import type { LoopStatus } from "../../server/primary/driver-loop";
 import { EffectGate } from "../../server/primary/effect-gate";
@@ -266,6 +266,29 @@ it("does other work only when nothing is due, and goes on when that fails", slow
   await until(() => expect(x.states()[2]).toBe("handed_off"));
   expect(x.managed.loopStatus).toMatchObject({ state: "running" });
   expect(x.connect).toHaveBeenCalledOnce();
+});
+
+it("says once why the other work fails, and again only after a pass that worked", slow, async () => {
+  const x = await fixture();
+  let failure: Error | undefined = new Error("damaged list");
+  const maintain = vi.fn(async () => { if (failure) throw failure; });
+  const passes = async (count: number) => {
+    const before = maintain.mock.calls.length;
+    await until(() => { x.event(); expect(maintain.mock.calls.length).toBeGreaterThanOrEqual(before + count); });
+  };
+  const lines = () => x.log.filter(line => line.includes("session reloads"));
+  x.serve(maintain);
+  await passes(3);
+  expect(lines()).toEqual([expect.stringContaining("the open session reloads cannot be checked (Error: damaged list)")]);
+  failure = new EffectsBlocked("binding_unknown");
+  await passes(2);
+  expect(lines()).toHaveLength(2);
+  failure = undefined;
+  await passes(2);
+  failure = new EffectsBlocked("binding_unknown");
+  await passes(2);
+  expect(lines()).toHaveLength(3);
+  expect(x.managed.loopStatus).toMatchObject({ state: "running" });
 });
 
 it("waits while the kernel is away, says so once, and goes on after it returns", slow, async () => {

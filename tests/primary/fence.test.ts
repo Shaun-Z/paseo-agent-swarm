@@ -1,9 +1,10 @@
-import { chmod, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { KernelClientError } from "../../server/kernel-client";
-import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
+import { initializeWorkerGenerations, provisionWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { AttachmentManager, sessionBindingKey } from "../../server/primary/attachment";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
@@ -172,6 +173,38 @@ describe("primary worker generation", { timeout: 15_000 }, () => {
     await expect(counter(root)).rejects.toThrow("blocked");
     await expect(initializeWorkerGenerations(root, installation)).rejects.toThrow();
     expect(await readdir(root)).toEqual(["worker-generation-witness"]);
+  });
+});
+
+describe("worker generations of the first switch", () => {
+  const names = ["worker-generations", "worker-generation-witness"];
+
+  it("finishes what a crash left half done, and never starts a used namespace again", async () => {
+    for (const before of [[], names.slice(0, 1), names]) {
+      const root = await host(false);
+      // A crash between creating a directory and its identity.
+      for (const name of before) await mkdir(join(root, name), { mode: 0o700 });
+      await provisionWorkerGenerations(root, installation);
+      expect((await counter(root)).number).toBe(1);
+      await provisionWorkerGenerations(root, installation);
+      expect((await counter(root)).number).toBe(2);
+    }
+  });
+
+  it("lets two workers provision at the same time", async () => {
+    const root = await host(false);
+    await Promise.all([1, 2, 3].map(() => provisionWorkerGenerations(root, installation)));
+    expect((await Promise.all([counter(root), counter(root)])).map(worker => worker.number).sort()).toEqual([1, 2]);
+  });
+
+  it("refuses a lost side and a foreign namespace", async () => {
+    for (const name of names) {
+      const root = await host();
+      await counter(root);
+      await rm(join(root, name), { recursive: true });
+      await expect(provisionWorkerGenerations(root, installation)).rejects.toThrow("lost");
+    }
+    await expect(provisionWorkerGenerations(await host(), randomUUID())).rejects.toThrow();
   });
 });
 

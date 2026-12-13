@@ -1,9 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { readdir, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { KernelClientError } from "../../server/kernel-client";
 import { applyResearch } from "../../server/research-team";
 import type { ControlIndex } from "../../server/shadow/control-store";
+import { consumeShadow, prepareShadow } from "../../server/shadow/operator";
 import { shadowRuntime } from "../../server/shadow/runtime";
 import { teamFixture } from "../fixtures/research";
 import { gatedKernel, gateMethods, shadowFixture, workspaceId } from "./passphrase-fixture";
@@ -213,6 +215,71 @@ describe.skipIf(process.platform !== "linux")("Shadow actions of an Operator wit
     const pending = (patch: object = {}) => ({ operationId: randomUUID(), policyDigest: `sha256:${"a".repeat(64)}`, sourceDigest: `sha256:${"b".repeat(64)}`,
       observedFrom: Date.now(), ...patch });
 
+    /** What an approval leaves behind when the plugin ends before it can remove it. */
+    async function leftover(x: Awaited<ReturnType<typeof interrupted>>, operationId: string) {
+      const id = randomUUID();
+      const write = (name: string, value: object) => writeFile(join(x.paths.approvals, `${name}-${id}.json`), JSON.stringify(value), { mode: 0o600, flag: "wx" });
+      await write("request", { kind: "operation", params: { operation_id: operationId } });
+      await write("receipt", {});
+      expect(await x.files()).toHaveLength(2);
+    }
+
+    it("removes the files of an approval whose baseline the kernel has committed, before it opens the window", async () => {
+      const x = await interrupted();
+      await x.act({ action: "apply", workspaceId });
+      await x.settled({ baseline: true, window: true });
+      const { baselineDigest, appliedSourceDigest: _source, window: _window, ...row } = x.row()!;
+      const baseline = pending({ policyDigest: baselineDigest, sourceDigest: x.kernel.requests.find(({ method }) => method === "policy.commit")!.params.digest });
+      await leftover(x, baseline.operationId);
+      await x.edit(next => { next.enrolments[0] = { ...row, baselineRevision: 0, baselineTrusted: false, pendingBaseline: baseline }; });
+      await x.recover();
+      expect(await x.files()).toEqual([]);
+      expect(x.row()).toMatchObject({ baselineRevision: 1, baselineTrusted: true, window: { id: expect.any(String) } });
+      expect(x.row()!.pendingBaseline).toBeUndefined();
+    });
+
+    it("does not keep the host refresh waiting behind an action that needs an approval, and names each failure once", async () => {
+      const x = await interrupted();
+      await x.act({ action: "apply", workspaceId });
+      await x.settled({ baseline: true, window: true });
+      const { window: _window, ...own } = x.row()!;
+      const swarm = (digit: string) => `swarm_${digit.repeat(26)}`;
+      await x.edit(next => {
+        next.enrolments.unshift(...["1", "2"].map(digit => ({ ...own, key: randomUUID(), workspaceId: `wks-${digit}`, teamId: `other-${digit}`,
+          definition: `.agents/swarms/other-${digit}.yaml`, swarmId: swarm(digit), pendingBaseline: pending() })));
+      });
+      const lines = vi.spyOn(console, "info").mockImplementation(() => {});
+      const named = () => lines.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith("Shadow:"));
+      const line = (digit: string, reason: string) => `Shadow: an interrupted kernel request of ${swarm(digit)} could not be settled (${reason}). It is tried again.`;
+      x.kernel.control.passphrase = true;
+
+      const { kernel } = shadowRuntime(x.paseo)!;
+      const operator = kernel.operator.bind(kernel);
+      let acting: Promise<unknown> | undefined;
+      const spy = vi.spyOn(kernel, "operator").mockImplementationOnce(async (...args) => {
+        // While the first Swarm is being settled, the user closes the window of another one.
+        const continuation = "a".repeat(64);
+        const { operationId, command } = await prepareShadow({ action: off, commitment: createHash("sha256").update(continuation).digest("hex") }, x.context);
+        await writeFile(join(x.paths.approvals, `${operationId}.json`), `${command.match(/'(\{"operationId".*?\})'/)![1]}\n`, { flag: "wx", mode: 0o600 });
+        acting = consumeShadow({ operationId, continuation }, x.context);
+        throw new Error("a secret in the text of an error");
+      });
+      await expect(x.recover()).rejects.toThrow();
+      const { command } = await x.waiting("shadow.window.close");
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(named()).toEqual([line("1", "local_error")]);
+      // A refresh during the wait does not wait either.
+      await x.recover();
+      await x.kernel.approve(command);
+      await expect(acting).resolves.toMatchObject({ outcome: "approval" });
+      await x.settled({ mode: "off", window: false });
+
+      spy.mockImplementation(async () => { throw new KernelClientError("forbidden", "a secret in the text of an error"); });
+      for (let count = 0; count < 2; count++) await expect(x.recover()).rejects.toThrow();
+      expect(named()).toEqual([line("1", "local_error"), line("1", "forbidden"), line("2", "forbidden")]);
+      spy.mockImplementation(operator);
+    });
+
     it("settles the other Swarms when one of them fails", async () => {
       const x = await interrupted();
       const own = x.row()!;
@@ -251,12 +318,14 @@ describe.skipIf(process.platform !== "linux")("Shadow actions of an Operator wit
         next.enrolments[0] = { ...row, baselineRevision: 0, baselineTrusted: false,
           pendingBaseline: pending({ policyDigest: baselineDigest, sourceDigest: x.kernel.requests.find(({ method }) => method === "policy.commit")!.params.digest }) };
       });
+      await leftover(x, x.row()!.pendingBaseline!.operationId);
       const team = teamFixture();
       team.roles[1]!.grants = [{ capability: "team.message" }];
       await applyResearch({ workspaceId, team, bindings: {} }, x.context);
       await x.recover();
       expect(x.row()).toMatchObject({ baselineRevision: 1, baselineTrusted: false, pendingBaseline: undefined });
       expect(x.row()!.pendingWindow).toBeUndefined();
+      expect(await x.files()).toEqual([]);
       await x.act({ action: "apply", workspaceId });
       await x.settled({ baseline: true });
       expect(x.row()).toMatchObject({ baselineRevision: 2 });

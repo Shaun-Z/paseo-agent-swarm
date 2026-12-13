@@ -63,6 +63,8 @@ export class DriverLoop {
   #wake?: () => void;
   #close?: () => void;
   #attachment?: DriverAttachment;
+  /** Why the last `maintain` failed. Each reason is logged once, until a pass works again. */
+  #maintainFailed?: string;
   readonly #onAttached = new Set<() => void>();
   readonly #now: () => number;
 
@@ -169,6 +171,21 @@ export class DriverLoop {
   }
 
   #pause(reason: string, detail?: string) { this.#set(blocking.has(reason) ? "blocked" : "waiting", reason, detail); }
+
+  /** A failure here is never worth the connection: the next pass tries again, and messages go on. */
+  async #maintain(attachment: DriverAttachment) {
+    try {
+      await this.input.maintain?.(attachment);
+      this.#maintainFailed = undefined;
+    } catch (error) {
+      // The loop itself reports a connection that is gone.
+      if (attachment.signal.aborted) return;
+      const reason = reasonOf(error);
+      const cause = reason === "driver_loop_failed" ? String(error).replace(/\s+/g, " ").slice(0, 300) : reason;
+      if (this.#maintainFailed !== cause) this.input.log(`Swarm ${this.input.fence.scope.swarmId}: the open session reloads cannot be checked (${cause})`);
+      this.#maintainFailed = cause;
+    }
+  }
 
   /** Wait up to `ms`. A wake ends only a wait that is not a retry delay. */
   async #rest(ms: number, wakeable: boolean) {
@@ -284,8 +301,7 @@ export class DriverLoop {
         continue;
       }
       if (this.#stopping) return;
-      // It is never worth the connection: a failure here comes again in the next pass, and messages go on.
-      await this.input.maintain?.(attachment).catch(() => {});
+      await this.#maintain(attachment);
       // Work without a lease waits for a free provider or a session. Every look at it reads all sessions, so look less often.
       restMs = this.#woken ? firstRetryMs : Math.min(idleMs, work.intent || work.message ? restMs * 2 : idleMs);
       await this.#rest(restMs, true);

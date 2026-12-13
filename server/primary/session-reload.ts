@@ -1,5 +1,6 @@
 import { unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { MEMBER_LABEL, TEAM_LABEL } from "../../shared/research-team";
@@ -127,13 +128,15 @@ export type ReloadPorts = {
   unclear(): Promise<UnclearMessage[]>;
   /** Receives the cause of every open reload, by agent ID. */
   seen?: Map<string, ReloadCause>;
+  /** How long one reload may hold up the messages of this Swarm. */
+  limitMs?: number;
 };
 
 /**
  * Look at every open reload, and reload the first session that may be reloaded now. The Driver loop calls this between two
  * effects, so this worker sends nothing meanwhile. A session keeps its ID, so the kernel's binding stays as it is.
  */
-export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindings, updatePending, unclear, seen = new Map() }: ReloadPorts,
+export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindings, updatePending, unclear, seen = new Map(), limitMs = 60_000 }: ReloadPorts,
   attachment: DriverAttachment) {
   const reloads = new SessionReloads(fence);
   const { swarmId, modeRevision } = attachment;
@@ -206,9 +209,13 @@ export async function reloadNextSession({ teamId, fence, gate, paseo, log, bindi
       await reloads.restore(modeRevision, { memberId, agentId });
     };
     try {
-      await paseo.agents.ref(agentId).reload();
+      const limit = new AbortController();
+      const ended = await Promise.race([paseo.agents.ref(agentId).reload().then(() => true),
+        delay(limitMs, false, { signal: limit.signal }).catch(() => false)]).finally(() => limit.abort());
+      // A reload that finishes later is harmless: it is the same session, and the open hook takes it off the list.
+      if (!ended) log(`Swarm ${swarmId}: the session of ${memberId} was not reloaded within ${limitMs / 1_000} seconds. Its messages go on.`);
       // Every delivery checks the labels too, so nothing more goes to a session that lost them. Nobody binds it again by itself.
-      const after = await readSession(paseo, agentId).catch(() => undefined);
+      const after = ended ? await readSession(paseo, agentId).catch(() => undefined) : undefined;
       if (after && !isMember(after, memberId)) {
         await failed(`after its reload, the session ${agentId} no longer belongs to ${memberId}. It gets no more messages.`);
       }

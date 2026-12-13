@@ -577,6 +577,17 @@ export class FenceStore {
     });
   }
 
+  /** Whether any kernel process may have received this begin. Only then can a restart not know what became of it. */
+  async beginSent(operationId: string) {
+    for (const name of await readdir(this.directory)) {
+      if (!/^begin-[a-f0-9]{64}\.json$/.test(name)) continue;
+      const saved = await privateRead(join(this.directory, name), limit).then(JSON.parse).catch(() => undefined);
+      // A damaged record proves nothing.
+      if (!saved || saved.operationId === operationId) return true;
+    }
+    return false;
+  }
+
   #beginPath(operationId: string, instanceId: string) {
     return join(this.directory, `begin-${hash(JSON.stringify([operationId, instanceId]))}.json`);
   }

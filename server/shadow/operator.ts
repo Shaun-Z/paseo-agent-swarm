@@ -86,9 +86,13 @@ function requireEnrolment(enrolment?: Enrolment) {
 class OperatorActions {
   readonly #approvals: ApprovalStore<Bound>;
   #exclusive: Promise<unknown> = Promise.resolve();
-  /** The Operator lane waits for this one. */
+  /** Work in the Operator lane, running or queued. */
+  #busy = 0;
   /** Baselines that a recovery could not settle, by enrolment key. */
   readonly #unconfirmed = new Map<string, string>();
+  /** Why the last recovery of a Swarm failed, by enrolment key. Each reason is logged once, until a recovery works again. */
+  readonly #unrecovered = new Map<string, string>();
+  /** The Operator lane waits for this one. */
   #waiting?: { id: string; workspaceId: string; method: string; command: string; expiresAt: number; cancel: AbortController };
   /** How the last approval of a Workspace ended, until its next action. */
   readonly #ended = new Map<string, Ended>();
@@ -111,7 +115,8 @@ class OperatorActions {
   }
 
   #serialize<T>(work: () => Promise<T>) {
-    const next = this.#exclusive.then(work, work);
+    this.#busy++;
+    const next = this.#exclusive.then(work, work).finally(() => { this.#busy--; });
     this.#exclusive = next;
     return next;
   }
@@ -591,20 +596,32 @@ class OperatorActions {
   }
 
   async recover(paseo: Api) {
-    // The host refresh waits for this.
-    if (this.#waiting) return;
     const snapshot = this.runtime.control.snapshot();
     if (snapshot.state !== "ready") return;
     const errors: unknown[] = [];
     for (const { key } of snapshot.index.enrolments.filter(needsRecovery)) {
-      try { await this.#recoverSwarm(paseo, key); }
-      catch (error) {
+      // The host refresh waits for this, and any action in the lane can wait minutes for an approval. The next refresh goes on.
+      if (this.#busy) break;
+      try {
+        await this.#recoverSwarm(paseo, key);
+        this.#unrecovered.delete(key);
+      } catch (error) {
         errors.push(error);
+        this.#logUnrecovered(key, error);
         // Without the kernel, every Swarm would only wait for the same timeout.
         if (error instanceof KernelClientError && ["kernel_unavailable", "request_timeout"].includes(error.code)) break;
       }
     }
     if (errors.length) throw errors[0];
+  }
+
+  /** Only a code, because the text of an error can hold what a request contained. */
+  #logUnrecovered(key: string, error: unknown) {
+    const reason = error instanceof KernelClientError ? error.reason ?? error.code : "local_error";
+    if (this.#unrecovered.get(key) === reason) return;
+    this.#unrecovered.set(key, reason);
+    const swarmId = this.runtime.control.enrolment(key)?.swarmId;
+    console.info(`Shadow: an interrupted kernel request of ${swarmId ?? "a Swarm"} could not be settled (${reason}). It is tried again.`);
   }
 
   #recoverSwarm(paseo: Api, key: string) {
@@ -653,6 +670,7 @@ class OperatorActions {
             row.baselineDigest = baseline.policyDigest;
             row.pendingBaseline = undefined;
           });
+          await interrupted?.discard();
           return;
         }
         const updated = await this.runtime.control.update(paseo, index.revision, { id: baseline.operationId, action: "baseline_recovered", actor: credentials.operator }, next => {
@@ -667,6 +685,8 @@ class OperatorActions {
             observedFrom: Date.now() - baseline.observedFrom < 600_000 ? baseline.observedFrom : undefined,
             scope: { project_ref: row.projectId, workspace_ref: row.workspaceId } };
         });
+        // The window has the same operation ID, and its own request file must not look like an interrupted one.
+        await interrupted?.discard();
         await this.#publishWindow(paseo, client, updated, item.key);
         this.runtime.observer.gap(item, "restart_unknown_tail");
       });

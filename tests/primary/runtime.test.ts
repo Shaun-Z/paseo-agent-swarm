@@ -46,6 +46,8 @@ afterEach(async () => {
     for (const method of processMethods) vi.mocked(childProcess[method]).mockClear();
     vi.restoreAllMocks();
     await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
+    // A run that ends only now would otherwise count for the next test.
+    vi.mocked(switchToKernel).mockReset();
   }
 });
 
@@ -443,9 +445,14 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     }
     const lines: string[] = [];
     const nativeStop = vi.fn(async (..._args: unknown[]): Promise<{ terminated: string[]; failed: string[] }> => ({ terminated: ["helper"], failed: [] }));
-    const route = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
+    const route = () => {
+      const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
       x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, review: async () => [], mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } },
       undefined, line => { lines.push(line); }, nativeStop);
+      // An open run goes on until its process ends, so it would reach the next test.
+      cleanups.push(() => runtime.stop());
+      return runtime;
+    };
     const row = async () => {
       const snapshot = await x.store.refresh(paseo);
       if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
@@ -600,7 +607,6 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     const waits = ({ cancel, stop }: SwitchRunInput) => new Promise<never>((_resolve, reject) => {
       for (const signal of [cancel, stop]) signal.addEventListener("abort", () => reject(new EffectsBlocked(signal === stop ? "stopped" : "cancelled")));
     });
-    afterEach(() => { run.mockReset(); });
 
     it("does not start or continue before activation", async () => {
       const x = await transitionFixture("shadow");
@@ -640,11 +646,98 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
       await route.stop();
       await ended;
+      await expect(route["runSwitch"]({ workspaceId: "wks" }, x.paseo, {})).rejects.toMatchObject({ reason: "kernel_unavailable" });
+      expect(run).toHaveBeenCalledOnce();
 
       run.mockResolvedValueOnce({ state: "switched", messages: [] });
       await x.route()["serveSwitched"](x.paseo);
       await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
       expect(run.mock.calls[1]![0]).toMatchObject({ resume: true, confirmedDifferences: [] });
+    });
+
+    /** A switch that another process planned, and for which it may have sent begin. */
+    async function planned(x: Awaited<ReturnType<typeof transitionFixture>>, begun: boolean) {
+      const digest = `sha256:${hash("plan")}`;
+      await x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async (planner, connection, _drain, { fence }) => {
+        const { revisions, revision } = await fence.read();
+        await planner.plan(connection, revision, { operationId: "switch:fixture", target: "kernel_primary",
+          expected: { ...revisions, control: fence.controlRevision() }, approvalExpiresAt: Date.now() + 60_000,
+          paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest, lastNativeSeq: 0 },
+          { closedAt: Date.now(), deadline: Date.now() + 60_000 });
+        if (begun) await fence.recordBegin("switch:fixture", "an-earlier-kernel-process");
+      });
+    }
+
+    it("goes on by itself after a restart only if begin was certainly never sent", async () => {
+      const x = await transitionFixture("shadow");
+      await planned(x, false);
+      run.mockResolvedValue({ state: "cancelled", reason: "expired" });
+      await x.route()["serveSwitched"](x.paseo);
+      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was cancelled (expired)`));
+    });
+
+    it.each(["continue", "cancel"] as const)("waits for the user after a restart once begin may have been sent (%s)", async action => {
+      const x = await transitionFixture("shadow");
+      await planned(x, true);
+      const route = x.route();
+      await route["serveSwitched"](x.paseo);
+      const waiting = `Swarm ${swarmId}: a restart interrupted the switch to the kernel. It waits for the user.`;
+      await vi.waitFor(() => expect(x.lines).toContain(waiting));
+      expect(run).not.toHaveBeenCalled();
+      await expect(route.continueSwitch(x.key, x.paseo, action)).rejects.toMatchObject({ reason: "transition_not_wired" });
+
+      // The user's answer starts it once. From then on it goes on by itself in this process, for example after a lost connection.
+      run.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "lost"));
+      run.mockResolvedValueOnce({ state: "switched", messages: [] });
+      await expect(route["resumeRun"](x.key, x.paseo, action)).rejects.toMatchObject({ reason: "kernel_unavailable" });
+      expect(run.mock.calls[0]![0]).toMatchObject({ resume: true });
+      expect(run.mock.calls[0]![0].cancel.aborted).toBe(action === "cancel");
+      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+      expect(x.lines.filter(line => line === waiting)).toHaveLength(1);
+    });
+
+    /** The kernel's answer after a restart, for a switch whose commit this host had sent. */
+    async function committing() {
+      const x = await transitionFixture("shadow");
+      await planned(x, true);
+      const digest = `sha256:${hash("plan")}`, transitionId = `trn_${"0".repeat(26)}`;
+      await x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async (_planner, _connection, _drain, { fence }) => {
+        const { revision } = await fence.read();
+        await fence.advance(revision, { phase: "settling", settlement: { manifestDigest: digest, quiescenceProof: digest, dispositions: [] } });
+        await fence.advance(revision + 1, { phase: "awaiting_receipt", commitRequest: { transitionId, paramsDigest: digest } });
+      });
+      const commit = (patch: object = {}) => {
+        Object.assign(x.authority.record, { authority: "kernel", mode_revision: 1, placement: { project_ref: "prj_1", workspace_ref: "wks" } });
+        Object.assign(x.authority, { last_transition: { transition_id: transitionId, operation_id: "switch:fixture", phase: "committed", ...patch } });
+      };
+      return { ...x, commit, waiting: `Swarm ${swarmId}: a restart interrupted the switch to the kernel. It waits for the user.` };
+    }
+
+    it("finishes by itself after a restart if the kernel says that exactly this switch has committed", async () => {
+      const x = await committing();
+      x.commit();
+      run.mockResolvedValue({ state: "switched", messages: [] });
+      await x.route()["serveSwitched"](x.paseo);
+      await vi.waitFor(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+      expect(run.mock.calls[0]![0]).toMatchObject({ resume: true });
+      expect(run.mock.calls[0]![0].cancel.aborted).toBe(false);
+      expect(x.lines).not.toContain(x.waiting);
+    });
+
+    it.each<[string, (x: Awaited<ReturnType<typeof committing>>) => void]>([
+      ["nothing has committed", () => {}],
+      ["another operation has committed", x => x.commit({ operation_id: "switch:other" })],
+      ["another transition has committed", x => x.commit({ transition_id: `trn_${"1".repeat(26)}` })],
+      ["the outcome cannot be read", x => { x.open.mockRejectedValue(new KernelClientError("kernel_unavailable", "fixture outage")); }],
+    ])("waits for the user after a restart if %s", async (_label, change) => {
+      const x = await committing();
+      change(x);
+      const before = x.request.mock.calls.length;
+      await x.route()["serveSwitched"](x.paseo);
+      await vi.waitFor(() => expect(x.lines).toContain(x.waiting));
+      expect(run).not.toHaveBeenCalled();
+      // It only read the mode.
+      expect(x.request.mock.calls.slice(before).filter(([method]) => method !== "swarm.mode.get")).toEqual([]);
     });
 
     it("says once why an interrupted switch is still open", async () => {
@@ -676,6 +769,19 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       expect(x.nativeStop).toHaveBeenCalledOnce();
       expect(await x.row()).not.toHaveProperty("primaryFence");
     });
+  });
+
+  it("provisions the worker generations for the first switch on this host, and never again", async () => {
+    const x = await transitionFixture("shadow");
+    const names = ["worker-generations", "worker-generation-witness"];
+    const remove = () => Promise.all(names.map(name => rm(join(x.paths.control, name), { recursive: true })));
+    await remove();
+    const cutover = () => x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async (_planner, _connection, _drain, { worker }) => worker.number);
+    await expect(cutover()).resolves.toBe(1);
+    await expect(cutover()).resolves.toBe(2);
+    await remove();
+    await expect(cutover()).rejects.toMatchObject({ reason: "generation_mismatch" });
+    expect(await readdir(x.paths.control)).not.toEqual(expect.arrayContaining(names.slice(0, 1)));
   });
 
   it("leaves the row alone while an update is pending, and checks and protects it in one exclusive section", async () => {

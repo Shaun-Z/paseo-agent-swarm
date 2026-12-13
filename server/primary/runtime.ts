@@ -19,8 +19,8 @@ import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
 import { processIdentity } from "./effect-release";
 import { assertNativeReady, enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
-import { FenceInstallationMismatch, FenceStore, type FenceRecord } from "./fence-store";
-import { WorkerGeneration } from "./generation";
+import { FenceInstallationMismatch, FenceStore, switchOutcome, type FenceRecord } from "./fence-store";
+import { provisionWorkerGenerations, WorkerGeneration } from "./generation";
 import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
 import { paseoCutoverHost } from "./native-outbox";
@@ -171,6 +171,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
   readonly #resuming = new Set<string>();
   /** Switches to the kernel that run in this process, by enrolment key. */
   readonly #runs = new Map<string, ActiveSwitch>();
+  /** Enrolment keys whose open switch the user started or continued in this process. Only these go on by themselves. */
+  readonly #started = new Set<string>();
   readonly #stopping = new AbortController();
   /** Why sessions still wait for their reload, by enrolment key and agent ID. */
   private readonly causes = new Map<string, Map<string, ReloadCause>>();
@@ -670,21 +672,38 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return !!run;
   }
 
+  /** Go on with a switch that a restart left open, or end it. Nothing that may have begun does that by itself. */
+  async continueSwitch(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult> {
+    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
+    return this.resumeRun(key, paseo, action);
+  }
+
+  private async resumeRun(key: string, paseo: Api, action: "continue" | "cancel") {
+    const located = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
+    if (!located) throw new PrimaryUnavailable("fence_missing");
+    return this.runSwitch({ workspaceId: located.row.workspaceId }, paseo, { resume: true, cancelled: action === "cancel" });
+  }
+
   switchStep(key: string) {
     const run = this.#runs.get(key);
     return run?.step && { ...run.step, since: run.since };
   }
 
   private async runSwitch(target: { workspaceId: string }, paseo: Api,
-    { confirmedDifferences = [], endBackgroundWork, resume = false }: Partial<Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork" | "resume">>): Promise<SwitchResult> {
+    { confirmedDifferences = [], endBackgroundWork, resume = false, cancelled = false }:
+      Partial<Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork" | "resume"> & { cancelled: boolean }>): Promise<SwitchResult> {
     const located = await this.#located(paseo, rows => rows.find(row => !row.retired && row.workspaceId === target.workspaceId));
     if (!located) throw new PrimaryUnavailable("enrolment_missing");
     const { key } = located.row;
     if (this.#runs.has(key)) throw new PrimaryUnavailable("transition_in_progress");
+    // A wake can still be on its way here when the plugin stops.
+    if (this.#stopped) throw new PrimaryUnavailable("kernel_unavailable");
     let end = () => {};
     const ended = new Promise<void>(resolve => { end = resolve; });
     const run: ActiveSwitch = { cancel: new AbortController(), since: Date.now(), ended };
+    if (cancelled) run.cancel.abort();
     this.#runs.set(key, run);
+    this.#started.add(key);
     try {
       const result = await this.runTransition("cutover", target, paseo, (planner, connection, _drain, trusted) => switchToKernel({
         planner, connection, fence: trusted.fence, host: this.cutoverHost(paseo), confirmedDifferences, endBackgroundWork, resume,
@@ -710,7 +729,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
     }
   }
 
-  /** Continue a switch that an earlier process, or a lost connection, left open. A Swarm without one is left alone. */
+  /**
+   * Continue a switch that a lost connection left open. After a restart, this only continues one that certainly never began,
+   * for the rest of its time limit, and one that the kernel has committed. Every other one waits for the user.
+   */
   async #resumeSwitch(key: string, paseo: Api) {
     const located = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
     if (!located || this.#runs.has(key)) return false;
@@ -718,6 +740,13 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const record = await fence.inspect();
     if (record.mode === "kernel_primary" || ("plan" in record && record.plan.target !== "kernel_primary")) return false;
     const name = `switch:${key}`;
+    if (!this.#started.has(key) && "plan" in record && record.phase !== "requested" &&
+        (record.phase !== "blocking" || await fence.beginSent(record.plan.operationId)) && !await this.#committed(key, paseo)) {
+      if (this.#refused.get(name) !== "waiting") this.log(`Swarm ${fence.scope.swarmId}: a restart interrupted the switch to the kernel. It waits for the user.`);
+      this.#refused.set(name, "waiting");
+      return true;
+    }
+    if (this.#stopped) return true;
     void this.runSwitch({ workspaceId: row.workspaceId }, paseo, { resume: true }).then(result => {
       this.#refused.delete(name);
       this.log(`Swarm ${fence.scope.swarmId}: an interrupted switch to the kernel was ${result.state === "switched" ? "finished" : `cancelled (${result.reason})`}`);
@@ -728,6 +757,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
       this.#refused.set(name, reason);
     });
     return true;
+  }
+
+  /** Whether the kernel says now that exactly the open operation has committed. Then nothing is left for the user to choose. */
+  async #committed(key: string, paseo: Api) {
+    return this.#withFence({ key }, paseo, "stop", async ({ connection, fence }) =>
+      switchOutcome(await modeOf(connection, fence.scope.swarmId), await fence.inspect())?.kind === "committed").catch(() => false);
   }
 
   /** Address the enrolment by key because its Workspace may no longer exist. Nothing calls this before activation. */
@@ -923,6 +958,11 @@ export class PrimaryRuntime implements SwitchedSwarms {
       if (index.installation !== scope.installation || index.revision < snapshot.index.revision || !latest ||
           enrolmentDigest(scope.installation, latest) !== before) throw new PrimaryUnavailable("revision_mismatch");
 
+      if (purpose === "cutover" && !this.#worker && !index.enrolments.some(item => item.primaryFence) &&
+          !(await readdir(this.paths.control)).some(name => name.startsWith("fence-"))) {
+        // The first switch on this host. Later, missing records are lost evidence.
+        await provisionWorkerGenerations(this.paths.control, scope.installation);
+      }
       const worker = await this.#workerFor(this.paths.control, { state: "ready", index }, current.worker_generation);
       if (purpose === "cutover") {
         await this.#protect(fence, present, latest, connection, authority, worker);
