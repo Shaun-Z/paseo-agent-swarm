@@ -12,16 +12,16 @@ import { everything, expectResult, file, nativeSide, saveCutover, source, stoppe
 const row = { projectId: "project", workspaceId: "workspace", teamId: "team", definition: file } as Enrolment;
 const handback_digest = contentDigest("hand-back");
 
-async function setup() {
+async function setup(published = source) {
   const root = await mkdtemp(join(tmpdir(), "mirror-apply-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, "fence-fixture");
   await mkdir(directory, { mode: 0o700 });
   const fence = { root, directory, scope: { swarmId: "swarm" } } as unknown as FenceStore;
-  await saveCutover(fence);
+  await saveCutover(fence, published);
   const side = nativeSide();
   const record = { format: 1, consumed: null, handback_digest, handback: { header: {}, ...stoppedRecord() } } as unknown as HandbackRecord;
-  return { ...side, fence, record, apply: () => side.open().apply(fence, row, record, contentDigest(source)),
+  return { ...side, fence, record, apply: () => side.open().apply(fence, row, record, contentDigest(published)),
     verify: () => side.open().verify(fence, record) };
 }
 
@@ -34,6 +34,13 @@ describe("native mirror", () => {
     expect(x.log).toEqual(everything);
     expectResult(x);
     await expect(x.verify()).resolves.toBe(true);
+  });
+
+  it("switches spawning off again if somebody switched it on by hand while the kernel already had it off", async () => {
+    const x = await setup(stopped);
+    expect(x.native.text).toBe(source);
+    await expect(x.apply()).resolves.toMatchObject({ done: true, definition: { changes: ["spawnPolicy.autoApprove"], spawningStopped: true } });
+    expectResult(x);
   });
 
   it.each(stops)(

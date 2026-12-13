@@ -85,7 +85,8 @@ const rawList = (raw: Raw, kind: Kind) => raw[kind] as Raw[];
 /**
  * Three-way comparison for the fields that the kernel policy covers. `published` is the last definition that reached
  * the file, `approved` the one behind the record's policy; they differ only when an Apply was not published.
- * A field the kernel did not change keeps the file's value, whatever the user did with it.
+ * A field the kernel did not change keeps the file's value, whatever the user did with it. Only automatic spawning
+ * differs: it is never on after a hand-back when the record has it off.
  */
 export function mirrorDefinition(file: string, text: string | null, record: Readonly<Policy>,
   { published, approved }: { published?: string; approved?: string }): DefinitionMirror {
@@ -125,7 +126,9 @@ export function mirrorDefinition(file: string, text: string | null, record: Read
   const spawn = recordedSpawn(record), saved = base && savedSpawn(base), present = savedSpawn(current);
   for (const key of Object.keys(spawn) as (keyof SpawnSettings)[]) {
     const field = `spawnPolicy.${key}`;
-    compare(field, { base: saved?.[key], record: spawn[key], current: present[key] }, raw => {
+    // A Stop All changes nothing in a policy that already had spawning off, so the saved copy cannot show it. The record wins.
+    const before = key === "autoApprove" && !spawn.autoApprove ? present.autoApprove : saved?.[key];
+    compare(field, { base: before, record: spawn[key], current: present[key] }, raw => {
       raw.spawnPolicy = { ...raw.spawnPolicy as Raw | undefined, [key]: spawn[key] };
     });
   }

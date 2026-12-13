@@ -83,6 +83,27 @@ describe("definition mirror", () => {
     expect(mirror(result.text, recordOf(source, stopAll)).changes).toEqual([]);
   });
 
+  it("switches spawning off against a hand edit even if the kernel already had it off", () => {
+    const off = edit(source, ["autoApprove: true", "autoApprove: false"]);
+    for (const record of [recordOf(off), recordOf(off, policy => { delete policy.spawn_policy; })]) {
+      const edited = edit(source, ["maxDepth: 3", "maxDepth: 4"]);
+      const result = mirror(edited, record, off);
+      expect(result).toMatchObject({ changes: ["spawnPolicy.autoApprove"], spawningStopped: true });
+      expect(result.text).toBe(edit(edited, ["autoApprove: true", "autoApprove: false"]));
+      expect(mirror(result.text, record, off).changes).toEqual([]);
+    }
+  });
+
+  it("keeps spawning off when only the user switched it off", () => {
+    const off = edit(source, ["autoApprove: true", "autoApprove: false"]);
+    expect(mirror(off, recordOf(source))).toMatchObject({ text: off, changes: [], spawningStopped: false });
+  });
+
+  it("without a saved copy refuses to decide about spawning that the file has on and the record off", () => {
+    expect(refusal(() => mirrorDefinition(file, source, recordOf(source, stopAll), {})))
+      .toEqual({ reason: "definition_copy_missing", fields: ["spawnPolicy.autoApprove"] });
+  });
+
   it("counts an absent native setting as its default", () => {
     const plain = source.slice(0, source.indexOf("spawnPolicy:"));
     const record = recordOf(source, stopAll);
