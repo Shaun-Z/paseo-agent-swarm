@@ -95,6 +95,10 @@ export class KernelHarness {
     return this.#credential(["rotate", "--id", driver.principalId], "drv");
   }
 
+  rotateOperator(principalId: string) {
+    return this.#credential(["rotate", "--id", principalId], "op");
+  }
+
   async revoke(principalId: string) {
     const { stdout } = await exec(this.binary, ["--home", this.home, "principal", "revoke", "--id", principalId], {
       cwd: this.home, env: this.#env, timeout: COMMAND_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 16 * 1024,

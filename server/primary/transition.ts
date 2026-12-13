@@ -4,11 +4,11 @@ import { wireV03 } from "../kernel-client/wire-v03";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
 import { saveDefinitionCopy } from "./definition-copies";
-import { consumeOfflineDowngrade, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
+import { consumeOfflineDowngrade, consumeUnplannedDowngrade, offlineReceipt, readOfflineSavedRecord, saveOfflineRecord } from "./downgrade";
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
 import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
-import type { FencePlan, FenceRecord, FenceStore } from "./fence-store";
+import { switchOutcome, type FencePlan, type FenceRecord, type FenceStore } from "./fence-store";
 import { finishImportedMembers, saveImportedMembers } from "./generated-sessions";
 import { consumeOnlineHandback } from "./online-handback";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
@@ -337,29 +337,62 @@ export class PrimaryTransition {
 
   /** Reopen a switch only after proving that the kernel authority did not change and cannot change from this operation. */
   cancel(connection: KernelV03Connection, revision: number) {
-    return this.#exclusive(connection, async () => {
-      const local = await this.#local(connection, revision);
-      if (local.phase === "reconciling") throw new EffectsBlocked("fence_changed");
-      if (local.phase === "stable" && local.release) return this.#release(connection, local);
-      const primary = local.mode === "kernel_primary";
-      if (local.phase === "stable" && primary) return local;
-      if (!primary) this.#ports();
+    return this.#exclusive(connection, async () => this.#cancel(connection, await this.#local(connection, revision)));
+  }
 
-      const expected = "plan" in local ? local.plan.expected : local.revisions;
-      const swarm = { swarm_id: this.fence.scope.swarmId };
-      if ("plan" in local && local.phase !== "requested" && !await this.#beginReceipt(connection, local.plan.operationId) &&
-          await this.fence.mayHaveBegun(local.plan.operationId, connection.session.instanceId)) {
-        // This kernel process may still hold the request. Retry the same begin and then abort it.
-        throw new EffectsBlocked("begin_unresolved");
+  async #cancel(connection: KernelV03Connection, local: FenceRecord) {
+    if (local.phase === "reconciling") throw new EffectsBlocked("fence_changed");
+    if (local.phase === "stable" && local.release) return this.#release(connection, local);
+    const primary = local.mode === "kernel_primary";
+    if (!primary) this.#ports();
+
+    const expected = "plan" in local ? local.plan.expected : local.revisions;
+    const swarm = { swarm_id: this.fence.scope.swarmId };
+    if ("plan" in local && local.phase !== "requested" && !await this.#beginReceipt(connection, local.plan.operationId) &&
+        await this.fence.mayHaveBegun(local.plan.operationId, connection.session.instanceId)) {
+      // This kernel process may still hold the request. Retry the same begin and then abort it.
+      throw new EffectsBlocked("begin_unresolved");
+    }
+    // Read authority after the receipt lookup so a late begin cannot fall between the two.
+    const { record } = await connection.request("swarm.mode.get", swarm);
+    // While the kernel is in charge, it alone moves the Swarm. Such a move also outlives an aborted hand-back.
+    const moved = primary && record.placement_revision > expected.placement;
+    if (record.transition || (record.authority === "kernel") !== primary || record.mode_revision !== expected.mode ||
+        (record.placement_revision !== expected.placement && !moved)) throw new EffectsBlocked("transition_changed");
+    if (local.phase === "stable" && primary && !moved) return local;
+    const workspaceId = moved ? await this.#acceptedWorkspace(record.placement) : primary ? undefined : await this.#movedWorkspace();
+    const stable = await this.fence.advance(local.revision, { phase: "cancel_preflight", closed: true,
+      operatorId: connection.session.principal.id, ...(workspaceId && { workspaceId }), ...(moved && { placement: record.placement_revision }) });
+    return this.#release(connection, stable);
+  }
+
+  /**
+   * Continue after `swarm adopt`, or after a downgrade that this host did not plan. The kernel answers no lookup for an
+   * earlier Operator, so its record decides: cancel what never committed, or reconcile what did. Call `finish` if this
+   * returns a reconciling record. Nothing that the earlier Operator approved is sent again.
+   */
+  takeOver(connection: KernelV03Connection, revision: number): Promise<FenceRecord> {
+    return this.#exclusive(connection, async () => {
+      const local = await this.fence.read();
+      const adopted = local.phase !== "stable" && local.binding?.operatorId !== connection.session.principal.id;
+      if (local.revision !== revision || !this.driverQuiesced() || (local.phase !== "stable" && !adopted)) throw new EffectsBlocked("fence_changed");
+      const authority = await connection.request("swarm.mode.get", { swarm_id: this.fence.scope.swarmId });
+      const outcome = switchOutcome(authority, local);
+      if (outcome?.kind === "unchanged") return this.#cancel(connection, local);
+      // A downgrade that this host already consumed keeps its saved record.
+      if (outcome?.kind === "committed" || (local.phase === "reconciling" && "offline" in local.receipt)) {
+        return this.fence.adoptCommitted(revision, connection);
       }
-      // Read authority after the receipt lookup so a late begin cannot fall between the two.
-      const { record } = await connection.request("swarm.mode.get", swarm);
-      if (record.transition || (record.authority === "kernel") !== primary || record.mode_revision !== expected.mode ||
-          record.placement_revision !== expected.placement) throw new EffectsBlocked("transition_changed");
-      const workspaceId = primary ? undefined : await this.#movedWorkspace();
-      const stable = await this.fence.advance(revision, { phase: "cancel_preflight", closed: true,
-        operatorId: connection.session.principal.id, ...(workspaceId && { workspaceId }) });
-      return this.#release(connection, stable);
+      const { native_mode: target } = authority.record;
+      if (outcome?.kind !== "downgraded") throw new EffectsBlocked("transition_changed");
+      const { record, plan } = await consumeUnplannedDowngrade(this.fence, connection, outcome.before, outcome.handback, target);
+      if ("plan" in local && local.mode !== "kernel_primary") {
+        // The cutover committed, but this host never finished it. The mirror needs its list of generated members.
+        await finishImportedMembers(this.fence, local.plan.operationId, local.plan.expected.policy,
+          async () => record.handback.lineage.filter(member => member.state !== "terminated"));
+      }
+      await saveOfflineRecord(this.fence, record);
+      return this.fence.acceptUnplanned(revision, connection, plan, offlineReceipt(record));
     });
   }
 
@@ -371,14 +404,8 @@ export class PrimaryTransition {
   reconcileOffline(connection: KernelV03Connection, revision: number, request: unknown) {
     return this.#exclusive(connection, async () => {
       const record = await this.#consumeOffline(connection, revision, request);
-      const { handback: { header }, handback_digest, consumed } = record;
-      const { revisions } = header;
       await saveOfflineRecord(this.fence, record);
-      return this.fence.acceptOffline(revision, connection, {
-        handbackId: header.handback_id, handbackDigest: handback_digest, consumerOperationId: consumed!.consumer_operation_id,
-        revisions: { mode: revisions.mode_revision.after, driver: revisions.driver_epoch.after,
-          placement: revisions.placement_revision.after, policy: revisions.policy_revision.after, lineage: revisions.lineage_revision.after },
-      });
+      return this.fence.acceptOffline(revision, connection, offlineReceipt(record));
     });
   }
 
@@ -406,6 +433,16 @@ export class PrimaryTransition {
   async #movedWorkspace() {
     const { index, row } = await this.fence.enrolment();
     return readMovedWorkspace(this.#ports().placement, index, row);
+  }
+
+  /** The kernel's new placement counts only once the native side has saved the same Workspace. */
+  async #acceptedWorkspace(placement: KernelV03Result<"swarm.mode.get">["record"]["placement"]) {
+    const workspaceId = await this.#movedWorkspace();
+    const { row } = await this.fence.enrolment();
+    if (placement?.project_ref !== row.projectId || placement.workspace_ref !== (workspaceId ?? row.workspaceId)) {
+      throw new EffectsBlocked("placement_changed");
+    }
+    return workspaceId;
   }
 
   async #assertPlacement() {

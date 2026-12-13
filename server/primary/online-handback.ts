@@ -50,8 +50,8 @@ export function matchesOnlineHeader(header: Readonly<Header>, scope: Readonly<Fe
     moved(revisions.driver_epoch, expected.driver, result.driver_epoch);
 }
 
-async function readRecord(scope: Readonly<FenceScope>, connection: KernelV03Connection,
-  { handbackId, handbackDigest }: Receipt): Promise<Handback> {
+export async function readHandback(scope: Readonly<FenceScope>, connection: KernelV03Connection,
+  { handbackId, handbackDigest }: Pick<Receipt, "handbackId" | "handbackDigest">): Promise<Handback> {
   const read = async (part: Part, cursor?: string): Promise<Page> => {
     const page = await connection.request("swarm.handback.get", {
       swarm_id: scope.swarmId, handback_id: handbackId, part, ...(cursor && { cursor }),
@@ -128,7 +128,7 @@ export async function consumeOnlineHandback(fence: FenceStore, connection: Kerne
   const consumerOperationId = onlineConsumerOperationId(fence.scope, receipt.transitionId);
 
   const save = async (replace: boolean) => {
-    const handback = await readRecord(fence.scope, connection, receipt);
+    const handback = await readHandback(fence.scope, connection, receipt);
     const { consumed, ...header } = handback.header;
     const value = verifyRecord({ format: 1, handback: { ...handback, header }, handback_digest: receipt.handbackDigest, consumed: null },
       fence.scope, record, receipt);

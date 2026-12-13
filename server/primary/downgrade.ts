@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
+import { KernelClientError, type KernelV03Connection } from "../kernel-client";
 import { decodeObject, FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { downgradeCliV03 } from "../kernel-client/wire-v03";
 import { privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
-import type { FenceScope, FenceStore } from "./fence-store";
+import type { FencePlan, FenceScope, FenceStore, OfflineReceipt } from "./fence-store";
+import { readHandback } from "./online-handback";
 
 export type DowngradeRequest = z.output<typeof downgradeCliV03.downgrade_request>;
 type Receipt = z.output<typeof downgradeCliV03.downgrade_receipt>;
@@ -48,8 +50,10 @@ export function digestHandback({ deliveries, header, intents, lineage, policy }:
   return "sha256:" + hash.digest("hex");
 }
 
-function verifyOfflineRecord(bytes: Uint8Array, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) {
-  const result = readBoundary(downgradeCliV03.handback_record, bytes, offlineRecordLimit);
+const verifyOfflineRecord = (bytes: Uint8Array, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) =>
+  checkOfflineRecord(readBoundary(downgradeCliV03.handback_record, bytes, offlineRecordLimit), receipt, scope, request);
+
+function checkOfflineRecord(result: HandbackRecord, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) {
   const { header } = result.handback;
   const { revisions } = header;
   const consumed = result.consumed;
@@ -99,6 +103,55 @@ export async function readOfflineSavedRecord(fence: FenceStore, { handbackId, ha
         digestHandback(value.handback) === handbackDigest) return value;
   } catch { /* Reported below. */ }
   throw new EffectsBlocked("saved_handback_invalid");
+}
+
+export const offlineReceipt = ({ handback: { header }, handback_digest, consumed }: HandbackRecord): OfflineReceipt => ({
+  handbackId: header.handback_id, handbackDigest: handback_digest, consumerOperationId: consumed!.consumer_operation_id,
+  revisions: { mode: header.revisions.mode_revision.after, driver: header.revisions.driver_epoch.after,
+    placement: header.revisions.placement_revision.after, policy: header.revisions.policy_revision.after,
+    lineage: header.revisions.lineage_revision.after },
+});
+
+/**
+ * Read, verify and consume a downgrade that no local plan names, from the running kernel. Every before-value comes from
+ * the record, so the caller has to compare `mode_revision` with its own fence.
+ */
+export async function consumeUnplannedDowngrade(fence: FenceStore, connection: KernelV03Connection, before: number,
+  reference: { handback_id: string; handback_digest: string }, target: "off" | "shadow",
+): Promise<{ record: HandbackRecord; plan: FencePlan }> {
+  const { scope } = fence;
+  const handback = await readHandback(scope, connection, { handbackId: reference.handback_id, handbackDigest: reference.handback_digest });
+  const { header } = handback;
+  const { mode_revision, policy_revision, lineage_revision, placement_revision, driver_epoch } = header.revisions;
+  const request = downgradeCliV03.downgrade_request.safeParse({ swarm_id: scope.swarmId, operation_id: header.operation_id, native_mode: target,
+    expected_mode_revision: before, expected_policy_revision: policy_revision.before, expected_lineage_revision: lineage_revision.before,
+    expected_placement_revision: placement_revision.before, expected_driver_epoch: driver_epoch.before });
+  if (!request.success) throw new EffectsBlocked("handback_mismatch");
+  const consumerOperationId = offlineConsumerOperationId(scope, request.data.operation_id);
+  if (header.consumed && header.consumed.consumer_operation_id !== consumerOperationId) throw new EffectsBlocked("handback_already_consumed");
+  const value = (consumed: NonNullable<typeof header.consumed> | undefined): HandbackRecord => ({ format: 1,
+    handback: { ...handback, header: { ...header, ...(consumed && { consumed }) } }, handback_digest: reference.handback_digest, consumed: consumed ?? null });
+  const receipt: Receipt = { format: 1, receipt_id: reference.handback_id, swarm_id: scope.swarmId, operation_id: request.data.operation_id,
+    handback_digest: reference.handback_digest };
+  checkOfflineRecord(value(header.consumed), receipt, scope, request.data);
+  const current = await connection.request("swarm.mode.get", { swarm_id: scope.swarmId });
+  const { digest: policyDigest } = await connection.request("policy.get", { swarm_id: scope.swarmId });
+  const consumed = await connection.request("swarm.handback.consume", { swarm_id: scope.swarmId, handback_id: reference.handback_id,
+    handback_digest: reference.handback_digest, consumer_operation_id: consumerOperationId }).catch(error => {
+    if (error instanceof KernelClientError && error.reason === "already_consumed") throw new EffectsBlocked("handback_already_consumed");
+    if (error instanceof KernelClientError && error.reason === "digest_differs") throw new EffectsBlocked("handback_mismatch");
+    throw error;
+  });
+  if (consumed.handback_id !== reference.handback_id || consumed.handback_digest !== reference.handback_digest ||
+      consumed.consumer_operation_id !== consumerOperationId) throw new EffectsBlocked("handback_mismatch");
+  const record = value({ consumed_at_ms: consumed.consumed_at_ms, consumer_operation_id: consumerOperationId });
+  const digest = (method: string, params: Record<string, unknown>) => contentDigest(serializeObject({ method, params }, FRAME_MAX, true));
+  return { record, plan: { operationId: request.data.operation_id, paramsDigest: digest("swarm.downgrade", request.data), target,
+    approvalExpiresAt: header.committed_at_ms, policyDigest, lineageDigest: reference.handback_digest,
+    // The human approved this in the terminal, so the plugin has no differences to confirm.
+    differencesDigest: contentDigest("[]"),
+    expected: { control: fence.controlRevision(), mode: before, driver: driver_epoch.before, worker: current.record.worker_generation,
+      placement: placement_revision.before, policy: policy_revision.before, lineage: lineage_revision.before } } };
 }
 
 /** Collect verified hand-back evidence with admission closed. Publication remains a separate reconciliation step. */

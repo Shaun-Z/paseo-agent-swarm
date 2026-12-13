@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { KernelClientError, type KernelV03Connection, type KernelV03Params } from "../../server/kernel-client";
 import { AttachmentManager, type DriverAttachment } from "../../server/primary/attachment";
 import { ContentBundles, contentDigest } from "../../server/primary/content-bundles";
+import { approvedDefinition } from "../../server/primary/definition-copies";
 import type { DrainHost } from "../../server/primary/drain";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
@@ -83,7 +84,7 @@ async function cutover(text = fixtureDefinition, approved = policy) {
 type Cutover = Awaited<ReturnType<typeof cutover>>;
 
 /** Begin the drain with every revision taken from one live review. Nothing is delivered yet. */
-async function startDrain(x: Cutover, drainTimeoutMs: number) {
+async function startDrain(x: Cutover, drainTimeoutMs: number, operationId = "fixture-hand-back") {
   const { operator, swarm } = x;
   const { fence, planner } = x.open();
   const mode = await operator.request("swarm.mode.get", swarm);
@@ -92,7 +93,7 @@ async function startDrain(x: Cutover, drainTimeoutMs: number) {
     placement: record.placement_revision, policy: mode.policy_revision, lineage: mode.lineage_revision };
   const closedAt = Date.now();
   // The kernel refuses `bindings` in a commit toward native, even an empty list.
-  const commit = { operation_id: "fixture-hand-back" };
+  const commit = { operation_id: operationId };
   const begin: KernelV03Params<"swarm.mode.begin"> = {
     ...swarm, operation_id: commit.operation_id, to: "native", native_mode: "shadow",
     expected_mode_revision: expected.mode, expected_policy_revision: expected.policy, expected_lineage_revision: expected.lineage,
@@ -145,6 +146,30 @@ async function queueMessages(x: Cutover, count: number, approved = x.policy,
   await more?.(attachment, sessions);
   before.close();
   return { worker, sessions };
+}
+
+/** The Operator is lost for good. A new one takes the Swarm over in the terminal and gets its own Driver. */
+async function adopt(x: Cutover) {
+  const { kernel, swarm } = x;
+  const operator = await kernel.createOperator();
+  const driver = await kernel.createDriver(operator);
+  const passphrase = randomBytes(24).toString("base64url");
+  await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", operator.principalId],
+    ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
+  await kernel.stop();
+  await expect(kernel.revoke(x.operatorId)).resolves.toMatchObject({ revoked: true, orphaned_swarms: [swarm.swarm_id] });
+  const output = join(x.home, "adopted.json");
+  await runKernelPty(x.binary, x.home, ["swarm", "adopt", "--operator", operator.principalId, "--swarm", swarm.swarm_id],
+    ["Passphrase: "], passphrase, output);
+  const adopted = JSON.parse(await readFile(output, "utf8"));
+  expect(adopted).toMatchObject({ adopted: true, ...swarm, operator: operator.principalId, previous_operator: x.operatorId,
+    granted: [driver.principalId] });
+  await kernel.start();
+  const openOperator = () => kernel.client("operator", operator.token, { versions: ["0.3"] }).openV03();
+  const next: Cutover = { ...x, passphrase, operatorId: operator.principalId, driverId: driver.principalId, openOperator,
+    operator: await openOperator(),
+    openDriver: () => kernel.client("driver", driver.token, { versions: ["0.3"], capabilities: ["lifecycle"] }) };
+  return { adopted, next };
 }
 
 /** An idle `worker` session and no intents. */
@@ -270,6 +295,10 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     await expect(managed.stop(operator, { scope: "stop_all" }, "too-late")).rejects.toMatchObject({ reason: "handback_unfinished" });
     const { handback } = await managed.transition.consumeHandback(operator, committed.record.revision);
     expect(handback.policy).toEqual({ ...spawning, spawn_policy: { ...spawning.spawn_policy, auto_approve: false } });
+    // Stop All raises the policy revision and keeps the plugin digest, so the copy from the cutover is still the right one.
+    const { digest: accepted } = await operator.request("policy.get", swarm);
+    expect(accepted).toBe(x.digest);
+    await expect(approvedDefinition(fence, accepted)).resolves.toBe(spawningSource);
     const { policy_revision, lineage_revision } = handback.header.revisions;
     expect(policy_revision).toMatchObject({ before: expected.policy, after: expected.policy + 1 });
     expect(lineage_revision.after).toBeGreaterThan(expected.lineage);
@@ -326,30 +355,14 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
 
   it("hands back a Swarm that another operator adopted, and names the message for the earlier Driver's session as expired", async () => {
     const x = await cutover();
-    const { kernel, swarm } = x;
+    const { swarm } = x;
     const { worker, sessions } = await queueMessages(x, 1);
     const stable = await x.open().fence.read();
     expect(stable).toMatchObject({ phase: "stable", mode: "kernel_primary" });
 
-    const operator = await kernel.createOperator();
-    const driver = await kernel.createDriver(operator);
-    const passphrase = randomBytes(24).toString("base64url");
-    await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", operator.principalId],
-      ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
-    await kernel.stop();
-    await expect(kernel.revoke(x.operatorId)).resolves.toMatchObject({ revoked: true, orphaned_swarms: [swarm.swarm_id] });
-    const output = join(x.home, "adopted.json");
-    await runKernelPty(x.binary, x.home, ["swarm", "adopt", "--operator", operator.principalId, "--swarm", swarm.swarm_id],
-      ["Passphrase: "], passphrase, output);
-    const adopted = JSON.parse(await readFile(output, "utf8"));
-    expect(adopted).toMatchObject({ adopted: true, ...swarm, operator: operator.principalId, previous_operator: x.operatorId,
-      granted: [driver.principalId], authority: "kernel", mode_revision: stable.revisions.mode });
+    const { adopted, next } = await adopt(x);
+    expect(adopted).toMatchObject({ authority: "kernel", mode_revision: stable.revisions.mode });
     expect(adopted).not.toHaveProperty("closed_transition");
-
-    await kernel.start();
-    const next: Cutover = { ...x, passphrase, operatorId: operator.principalId, driverId: driver.principalId,
-      operator: await kernel.client("operator", operator.token, { versions: ["0.3"] }).openV03(),
-      openDriver: () => kernel.client("driver", driver.token, { versions: ["0.3"], capabilities: ["lifecycle"] }) };
     const before = await next.operator.request("swarm.mode.get", swarm);
     expect(before).toMatchObject({ record: { authority: "kernel", mode_revision: stable.revisions.mode } });
     expect(before).not.toHaveProperty("last_handback");
@@ -373,6 +386,158 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
     await expect(next.operator.request("swarm.mode.get", swarm)).resolves.toMatchObject({
       record: { authority: "native", mode_revision: expected.mode + 1 }, last_handback: { handback_id: handback.header.handback_id, handback_digest } });
+  }, 60_000);
+
+  it("restarts a hand-back after the Swarm moved to another Workspace in between", async () => {
+    const x = await cutover();
+    const { operator, swarm } = x;
+    const { worker } = await queueMessages(x, 0);
+    const restore: KernelV03Params<"policy.commit"> = { ...swarm, operation_id: "fixture-restore", digest: x.digest, policy: x.policy,
+      expected_revision: (await operator.request("swarm.mode.get", swarm)).policy_revision, plan: [],
+      workspace: { project_ref: placement.project_ref, replay_key: "fixture-workspace" } };
+    await approve(x, "policy.commit", restore, x.passphrase);
+    await operator.request("policy.commit", restore);
+    const first = await startDrain(x, 60_000);
+    expect(first.begun.manifest_count).toBe(1);
+
+    // This plugin refuses the intent during a drain. An older worker of the same host could still complete it.
+    const old = x.openDriver();
+    const attachment = await new AttachmentManager(worker, x.scope.nodeId, () => old.openV03()).attach(swarm.swarm_id, first.expected.mode);
+    const [intent] = (await attachment.request("driver.intents", { ...swarm, max: 1 })).intents;
+    expect(intent).toMatchObject({ kind: "workspace" });
+    await expect(attachment.request("driver.intent_report", { intent_id: intent!.intent_id, lease_epoch: intent!.lease_epoch,
+      outcome: { kind: "done", placement: { ...placement, workspace_ref: "moved-workspace" } } })).resolves.toEqual({ state: "done" });
+    old.close();
+    await expect(first.planner.prepareHandback(operator, first.revision, digest)).rejects.toMatchObject({ reason: "handback_restart_required" });
+
+    await first.planner.abort(operator, first.revision, "The Workspace changed.");
+    await expect(first.planner.cancel(operator, first.revision)).rejects.toMatchObject({ reason: "placement_changed" });
+    x.enrolment.saved.workspaceId = "moved-workspace";
+    await expect(first.planner.cancel(operator, first.revision)).resolves.toMatchObject({ phase: "stable", mode: "kernel_primary",
+      revisions: { placement: first.expected.placement + 1 } });
+    expect(x.enrolment.row()).toMatchObject({ workspaceId: "moved-workspace", primaryFence: true });
+
+    const second = await startDrain(x, 60_000, "second-hand-back");
+    const settling = await second.planner.prepareHandback(operator, second.revision, digest);
+    const committed = await second.planner.commit(operator, settling.revision, second.commit);
+    if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+    await expect(second.planner.finish(operator, committed.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).toMatchObject({ workspaceId: "moved-workspace" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+  }, 60_000);
+
+  it("finishes a hand-back after the Operator's token was rotated in the middle of it", async () => {
+    const x = await cutover();
+    const { worker, sessions } = await queueMessages(x, 1);
+    const { fence, begun, commit, revision } = await startDrain(x, 60_000);
+    const { principalId, token } = await x.kernel.rotateOperator(x.operatorId);
+    expect(principalId).toBe(x.operatorId);
+    // The kernel closes the old connection. The error depends on whether that close or the request is first.
+    await expect(x.operator.request("swarm.mode.get", x.swarm)).rejects.toBeInstanceOf(KernelClientError);
+
+    // The same Operator goes on with the new token. The rotation deleted its passphrase, and nothing here needs one.
+    const operator = await x.kernel.client("operator", token, { versions: ["0.3"] }).openV03();
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
+    const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
+    await expect(managed.drain(operator, x.openDriver(), worker, revision, drainHost(sessions.get("worker")!, send)))
+      .resolves.toMatchObject({ state: "drained" });
+    expect(send).toHaveBeenCalledTimes(1);
+    const settling = await managed.transition.prepareHandback(operator, revision, digest);
+    const committed = await managed.transition.commit(operator, settling.revision, commit);
+    expect(Date.now()).toBeLessThan(begun.drain_deadline_ms);
+    if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+    await expect(managed.transition.finish(operator, committed.record.revision, async () => true))
+      .resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+  }, 60_000);
+
+  it.each(["open", "committed"] as const)("continues after `swarm adopt` when the earlier hand-back is %s", async state => {
+    const x = await cutover();
+    const { swarm } = x;
+    const { revision, begun, commit, planner, expected } = await startDrain(x, 60_000);
+    if (state === "committed") {
+      const settling = await planner.prepareHandback(x.operator, revision, digest);
+      const lost: KernelV03Connection = { ...x.operator, async request(method, params) {
+        const result = await x.operator.request(method, params);
+        if (method === "swarm.mode.commit") throw new KernelClientError("kernel_unavailable", "The fixture lost the commit reply.");
+        return result;
+      } };
+      await expect(planner.commit(lost, settling.revision, commit)).rejects.toMatchObject({ code: "kernel_unavailable" });
+    }
+    const { adopted, next } = await adopt(x);
+    expect(adopted.closed_transition).toEqual(state === "open" ? { transition_id: begun.transition_id, to: "native", phase: "draining_out",
+      operation_id: commit.operation_id } : undefined);
+
+    const { fence, planner: restarted } = x.open();
+    await expect(restarted.recover(next.operator)).resolves.toEqual({ state: "blocked", reason: "foreign_operator" });
+    const taken = await restarted.takeOver(next.operator, (await fence.read()).revision);
+    let last = taken;
+    if (state === "open") {
+      expect(taken).toMatchObject({ phase: "stable", mode: "kernel_primary", binding: { operatorId: next.operatorId } });
+      const second = await startDrain(next, 60_000, "second-hand-back");
+      const settling = await second.planner.prepareHandback(next.operator, second.revision, digest);
+      const committed = await second.planner.commit(next.operator, settling.revision, second.commit);
+      if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+      last = committed.record;
+    } else expect(taken).toMatchObject({ phase: "reconciling", receipt: { adopted: true, result: { mode_revision: expected.mode + 1 } } });
+    await expect(x.open().planner.finish(next.operator, last.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+    expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
+    const { record, last_handback } = await next.operator.request("swarm.mode.get", swarm);
+    expect(record).toMatchObject({ authority: "native", mode_revision: expected.mode + 1 });
+    await expect(next.operator.request("swarm.handback.get", { ...swarm, handback_id: last_handback!.handback_id, part: "header" }))
+      .resolves.toMatchObject({ header: { consumed: { consumer_operation_id: expect.any(String) } } });
+  }, 60_000);
+
+  it("lets the new Driver complete the create, reset and rebind that a revoked Driver left behind", async () => {
+    const x = await cutover();
+    const { operator, swarm } = x;
+    const { worker, sessions } = await queueMessages(x, 1);
+    const bundles = new ContentBundles(x.root);
+    const launch = { launch_digest: await bundles.put("launch", "{}"), prompt_digest: await bundles.put("prompt", "Fixture prompt") };
+    const larger: typeof policy = { ...policy, members: [...policy.members, { member_id: "extra", role_id: "member", provider: "claude" }] };
+    const apply: KernelV03Params<"policy.commit"> = { ...swarm, operation_id: "fixture-apply", policy: larger,
+      digest: contentDigest(JSON.stringify(larger)), expected_revision: (await operator.request("swarm.mode.get", swarm)).policy_revision,
+      plan: [{ action: "create", member_id: "extra", ...launch, replay_key: "inherited-create" },
+        { action: "reset", member_id: "lead", expected_session: sessions.get("lead")!, ...launch, replay_key: "inherited-reset" }] };
+    await approve(x, "policy.commit", apply, x.passphrase);
+    await operator.request("policy.commit", apply);
+    const move: KernelV03Params<"placement.change"> = { ...swarm, operation_id: "fixture-move",
+      expected_placement_revision: (await operator.request("swarm.mode.get", swarm)).record.placement_revision,
+      placement: { ...placement, workspace_ref: "moved-workspace" },
+      rebind: [{ member_id: "worker", expected_session: sessions.get("worker")!, replay_key: "inherited-rebind" }] };
+    await approve(x, "placement.change", move, x.passphrase);
+    const { placement_revision } = await operator.request("placement.change", move);
+
+    const { next } = await adopt(x);
+    x.enrolment.saved.workspaceId = "moved-workspace";
+    await expect(x.open().planner.takeOver(next.operator, (await x.open().fence.read()).revision)).resolves.toMatchObject({
+      phase: "stable", mode: "kernel_primary", revisions: { placement: placement_revision }, binding: { operatorId: next.operatorId } });
+
+    const { fence, begun, commit, revision, expected } = await startDrain(next, 60_000);
+    expect(begun.manifest_count).toBe(4);
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), x.enrolment.ports);
+    const send = vi.fn<DrainHost["messages"]["send"]>(async () => ({ kind: "handed_off", evidence: "fixture-accepted" }));
+    // A create and a reset start a session. A rebind keeps the native one.
+    const agent = (kind: string, memberId: string) => kind === "rebind" ? `agent-${memberId}` : `next-${memberId}`;
+    const execute = vi.fn<DrainHost["intents"]["execute"]>(async ({ intent }) => ({ kind: "bound", ready: true, evidence: "fixture-bound",
+      binding: { kind: "paseo", agent_id: agent(intent.kind, intent.member_id!) } }));
+    const host: DrainHost = { messages: { verify: async () => true, send }, occupancy: async () => [],
+      target: intent => ({ policyRevision: expected.policy, placementRevision: expected.placement, projectRef: placement.project_ref,
+        workspaceRef: "moved-workspace", member: { id: intent.member_id!, generation: intent.generation, ...(intent.expected_session && {
+          session: intent.expected_session, binding: { kind: "paseo", agent_id: `agent-${intent.member_id}` } }) } }),
+      intents: { verify: async () => true, execute, lookup: async () => ({ state: "not_attempted" }) } };
+    await expect(managed.drain(next.operator, next.openDriver(), worker, revision, host)).resolves.toEqual(
+      { state: "drained", open: [], uncertain: [], failed: [], dropped: [], unlisted: [] });
+    expect(execute.mock.calls.map(([{ intent }]) => [intent.kind, intent.member_id]).sort())
+      .toEqual([["create", "extra"], ["rebind", "worker"], ["reset", "lead"]]);
+    // The rebind gives `worker` a session of the new Driver, so the waiting message can leave too.
+    expect(send.mock.calls.map(([command]) => command.recipient.binding.agent_id)).toEqual(["agent-worker"]);
+
+    const settling = await managed.transition.prepareHandback(next.operator, revision, digest);
+    const committed = await managed.transition.commit(next.operator, settling.revision, commit);
+    if (committed.state !== "reconciling") throw new Error(`The hand-back ended ${committed.state}.`);
+    const { handback } = await managed.transition.consumeHandback(next.operator, committed.record.revision);
+    expect(handback.intents.map(item => [item.kind, item.state.after]).sort()).toEqual([["create", "done"], ["rebind", "done"], ["reset", "done"]]);
+    expect(handback.deliveries.map(item => item.state.after)).toEqual(["handed_off"]);
   }, 60_000);
 
   it("settles unleased work at the deadline without a Driver, and recovers a lost consume reply across a kernel restart", async () => {

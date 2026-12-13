@@ -45,7 +45,9 @@ const offlineReceipt = z.strictObject({
   revisions: z.strictObject({ mode: number, driver: number, placement: number, policy: number, lineage: number }),
 });
 const receipt = z.union([
-  z.strictObject({ result: commitResult, authority: modeResult }),
+  // `adopted`: another Operator took the Swarm over, so the result comes from the kernel's record instead of the commit's
+  // reply. `sessions` and `settled` are then empty, because only that reply lists them.
+  z.strictObject({ result: commitResult, authority: modeResult, adopted: z.literal(true).optional() }),
   z.strictObject({ offline: offlineReceipt, authority: modeResult }),
 ]);
 const commitRequest = z.strictObject({
@@ -53,7 +55,8 @@ const commitRequest = z.strictObject({
   paramsDigest: digest,
 });
 /** A hand-back writes the selected native mode if it changed, then releases the row after the stable fence.
- *  A cutover leaves the row unchanged and has no publication. */
+ *  A cutover leaves the row unchanged and has no publication. On a kernel-primary fence, `release` moves the row to
+ *  the Workspace that the kernel accepted, and the row stays protected. */
 const publication = z.strictObject({ select: rowWrite.optional(), release: rowWrite });
 // Older checkpoints have no binding. An in-flight one stays closed for explicit recovery.
 const common = { revision: number.min(1), scope, mode, revisions, binding: enrolmentBinding.optional() };
@@ -88,7 +91,7 @@ type LocalUpdate =
   | { phase: "awaiting_receipt"; commitRequest?: z.input<typeof commitRequest> }
   | { phase: "reconciling"; reconciled: string[] }
   /** Past "requested", the caller has proved that no begin can commit or that the transition was aborted. */
-  | { phase: "cancel_preflight"; operatorId: string; closed?: true; workspaceId?: string }
+  | { phase: "cancel_preflight"; operatorId: string; closed?: true; workspaceId?: string; placement?: number }
   | { phase: "released" };
 
 export type FenceRecovery =
@@ -142,10 +145,44 @@ function matchesOffline(current: ModeResult, pending: PendingReceipt, { revision
 const matchesSaved = (current: ModeResult, pending: Reconciling) => "offline" in pending.receipt
   ? matchesOffline(current, pending, pending.receipt.offline) : matchesReceipt(current, pending, pending.receipt.result);
 
-/** Only this workflow clears the flag, so a later unprotected revision of the row proves the release landed. */
+/**
+ * Only this workflow clears the flag, so a later unprotected revision of the row proves the release landed.
+ * A row that stays protected cannot change again, so there the exact successor is the proof.
+ */
 function hasReleased(record: FenceRecord, row: Readonly<Enrolment>) {
-  return record.phase === "stable" && record.release !== undefined && row.key === record.binding?.key &&
-    !row.primaryFence && row.modeRevision >= record.release.modeRevision;
+  if (record.phase !== "stable" || !record.release || row.key !== record.binding?.key) return false;
+  return record.release.change.primaryFence === false ? !row.primaryFence && row.modeRevision >= record.release.modeRevision
+    : enrolmentDigest(record.scope.installation, row) === record.release.to;
+}
+
+/**
+ * What became of the saved switch, read from the kernel's record alone. Use it when the replies to the earlier Operator
+ * are out of reach after `swarm adopt`, or when a downgrade ran without a local plan. Undefined means that nothing here
+ * explains the record, so admission stays closed. The table is in kernel/docs/phase3-swarm-adopt.md §4.
+ */
+export function switchOutcome({ record, last_transition, last_handback }: ModeResult, local: FenceRecord) {
+  if (record.transition) return;
+  const plan = "plan" in local ? local.plan : undefined;
+  const sent = "commitRequest" in local ? local.commitRequest : undefined;
+  // Without a commit request, this host never asked the kernel to commit.
+  const ours = !!plan && !!sent && last_transition?.phase === "committed" && last_transition.operation_id === plan.operationId &&
+    last_transition.transition_id === sent.transitionId;
+  const start = plan?.expected.mode ?? local.revisions.mode;
+  const advanced = record.mode_revision - start;
+  const primary = local.mode === "kernel_primary";
+  const kernel = record.authority === "kernel";
+  if (advanced === 0 && kernel === primary && !ours) return { kind: "unchanged" } as const;
+  if (advanced === 1 && kernel !== primary && ours) return { kind: "committed" } as const;
+  // A downgrade is not a transition, so a cutover before it is still the last one.
+  if (!kernel && last_handback && (primary ? advanced === 1 && !ours : advanced === 2 && ours)) {
+    return { kind: "downgraded", before: record.mode_revision - 1, handback: last_handback } as const;
+  }
+}
+
+/** The kernel's record names everything in a commit result except the sessions and the settled items. */
+function adoptedResult({ record, policy_revision, lineage_revision, last_handback }: ModeResult): CommitResult {
+  return { mode_revision: record.mode_revision, policy_revision, lineage_revision, driver_epoch: record.driver_epoch, sessions: [], settled: [],
+    ...(record.authority === "native" && last_handback) };
 }
 
 /** One protected per-Swarm fence. The append-only checkpoints are the durable CAS and high-water evidence. */
@@ -277,7 +314,14 @@ export class FenceStore {
     }
     if (update.phase === "cancel_preflight" && current.phase !== "reconciling" &&
         (current.phase === "requested" || update.closed) && !(current.phase === "stable" && current.release)) {
-      if (current.mode === "kernel_primary") return this.#next({ ...base, phase: "stable" }, expected);
+      if (current.mode === "kernel_primary") {
+        const { workspaceId, operatorId, placement = current.revisions.placement } = update;
+        const stable = { ...base, revisions: { ...current.revisions, placement }, phase: "stable" as const };
+        if (!workspaceId) return this.#next({ ...stable, ...(current.binding && { binding: { ...current.binding, operatorId } }) }, expected);
+        const row = this.#protectedRow();
+        const { write: release } = planRowWrite(this.scope.installation, row, { workspaceId });
+        return this.#next({ ...stable, binding: { version: 1, key: row.key, operatorId, digest: release.from }, release }, expected);
+      }
       const row = this.#protectedRow();
       const { write: release } = planRowWrite(this.scope.installation, row, {
         primaryFence: false, ...(update.workspaceId && { workspaceId: update.workspaceId }),
@@ -287,7 +331,10 @@ export class FenceStore {
     }
     if (update.phase === "released" && current.phase === "stable") {
       if (!this.released(current)) throw new EffectsBlocked("release_pending");
-      return this.#next({ ...this.scopeRecord(expected + 1, current.mode, current.revisions), phase: "stable" }, expected);
+      const { binding, release } = current;
+      return this.#next({ ...this.scopeRecord(expected + 1, current.mode, current.revisions), phase: "stable",
+        // A kernel-primary row stays bound, now to its successor.
+        ...(current.mode === "kernel_primary" && binding && release && { binding: { ...binding, digest: release.to } }) }, expected);
     }
     if (update.phase === "blocking" && current.phase === "requested" && this.now() < current.plan.approvalExpiresAt &&
         update.barrier.deadline <= current.plan.approvalExpiresAt) {
@@ -334,7 +381,7 @@ export class FenceStore {
         return { state: "stable", record: current };
       }
       if (current.phase !== "awaiting_receipt" && current.phase !== "reconciling") return blocked("settlement_required");
-      if (current.phase === "reconciling" && "offline" in current.receipt) {
+      if (current.phase === "reconciling" && ("offline" in current.receipt || current.receipt.adopted)) {
         return !damaged && matchesSaved(authority, current) ? { state: "reconciling", record: current } : blocked("conflict");
       }
       if (current.plan.target !== "kernel_primary" && !current.commitRequest) return blocked("offline_receipt_required");
@@ -392,6 +439,45 @@ export class FenceStore {
     const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
     if (!matchesOffline(authority, current, offline)) throw new EffectsBlocked("authority_changed");
     const next: Reconciling = { ...current, revision: expected + 1, phase: "reconciling", receipt: { offline, authority }, reconciled: [] };
+    await this.#next(next, expected);
+    return next;
+  }
+
+  /** Continue a committed switch of an earlier Operator. The kernel lets only the adopter read the Swarm after `swarm adopt`. */
+  async adoptCommitted(expected: number, connection: KernelV03Connection) {
+    const current = await this.read();
+    this.#expectRevision(current, expected);
+    if (!this.#pinned(connection) || !current.binding) throw new EffectsBlocked("fence_changed");
+    const binding = { ...current.binding, operatorId: connection.session.principal.id };
+    const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
+    let next: Reconciling;
+    if (current.phase === "reconciling" && matchesSaved(authority, current)) {
+      next = { ...current, revision: expected + 1, binding, receipt: "offline" in current.receipt ? current.receipt : { ...current.receipt, adopted: true } };
+    } else {
+      const result = adoptedResult(authority);
+      if (current.phase !== "awaiting_receipt" || switchOutcome(authority, current)?.kind !== "committed" ||
+          !matchesReceipt(authority, current, result)) throw new EffectsBlocked("transition_changed");
+      next = { ...current, revision: expected + 1, binding, phase: "reconciling", receipt: { result, authority, adopted: true }, reconciled: [] };
+    }
+    await this.#next(next, expected);
+    return next;
+  }
+
+  /** Save a consumed downgrade that no local plan names. `plan` repeats its request from the kernel's record. */
+  async acceptUnplanned(expected: number, connection: KernelV03Connection, plan: FencePlan, offline: OfflineReceipt) {
+    const current = await this.read();
+    this.#expectRevision(current, expected);
+    if (!this.#pinned(connection)) throw new EffectsBlocked("fence_changed");
+    const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
+    if (switchOutcome(authority, current)?.kind !== "downgraded") throw new EffectsBlocked("authority_changed");
+    const row = this.#protectedRow(), now = this.now();
+    const next: Reconciling = { ...this.scopeRecord(expected + 1, "kernel_primary", current.revisions), phase: "reconciling", plan,
+      binding: { version: 1, key: row.key, operatorId: connection.session.principal.id, digest: enrolmentDigest(this.scope.installation, row) },
+      // The stopped kernel was the barrier. Nothing native was settled for a downgrade.
+      barrier: { closedAt: now, deadline: now + 1 },
+      settlement: { manifestDigest: offline.handbackDigest, quiescenceProof: offline.handbackDigest, dispositions: [] },
+      receipt: { offline, authority }, reconciled: [] };
+    if (!matchesOffline(authority, next, offline)) throw new EffectsBlocked("authority_changed");
     await this.#next(next, expected);
     return next;
   }
