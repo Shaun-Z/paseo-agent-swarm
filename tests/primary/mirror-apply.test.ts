@@ -38,6 +38,15 @@ describe("native mirror", () => {
     await expect(x.verify()).resolves.toBe(true);
   });
 
+  it("records the messages that this hand-back ended or left uncertain, and no others", async () => {
+    const x = await setup();
+    const delivery = (origin_seq: number, before: string, after: string) => ({ message_id: { origin_seq }, from_member_id: "lead", to_member_id: "one", state: { before, after } });
+    x.record.handback.deliveries = [delivery(1, "handed_off", "handed_off"), delivery(2, "queued", "abandoned"), delivery(3, "uncertain", "uncertain"),
+      delivery(4, "expired", "expired"), delivery(5, "queued", "handed_off")] as never;
+    await x.apply();
+    expect((await readMirrorRecord(x.fence, handback_digest))?.messages).toEqual([{ seq: 2, from: "lead", to: "one", uncertain: false }, { seq: 3, from: "lead", to: "one", uncertain: true }]);
+  });
+
   it("switches spawning off again if somebody switched it on by hand while the kernel already had it off", async () => {
     const x = await setup(stopped);
     expect(x.native.text).toBe(source);

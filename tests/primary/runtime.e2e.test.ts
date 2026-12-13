@@ -13,7 +13,7 @@ import { nativeFence } from "../../server/shadow/native-guard";
 import { shadowRuntime } from "../../server/shadow/runtime";
 import { ensureTeamStorage } from "../../server/team-environment";
 import { createTeamSendMessageTool, readTeamFeed } from "../../server/team-messenger";
-import type { DecisionChoice, DecisionItem } from "../../shared/kernel-rpc";
+import { kernelStateRpc, type DecisionChoice, type DecisionItem } from "../../shared/kernel-rpc";
 import { MEMBER_LABEL } from "../../shared/research-team";
 import { shadowOperations } from "../../shared/shadow-rpc";
 import { teamFeedFile, teamKernelFeedFile } from "../../shared/team-storage";
@@ -41,7 +41,9 @@ async function plugin() {
       return answer;
     } };
   }) as never;
-  const kernel = new KernelHarness(binary!, x.paths.kernel);
+  // The kernel home has its fixed place in the daemon home, and the plugin refuses a link and tmpfs there too. One `fsync` on a
+  // busy SD card can take longer than the usual 10 s.
+  const kernel = new KernelHarness(binary!, x.paths.kernel, 45_000);
   onTestFinished(() => kernel.dispose(), 15_000);
   await kernel.prepare();
   const operator = await kernel.createOperator(), observer = await kernel.createObserver(operator), driver = await kernel.createDriver(operator);
@@ -132,6 +134,10 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await vi.waitFor(async () => expect(await x.feed()).toMatchObject({ kernel: { state: "connected" },
       messages: [{ seq: 1 }, { seq: 2, deliveryStatus: "delivered" }] }), { timeout: 10_000, interval: 100 });
     expect(await ledger()).toBe(before);
+    // What the panel shows, from the real kernel.
+    const panel = async () => kernelStateRpc.output.parse({ available: true, ...await x.runtime["readState"](workspaceId, x.paseo) });
+    expect(await panel()).toMatchObject({ charge: "kernel", kernel: { answers: true, returned: false, waiting: 0, uncertain: 0, delivery: { state: expect.any(String) } },
+      decisions: { items: [] }, last: { to: "kernel", state: "switched", messages: [] } });
 
     const back = x.runtime["runHandback"](x.key, x.paseo, {});
     await Promise.race([x.approveRun(), back]);
@@ -143,6 +149,11 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       expect(lines.map(line => JSON.parse(line))).toMatchObject([kept]);
     }, { timeout: 10_000, interval: 50 });
 
+    const returned = await panel();
+    expect(returned).toMatchObject({ charge: "paseo", decisions: { items: [] }, last: { to: "native", state: "returned", messages: [],
+      details: { sessions: { archived: [], mayStillRun: [], unexplained: [], inUse: [] }, lost: [] } } });
+    expect(returned).not.toHaveProperty("run");
+    expect(returned).not.toHaveProperty("kernel");
     // The kernel is no longer needed for anything.
     await x.kernel.stop();
     await expect(x.send("After the hand-back")).resolves.toMatchObject({ structuredContent: { seq: 3 } });
@@ -171,7 +182,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     }, { timeout: 30_000, interval: 200 });
     // Before the first switch there is nothing to read, and the entry points stay behind the activation check.
     expect(await list()).toEqual({ items: [] });
-    expect(await x.runtime.decisions(workspaceId, x.paseo)).toEqual({ available: false });
+    expect(await x.runtime.state(workspaceId, x.paseo)).toEqual({ available: false });
     expect(await x.runtime.decide({ workspaceId, id: "message:1:d", state: "0".repeat(64), choice: "settled", continuation: "a".repeat(64) }, x.paseo))
       .toEqual({ state: "unavailable" });
 
@@ -233,7 +244,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     }
     const list = () => runtime["listDecisions"](workspaceId, x.paseo);
     if (outcome === "no outcome") {
-      expect((await list()).items).toMatchObject([{ waits: "process_running", owner: { pid: process.pid }, choices: [] }]);
+      expect((await list()).items).toMatchObject([{ waits: "process_running", owner: { pid: process.pid, self: true }, choices: [] }]);
       // Here, both plugins share one process. Let the marker say that the first one ended with an earlier start of this host.
       const control = shadowPaths(x.home)!.control, name = (await readdir(control)).find(entry => entry.startsWith("fence-"))!;
       const path = join(control, name, "pending-effect.json"), marker = JSON.parse(await readFile(path, "utf8"));

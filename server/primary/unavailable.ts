@@ -17,6 +17,7 @@ const unavailableMessages = {
   transition_not_wired: "Switching Swarm authority is unavailable.",
   enrolment_missing: "The Swarm is not enrolled with the kernel.",
   stop_unfinished: "A Stop All of this Swarm has not finished. Start the switch again when its sessions have ended.",
+  failed: "This did not work for an unexpected reason. The plugin log names it.",
 } as const;
 
 export class PrimaryUnavailable extends Error {

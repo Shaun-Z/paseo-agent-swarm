@@ -8,7 +8,7 @@ import { ApprovalEnded, requestApproval, type ApprovalPlace, type KernelApproval
 import { missing } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
 import type { EffectGate, EffectMarker } from "./effect-gate";
-import { ReleaseBlocked } from "./effect-release";
+import { ownProcess, ReleaseBlocked } from "./effect-release";
 import type { FenceStore } from "./fence-store";
 import { intentPages } from "./intent-executor";
 import { lastMirrorRecord } from "./mirror-record";
@@ -192,7 +192,7 @@ async function markerItem(place: DecisionPlace): Promise<Item<"earlier"> | undef
       owner = { path: held.path, ...(held.finalizer && { pid: held.finalizer.pid }) };
     } else waits = kernel ? await stillOpen(marker, gate, kernel, recovering)
       : !place.offline ? "kernel_unavailable" : await gate.callEnded(marker) ? undefined : "process_running";
-    if (waits === "process_running" && marker.process) owner = { pid: marker.process.pid };
+    if (waits === "process_running" && marker.process) owner = { pid: marker.process.pid, ...(await ownProcess(marker.process) && { self: true as const }) };
   }
   const working = waits === "switch_running" || waits === "call_running" || waits === "recovering" || (!kernel && recovering);
   if (working && Date.now() - marker.startedAt < quietMs) return;

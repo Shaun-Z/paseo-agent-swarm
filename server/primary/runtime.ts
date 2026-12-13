@@ -1,40 +1,41 @@
-import { defineSettings, type RpcOutput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginSettings } from "@getpaseo/plugin/server";
-import { constants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Connection, type KernelV03Result } from "../kernel-client";
-import { canonicalBytes } from "../kernel-client/handshake";
-import { ControlStore, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
+import { ControlStore, type ControlIndex, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
 import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/native-guard";
 import { projectOf } from "../team-directory";
 import { readResearchRuntime } from "../team-runtime";
-import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
+import { shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
 import { CredentialRejected, EffectsBlocked, openAs } from "./attachment";
 import { DecisionMaker, listDecisions, type DecisionPlace } from "./decisions";
 import { downgradeCommands, type DowngradeChoice } from "./downgrade-commands";
 import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
-import { processIdentity } from "./effect-release";
 import { assertNativeReady, enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
-import { FenceInstallationMismatch, FenceStore, switchOutcome, type FenceRecord } from "./fence-store";
+import { FenceInstallationMismatch, FenceStore, recordedHome, switchOutcome, type FenceRecord } from "./fence-store";
 import { generatedSessions } from "./generated-sessions";
 import { provisionWorkerGenerations, WorkerGeneration } from "./generation";
 import { saveKernelMessages, unsavedMessages } from "./kernel-period";
-import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
 import { paseoCutoverHost } from "./native-outbox";
 import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
 import { kernelCommand, OfflineKernel, OfflineRefused } from "./offline-kernel";
+import { checkDigest, codeOf, describeLastRun, kernelFigures, readLastRun, saveLastRun, shownReload } from "./panel";
 import { mayReloadNow, reloadNextSession, SessionReloads, type ReloadCause, type ReloadChoice } from "./session-reload";
+import { absolutePath, checkSettings, readPrimaryToken, supportedStorage, type HomeInUse } from "./settings-check";
 import { unboundSessions, type StopRequest } from "./stop";
 import { StopClicks, type StopClick } from "./stop-click";
 import { checkKernelSide, checkNativeSide, SwitchReasons, type SwitchDetails } from "./switch-check";
-import { decisionRefusals, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions, type kernelConfirmRpc, type kernelStateRpc, type SwitchCheck } from "../../shared/kernel-rpc";
+import { workspaceLabel } from "../../shared/apply-plan";
+import { behaviourDifferences, decisionRefusals, primarySettingNames, primarySettings, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions,
+  type kernelConfirmRpc, type kernelReloadRpc, type kernelRunRpc, type kernelSettingsRpc, type kernelStartRpc, type KernelState, type kernelStateRpc, type LastRun,
+  type PrimarySettings, type SwitchCheck } from "../../shared/kernel-rpc";
 import { settleKernelMessage, uncertainKernelMessages } from "../kernel-feed";
 import { ApprovalStore } from "../shadow/approvals";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
@@ -49,12 +50,14 @@ type Api = PluginHandlerContext["paseo"];
 type Purpose = "reset" | "serve" | "cutover" | "handback" | "stop" | "feed" | "decide";
 type Target = { workspaceId: string } | { key: string };
 type Trusted = { connection: KernelV03Connection; connect: () => Promise<KernelV03Connection>; fence: FenceStore; worker: WorkerGeneration;
-  values: PrimarySettingsValues; paths: ShadowPaths };
+  values: PrimarySettings; paths: ShadowPaths };
 /** Deliver the open manifest of a hand-back that has begun. It opens and closes its own Driver connection. */
 type Drain = (revision: number, host: DrainHost, signal?: AbortSignal) => Promise<DrainResult>;
 type TransitionWork<T> = (planner: PrimaryTransition, connection: KernelV03Connection, drain: Drain, trusted: Trusted) => Promise<T>;
+/** What the panel showed last of the kernel's side. */
+type PanelRead = { reading?: Promise<void>; decisions: Decisions; kernel?: NonNullable<KernelState["kernel"]> };
 /** A switch that this process is carrying out. */
-type ActiveSwitch = { cancel: AbortController; step?: SwitchStep; since: number; ended: Promise<unknown> };
+type ActiveSwitch = { cancel: AbortController; step?: SwitchStep; since: number; ended: Promise<unknown>; to?: "kernel" | "native" };
 /** Carry out a saved Stop All in Paseo. It refuses while the Swarm is protected. */
 type NativeStop = (paseo: Api, workspaceId: string, clicks: StopClicks, click: StopClick) => Promise<NativeStopResult>;
 type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => Promise<ResetHost | undefined>;
@@ -68,23 +71,14 @@ const startIntervalMs = 5_000;
 const copyIntervalMs = 60_000;
 /** How long the plugin's cleanup, a hand-back or a Reset waits for a native call that still runs. */
 const stopLimitMs = 5_000;
+/** How long the panel waits for the kernel before it shows what was known last. */
+const panelWaitMs = 2_000;
 /** How long a Stop All waits for the kernel's answer while a switch is open. */
 const memberStopLimitMs = 10_000;
 
-export const primarySettings = defineSettings({
-  id: "kernel-primary", scope: "host", version: 1,
-  schema: z.strictObject({
-    kernelHome: z.string().optional(),
-    binaryPath: z.string().optional(),
-    binarySha256: z.string().optional(),
-    operatorTokenPath: z.string().optional(),
-    driverTokenPath: z.string().optional(),
-  }),
-});
 type Settings = PluginSettings<typeof primarySettings.schema>;
-type PrimarySettingsValues = z.output<typeof primarySettings.schema>;
 
-export { PrimaryUnavailable };
+export { PrimaryUnavailable, primarySettings };
 
 /** Whether an open run gives the Swarm back to Paseo. The last step of every other run also leaves it there. */
 const handsBack = (record: FenceRecord) => "plan" in record ? record.plan.target !== "kernel_primary"
@@ -93,53 +87,14 @@ const handsBack = (record: FenceRecord) => "plan" in record ? record.plan.target
 /** With one of these, the loop has tried to settle an earlier action and could not. */
 const settlesNothing = new Set(["pending_effect", "release_pending", "release_owner_unknown"]);
 
-/** An unexpected refusal reads as a kernel that does not answer. */
-function refusalOf(error: unknown): DecisionRefusal {
-  if (!(error instanceof EffectsBlocked) && !(error instanceof KernelClientError) && !(error instanceof PrimaryUnavailable)) throw error;
-  return decisionRefusals.find(item => item === error.reason) ?? "kernel_unavailable";
-}
+/** The kernel did not answer. Every other error is an answer, or a fault of this plugin. */
+const silent = (error: unknown) => error instanceof KernelClientError && ["kernel_unavailable", "request_timeout", "client_closed"].includes(error.code);
 
 /** The kernel answers the same for a Swarm of another Operator and for one that it does not have. */
 function modeOf(connection: KernelV03Connection, swarmId: string) {
   return connection.request("swarm.mode.get", { swarm_id: swarmId }).catch(error => {
     throw error instanceof KernelClientError && error.code === "not_found" ? new PrimaryUnavailable("foreign_operator") : error;
   });
-}
-
-async function supportedStorage(paths: readonly string[]) {
-  if (process.platform !== "linux") return false;
-  await processIdentity();
-  return hostLocalStorage(paths);
-}
-
-function absolutePath(path: string | undefined): path is string {
-  return !!path && path.length <= 4096 && isAbsolute(path) && resolve(path) === path && !/[\u0000-\u001f\u007f-\u009f]/.test(path);
-}
-
-async function readPrimaryToken(path: string, checkouts: readonly string[], checkStorage: typeof supportedStorage) {
-  rejectCheckoutOverlap([path], checkouts);
-  const parentPath = dirname(path);
-  const parent = await open(parentPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    const directory = await parent.stat();
-    const descriptorPath = `/proc/self/fd/${parent.fd}`;
-    if (directory.uid !== process.geteuid?.() || (directory.mode & 0o022) !== 0 ||
-        await realpath(descriptorPath) !== parentPath ||
-        !await checkStorage([descriptorPath]).catch(() => false)) throw new PrimaryUnavailable("kernel_configuration_invalid");
-    const file = await open(join(descriptorPath, basename(path)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const info = await file.stat();
-      if (!info.isFile() || info.uid !== process.geteuid?.() || (info.mode & 0o7777) !== 0o600 ||
-          (info.size !== 43 && info.size !== 44) || await realpath(`/proc/self/fd/${file.fd}`) !== path) {
-        throw new PrimaryUnavailable("kernel_configuration_invalid");
-      }
-      const buffer = Buffer.alloc(45);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-      const token = buffer.subarray(0, bytesRead).toString("utf8").replace(/\n$/, "");
-      if (!canonicalBytes(token)) throw new PrimaryUnavailable("kernel_configuration_invalid");
-      return token;
-    } finally { await file.close(); }
-  } finally { await parent.close(); }
 }
 
 /** Resolve Reset authority before the native handler can acquire the Project lock. */
@@ -176,6 +131,15 @@ export class PrimaryRuntime implements SwitchedSwarms {
   /** When the kernel's messages may be copied again, by enrolment key. */
   readonly #nextCopy = new Map<string, number>();
   #decisions?: DecisionMaker;
+  /** Enrolment keys of runs that the user has just started and that have no entry in `#runs` yet. */
+  readonly #launching = new Set<string>();
+  /** Why the last attempt of a run did not finish, and how the last run ended, by enrolment key. */
+  readonly #failed = new Map<string, string>();
+  readonly #last = new Map<string, LastRun>();
+  /** What the kernel said last, for the panel, by enrolment key. */
+  readonly #seen = new Map<string, PanelRead>();
+  /** The last line about each Swarm's decisions. The panel asks every few seconds, and the log names a cause once. */
+  readonly #logged = new Map<string, string>();
   /** Why sessions still wait for their reload, by enrolment key and agent ID. */
   private readonly causes = new Map<string, Map<string, ReloadCause>>();
 
@@ -196,7 +160,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
   /** Every reason why this Swarm cannot switch now, and what the user decides about. Changes nothing and needs no approval. */
   async check(workspaceId: string, paseo: Api): Promise<SwitchCheck> {
     if (!primaryActivationEnabled) return { available: false };
-    return this.runCheck(workspaceId, paseo);
+    const found = await this.runCheck(workspaceId, paseo);
+    return { ...found, digest: checkDigest(found) };
   }
 
   /** Save the user's confirmation of the Shadow report. Only the switch needs it. */
@@ -204,7 +169,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return primaryActivationEnabled ? confirm() : { state: "unavailable" };
   }
 
-  private async runCheck(workspaceId: string, paseo: Api): Promise<SwitchCheck> {
+  private async runCheck(workspaceId: string, paseo: Api): Promise<Omit<SwitchCheck & { available: true }, "digest">> {
     this.#paseo = paseo;
     const reasons = new SwitchReasons();
     const answer = (shown: SwitchDetails = { waiting: [], sessions: [] }) =>
@@ -263,9 +228,205 @@ export class PrimaryRuntime implements SwitchedSwarms {
     }
   }
 
-  /** What the user has to decide about after a switch or a hand-back. Changes nothing and needs no approval. */
-  async decisions(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelStateRpc>> {
-    return primaryActivationEnabled ? { available: true, decisions: await this.listDecisions(workspaceId, paseo) } : { available: false };
+  /** Everything that the panel shows. Changes nothing and needs no approval. */
+  async state(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelStateRpc>> {
+    return primaryActivationEnabled ? { available: true, ...await this.readState(workspaceId, paseo) } : { available: false };
+  }
+
+  private async readState(workspaceId: string, paseo: Api): Promise<KernelState> {
+    this.#paseo = paseo;
+    const settings = await this.settings.read().catch(() => undefined);
+    const values: PrimarySettings = settings?.status === "ready" ? settings.values : {};
+    const snapshot = await this.#witness();
+    const rows = snapshot.state === "ready" ? snapshot.index.enrolments.filter(row => !row.retired) : [];
+    const own = rows.filter(row => row.workspaceId === workspaceId), row = own.find(item => item.primaryFence) ?? own[0];
+    const common = { enrolled: !!row, missing: primarySettingNames.filter(name => !values[name]), supported: process.platform === "linux",
+      stranded: await this.#stranded(rows, workspaceId, paseo) };
+    const nothing = { reloads: [], decisions: { items: [] } };
+    if (!row) return { charge: "paseo", ...common, ...nothing, ...(snapshot.state === "unavailable" && { blocked: "fence_untrusted" }) };
+    const { key } = row;
+    const failed = this.#failed.get(key), failure = failed === undefined ? {} : { failed };
+    let fence: FenceStore, record: FenceRecord | undefined;
+    try {
+      const located = await this.#located(paseo, all => all.find(item => item.key === key));
+      if (!located) throw new PrimaryUnavailable("enrolment_missing");
+      ({ fence } = located);
+      record = row.primaryFence ? await fence.inspect().catch(() => { throw new PrimaryUnavailable("fence_untrusted"); }) : undefined;
+    } catch (error) {
+      return { charge: row.primaryFence ? "closed" : "paseo", ...common, ...nothing, ...failure, blocked: codeOf(error) };
+    }
+    const charge = !record ? "paseo" : record.phase === "stable" && record.mode === "kernel_primary" && !record.release ? "kernel" : "closed";
+    const seen = await this.#panelRead(key, workspaceId, paseo, charge === "kernel");
+    const status = this.#managed.get(fence)?.loopStatus;
+    const last = this.#last.get(key) ?? await readLastRun(fence);
+    return { charge, ...common, ...failure, ...this.#openRun(key, charge, record),
+      decisions: seen.decisions,
+      ...(charge === "kernel" && { kernel: { ...seen.kernel ?? { answers: false, returned: false },
+        ...(status && { delivery: { state: status.state, since: status.since, ...(status.reason && { reason: status.reason }) } }) } }),
+      reloads: charge === "kernel" ? (await this.waitingReloads(key, paseo)).map(shownReload) : [],
+      ...(last && { last: await describeLastRun(fence, last, row, paseo) }) };
+  }
+
+  /** The run of this process, or the one that its fence says is open. */
+  #openRun(key: string, charge: KernelState["charge"], record: FenceRecord | undefined): Pick<KernelState, "run"> {
+    const run = this.#runs.get(key), running = !!run || this.#launching.has(key);
+    if (!running && charge !== "closed") return {};
+    const to = run?.to ?? (charge === "kernel" || (charge === "closed" && record && handsBack(record)) ? "native" : "kernel");
+    const step = run?.step;
+    return { run: { to, running, ...(run && { since: run.since }), ...(step && { step: step.step }),
+      ...(step?.step === "approving" && { until: step.expiresAt, command: step.command }), ...(step?.step === "draining" && { until: step.until }),
+      ...(step?.step === "reading" && { command: step.command }),
+      committed: !!record && (record.phase === "awaiting_receipt" || record.phase === "reconciling" || (charge === "closed" && record.phase === "stable" && !!record.release)) } };
+  }
+
+  /** The kernel's side. After a short wait, the answer is what was known last, and the read goes on for the next call. */
+  async #panelRead(key: string, workspaceId: string, paseo: Api, inCharge: boolean): Promise<PanelRead> {
+    let seen = this.#seen.get(key);
+    if (!seen) this.#seen.set(key, seen = { decisions: { items: [] } });
+    const current = seen;
+    current.reading ??= (async () => {
+      let kernel: PanelRead["kernel"];
+      const decisions = await this.listDecisions(workspaceId, paseo, inCharge ? async ({ connection, fence }) => { kernel = await kernelFigures(connection, fence.scope.swarmId); } : undefined);
+      current.decisions = decisions;
+      current.kernel = kernel ?? (current.kernel && { ...current.kernel, answers: false });
+    })().catch(error => { this.#logOnce(key, `kernel state not read (${String(error).replace(/\s+/g, " ").slice(0, 300)})`); })
+      .finally(() => { current.reading = undefined; });
+    const inTime = await Promise.race([current.reading.then(() => true), sleep(panelWaitMs, false, { ref: false })]);
+    return inTime ? current : { decisions: { ...current.decisions, refusal: "kernel_unavailable" }, ...(current.kernel && { kernel: { ...current.kernel, answers: false } }) };
+  }
+
+  /** A Swarm without its Workspace has no panel of its own, so the panels of its Project offer it. */
+  async #stranded(rows: readonly Enrolment[], workspaceId: string, paseo: Api): Promise<KernelState["stranded"]> {
+    const others = rows.filter(row => row.primaryFence && row.workspaceId !== workspaceId);
+    if (!others.length) return [];
+    const present = async (id: string) => paseo.workspaces.ref(id).refresh();
+    const projectId = (await present(workspaceId).catch(() => undefined))?.projectId;
+    const found = await Promise.all(others.filter(row => row.projectId === projectId).map(async row =>
+      // One that cannot be read is not gone.
+      await present(row.workspaceId).then(workspace => workspace && !workspace.archivingAt ? []
+        : [{ workspaceId: row.workspaceId, teamId: row.teamId, workspace: workspace ? workspaceLabel(workspace) : row.workspaceId }], () => [])));
+    return found.flat();
+  }
+
+  #logOnce(key: string, line: string) {
+    if (this.#logged.get(key) === line) return;
+    this.#logged.set(key, line);
+    this.log(`Swarm ${this.#snapshot.state === "ready" ? this.#snapshot.index.enrolments.find(row => row.key === key)?.swarmId ?? key : key}: ${line}`);
+  }
+
+  /** What the form for the settings needs, and every problem of the values that the user wants to save. Saves nothing. */
+  async checkSettings({ values }: RpcInput<typeof kernelSettingsRpc>, paseo: Api): Promise<RpcOutput<typeof kernelSettingsRpc>> {
+    return primaryActivationEnabled ? { available: true, ...await this.readSettings(values, paseo) } : { available: false };
+  }
+
+  private async readSettings(values: PrimarySettings | undefined, paseo: Api) {
+    this.#paseo = paseo;
+    const snapshot = await this.#witness();
+    if (!this.paths || snapshot.state === "unavailable") return { suggested: {}, problems: [{ problem: "host_unchecked" as const }] };
+    const index = snapshot.state === "ready" ? snapshot.index : undefined;
+    const inUse = index && await this.#homeInUse(index);
+    const { binary } = index ?? {};
+    return {
+      // The Shadow setup of this host. The user decides whether the switch uses the same.
+      suggested: { ...(index && { kernelHome: this.paths.kernel }), ...(binary && { binaryPath: binary.path, ...(binary.sha256 && { binarySha256: binary.sha256 }) }) },
+      ...(inUse && { home: inUse }),
+      problems: values ? await checkSettings(values, this.paths, paseo, this.checkStorage, inUse) : [],
+    };
+  }
+
+  /** The home that protected Swarms were switched with. With another one, none of them finds its kernel or its records. */
+  async #homeInUse({ enrolments }: ControlIndex): Promise<HomeInUse | undefined> {
+    const rows = enrolments.filter(row => !row.retired && (row.primaryFence || this.#runs.has(row.key) || this.#launching.has(row.key)));
+    const root = this.paths?.control;
+    if (!rows.length || !root) return;
+    const settings = await this.settings.read().catch(() => undefined);
+    const saved = settings?.status === "ready" ? settings.values.kernelHome : undefined;
+    const recorded = await Promise.all(rows.map(row => recordedHome(root, row.swarmId)));
+    const path = recorded.find(home => home !== undefined) ?? saved;
+    return path === undefined ? undefined : { path, teams: rows.map(row => row.teamId) };
+  }
+
+  /** Start a switch or a hand-back. The run goes on after the answer, and `state` shows it. */
+  async start(input: RpcInput<typeof kernelStartRpc>, paseo: Api): Promise<RpcOutput<typeof kernelStartRpc>> {
+    return primaryActivationEnabled ? this.startRun(input, paseo) : { state: "unavailable" };
+  }
+
+  private async startRun(input: RpcInput<typeof kernelStartRpc>, paseo: Api): Promise<RpcOutput<typeof kernelStartRpc>> {
+    const { workspaceId } = input;
+    try {
+      const located = await this.#panelRow(workspaceId, paseo);
+      if (input.to === "native") {
+        if (!located.row.primaryFence) throw new PrimaryUnavailable("fence_missing");
+        return this.#launch(located.row.key, paseo, () => this.runHandback(located.row.key, paseo, {}));
+      }
+      if (behaviourDifferences.some(item => !input.confirmed.includes(item))) return { state: "changed" };
+      // Nobody confirms a list that has changed since.
+      const found = await this.runCheck(workspaceId, paseo);
+      if (checkDigest(found) !== input.digest) return { state: "changed" };
+      if (found.reasons[0]) return { state: "refused", reason: found.reasons[0].reason };
+      return this.#launch(located.row.key, paseo, () => this.runSwitch({ workspaceId }, paseo,
+        { confirmedDifferences: [...behaviourDifferences], endBackgroundWork: input.endBackgroundWork }));
+    } catch (error) { return { state: "refused", reason: codeOf(error) }; }
+  }
+
+  /** Continue or cancel what is open, or name the commands for the terminal. */
+  async run(input: RpcInput<typeof kernelRunRpc>, paseo: Api): Promise<RpcOutput<typeof kernelRunRpc>> {
+    return primaryActivationEnabled ? this.runAction(input, paseo) : { state: "unavailable" };
+  }
+
+  private async runAction({ workspaceId, action }: RpcInput<typeof kernelRunRpc>, paseo: Api): Promise<RpcOutput<typeof kernelRunRpc>> {
+    try {
+      const { row: { key } } = await this.#panelRow(workspaceId, paseo);
+      if (action === "commands" || action === "prepare_again") {
+        const { status, prepare, downgrade } = await this.offlineCommands(key, paseo, { prepareAgain: action === "prepare_again" });
+        return { state: "commands", status, prepare, downgrade };
+      }
+      if (action === "cancel" && this.cancelSwitch(key)) return { state: "started" };
+      return this.#launch(key, paseo, () => this.resumeRun(key, paseo, action));
+    } catch (error) { return { state: "refused", reason: codeOf(error) }; }
+  }
+
+  async reload({ workspaceId, agentId, ...choice }: RpcInput<typeof kernelReloadRpc>, paseo: Api): Promise<RpcOutput<typeof kernelReloadRpc>> {
+    return primaryActivationEnabled ? this.reloadSession(workspaceId, agentId, choice, paseo) : { state: "unavailable" };
+  }
+
+  private async reloadSession(workspaceId: string, agentId: string, choice: ReloadChoice, paseo: Api): Promise<RpcOutput<typeof kernelReloadRpc>> {
+    try {
+      const { row: { key } } = await this.#panelRow(workspaceId, paseo);
+      const answer = await this.requestReload(key, agentId, choice, paseo);
+      return answer.state === "refused" ? { state: "refused", reason: answer.cause.cause } : answer;
+    } catch (error) { return { state: "refused", reason: codeOf(error) }; }
+  }
+
+  async #panelRow(workspaceId: string, paseo: Api) {
+    const located = await this.#located(paseo, rows => {
+      const own = rows.filter(row => !row.retired && row.workspaceId === workspaceId);
+      return own.find(row => row.primaryFence) ?? own[0];
+    });
+    if (!located) throw new PrimaryUnavailable("enrolment_missing");
+    return located;
+  }
+
+  #launch(key: string, paseo: Api, work: () => Promise<SwitchResult | HandbackResult>): { state: "started" } | { state: "refused"; reason: string } {
+    if (this.#runs.has(key) || this.#launching.has(key)) return { state: "refused", reason: "transition_in_progress" };
+    this.#launching.add(key);
+    this.#failed.delete(key);
+    void work().catch(error => {
+      const code = codeOf(error);
+      this.#failed.set(key, code);
+      this.#logOnce(key, `the run did not finish (${code === "failed" ? String(error).replace(/\s+/g, " ").slice(0, 300) : code})`);
+    }).finally(() => this.#launching.delete(key));
+    return { state: "started" };
+  }
+
+  /** Keep how a run ended, for the panel. */
+  async #keepResult(key: string, to: "kernel" | "native", result: SwitchResult | HandbackResult) {
+    const last: LastRun = { to, at: Date.now(), state: result.state, messages: result.state === "switched" ? result.messages : [],
+      ...(result.state === "cancelled" && { reason: result.reason }) };
+    this.#last.set(key, last);
+    const row = this.#snapshot.state === "ready" ? this.#snapshot.index.enrolments.find(item => item.key === key) : undefined;
+    const fence = row && [...this.#fences.values()].find(item => item.scope.swarmId === row.swarmId);
+    if (fence) await saveLastRun(fence, last).catch(error => this.#logOnce(key, `the result of the last run was not saved (${String(error).slice(0, 200)})`));
   }
 
   /** Carry out one choice for one item, or name the command that approves it. */
@@ -273,7 +434,17 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return primaryActivationEnabled ? this.runDecision(input, paseo) : { state: "unavailable" };
   }
 
-  private async listDecisions(workspaceId: string, paseo: Api): Promise<Decisions> {
+  /** Why a decision was refused. A reason that the panel has no text for is logged, and reads as a failure, never as a missing kernel. */
+  #refusalOf(key: string, error: unknown): DecisionRefusal {
+    if (silent(error)) return "kernel_unavailable";
+    const code = codeOf(error);
+    // The codes of the ledger's commands are named like some of the running kernel's, which mean something else.
+    const known = error instanceof KernelClientError && !error.reason ? undefined : decisionRefusals.find(item => item === code);
+    if (!known) this.#logOnce(key, `decision refused (${code === "failed" ? String(error).replace(/\s+/g, " ").slice(0, 300) : code})`);
+    return known ?? "failed";
+  }
+
+  private async listDecisions(workspaceId: string, paseo: Api, look?: (trusted: Trusted) => Promise<void>): Promise<Decisions> {
     let refusal: DecisionRefusal | undefined;
     try {
       const located = await this.#decisionRow(workspaceId, paseo);
@@ -283,13 +454,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
         const unsaved = place.charge === "paseo" ? await unsavedMessages(located.fence) : undefined;
         return { items: await listDecisions(place), ...(unsaved && { unsaved }) };
       };
-      const found = await this.#withFence({ key: located.row.key }, paseo, "decide", list).catch(error => {
-        refusal = refusalOf(error);
+      const found = await this.#withFence({ key: located.row.key }, paseo, "decide", async trusted => {
+        await look?.(trusted);
+        return list(trusted);
+      }).catch(error => {
+        refusal = this.#refusalOf(located.row.key, error);
         return undefined;
       });
       // What this host knows is worth showing also without the kernel.
       return found ?? { ...await list(), ...(refusal && { refusal }) };
-    } catch (error) { return { items: [], refusal: refusal ?? refusalOf(error) }; }
+    } catch (error) { return { items: [], refusal: refusal ?? this.#refusalOf(workspaceId, error) }; }
   }
 
   private async runDecision(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
@@ -303,9 +477,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
       if (result?.state === "decided") this.wakeDelivery(found.fence);
       return result ?? { state: "changed" };
     } catch (error) {
-      const reason = refusalOf(error);
+      const reason = this.#refusalOf(located?.row.key ?? input.workspaceId, error);
       if (reason !== "kernel_unavailable" || !located || !this.#decisions) return { state: "refused", reason };
-      return this.#decideOffline(this.#decisions, located, input, paseo).catch(failed => ({ state: "refused" as const, reason: refusalOf(failed),
+      return this.#decideOffline(this.#decisions, located, input, paseo).catch(failed => ({ state: "refused" as const, reason: this.#refusalOf(input.workspaceId, failed),
         ...(failed instanceof OfflineRefused && failed.command && { command: failed.command }) }));
     }
   }
@@ -845,7 +1019,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const located = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
     if (!located) throw new PrimaryUnavailable("fence_missing");
     const cancelled = action === "cancel";
-    return this.#oneRun(key, paseo, cancelled, async run => {
+    return this.#keptRun(key, paseo, cancelled, async run => {
       let connected = false;
       const open = await this.runTransition("handback", { key }, paseo, (planner, connection, _drain, { fence }) => {
         connected = true;
@@ -859,7 +1033,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
       if (!open) throw new PrimaryUnavailable("fence_missing");
       const still = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
       // The switch of another Operator never committed, so it has ended already.
-      if (!still || (open.phase === "stable" && open.mode === "kernel_primary" && !open.release)) return { state: "cancelled", reason: "not_committed" };
+      if (!still || (open.phase === "stable" && open.mode === "kernel_primary" && !open.release)) {
+        run.to = still ? "native" : "kernel";
+        return { state: "cancelled", reason: "not_committed" };
+      }
       return handsBack(open) ? this.#handback(run, key, paseo, { resume: true })
         : this.#switch(run, key, still.row.workspaceId, paseo, { resume: true });
     });
@@ -867,6 +1044,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   /** The kernel does not answer. After a downgrade in the terminal, its ledger has everything that the last steps need. */
   async #finishOffline(run: ActiveSwitch, key: string, paseo: Api): Promise<HandbackResult> {
+    run.to = "native";
     const trusted = await this.#trustedFence({ key }, paseo, "handback");
     if (!trusted) throw new PrimaryUnavailable("fence_missing");
     const { fence, paths } = trusted;
@@ -902,6 +1080,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return run?.step && { ...run.step, since: run.since };
   }
 
+  /** A run that the panel shows, with its result or why it did not finish. */
+  #keptRun<T extends SwitchResult | HandbackResult>(key: string, paseo: Api, cancelled: boolean, work: (run: ActiveSwitch) => Promise<T>) {
+    return this.#oneRun(key, paseo, cancelled, async run => {
+      const result = await work(run);
+      this.#failed.delete(key);
+      await this.#keepResult(key, run.to ?? (result.state === "switched" ? "kernel" : "native"), result);
+      return result;
+    });
+  }
+
   /** One run at a time for each Swarm. */
   async #oneRun<T>(key: string, paseo: Api, cancelled: boolean, work: (run: ActiveSwitch) => Promise<T>, continues = true) {
     // A wake can still be on its way here when the plugin stops.
@@ -917,6 +1105,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
       const result = await work(run);
       this.#nextStart = 0;
       return result;
+    } catch (error) {
+      if (continues && !this.#stopped) this.#failed.set(key, codeOf(error));
+      throw error;
     } finally {
       this.#runs.delete(key);
       end();
@@ -942,11 +1133,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const located = await this.#located(paseo, rows => rows.find(row => !row.retired && row.workspaceId === target.workspaceId));
     if (!located) throw new PrimaryUnavailable("enrolment_missing");
     const { key } = located.row;
-    return this.#oneRun(key, paseo, false, run => this.#switch(run, key, target.workspaceId, paseo, choices));
+    return this.#keptRun(key, paseo, false, run => this.#switch(run, key, target.workspaceId, paseo, choices));
   }
 
   async #switch(run: ActiveSwitch, key: string, workspaceId: string, paseo: Api,
     { confirmedDifferences = [], endBackgroundWork, resume = false }: Parameters<PrimaryRuntime["runSwitch"]>[2]) {
+    run.to = "kernel";
     const result = await this.runTransition("cutover", { workspaceId }, paseo, (planner, connection, _drain, trusted) => switchToKernel({
       ...this.#runInput(run, planner, connection, trusted), host: this.cutoverHost(paseo), confirmedDifferences, endBackgroundWork, resume,
       driver: () => this.#driverId(trusted, paseo),
@@ -958,10 +1150,11 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   private runHandback(key: string, paseo: Api, choices: { nativeMode?: "off" | "shadow"; resume?: boolean }) {
-    return this.#oneRun(key, paseo, false, run => this.#handback(run, key, paseo, choices));
+    return this.#keptRun(key, paseo, false, run => this.#handback(run, key, paseo, choices));
   }
 
   async #handback(run: ActiveSwitch, key: string, paseo: Api, { nativeMode, resume }: { nativeMode?: "off" | "shadow"; resume?: boolean }): Promise<HandbackResult> {
+    run.to = "native";
     // The Driver loop goes on until this is approved. It ends when the transition below starts.
     const approval = resume ? undefined : await this.#withFence({ key }, paseo, "handback", trusted => approveHandback({ nativeMode,
       ...this.#runInput(run, this.#operations(trusted.fence, trusted.worker).transition, trusted.connection, trusted),
@@ -1238,12 +1431,18 @@ export class PrimaryRuntime implements SwitchedSwarms {
       return await work({ connection, connect: () => client.openV03(), fence, worker, values, paths });
     } catch (error) {
       if (error instanceof CredentialRejected) {
-        this.log(`Swarm ${scope.swarmId}: kernel access failed: the kernel rejected the ${error.role} token`);
+        const line = `kernel access failed: the kernel rejected the ${error.role} token`;
+        if (purpose === "decide") this.#logOnce(row.key, line); else this.log(`Swarm ${scope.swarmId}: ${line}`);
         throw new PrimaryUnavailable("credential_rejected", ` Rejected: the ${error.role} token.`);
       }
       if (error instanceof PrimaryUnavailable || (!switched && error instanceof EffectsBlocked)) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");
       // The caller only learns that the kernel is unavailable. Without the cause, a person would look for a fault in the kernel.
+      if (purpose === "decide") {
+        // The panel asks every few seconds, so the cause is logged once, by the caller. Only a silent kernel may lead to its ledger.
+        if (error instanceof KernelClientError && error.code === "unsupported_version") throw new PrimaryUnavailable("unsupported_version");
+        throw silent(error) ? new PrimaryUnavailable("kernel_unavailable") : error;
+      }
       const cause = !(error instanceof KernelClientError) ? error instanceof EffectsBlocked ? error.reason : String(error)
         : error.code === "kernel_unavailable" ? undefined : error.code;
       if (cause) this.log(`Swarm ${scope.swarmId}: kernel access failed: ${cause.replace(/\s+/g, " ").slice(0, 300)}`);

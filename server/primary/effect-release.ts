@@ -72,6 +72,12 @@ export async function processIdentity() {
   return { boot: boot.trim(), namespace, pid: process.pid, started };
 }
 
+/** Whether this is the plugin's own process, or the daemon that started it. Nobody should end that one alone. */
+export async function ownProcess({ boot, namespace, pid }: ProcessIdentity) {
+  const current = await processIdentity();
+  return boot === current.boot && namespace === current.namespace && (pid === current.pid || pid === process.ppid);
+}
+
 async function stopped(previous: z.infer<typeof finalizer>, current: ProcessIdentity) {
   // Another module instance in this process may still own the release.
   return processEnded(previous, current, previous.instance === instance && !active.has(previous.attempt));

@@ -21,7 +21,7 @@ import { assertNativeSeq, assertSpawnPolicy, SpawnPolicyRefused } from "./transi
 type Api = PluginHandlerContext["paseo"];
 
 /** What the user sees beside the reasons. */
-export type SwitchDetails = Omit<SwitchCheck & { available: true }, "available" | "reasons">;
+export type SwitchDetails = Omit<SwitchCheck & { available: true }, "available" | "reasons" | "digest">;
 
 /** What the kernel holds for one Swarm (SPEC §14.4 and §14.6). Members are counted, because lowering a setting ends nobody. */
 const limits = { generated: 256, depth: 16, others: 512 } as const;

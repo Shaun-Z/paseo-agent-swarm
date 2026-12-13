@@ -1,6 +1,24 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { shadowOperations } from "./shadow-rpc";
+
+/** The paths of this host's kernel. The files with the tokens are the user's, and no token is ever sent to the app. */
+export const primarySettings = defineSettings({
+  id: "kernel-primary", scope: "host", version: 1,
+  schema: z.strictObject({
+    kernelHome: z.string().optional(),
+    binaryPath: z.string().optional(),
+    binarySha256: z.string().optional(),
+    operatorTokenPath: z.string().optional(),
+    driverTokenPath: z.string().optional(),
+  }),
+});
+export type PrimarySettings = z.output<typeof primarySettings.schema>;
+export const primarySettingNames = ["kernelHome", "binaryPath", "binarySha256", "operatorTokenPath", "driverTokenPath"] as const;
+
+/** What works differently under the kernel (SPEC §13.5). The user confirms all of them for every switch. */
+export const behaviourDifferences = ["member_level_lease_authorization", "label_routing_recovery", "manual_approval_pending", "round_robin_order",
+  "native_provider_block"] as const;
 
 /** Every reason why a switch to the kernel cannot begin. The panel has one text for each. */
 export const switchRefusals = [
@@ -33,11 +51,34 @@ export const switchCheck = z.discriminatedUnion("available", [
     waiting: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string() })),
     /** Absent without a confirmation for this window and baseline. `accepted` lists the operations that nobody compared. */
     confirmation: z.strictObject({ confirmedAt: z.number(), accepted: z.array(z.enum(shadowOperations)) }).optional(),
+    /** Of everything that the user agrees to. A switch names it, and starts only if a new check gives the same one. */
+    digest: z.string(),
     /** `backgroundWork` is absent if Paseo reports nothing for the session. That is not the same as none. */
     sessions: z.array(z.strictObject({ memberId: z.string(), agentId: z.string(), provider: z.string(), backgroundWork: z.number().optional() })),
   }),
 ]);
 export type SwitchCheck = z.infer<typeof switchCheck>;
+
+export const settingProblems = ["required", "not_absolute", "not_found", "unusable", "sha_format", "sha_mismatch", "home_in_use",
+  /** Without a setting: this host's own folders or its Projects could not be read, so nothing was checked. */ "host_unchecked"] as const;
+const settingProblem = z.strictObject({ setting: z.enum(primarySettingNames).optional(), problem: z.enum(settingProblems) });
+export type SettingProblem = z.infer<typeof settingProblem>;
+const settingText = z.string().max(4096).optional();
+
+/** For the form: what this host suggests, and every problem of `values`. The form saves them through the SDK afterwards. */
+export const kernelSettingsRpc = defineRpc({ name: "kernel.check-settings",
+  input: z.strictObject({ values: z.strictObject({ kernelHome: settingText, binaryPath: settingText, binarySha256: settingText, operatorTokenPath: settingText,
+    driverTokenPath: settingText }).optional() }),
+  output: z.discriminatedUnion("available", [
+    z.strictObject({ available: z.literal(false) }),
+    z.strictObject({ available: z.literal(true),
+      /** From the Shadow setup. */
+      suggested: z.strictObject({ kernelHome: z.string().optional(), binaryPath: z.string().optional(), binarySha256: z.string().optional() }),
+      /** Protected Swarms, and those in a run, need exactly this home. */
+      home: z.strictObject({ path: z.string(), teams: z.array(z.string()) }).optional(),
+      problems: z.array(settingProblem) }),
+  ]) });
+export type SettingsCheck = z.infer<(typeof kernelSettingsRpc)["output"]>;
 
 export const kernelCheckRpc = defineRpc({ name: "kernel.check",
   input: z.strictObject({ workspaceId: z.string().min(1).max(256) }), output: switchCheck });
@@ -57,7 +98,7 @@ export const kernelConfirmRpc = defineRpc({ name: "kernel.confirm-comparison",
     z.strictObject({ state: z.literal("saved"), differences: z.array(z.enum(shadowOperations)), missing: z.array(z.enum(shadowOperations)) }),
   ]) });
 
-/** Why the kernel's side could not be read or changed. Nothing was decided then. */
+/** Why the kernel's side could not be read or changed. */
 export const decisionRefusals = [
   "kernel_home_not_configured", "kernel_configuration_invalid", "unsupported_platform", "credential_rejected", "foreign_operator",
   "kernel_unavailable", "unsupported_version", "node_mismatch", "enrolment_missing", "fence_missing", "fence_untrusted",
@@ -65,6 +106,8 @@ export const decisionRefusals = [
   // Only for an earlier action without a kernel: what its ledger, read by the configured binary, says against it.
   "kernel_running", "downgrade_required", "process_running", "home_unusable", "ledger_missing", "ledger_unusable", "ledger_older", "ledger_newer", "corrupt_store",
   "not_found", "output_failed", "binary_outdated", "time_limit", "stopped", "command_failed",
+  /** Something that this list does not know. The plugin log has its name. */
+  "failed",
 ] as const;
 export type DecisionRefusal = (typeof decisionRefusals)[number];
 
@@ -96,7 +139,8 @@ const decisionItem = z.discriminatedUnion("kind", [
     /** No kernel answers, so the click itself decides. That needs the downgrade in the terminal first. */
     offline: z.literal(true).optional(),
     /** Who still holds the record, with `release_pending` or `process_running`. */
-    owner: z.strictObject({ path: z.string().optional(), pid: z.number().optional() }).optional() }),
+    owner: z.strictObject({ path: z.string().optional(), pid: z.number().optional(),
+      /** The process of this plugin itself, so the daemon has to be restarted. */ self: z.literal(true).optional() }).optional() }),
   /** After a hand-back, the kernel takes no decision about sessions any more. The user looks at them in Paseo. */
   z.strictObject({ ...common, kind: z.literal("session"), cause: z.enum(["may_still_run", "in_use", "other_labels"]), candidates: z.array(z.string()),
     usedBy: z.string().optional() }),
@@ -112,9 +156,103 @@ const decisions = z.strictObject({
 });
 export type Decisions = z.infer<typeof decisions>;
 
+const workspace = z.string().min(1).max(256);
+/** A reason that can be new or come from the kernel. The panel has a general text for one that it does not know. */
+const code = z.string().max(300);
+const lostMessage = z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string().optional(), outcome: z.enum(["not_sent", "uncertain"]) });
+const namedSession = z.strictObject({ memberId: z.string().optional(), agentId: z.string().optional(), usedBy: z.string().optional() });
+
+/** How the last switch or hand-back on this host ended. */
+export const lastRun = z.strictObject({
+  to: z.enum(["kernel", "native"]), at: z.number(), state: z.enum(["switched", "returned", "cancelled"]), reason: code.optional(),
+  messages: z.array(lostMessage),
+});
+export type LastRun = z.infer<typeof lastRun>;
+export const sessionGroups = ["archived", "mayStillRun", "unexplained", "inUse", "mislabelled", "withoutReceipt"] as const;
+const handbackDetails = z.strictObject({
+  sessions: z.strictObject(Object.fromEntries(sessionGroups.map(group => [group, z.array(namedSession)])) as Record<(typeof sessionGroups)[number], z.ZodArray<typeof namedSession>>),
+  spawningStopped: z.boolean(), unpublishedApply: z.boolean(), reformatted: z.boolean(),
+  /** Local evidence that could not be read. */
+  lost: z.array(z.string()),
+});
+export type HandbackDetails = z.infer<typeof handbackDetails>;
+
+export const runSteps = ["checking", "closing", "moving", "finishing", "cancelling", "draining", "reading", "approving"] as const;
+const openRun = z.strictObject({
+  to: z.enum(["kernel", "native"]),
+  /** In this process. Every other open run waits for the user. */
+  running: z.boolean(),
+  step: z.enum(runSteps).optional(), since: z.number().optional(),
+  /** The end of the drain, or of the approval. */
+  until: z.number().optional(), command: z.string().optional(),
+  /** Whether the last step may have been sent. From then on, only the kernel's record says how this ends. */
+  committed: z.boolean(),
+});
+export type OpenRun = z.infer<typeof openRun>;
+
+export const reloadCauses = ["not_checked", "ready", "turn_running", "background_commands", "message_on_its_way", "message_unclear", "apply_pending",
+  "binding_unverified", "unreadable", "failed"] as const;
+const waitingReload = z.strictObject({ memberId: z.string(), agentId: z.string(), cause: z.enum(reloadCauses),
+  count: z.number().optional(), own: z.array(z.number()).optional(), others: z.array(z.number()).optional() });
+export type WaitingReload = z.infer<typeof waitingReload>;
+
+const kernelState = z.strictObject({
+  /** Who serves the Swarm, by this host's records. `closed`: nobody, until the open run has ended. */
+  charge: z.enum(["paseo", "kernel", "closed"]),
+  enrolled: z.boolean(),
+  /** What the settings do not name yet. */
+  missing: z.array(z.enum(primarySettingNames)),
+  supported: z.boolean(),
+  /** Why this host's own records cannot be read. Then `charge` is not certain. */
+  blocked: code.optional(),
+  run: openRun.optional(),
+  /** Why the last attempt in this process did not finish. */
+  failed: code.optional(),
+  /** Only while the kernel is in charge. Without an answer, the last known values. */
+  kernel: z.strictObject({
+    answers: z.boolean(), confirmedAt: z.number().optional(), waiting: z.number().optional(), uncertain: z.number().optional(),
+    /** The kernel says that the Swarm was handed back in the terminal. */
+    returned: z.boolean(),
+    /** The connection that delivers. Absent while none was started. */
+    delivery: z.strictObject({ state: z.enum(["connecting", "running", "waiting", "blocked", "stopped"]), reason: code.optional(), since: z.number() }).optional(),
+  }).optional(),
+  reloads: z.array(waitingReload),
+  last: lastRun.extend({ details: handbackDetails.optional() }).optional(),
+  decisions,
+  /** Protected Swarms of the same Project whose Workspace is gone. Every request takes the Workspace ID named here. */
+  stranded: z.array(z.strictObject({ workspaceId: z.string(), teamId: z.string(), /** The old name, or the ID if Paseo no longer knows it. */ workspace: z.string() })),
+});
+export type KernelState = z.infer<typeof kernelState>;
+
 export const kernelStateRpc = defineRpc({ name: "kernel.state",
-  input: z.strictObject({ workspaceId: z.string().min(1).max(256) }),
-  output: z.discriminatedUnion("available", [z.strictObject({ available: z.literal(false) }), z.strictObject({ available: z.literal(true), decisions })]) });
+  input: z.strictObject({ workspaceId: workspace }),
+  output: z.discriminatedUnion("available", [z.strictObject({ available: z.literal(false) }), kernelState.extend({ available: z.literal(true) })]) });
+
+/** `started` only says that the run goes on. `kernel.state` shows what becomes of it. */
+const runAnswer = [z.strictObject({ state: z.literal("unavailable") }), z.strictObject({ state: z.literal("started") }),
+  z.strictObject({ state: z.literal("refused"), reason: code })] as const;
+
+/** Start a switch to the kernel, or a hand-back to Paseo. */
+export const kernelStartRpc = defineRpc({ name: "kernel.start",
+  input: z.discriminatedUnion("to", [
+    z.strictObject({ to: z.literal("kernel"), workspaceId: workspace, digest: z.string().max(100), confirmed: z.array(z.enum(behaviourDifferences)).max(behaviourDifferences.length),
+      /** Reloads after the switch may end background commands. Otherwise each one waits for them. */
+      endBackgroundWork: z.boolean() }),
+    z.strictObject({ to: z.literal("native"), workspaceId: workspace }),
+  ]),
+  output: z.discriminatedUnion("state", [...runAnswer, /** The check finds something else than the user saw. */ z.strictObject({ state: z.literal("changed") })]) });
+
+/** Continue or cancel the open run, or show the terminal commands for a hand-back without a kernel. */
+export const kernelRunRpc = defineRpc({ name: "kernel.run",
+  input: z.strictObject({ workspaceId: workspace, action: z.enum(["continue", "cancel", "commands", "prepare_again"]) }),
+  output: z.discriminatedUnion("state", [...runAnswer,
+    z.strictObject({ state: z.literal("commands"), status: z.string(), prepare: z.string(), downgrade: z.string() })]) });
+
+/** Reload one session that may still use Paseo messages. The Driver loop applies the same rule again before it does so. */
+export const kernelReloadRpc = defineRpc({ name: "kernel.reload",
+  input: z.strictObject({ workspaceId: workspace, agentId: workspace, endBackgroundWork: z.boolean().optional(), acceptedUnclear: z.array(z.int().min(1)).max(1024).optional() }),
+  output: z.discriminatedUnion("state", [z.strictObject({ state: z.literal("unavailable") }), z.strictObject({ state: z.literal("requested") }),
+    z.strictObject({ state: z.literal("not_waiting") }), z.strictObject({ state: z.literal("refused"), reason: z.string().max(300) })]) });
 
 /** Decide about one item. Repeat the same call while the approval is open: the one after the approval carries it out. */
 export const kernelDecideRpc = defineRpc({ name: "kernel.decide",
@@ -125,7 +263,10 @@ export const kernelDecideRpc = defineRpc({ name: "kernel.decide",
     /** Nothing has happened yet. `passphrase` is false for an approval that only writes a file on this host. */
     z.strictObject({ state: z.literal("approval"), command: z.string(), expiresAt: z.number(), passphrase: z.boolean() }),
     z.strictObject({ state: z.literal("approval_ended"), reason: z.enum(["expired", "failed"]) }),
-    /** The item is not as it was shown, or is gone. Nothing was decided, and an approval for it is not used again. */
+    /**
+     * The item is not as it was shown, or is gone. This call decided nothing, and an approval for it is not used again. An earlier
+     * call whose answer was lost can have carried it out.
+     */
     z.strictObject({ state: z.literal("changed") }),
     z.strictObject({ state: z.literal("decided") }),
     /** The kernel may have carried it out. The same call asks for the same operation again. */

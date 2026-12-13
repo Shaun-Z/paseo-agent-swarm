@@ -73,7 +73,7 @@ export class KernelHarness {
   readonly #clients: KernelClient[] = [];
   #server?: Server;
 
-  constructor(private readonly binary: string, private readonly home: string) {
+  constructor(private readonly binary: string, private readonly home: string, private readonly commandTimeoutMs = COMMAND_TIMEOUT_MS) {
     this.discoveryPath = join(home, "discovery.json");
     this.#runtime = join(home, "runtime");
     this.#env = { ...process.env, SWARM_KERNEL_HOME: home, XDG_RUNTIME_DIR: this.#runtime, TMPDIR: this.#runtime };
@@ -105,7 +105,7 @@ export class KernelHarness {
 
   async revoke(principalId: string) {
     const { stdout } = await exec(this.binary, ["--home", this.home, "principal", "revoke", "--id", principalId], {
-      cwd: this.home, env: this.#env, timeout: COMMAND_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
+      cwd: this.home, env: this.#env, timeout: this.commandTimeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
     });
     return JSON.parse(stdout) as unknown;
   }
@@ -114,7 +114,7 @@ export class KernelHarness {
     const tokenFile = join(this.home, `credential-${randomUUID()}.token`);
     try {
       const { stdout } = await exec(this.binary, ["--home", this.home, "principal", ...args, "--token-file", tokenFile], {
-        cwd: this.home, env: this.#env, timeout: COMMAND_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
+        cwd: this.home, env: this.#env, timeout: this.commandTimeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
       });
       const result: unknown = JSON.parse(stdout);
       if (!isObject(result) || !fields(result, ["principal_id", "token_file"]) ||
@@ -151,7 +151,7 @@ export class KernelHarness {
     // A failed spawn also emits close. Keep its error from escaping the test's cleanup.
     child.on("error", () => {});
 
-    const deadline = performance.now() + STARTUP_TIMEOUT_MS;
+    const deadline = performance.now() + Math.max(STARTUP_TIMEOUT_MS, this.commandTimeoutMs);
     while (performance.now() < deadline) {
       if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
         throw new Error(`swarm-kernel serve exited before publishing discovery (exit ${child.exitCode}, signal ${child.signalCode}).`);

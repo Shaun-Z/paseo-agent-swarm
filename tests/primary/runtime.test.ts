@@ -13,6 +13,7 @@ import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { approveHandback, finishOffline, handBack, settleAuthority } from "../../server/primary/handback-run";
 import type { RunCommand } from "../../server/primary/offline-kernel";
+import { checkDigest } from "../../server/primary/panel";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { SessionReloads } from "../../server/primary/session-reload";
 import { StopClicks, type StopClick } from "../../server/primary/stop-click";
@@ -24,6 +25,7 @@ import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import type { Hello } from "../../server/kernel-client/handshake";
+import { behaviourDifferences, kernelStateRpc, primarySettingNames } from "../../shared/kernel-rpc";
 import { fixtureDefinition } from "./enrolment-fixture";
 
 /** These cases save many files with `fsync`, and a busy disk can need seconds for it. */
@@ -77,7 +79,7 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
   const home = await realpath(await mkdtemp(join(tmpdir(), "primary-reset-")));
   cleanups.push(() => rm(home, { recursive: true, force: true }));
   const paths = shadowPaths(home)!;
-  const values: { kernelHome?: string; operatorTokenPath?: string; binaryPath?: string; binarySha256?: string } = {};
+  const values: { kernelHome?: string; operatorTokenPath?: string; binaryPath?: string; binarySha256?: string; driverTokenPath?: string } = {};
   const storage = vi.fn(async (_paths: readonly string[]) => options.storage !== false);
   const runtime = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values }) }, paths, storage);
   const store = new ControlStore(paths);
@@ -652,6 +654,174 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "after_handback" });
       expect(x.nativeStop).not.toHaveBeenCalled();
       expect(await x.row()).toMatchObject({ primaryFence: true });
+    });
+  });
+
+  describe("what the panel reads and starts", () => {
+    const run = vi.mocked(switchToKernel);
+    const confirmed = [...behaviourDifferences];
+    const passed = { available: true as const, reasons: [], waiting: [], sessions: [] };
+    async function panel(offline?: RunCommand) {
+      const x = await transitionFixture("shadow", offline), route = x.route();
+      const check = vi.spyOn(route as unknown as { runCheck(): Promise<typeof passed> }, "runCheck").mockResolvedValue(passed);
+      return { ...x, route, check, read: () => route["readState"]("wks", x.paseo),
+        start: (digest = checkDigest(passed), agreed = confirmed) =>
+          route["startRun"]({ to: "kernel", workspaceId: "wks", digest, confirmed: agreed, endBackgroundWork: true }, x.paseo) };
+    }
+
+    it("answers unavailable before activation, and reads no settings and no kernel", async () => {
+      const x = await transitionFixture("shadow"), route = x.route();
+      const settings = vi.spyOn(route["settings"], "read");
+      expect(await route.state("wks", x.paseo)).toEqual({ available: false });
+      expect(await route.start({ to: "native", workspaceId: "wks" }, x.paseo)).toEqual({ state: "unavailable" });
+      expect(await route.run({ workspaceId: "wks", action: "cancel" }, x.paseo)).toEqual({ state: "unavailable" });
+      expect(await route.checkSettings({ values: {} }, x.paseo)).toEqual({ available: false });
+      expect(await route.reload({ workspaceId: "wks", agentId: "agent-a" }, x.paseo)).toEqual({ state: "unavailable" });
+      expect(settings).not.toHaveBeenCalled();
+      expect(x.open).not.toHaveBeenCalled();
+    });
+
+    it("names what the settings lack and who is in charge", async () => {
+      const x = await panel();
+      expect(kernelStateRpc.output.parse({ available: true, ...await x.read() })).toEqual({ available: true, charge: "paseo", enrolled: true, missing: ["driverTokenPath"], supported: true, reloads: [],
+        decisions: { items: [] }, stranded: [] });
+      x.values.driverTokenPath = join(x.home, "driver.token");
+      expect(await x.read()).toMatchObject({ missing: [] });
+      expect(await x.route["readState"]("other", x.paseo)).toMatchObject({ charge: "paseo", enrolled: false });
+    });
+
+    it("starts only what the user saw, and only with every difference confirmed", async () => {
+      const x = await panel();
+      expect(await x.start("sha256:older")).toEqual({ state: "changed" });
+      expect(await x.start(undefined, confirmed.slice(1))).toEqual({ state: "changed" });
+      const refused = { ...passed, reasons: [{ reason: "pending_effect" as const }] };
+      x.check.mockResolvedValue(refused as never);
+      expect(await x.start(checkDigest(refused))).toEqual({ state: "refused", reason: "pending_effect" });
+      expect(run).not.toHaveBeenCalled();
+      expect(await x.row()).not.toHaveProperty("primaryFence");
+      // The number of background commands may change. Whether there are any may not.
+      const working = (backgroundWork?: number) => checkDigest({ ...passed, sessions: [{ memberId: "lead", agentId: "a", provider: "claude", ...(backgroundWork !== undefined && { backgroundWork }) }] });
+      expect(working(1)).toBe(working(2));
+      expect(new Set([working(), working(0), working(1)]).size).toBe(3);
+    });
+
+    it("shows a run from the click to its result, and keeps the result after a restart", async () => {
+      const x = await panel();
+      let end = () => {};
+      run.mockImplementationOnce(async input => {
+        expect(input).toMatchObject({ confirmedDifferences: confirmed, endBackgroundWork: true, resume: false });
+        input.progress({ step: "approving", command: "approve", expiresAt: 5 });
+        await new Promise<void>(resolve => { end = resolve; });
+        return { state: "switched", messages: [{ seq: 1, from: "lead", to: "worker", summary: "Lost", outcome: "not_sent" }] };
+      });
+      expect(await x.start()).toEqual({ state: "started" });
+      // Also before the run has reached its first step.
+      expect(await x.start()).toEqual({ state: "refused", reason: "transition_in_progress" });
+      expect((await x.read()).run).toMatchObject({ to: "kernel", running: true, committed: false });
+      await until(async () => expect(await x.read()).toMatchObject({ charge: "closed", run: { step: "approving", command: "approve", until: 5 } }));
+      end();
+      const last = { to: "kernel", state: "switched", at: expect.any(Number), messages: [{ seq: 1, outcome: "not_sent" }] };
+      await until(async () => expect(await x.read()).toMatchObject({ last }));
+      expect(await x.route.stop()).toBeUndefined();
+      const restarted = await x.route["readState"]("wks", x.paseo);
+      expect(restarted).toMatchObject({ last });
+    });
+
+    it("keeps why a run did not finish until the next attempt, and cancels an open one", async () => {
+      const x = await panel();
+      // The plugin goes on by itself with a run of this process. Here only the user does.
+      vi.spyOn(x.route as unknown as { serveSwitched(): Promise<void> }, "serveSwitched").mockResolvedValue();
+      run.mockRejectedValueOnce(new EffectsBlocked("begin_unresolved"));
+      expect(await x.start()).toEqual({ state: "started" });
+      await until(async () => expect(await x.read()).toMatchObject({ failed: "begin_unresolved" }));
+      expect(x.lines.filter(line => line.includes("begin_unresolved")).length).toBeGreaterThan(0);
+      await until(async () => expect((await x.read()).run?.running).toBe(false));
+      run.mockImplementationOnce(({ cancel }) => new Promise(resolve => {
+        cancel.addEventListener("abort", () => resolve({ state: "cancelled", reason: "cancelled" }));
+      }));
+      expect(await x.route["runAction"]({ workspaceId: "wks", action: "continue" }, x.paseo)).toEqual({ state: "started" });
+      expect(await x.read()).not.toHaveProperty("failed");
+      await until(() => expect(run).toHaveBeenCalledTimes(2));
+      expect(await x.route["runAction"]({ workspaceId: "wks", action: "cancel" }, x.paseo)).toEqual({ state: "started" });
+      await until(async () => expect(await x.read()).toMatchObject({ last: { state: "cancelled", reason: "cancelled", to: "kernel" } }));
+    });
+
+    it("names every problem of the settings at once, by the rules that apply at use, and no token", async () => {
+      const x = await panel();
+      const check = (values: object) => x.route["readSettings"](values, x.paseo);
+      const driverTokenPath = join(x.home, "driver.token");
+      await writeFile(driverTokenPath, `${token}\n`, { mode: 0o600 });
+      const good = { ...x.values, driverTokenPath };
+      expect((await check(good)).problems).toEqual([]);
+      expect((await check({})).problems).toEqual(primarySettingNames.map(setting => ({ setting, problem: "required" })));
+      await chmod(driverTokenPath, 0o644);
+      await symlink(good.binaryPath!, join(x.home, "link"));
+      const found = await check({ kernelHome: join(x.home, "absent"), binaryPath: join(x.home, "link"), binarySha256: "AB", operatorTokenPath: "relative", driverTokenPath });
+      expect(found.problems).toEqual([{ setting: "kernelHome", problem: "not_found" }, { setting: "binaryPath", problem: "unusable" },
+        { setting: "binarySha256", problem: "sha_format" }, { setting: "operatorTokenPath", problem: "not_absolute" }, { setting: "driverTokenPath", problem: "unusable" }]);
+      await chmod(driverTokenPath, 0o600);
+      expect((await check({ ...good, binarySha256: hash("another") })).problems).toEqual([{ setting: "binarySha256", problem: "sha_mismatch" }]);
+      await chmod(good.kernelHome!, 0o755);
+      expect((await check({ ...good, operatorTokenPath: join(x.home, "absent") })).problems).toEqual([{ setting: "kernelHome", problem: "unusable" }, { setting: "operatorTokenPath", problem: "not_found" }]);
+      // A folder inside a Project is refused, whoever owns it.
+      const inside = join(x.f.root, "kernel");
+      await mkdir(inside, { mode: 0o700 });
+      expect((await check({ ...good, kernelHome: inside })).problems).toEqual([{ setting: "kernelHome", problem: "unusable" }]);
+      await chmod(x.home, 0o755);
+      expect((await check(good)).problems).toEqual([{ problem: "host_unchecked" }]);
+      await chmod(x.home, 0o700);
+      expect(JSON.stringify([found, x.lines])).not.toContain(token);
+      expect(x.open).not.toHaveBeenCalled();
+    });
+
+    it("suggests the Shadow setup, and keeps the kernel home of a protected Swarm", async () => {
+      const x = await panel();
+      const driverTokenPath = join(x.home, "driver.token");
+      await writeFile(driverTokenPath, token, { mode: 0o600 });
+      const good = { ...x.values, driverTokenPath }, home = good.kernelHome!, other = join(x.home, "other-kernel");
+      await mkdir(other, { mode: 0o700 });
+      const check = (values?: object) => x.route["readSettings"](values, x.paseo);
+      expect(await check()).toEqual({ suggested: { kernelHome: x.paths.kernel }, problems: [] });
+      expect((await check({ ...good, kernelHome: other })).problems).toEqual([]);
+      await x.route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      expect((await check()).home).toEqual({ path: home, teams: ["team"] });
+      expect((await check({ ...good, kernelHome: other })).problems).toEqual([{ setting: "kernelHome", problem: "home_in_use" }]);
+      // Another client can save anything, so the record names the home, and the form can repair the settings.
+      x.values.kernelHome = other;
+      expect((await check()).home).toEqual({ path: home, teams: ["team"] });
+      expect((await check(good)).problems).toEqual([]);
+    });
+
+    it("lists a switched Swarm whose Workspace is gone, but not one that cannot be read", async () => {
+      const x = await panel();
+      await x.route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      const refresh = vi.fn(async (id: string): Promise<unknown> => id === "here" ? { projectId: "prj_1" } : undefined);
+      const paseo = { ...x.paseo, workspaces: { ...x.paseo.workspaces, ref: (id: string) => ({ refresh: () => refresh(id) }) } } as never;
+      const stranded = async () => (await x.route["readState"]("here", paseo)).stranded;
+      expect(await stranded()).toEqual([{ workspaceId: "wks", teamId: "team", workspace: "wks" }]);
+      refresh.mockImplementation(async id => id === "here" ? { projectId: "prj_1" } : { projectId: "prj_1", name: "Old work", title: null, archivingAt: "2026-12-13T00:00:00Z" });
+      expect(await stranded()).toEqual([{ workspaceId: "wks", teamId: "team", workspace: "Old work" }]);
+      refresh.mockImplementation(async id => { if (id === "here") return { projectId: "prj_1" }; throw new Error("fixture"); });
+      expect(await stranded()).toEqual([]);
+      refresh.mockImplementation(async id => id === "here" ? { projectId: "prj_2" } : undefined);
+      expect(await stranded()).toEqual([]);
+    });
+
+    it("reads an unexpected answer as a failure, logs it once and never goes to the ledger with it", async () => {
+      const command = vi.fn();
+      const x = await panel(command as never);
+      await x.route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      const decide = () => x.route["runDecision"]({ workspaceId: "wks", id: "earlier:x", state: hash("shown"), choice: "record_unknown", continuation: hash("window") }, x.paseo);
+      // The route creates its place for decisions on the first call.
+      await decide();
+      const before = x.lines.length;
+      x.open.mockRejectedValue(new KernelClientError("protocol_error", "fixture"));
+      for (let call = 0; call < 3; call++) expect(await x.route["listDecisions"]("wks", x.paseo)).toMatchObject({ refusal: "failed" });
+      expect(await decide()).toEqual({ state: "refused", reason: "failed" });
+      expect(x.lines.slice(before)).toEqual([`Swarm ${swarmId}: decision refused (protocol_error)`]);
+      expect(command).not.toHaveBeenCalled();
+      x.open.mockRejectedValue(new KernelClientError("request_timeout", "fixture"));
+      expect(await x.route["listDecisions"]("wks", x.paseo)).toMatchObject({ refusal: "kernel_unavailable" });
     });
   });
 

@@ -63,6 +63,10 @@ const unguardedRpcs: Record<string, string> = {
   "shadow.state": READ_ONLY,
   "kernel.check": READ_ONLY,
   "kernel.state": READ_ONLY,
+  "kernel.check-settings": READ_ONLY,
+  "kernel.start": "answers unavailable until activation; the run protects the Swarm itself",
+  "kernel.run": "answers unavailable until activation; it continues or cancels an open run",
+  "kernel.reload": "answers unavailable until activation; it only marks a reload for the Driver loop",
   "kernel.decide": "answers unavailable until activation; it changes the kernel's records or the effect journal, never a definition or a session",
   "kernel.confirm-comparison": SHADOW,
   "shadow.operator.prepare": SHADOW,
@@ -282,10 +286,10 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     expect(await uses(/\breadTeamFeed\b/g)).toEqual(["team-messenger.ts"]);
     expect(await uses(/\.feed\(/g)).toEqual(["team-messenger.ts"]);
     expect(await uses(/request\("message\.list"/g)).toEqual(["primary/switched.ts"]);
-    // The copy after a hand-back: one writer, and only the app's Feed reads it.
+    // The copy after a hand-back: one writer, and only the app's Feed and its kernel panel read it.
     expect(await uses(/\breadEveryMessage\(/g)).toEqual(expect.arrayContaining(["primary/kernel-period.ts", "primary/switched.ts"]));
     expect(await uses(/\breadEveryMessage\(/g)).toHaveLength(2);
-    expect((await uses(/\breadKernelFeed\(/g)).sort()).toEqual(["kernel-feed.ts", "team-messenger.ts"]);
+    expect((await uses(/\breadKernelFeed\(/g)).sort()).toEqual(["kernel-feed.ts", "primary/panel.ts", "team-messenger.ts"]);
     // Only the decisions of the user read the uncertain ones.
     expect((await uses(/\buncertainKernelMessages\(/g)).sort()).toEqual(["kernel-feed.ts", "kernel-feed.ts", "primary/runtime.ts"]);
   });

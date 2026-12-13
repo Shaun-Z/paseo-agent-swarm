@@ -22,6 +22,8 @@ const record = z.strictObject({
   }),
   /** Local evidence that could not be read. */
   lost: z.array(z.string()),
+  /** What the hand-back ended undelivered, or left uncertain. Nothing sends these again. Absent in an older record. */
+  messages: z.array(z.strictObject({ seq: z.int().min(0), from: ref, to: ref, uncertain: z.boolean() })).max(4096).optional(),
 });
 /** What one hand-back writes to the native side. Once `done`, it is the result for the user and nothing is written again. */
 export type MirrorRecord = z.infer<typeof record>;
@@ -57,11 +59,21 @@ export async function archivedByMirror(fence: FenceStore, replayKey: string, age
   return false;
 }
 
-/** What the last finished hand-back left to the user. */
+/** By fence directory. A record can have several MB, and an open panel asks every few seconds. */
+const finished = new Map<string, { version: string; saved: MirrorRecord }>();
+
+/** What the last finished hand-back left to the user. Read again only after a change, and a read that failed is never kept. */
 export async function lastMirrorRecord(fence: FenceStore) {
   const names = (await readdir(fence.directory)).filter(name => recordName.test(name));
-  const files = await Promise.all(names.map(async name => ({ path: join(fence.directory, name), at: (await lstat(join(fence.directory, name))).mtimeMs })));
-  const newest = files.sort((left, right) => right.at - left.at)[0];
-  const saved = newest && await read(newest.path);
-  return saved?.done ? saved : undefined;
+  const files = await Promise.all(names.map(async name => ({ path: join(fence.directory, name), info: await lstat(join(fence.directory, name)) })));
+  const newest = files.sort((left, right) => right.info.mtimeMs - left.info.mtimeMs)[0];
+  if (!newest) return;
+  const { path, info: { ino, size, mtimeMs } } = newest, version = `${path}:${ino}:${size}:${mtimeMs}`;
+  const known = finished.get(fence.directory);
+  if (known?.version === version) return known.saved;
+  finished.delete(fence.directory);
+  const saved = await read(path);
+  if (!saved?.done) return;
+  finished.set(fence.directory, { version, saved });
+  return saved;
 }

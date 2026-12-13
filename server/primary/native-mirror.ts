@@ -231,6 +231,8 @@ export class NativeMirror implements HandbackMirror {
       return next;
     };
     let current = await readMirrorRecord(fence, handbackDigest) ?? await save({ format: 1, handbackDigest, done: false,
+      messages: handback.deliveries.filter(({ state }) => state.after !== "handed_off" && (state.after === "uncertain" || state.before !== state.after))
+        .map(({ message_id, from_member_id: from, to_member_id: to, state }) => ({ seq: message_id.origin_seq, from, to, uncertain: state.after === "uncertain" })),
       ...await this.decide(fence, row, handback, policyDigest, published, "after") });
     // Native sending opens only after `apply`, so no native message can get a number that the kernel used.
     await this.writer.continueNumbers(row, handback.header.last_origin_seq);

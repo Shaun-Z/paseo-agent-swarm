@@ -6,6 +6,8 @@ import { messages } from "./client/i18n";
 import { TeamHeaderIcon, TeamHeaderPopover } from "./client/TeamHeaderButton";
 import { TeamPanel } from "./client/TeamPanel";
 import { ShadowPanel } from "./client/ShadowPanel";
+import { KernelPanel } from "./client/KernelPanel";
+import { KernelPanelLink } from "./client/KernelNotice";
 import { subscribeTeamChanges } from "./client/team-cache";
 import { SCREEN_ID, TeamScreen, TeamSidebarItem } from "./client/TeamScreen";
 import { teamProjectsRpc } from "./shared/research-rpc";
@@ -19,14 +21,19 @@ export default function contribute(client: PluginClientContext) {
     icon: "Network",
     locations: ["workspace", "explorer"],
     Component: props => (
-      <AgentDashboard
-        {...props}
-        openConfiguration={() => client.openPanel("team", { workspaceId: props.workspaceId })}
-      />
+      <KernelPanelLink.Provider value={() => client.openPanel("swarm-kernel", { workspaceId: props.workspaceId })}>
+        <AgentDashboard
+          {...props}
+          openConfiguration={() => client.openPanel("team", { workspaceId: props.workspaceId })}
+        />
+      </KernelPanelLink.Provider>
     ),
   });
-  client.addWorkspacePanel({ id: "team", title: messages.message("panelTitle"), icon: "Users", locations: ["workspace"], Component: props => <TeamPanel {...props} openDashboard={() => client.openPanel("agent-dashboard", { workspaceId: props.workspaceId })} /> });
-  client.addWorkspacePanel({ id: "swarm-shadow", title: messages.message("shadow.title"), icon: "Activity", locations: ["workspace"], Component: ShadowPanel });
+  client.addWorkspacePanel({ id: "team", title: messages.message("panelTitle"), icon: "Users", locations: ["workspace"], Component: props => <KernelPanelLink.Provider value={() => client.openPanel("swarm-kernel", { workspaceId: props.workspaceId })}><TeamPanel {...props} openDashboard={() => client.openPanel("agent-dashboard", { workspaceId: props.workspaceId })} /></KernelPanelLink.Provider> });
+  client.addWorkspacePanel({ id: "swarm-shadow", title: messages.message("shadow.title"), icon: "Activity", locations: ["workspace"],
+    Component: props => <KernelPanelLink.Provider value={() => client.openPanel("swarm-kernel", { workspaceId: props.workspaceId })}><ShadowPanel {...props} /></KernelPanelLink.Provider> });
+  client.addWorkspacePanel({ id: "swarm-kernel", title: messages.message("kernelPanel.title"), icon: "Server", locations: ["workspace"],
+    Component: props => <KernelPanel {...props} openShadow={() => client.openPanel("swarm-shadow", { workspaceId: props.workspaceId })} /> });
   client.addScreen({ id: SCREEN_ID, title: messages.message("commandTitle"), Component: (props) => <TeamScreen {...props} openTeamPanel={(workspaceId) => client.openPanel("team", { workspaceId })} /> });
   client.addSidebarHeaderItem({ id: "team", title: messages.message("commandTitle"), Component: TeamSidebarItem });
   client.addCommandCenterItem({

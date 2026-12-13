@@ -1,0 +1,411 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+// The helper registers the plugin/client mocks; import it before product components.
+import { mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { KernelPanel } from "../client/KernelPanel";
+import { ConfirmReport } from "../client/ShadowPanel";
+import { styles } from "../client/ui";
+import { KernelNotice, KernelPanelLink } from "../client/KernelNotice";
+import { panelView, reasonText, resultText, type PanelView } from "../client/kernel-texts";
+import { behaviourDifferences, decisionRefusals, kernelStateRpc, switchRefusals, type DecisionItem, type KernelState, type SwitchCheck } from "../shared/kernel-rpc";
+import { en } from "../shared/messages";
+
+const p = (key: string, values?: Record<string, unknown>) => translate(`kernelPanel.${key}`, values);
+const colors = new Proxy({}, { get: (_target, name) => `color-${String(name)}` });
+const paseo: KernelState = { charge: "paseo", enrolled: true, missing: [], supported: true, reloads: [], decisions: { items: [] }, stranded: [] };
+const inCharge: KernelState = { ...paseo, charge: "kernel", kernel: { answers: true, returned: false, confirmedAt: 5, waiting: 2, uncertain: 1, delivery: { state: "running", since: 4 } } };
+const ready: Extract<SwitchCheck, { available: true }> = { available: true, digest: "sha256:shown", reasons: [], waiting: [{ seq: 4, from: "lead", to: "dev", summary: "Wait for me" }],
+  sessions: [{ memberId: "lead", agentId: "a1", provider: "claude", backgroundWork: 2 }, { memberId: "dev", agentId: "a2", provider: "codex" }] };
+const run = (value: Partial<NonNullable<KernelState["run"]>>): KernelState["run"] => ({ to: "kernel", running: true, committed: false, ...value });
+const silent = { answers: false, returned: false, confirmedAt: 5 };
+
+const answers = new Map<string, unknown>();
+const calls = (name: string) => mockRpc.mock.calls.filter(call => call[0] === name).map(call => call[1]);
+const show = (state: KernelState | undefined, open: object = {}) => {
+  answers.set("kernel.state", state ? { available: true, ...state } : { available: false });
+  if (state) kernelStateRpc.output.parse(answers.get("kernel.state"));
+  return renderClient(<KernelPanel {...{ workspaceId: "wks", theme: { colors }, layout: { compact: false }, ...open } as unknown as Parameters<typeof KernelPanel>[0]} />);
+};
+const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+beforeEach(() => {
+  answers.clear();
+  answers.set("kernel.check", ready);
+  mockSettings.mockReset();
+  mockRpc.mockImplementation(async name => {
+    const found = answers.get(name);
+    if (found === undefined) throw new Error(`Unexpected request ${name}.`);
+    return typeof found === "function" ? found() : found;
+  });
+});
+
+describe("before activation", () => {
+  it("shows one sentence, offers nothing and asks for nothing but the state, once", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      show(undefined);
+      expect(await screen.findByText(p("state.unavailable"))).toBeDefined();
+      expect(screen.queryAllByRole("button")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockRpc.mock.calls).toEqual([["kernel.state", { workspaceId: "wks" }]]);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe("the state, with at most one primary button", () => {
+  const cases: [string, KernelState, Extract<SwitchCheck, { available: true }> | undefined, Partial<PanelView>][] = [
+    ["no settings", { ...paseo, missing: ["kernelHome"] }, undefined, { state: "missing", primary: "paths" }],
+    ["another platform", { ...paseo, supported: false, missing: ["kernelHome"] }, undefined, { state: "refused", primary: undefined, secondary: [] }],
+    ["no enrolment", { ...paseo, enrolled: false }, undefined, { state: "notEnrolled", primary: "shadow" }],
+    ["no check yet", paseo, undefined, { state: "checking", primary: undefined }],
+    ["ready", paseo, ready, { state: "ready", primary: "switch" }],
+    ["a reason", paseo, { ...ready, reasons: [{ reason: "baseline_missing" }] }, { state: "refused", primary: "check" }],
+    ["unreadable records", { ...paseo, charge: "closed", blocked: "fence_untrusted", run: run({ running: false }) }, undefined, { state: "blocked", primary: "check" }],
+    ["just started", { ...paseo, run: run({}) }, undefined, { state: "checking", secondary: [] }],
+    ["closing", { ...paseo, charge: "closed", run: run({ step: "closing" }) }, undefined, { state: "closing", secondary: ["cancel"] }],
+    ["an approval for a switch", { ...paseo, charge: "closed", run: run({ step: "approving" }) }, undefined, { state: "approveSwitch", secondary: ["cancel"] }],
+    ["an approval for a hand-back", { ...inCharge, run: run({ to: "native", step: "approving" }) }, undefined, { state: "approveHandback", secondary: ["cancel"] }],
+    ["moving", { ...paseo, charge: "closed", run: run({ step: "moving" }) }, undefined, { state: "moving", secondary: ["cancel"] }],
+    ["moving after the commit", { ...paseo, charge: "closed", run: run({ step: "moving", committed: true }) }, undefined, { state: "sent", secondary: [] }],
+    ["draining", { ...paseo, charge: "closed", run: run({ to: "native", step: "draining", until: 9 }) }, undefined, { state: "draining", secondary: ["cancel"] }],
+    ["finishing", { ...paseo, charge: "closed", run: run({ step: "finishing", committed: true }) }, undefined, { state: "finishing", secondary: [] }],
+    ["cancelling a hand-back", { ...paseo, charge: "closed", run: run({ to: "native", step: "cancelling" }) }, undefined, { state: "cancellingHandback", secondary: [] }],
+    ["reading the ledger", { ...paseo, charge: "closed", run: run({ to: "native", step: "reading", command: "swarm show" }) }, undefined, { state: "reading", secondary: ["cancel"] }],
+    ["an interrupted switch", { ...paseo, charge: "closed", run: run({ running: false }) }, undefined, { state: "interrupted", primary: "continue", secondary: ["cancel"] }],
+    ["an interrupted hand-back without a kernel", { ...paseo, charge: "closed", run: run({ to: "native", running: false }), decisions: { items: [], refusal: "kernel_unavailable" } }, undefined,
+      { state: "interruptedHandback", primary: "continue", secondary: ["cancel", "commands", "paths"] }],
+    ["an unknown begin", { ...paseo, charge: "closed", run: run({ running: false }), failed: "begin_unresolved" }, undefined, { state: "unresolved", primary: "continue", secondary: [] }],
+    ["a committed switch", { ...paseo, charge: "closed", run: run({ running: false, committed: true }) }, undefined, { state: "committed", primary: "finishSwitch", secondary: [] }],
+    ["a committed hand-back", { ...paseo, charge: "closed", run: run({ to: "native", running: false, committed: true }) }, undefined, { state: "committedHandback", primary: "finish" }],
+    ["a kernel that is needed once", { ...paseo, charge: "closed", run: run({ running: false, committed: true }), failed: "kernel_required" }, undefined, { state: "kernelRequired", primary: "finish" }],
+    ["the kernel in charge", inCharge, undefined, { state: "kernel", primary: "handBack", secondary: ["paths"] }],
+    ["a silent kernel", { ...inCharge, kernel: silent, decisions: { items: [], refusal: "kernel_unavailable" } }, undefined, { state: "silent", primary: "commands", secondary: ["finish", "paths"] }],
+    ["a kernel that refuses the token", { ...inCharge, kernel: silent, decisions: { items: [], refusal: "credential_rejected" } }, undefined, { state: "unreachable", primary: "check" }],
+    ["a hand-back in the terminal", { ...inCharge, kernel: { answers: true, returned: true } }, undefined, { state: "returned", primary: "finish" }],
+  ];
+  it.each(cases)("%s", (_name, state, check, expected) => expect({ primary: undefined, ...panelView(state, check) }).toMatchObject(expected));
+
+  it.each(cases)("renders %s with a text beside every button", async (_name, state, check, expected) => {
+    answers.set("kernel.check", check ?? ready);
+    if (!check && expected.state === "checking") answers.set("kernel.check", () => new Promise(() => {}));
+    show(state, { openShadow: () => {} });
+    const view = panelView(state, check);
+    expect(await screen.findByText(p(`state.${view.state}`, { missing: p("setting.kernelHome"), time: state.run?.until ? new Date(state.run.until).toLocaleString() : "" }))).toBeDefined();
+    for (const button of [...view.primary ? [view.primary] : [], ...view.secondary]) expect(screen.getByRole("button", { name: p(`button.${button}`) })).toBeDefined();
+    expect(mockRpc.mock.calls.every(([name]) => name === "kernel.state" || name === "kernel.check")).toBe(true);
+  });
+});
+
+describe("texts for the server's reasons", () => {
+  const reasons = en.kernelPanel.reason;
+  it.each([...new Set([...switchRefusals, ...decisionRefusals])].filter(code => code !== "failed"))("knows %s", code =>
+    expect(reasonText(code, reasons, true)).not.toBe("failed"));
+  it("shows a general text for anything else, with the code", async () => {
+    expect(reasonText("never_seen", reasons)).toBe("failed");
+    expect(reasonText("constructor", reasons)).toBe("failed");
+    show({ ...inCharge, failed: "never_seen" });
+    expect(await screen.findByText(p("reason.failed"))).toBeDefined();
+    expect(screen.getByText(p("code", { code: "never_seen" }))).toBeDefined();
+  });
+  it("never shows an empty list of members", () => {
+    expect(reasonText("member_without_session", reasons)).toBe("changed_after_check");
+    expect(reasonText("member_without_session", reasons, true)).toBe("member_without_session");
+  });
+  it("tells an approval that failed from a fault, and an early finish from a cancelled switch", () => {
+    expect(resultText("failed", "kernel", reasons)).toBe("approval_failed");
+    expect(resultText("not_committed", "native", reasons)).toBe("downgrade_required");
+    expect(resultText("not_committed", "kernel", reasons)).toBe("interrupted");
+  });
+});
+
+describe("a switch", () => {
+  it("asks once, names what the user agrees to, and sends the digest of exactly that", async () => {
+    answers.set("kernel.start", { state: "started" });
+    show(paseo);
+    await screen.findByText(p("state.ready"));
+    press(p("button.switch"));
+    expect(calls("kernel.start")).toEqual([]);
+    for (const item of behaviourDifferences) expect(screen.getByText(`• ${p(`difference.${item}`)}`)).toBeDefined();
+    expect(screen.getByText(p("last.message", ready.waiting[0]))).toBeDefined();
+    expect(screen.getByText(p("ask.background", { member: "lead", count: 2 }))).toBeDefined();
+    expect(screen.getByText(p("ask.backgroundUnknown", { members: "dev" }))).toBeDefined();
+    press(p("button.switch"));
+    await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "kernel", workspaceId: "wks", digest: ready.digest, confirmed: [...behaviourDifferences], endBackgroundWork: false }]));
+  });
+
+  it("checks again and says so when the list has changed", async () => {
+    answers.set("kernel.start", { state: "changed" });
+    show(paseo);
+    await screen.findByText(p("state.ready"));
+    press(p("button.switch"));
+    press(p("button.switch"));
+    expect(await screen.findByText(p("ask.changed"))).toBeDefined();
+    await waitFor(() => expect(calls("kernel.check")).toHaveLength(2));
+  });
+
+  it("names the members, limits and the role of each reason", async () => {
+    answers.set("kernel.check", { ...ready, reasons: [{ reason: "member_without_session", members: ["dev", "qa"] }, { reason: "spawn_policy_limit", limits: [{ setting: "maxDepth", value: 20, limit: 16 }] },
+      { reason: "credential_rejected", role: "driver" }] });
+    show(paseo);
+    expect(await screen.findByText(p("reason.member_without_session", { members: "dev, qa" }))).toBeDefined();
+    expect(screen.getByText(p("reason.spawn_policy_limit", { limits: `${p("limit.spawn", { name: "maxDepth" })}: 20 > 16` }))).toBeDefined();
+    expect(screen.getByText(p("reason.credential_rejected", { role: p("role.driver") }))).toBeDefined();
+    expect(screen.queryByRole("button", { name: p("button.switch") })).toBeNull();
+  });
+});
+
+describe("a hand-back", () => {
+  it("asks once before it starts", async () => {
+    answers.set("kernel.start", { state: "started" });
+    show(inCharge);
+    await screen.findByText(p("state.kernel"));
+    expect(calls("kernel.check")).toEqual([]);
+    press(p("button.handBack"));
+    expect(screen.getByText(p("ask.handBackText"))).toBeDefined();
+    expect(calls("kernel.start")).toEqual([]);
+    press(p("button.handBack"));
+    await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "native", workspaceId: "wks" }]));
+  });
+
+  it("shows the command and cancels the open run", async () => {
+    answers.set("kernel.run", { state: "started" });
+    show({ ...inCharge, run: run({ to: "native", step: "approving", command: "swarm-kernel operator approve", until: 9 }) });
+    expect(await screen.findByText("swarm-kernel operator approve")).toBeDefined();
+    expect(screen.getByText(p("hint.cancelHandback"))).toBeDefined();
+    press(p("button.cancel"));
+    await waitFor(() => expect(calls("kernel.run")).toEqual([{ workspaceId: "wks", action: "cancel" }]));
+  });
+
+  it("shows the terminal commands in order and can prepare again", async () => {
+    answers.set("kernel.run", { state: "commands", status: "one", prepare: "two", downgrade: "three" });
+    show({ ...inCharge, kernel: silent, decisions: { items: [], refusal: "kernel_unavailable" } });
+    await screen.findByText(p("state.silent"));
+    press(p("button.commands"));
+    expect(await screen.findByText("two")).toBeDefined();
+    press(p("button.prepareAgain"));
+    await waitFor(() => expect(calls("kernel.run")).toEqual([{ workspaceId: "wks", action: "commands" }, { workspaceId: "wks", action: "prepare_again" }]));
+    expect(screen.getByText("three")).toBeDefined();
+  });
+
+  it("lists what the last one left, without empty groups", async () => {
+    const sessions = { archived: [], mayStillRun: [{ memberId: "dev", agentId: "a2" }], unexplained: [], inUse: [], mislabelled: [], withoutReceipt: [] };
+    const openAgent = vi.fn();
+    show({ ...paseo, last: { to: "native", at: 7, state: "returned", messages: [{ seq: 3, from: "lead", to: "dev", outcome: "not_sent" }],
+      details: { sessions, spawningStopped: true, unpublishedApply: false, reformatted: false, lost: [] } } }, { navigation: { openAgent } });
+    expect(await screen.findByText(p("last.returned", { time: new Date(7).toLocaleString() }))).toBeDefined();
+    expect(screen.getByText(p("last.message", { seq: 3, from: "lead", to: "dev", summary: "–" }))).toBeDefined();
+    expect(screen.getByText(p("last.spawningStopped"))).toBeDefined();
+    for (const group of ["uncertain", "archived", "inUse", "unpublishedApply"]) expect(screen.queryByText(p(`last.${group}`))).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: p("button.session", { member: "dev" }) }));
+    expect(openAgent).toHaveBeenCalledWith({ agentId: "a2" });
+  });
+});
+
+describe("decisions", () => {
+  const message: DecisionItem = { kind: "message", id: "message:1", state: "a".repeat(64), seq: 7, from: "lead", memberId: "dev", agentId: "a2", summary: "Please look",
+    known: "paseo_accepted", choices: ["settled", "send_again"] };
+  const withItems = (...items: DecisionItem[]): KernelState => ({ ...inCharge, decisions: { items } });
+
+  it("asks before a message is sent twice, and repeats the same request after the approval", async () => {
+    answers.set("kernel.decide", { state: "approval", command: "approve this", expiresAt: 9, passphrase: true });
+    show(withItems(message));
+    await screen.findByText(p("decide.message", { seq: 7, from: "lead", to: "dev", summary: "Please look" }));
+    press(p("choice.send_again"));
+    expect(calls("kernel.decide")).toEqual([]);
+    // What the plugin knows stands directly beside the second click.
+    const question = screen.getByText(p("decide.askTwice")) as unknown as { parentElement: never };
+    expect(within(question.parentElement).getByText(p("fact.paseo_accepted"))).toBeDefined();
+    press(p("choice.send_again"));
+    expect(await screen.findByText("approve this")).toBeDefined();
+    answers.set("kernel.decide", { state: "decided" });
+    press(p("button.approved"));
+    expect(await screen.findByText(p("answer.decided"))).toBeDefined();
+    const [first, second] = calls("kernel.decide");
+    expect(first).toMatchObject({ workspaceId: "wks", id: "message:1", state: message.state, choice: "send_again", continuation: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(second).toEqual(first);
+  });
+
+  it("repeats the same request after a lost answer, and starts again after a changed item", async () => {
+    answers.set("kernel.decide", { state: "unanswered" });
+    show(withItems(message));
+    await screen.findByText(p("decide.title"));
+    press(p("choice.settled"));
+    expect(await screen.findByText(p("answer.unanswered"))).toBeDefined();
+    answers.set("kernel.decide", { state: "changed" });
+    press(p("choice.settled"));
+    expect(await screen.findByText(p("answer.changed"))).toBeDefined();
+    press(p("choice.settled"));
+    await waitFor(() => expect(calls("kernel.decide")).toHaveLength(3));
+    const [first, second, third] = calls("kernel.decide") as { continuation: string }[];
+    expect(second).toEqual(first);
+    expect(third!.continuation).not.toBe(first!.continuation);
+  });
+
+  it.each([
+    ["another process", { pid: 12 }, "wait.process_running"], ["the plugin itself", { pid: 12, self: true as const }, "wait.own_process"],
+  ])("names what to end when %s may still run", async (_name, owner, key) => {
+    show(withItems({ kind: "earlier", id: "earlier:1", state: "b".repeat(64), at: 1, outcome: "unknown", waits: "process_running", owner, choices: [] }));
+    expect(await screen.findByText(p(key, { pid: 12 }))).toBeDefined();
+    expect(screen.queryByRole("button", { name: p("choice.record_unknown") })).toBeNull();
+  });
+
+  it("names the session that a given-up action may leave running, if it is known", async () => {
+    show(withItems({ kind: "action", id: "i1", state: "c".repeat(64), action: "archive", memberId: "dev", agentId: "a2", choices: ["try_again", "leave"] },
+      { kind: "action", id: "i2", state: "d".repeat(64), action: "cleanup", choices: ["leave"] },
+      { kind: "action", id: "i3", state: "e".repeat(64), action: "create", choices: [] }));
+    expect(await screen.findByText(p("choiceHint.leave", { session: "dev" }))).toBeDefined();
+    expect(screen.getByText(p("choiceHint.leaveUnknown"))).toBeDefined();
+    expect(screen.getByText(p("decide.noChoice"))).toBeDefined();
+  });
+
+  it("shows why a decision was refused, with the command for an older ledger", async () => {
+    answers.set("kernel.decide", { state: "refused", reason: "ledger_older", command: "principal list" });
+    show({ ...withItems({ kind: "earlier", id: "earlier:1", state: "b".repeat(64), at: 1, outcome: "accepted", offline: true, choices: ["record_unknown"] }) });
+    expect(await screen.findByText(p("decide.offline"))).toBeDefined();
+    press(p("choice.record_unknown"));
+    expect(await screen.findByText(p("reason.ledger_older"))).toBeDefined();
+    expect(screen.getByText("principal list")).toBeDefined();
+  });
+});
+
+describe("sessions that still have to reload", () => {
+  it("asks before commands end, and offers nothing while the session's own message is unclear", async () => {
+    answers.set("kernel.reload", { state: "requested" });
+    show({ ...inCharge, reloads: [{ memberId: "lead", agentId: "a1", cause: "background_commands", count: 2 }, { memberId: "dev", agentId: "a2", cause: "message_unclear", own: [7], others: [8] }] });
+    expect(await screen.findByText(p("cause.background_commands", { count: 2 }))).toBeDefined();
+    expect(screen.getByText(p("cause.own_unclear", { numbers: "#7" }))).toBeDefined();
+    expect(screen.queryByRole("button", { name: p("reload.now") })).toBeNull();
+    press(p("reload.end"));
+    expect(calls("kernel.reload")).toEqual([]);
+    press(p("reload.end"));
+    await waitFor(() => expect(calls("kernel.reload")).toEqual([{ workspaceId: "wks", agentId: "a1", endBackgroundWork: true }]));
+  });
+
+  it("names the unclear messages that the user accepts", async () => {
+    answers.set("kernel.reload", { state: "requested" });
+    show({ ...inCharge, reloads: [{ memberId: "dev", agentId: "a2", cause: "message_unclear", own: [], others: [8, 9] }] });
+    await screen.findByText(p("cause.other_unclear", { numbers: "#8, #9" }));
+    press(p("reload.now"));
+    expect(screen.getByText(p("reload.askUnclear", { member: "dev", numbers: "#8, #9" }))).toBeDefined();
+    press(p("reload.now"));
+    await waitFor(() => expect(calls("kernel.reload")).toEqual([{ workspaceId: "wks", agentId: "a2", acceptedUnclear: [8, 9] }]));
+  });
+});
+
+describe("the confirmation in the Shadow panel", () => {
+  const open = vi.fn();
+  const confirm = () => renderClient(<KernelPanelLink.Provider value={open}><ConfirmReport workspaceId="wks" continuation="c" unpaired={["direct_send"]} s={styles(colors as Parameters<typeof styles>[0], true)} /></KernelPanelLink.Provider>);
+
+  it("shows and sends nothing before activation", async () => {
+    answers.set("kernel.state", { available: false });
+    confirm();
+    await waitFor(() => expect(mockRpc.mock.calls).toEqual([["kernel.state", { workspaceId: "wks" }]]));
+    expect(screen.queryAllByRole("button")).toEqual([]);
+  });
+
+  it("sends only what the user accepts one by one, and shows what stays open", async () => {
+    answers.set("kernel.state", { available: true, ...paseo });
+    answers.set("kernel.confirm-comparison", { state: "saved", differences: [], missing: ["direct_send"] });
+    confirm();
+    const button = await screen.findByRole("button", { name: p("report.confirm") });
+    fireEvent.click(button);
+    expect(await screen.findByText(p("report.missing", { operations: "direct_send" }))).toBeDefined();
+    press(p("button.open"));
+    expect(open).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("switch"));
+    fireEvent.click(button);
+    await waitFor(() => expect(calls("kernel.confirm-comparison").map(input => (input as { accept: string[] }).accept)).toEqual([[], ["direct_send"]]));
+  });
+});
+
+describe("the kernel paths", () => {
+  const settings = (values: object) => {
+    const save = vi.fn(async () => true);
+    mockSettings.mockReturnValue({ status: "ready", values, revision: "r1", saving: false, saveError: null, save });
+    return save;
+  };
+  const answer = (value: object) => { answers.set("kernel.check-settings", { available: true, suggested: {}, problems: [], ...value }); };
+  const field = (name: string) => screen.getByLabelText(p(`setting.${name}`));
+  const open = async (state: KernelState) => {
+    show(state);
+    await screen.findByRole("button", { name: p("button.paths") });
+    press(p("button.paths"));
+    await screen.findByLabelText(p("setting.binaryPath"));
+  };
+
+  it("checks them first, then saves them as one document and keeps no empty one", async () => {
+    const save = settings({ kernelHome: "/k", driverTokenPath: "/d" });
+    answer({});
+    await open({ ...paseo, missing: ["binaryPath"] });
+    fireEvent.change(field("binaryPath"), { target: { value: " /bin/kernel " } });
+    fireEvent.change(field("driverTokenPath"), { target: { value: "" } });
+    press(p("button.save"));
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ kernelHome: "/k", binaryPath: "/bin/kernel" }, "r1"));
+    expect(calls("kernel.check-settings").at(-1)).toEqual({ values: { kernelHome: "/k", binaryPath: "/bin/kernel" } });
+  });
+
+  it("marks what the Shadow setup suggests, and saves it only on the click", async () => {
+    const save = settings({});
+    answer({ suggested: { kernelHome: "/shadow", binaryPath: "/bin/kernel", binarySha256: "ab" } });
+    await open({ ...paseo, missing: ["kernelHome"] });
+    expect(screen.getByDisplayValue("/shadow")).toBe(field("kernelHome"));
+    expect(screen.getAllByText(p("hint.suggested"))).toHaveLength(3);
+    expect(save).not.toHaveBeenCalled();
+    press(p("button.save"));
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ kernelHome: "/shadow", binaryPath: "/bin/kernel", binarySha256: "ab" }, "r1"));
+  });
+
+  it("shows every problem at once and saves nothing", async () => {
+    const save = settings({ kernelHome: "/k" });
+    answer({ problems: [{ setting: "kernelHome", problem: "not_found" }, { setting: "binarySha256", problem: "sha_mismatch" }, { setting: "operatorTokenPath", problem: "unusable" }] });
+    await open({ ...paseo, missing: ["binaryPath"] });
+    press(p("button.save"));
+    for (const text of ["problem.not_found", "problem.sha_mismatch", "unusable.operatorTokenPath"]) expect(await screen.findByText(p(text))).toBeDefined();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("keeps the kernel folder of protected Swarms, and changes the rest", async () => {
+    const save = settings({ kernelHome: "/wrong", binaryPath: "/old" });
+    answer({ home: { path: "/k", teams: ["alpha", "beta"] } });
+    await open(inCharge);
+    expect(screen.queryByLabelText(p("setting.kernelHome"))).toBeNull();
+    expect(screen.getByText(p("hint.homeInUse", { teams: "alpha, beta" }))).toBeDefined();
+    fireEvent.change(field("binaryPath"), { target: { value: "/new" } });
+    press(p("button.save"));
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ kernelHome: "/k", binaryPath: "/new" }, "r1"));
+  });
+
+  it("says so when the check does not answer, and saves nothing", async () => {
+    const save = settings({});
+    answer({});
+    await open({ ...paseo, missing: ["kernelHome"] });
+    answers.delete("kernel.check-settings");
+    press(p("button.save"));
+    expect(await screen.findByText(p("hint.saveFailed"))).toBeDefined();
+    expect(save).not.toHaveBeenCalled();
+  });
+});
+
+it("serves a Swarm whose Workspace is gone under that Workspace's ID", async () => {
+  show({ ...paseo, enrolled: false, stranded: [{ workspaceId: "gone", teamId: "old-team", workspace: "Old work" }] });
+  await screen.findByText(p("hint.stranded"));
+  press(p("button.openWorkspace", { team: "old-team", workspace: "Old work" }));
+  await waitFor(() => expect(calls("kernel.state").at(-1)).toEqual({ workspaceId: "gone" }));
+  // It has no Workspace to switch in, whatever the check says.
+  cleanup();
+  show({ ...paseo, stranded: [{ workspaceId: "gone", teamId: "old-team", workspace: "Old work" }] });
+  expect(await screen.findByRole("button", { name: p("button.switch") })).toBeDefined();
+  press(p("button.openWorkspace", { team: "old-team", workspace: "Old work" }));
+  expect(await screen.findByText(p("hint.strandedShown", { team: "old-team", workspace: "Old work" }))).toBeDefined();
+  await waitFor(() => expect(calls("kernel.check").at(-1)).toEqual({ workspaceId: "gone" }));
+  expect(await screen.findByText(p("state.ready"))).toBeDefined();
+  expect(screen.queryByRole("button", { name: p("button.switch") })).toBeNull();
+});
+
+it("links the short notice to the panel", () => {
+  const open = vi.fn();
+  renderClient(<KernelPanelLink.Provider value={open}><KernelNotice kernel={{ state: "unavailable" }} color="#cc0000" /></KernelPanelLink.Provider>);
+  fireEvent.click(screen.getByRole("link"));
+  expect(open).toHaveBeenCalledOnce();
+});

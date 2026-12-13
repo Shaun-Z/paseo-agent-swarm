@@ -78,6 +78,12 @@ const record = z.discriminatedUnion("phase", [
 const checkpoint = z.strictObject({ previous: z.string().regex(/^[a-f0-9]{64}$/).nullable(), record });
 
 export type FenceScope = z.infer<typeof scope>;
+
+const fenceDirectory = (root: string, swarmId: string) => join(root, `fence-${hash(swarmId)}`);
+/** The kernel home that a Swarm's fence names, for a repair of the settings. Nothing else trusts this read. */
+export async function recordedHome(root: string, swarmId: string) {
+  return privateRead(join(fenceDirectory(root, swarmId), "current.json"), limit).then(bytes => scope.parse(JSON.parse(bytes).record.scope).kernelHome).catch(() => undefined);
+}
 export type FenceRecord = z.infer<typeof record>;
 export type FenceRevisions = z.infer<typeof revisions>;
 export type FencePlan = z.infer<typeof plan>;
@@ -208,7 +214,7 @@ export class FenceStore {
   constructor(readonly root: string, expected: FenceScope, private readonly control: () => ControlSnapshot,
     private readonly now = Date.now, private readonly witness: () => Promise<unknown> = async () => {}) {
     this.scope = Object.freeze(scope.parse(expected));
-    this.directory = join(root, `fence-${hash(this.scope.swarmId)}`);
+    this.directory = fenceDirectory(root, this.scope.swarmId);
   }
 
   #index() {

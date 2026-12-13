@@ -1,14 +1,16 @@
-import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { useContext, useEffect, useState } from "react";
+import { Switch, Text, View } from "react-native";
 import { useRpc, useTranslation, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useQuery } from "@tanstack/react-query";
 import { judgeReport } from "../shared/shadow-evidence";
-import { shadowCancelRpc, shadowClassifications, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowPrepareRpc,
+import { shadowCancelRpc, shadowClassifications, type shadowOperations, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowPrepareRpc,
   shadowStagesRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
+import { kernelConfirmRpc, kernelStateRpc } from "../shared/kernel-rpc";
 import { messages } from "./i18n";
-import { Button, styles } from "./ui";
+import { KernelPanelLink } from "./KernelNotice";
+import { Button, styles, type Styles } from "./ui";
 
 const digest = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 const proofAvailable = () => typeof globalThis.crypto?.getRandomValues === "function" && typeof globalThis.crypto.subtle?.digest === "function";
@@ -192,6 +194,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
         {judged?.unpaired.map(operation => <Text key={operation} style={s.muted}>
           {t("shadow.noEvidence", { operation })}
         </Text>)}
+        {judged?.usable && report.window.state === "open" && <ConfirmReport key={report.window.window_id} workspaceId={workspaceId} continuation={view.continuation} unpaired={judged.unpaired} s={s} />}
       </>}
       {Object.entries(page?.localDrops ?? {}).map(([reason, count]) => <Text key={reason} style={s.muted}>{t("shadow.localDrop", { reason, count })}</Text>)}
       <Button s={s} label={t("shadow.closeView")} onPress={() => { setView(undefined); setPage(undefined); setInspectRow(undefined); }} secondary />
@@ -199,6 +202,43 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
   </ScrollView>;
 }
 
+/** The switch to the kernel needs the user's confirmation of this report. Without activation, nothing is shown or sent. */
+export function ConfirmReport({ workspaceId, continuation, unpaired, s }: { workspaceId: string; continuation: string; unpaired: readonly Operation[]; s: Styles }) {
+  const { t } = useTranslation(messages);
+  const readState = useRpc(kernelStateRpc), confirm = useRpc(kernelConfirmRpc);
+  const kernel = useQuery({ queryKey: ["kernel-state", workspaceId], queryFn: () => readState({ workspaceId }), retry: false });
+  const open = useContext(KernelPanelLink);
+  const [accepted, setAccepted] = useState<readonly Operation[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<RpcOutput<typeof kernelConfirmRpc> | "error">();
+  if (!kernel.data?.available) return null;
+  const saved = result !== "error" && result?.state === "saved" ? result : undefined;
+  return <View style={s.card}>
+    <Text style={s.title}>{t("kernelPanel.report.title")}</Text>
+    <Text style={s.text}>{t("kernelPanel.report.text")}</Text>
+    {unpaired.map(operation => <View key={operation} style={s.row}>
+      <Switch accessibilityLabel={t("kernelPanel.report.accept", { operation })} value={accepted.includes(operation)} disabled={busy}
+        onValueChange={on => setAccepted(on ? [...accepted, operation] : accepted.filter(item => item !== operation))} />
+      <Text style={s.text}>{t("kernelPanel.report.accept", { operation })}</Text>
+    </View>)}
+    <Button s={s} label={t("kernelPanel.report.confirm")} disabled={busy} onPress={() => {
+      setBusy(true);
+      setResult(undefined);
+      void confirm({ workspaceId, continuation, accept: [...accepted] }).then(setResult, () => setResult("error")).finally(() => setBusy(false));
+    }} />
+    {result === "error" || (result && result.state === "unavailable") ? <Text accessibilityRole="alert" style={s.danger}>{t("shadow.error")}</Text>
+      : result?.state === "unusable" ? <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.report.unusable")}</Text>
+        : result?.state === "approval" && <>
+          <Text style={s.text}>{t("kernelPanel.decide.approve", { button: t("kernelPanel.report.confirm") })}</Text>
+          <Text selectable style={s.text}>{result.command}</Text>
+        </>}
+    {saved && <Text accessibilityRole="alert" style={s.text}>{saved.differences.length ? t("kernelPanel.report.differs", { operations: saved.differences.join(", ") })
+      : saved.missing.length ? t("kernelPanel.report.missing", { operations: saved.missing.join(", ") }) : t("kernelPanel.report.saved")}</Text>}
+    {saved && open && <Button s={s} secondary label={t("kernelPanel.button.open")} onPress={open} />}
+  </View>;
+}
+
+type Operation = (typeof shadowOperations)[number];
 type StageInput = RpcInput<typeof shadowStagesRpc>;
 type StageRow = Pick<Required<StageInput>, "operation" | "stage">;
 type StageFilters = Pick<StageInput, "operation" | "stage" | "classification" | "attempt_id" | "code">;
