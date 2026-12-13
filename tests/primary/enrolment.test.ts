@@ -147,7 +147,7 @@ async function kernel(primary: boolean) {
             ({ before: before.record[field], after: record[field] });
           if (native) {
             header = { handback_id: handbackId, node_id: nodeId, kernel_version: "0.3.0", swarm_id: swarmId,
-              transition_id: transitionId, offline: false, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest,
+              transition_id: transitionId, offline: false, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest, last_origin_seq: 9,
               revisions: { mode_revision: change("mode_revision"), placement_revision: change("placement_revision"),
                 driver_epoch: change("driver_epoch"), policy_revision: { before: before.policy_revision, after: state.policy_revision },
                 lineage_revision: { before: before.lineage_revision, after: state.lineage_revision } } };
@@ -194,7 +194,7 @@ async function kernel(primary: boolean) {
       const { record } = state;
       const moved = (before: number, by = 1) => ({ before, after: before + by });
       header = { handback_id: handbackId, node_id: nodeId, kernel_version: "0.3.0", swarm_id: swarmId, operation_id: "terminal-downgrade",
-        offline: true, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest,
+        offline: true, committed_at_ms: 1, settled: [], policy_digest: digest, handback_digest: digest, last_origin_seq: 9,
         revisions: { mode_revision: moved(record.mode_revision), driver_epoch: moved(record.driver_epoch), placement_revision: moved(record.placement_revision, 0),
           policy_revision: moved(state.policy_revision, 0), lineage_revision: moved(state.lineage_revision, 0) } };
       change(header);
@@ -251,14 +251,15 @@ async function fixture(primary = false, row: Partial<Enrolment> = {}, bindings: 
 
   const plan = (target: FencePlan["target"] = primary ? "shadow" : "kernel_primary", operation = operationId): FencePlan => ({
     operationId: operation, target, expected: live(), approvalExpiresAt: barrier.deadline,
-    paramsDigest: transitionCommitPlanDigest(commit(target, bindings)), policyDigest: digest, lineageDigest: digest, differencesDigest: digest });
+    paramsDigest: transitionCommitPlanDigest(commit(target, bindings)), policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+    ...(target === "kernel_primary" && { lastNativeSeq: 7 }) });
   const begin = ({ expected, target }: FencePlan): KernelV03Params<"swarm.mode.begin"> => ({
     ...swarm, operation_id: operationId, expected_mode_revision: expected.mode, expected_policy_revision: expected.policy,
     expected_lineage_revision: expected.lineage, expected_placement_revision: expected.placement, expected_driver_epoch: expected.driver,
     drain_timeout_ms: 60_000,
     host: { control_revision: expected.control, worker_ref: "fixture", barrier: { closed_at_ms: barrier.closedAt, workers_quiesced: true } },
     ...(target === "kernel_primary" ? { to: "kernel", manifest_count: 0, manifest_digest: emptyManifest, drivers: [], import: [],
-      parentless_generated: [], placement, confirmed_differences: [], resulting_policy_digest: digest } : { to: "native", native_mode: target }),
+      parentless_generated: [], placement, confirmed_differences: [], resulting_policy_digest: digest, last_native_seq: 7 } : { to: "native", native_mode: target }),
   });
   const native = { lookup: async () => ({ state: "unknown" as const }), execute: async () => ({ state: "unknown" as const }) };
 
@@ -555,6 +556,56 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     // The switch can still be cancelled, because nothing records a commit.
     await expect(x.fence.read()).resolves.toEqual(record);
     expect(x.peer.received.flatMap(peer => peer.frames).filter(frame => frame.method === "swarm.mode.commit")).toEqual([]);
+  });
+
+  it.each([
+    ["is higher", 8, "message_numbers_changed"], ["is lower", 6, "message_numbers_changed"],
+    ["cannot be read", new Error("EIO"), "message_numbers_unreadable"], ["is too high for the kernel", 2 ** 40 + 1, "message_numbers_exhausted"],
+  ] as const)("neither begins nor commits a cutover when the last native number %s", async (_label, now, reason) => {
+    const x = await fixture();
+    const change = ({ enrolment }: typeof x) => {
+      const { lastSeq } = enrolment.ports.native;
+      if (typeof now === "number") lastSeq.mockResolvedValue(now);
+      else lastSeq.mockRejectedValue(now);
+    };
+    const { connection, record } = await x.advance("blocking");
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    change(x);
+    await expect(x.planner.begin(connection, record.revision, x.begin(record.plan))).rejects.toMatchObject({ reason });
+    expect(x.state.record).not.toHaveProperty("transition");
+
+    const y = await fixture();
+    const settled = await y.advance("settling");
+    change(y);
+    await expect(y.planner.commit(settled.connection, settled.record.revision, y.commitParams)).rejects.toMatchObject({ reason });
+    // Nothing records a commit, so the switch can be aborted and begun again.
+    await expect(y.fence.read()).resolves.toEqual(settled.record);
+    expect(y.peer.received.flatMap(peer => peer.frames).filter(frame => frame.method === "swarm.mode.commit")).toEqual([]);
+    await y.planner.abort(settled.connection, settled.record.revision, "The numbers changed.");
+    await expect(y.planner.cancel(settled.connection, settled.record.revision)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
+  });
+
+  it("asks for the reviewed native number, and reads it while nothing native can send", async () => {
+    const x = await fixture();
+    const connection = await x.connect();
+    const { lastNativeSeq: _number, ...without } = x.plan();
+    const { exclusive } = x.enrolment.ports.native;
+    let held = false;
+    x.enrolment.ports.native.exclusive = async (row, work) => {
+      held = true;
+      try { return await exclusive(row, work); } finally { held = false; }
+    };
+    x.enrolment.ports.native.lastSeq.mockImplementation(async () => { expect(held).toBe(true); return 7; });
+    const { planner } = x.open();
+    await expect(planner.lastNativeSeq()).resolves.toBe(7);
+    await expect(planner.plan(connection, 1, without, x.barrier)).rejects.toMatchObject({ reason: "transition_changed" });
+    const record = await planner.plan(connection, 1, x.plan(), x.barrier);
+    if (record.phase !== "blocking") throw new Error("The fixture did not block.");
+    await expect(planner.begin(connection, record.revision, { ...x.begin(record.plan), last_native_seq: 6 })).rejects.toMatchObject({ reason: "transition_changed" });
+    await expect(planner.begin(connection, record.revision, x.begin(record.plan))).resolves.toMatchObject({ transition_id: transitionId });
+
+    const y = await fixture(true);
+    await expect(y.planner.plan(await y.connect(), 1, { ...y.plan(), lastNativeSeq: 7 }, y.barrier)).rejects.toMatchObject({ reason: "transition_changed" });
   });
 
   it("checks the native side before a hand-back begins, and only before the first begin", async () => {

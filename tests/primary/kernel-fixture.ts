@@ -80,6 +80,7 @@ export async function baselineFixture(approved = policy, approvedDigest = digest
     host: { control_revision: 1, worker_ref: "reset-fixture", barrier: { closed_at_ms: Date.now(), workers_quiesced: true } },
     manifest_count: 0, manifest_digest: settlementManifestDigest([]), placement, import: [],
     parentless_generated: [], confirmed_differences: [], resulting_policy_digest: baseline.policy_digest, drivers: [fixture.driverId],
+    last_native_seq: 0,
   };
   return { ...fixture, swarm, begin, mode, policy: approved, digest: approvedDigest };
 }

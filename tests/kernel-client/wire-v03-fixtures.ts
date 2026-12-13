@@ -44,7 +44,7 @@ export const begin = {
 export const kernelBegin = {
   ...begin, to: "kernel", manifest_digest: digest, manifest_count: 1, placement, import: ["lead"],
   parentless_generated: ["old-child"], resulting_policy_digest: digest,
-  confirmed_differences: ["round_robin_order"], drivers: [driverId],
+  confirmed_differences: ["round_robin_order"], drivers: [driverId], last_native_seq: 7,
 } satisfies KernelV03Params<"swarm.mode.begin">;
 export const admission = { ...admitted(), state: "admitted" } as const;
 const message = {
@@ -186,7 +186,7 @@ export const offlineFixtures = {
           mode_revision: handbackRevision, policy_revision: handbackRevision, lineage_revision: handbackRevision,
           placement_revision: handbackRevision, driver_epoch: handbackRevision,
         },
-        settled: [], policy_digest: digest, handback_digest: digest,
+        settled: [], policy_digest: digest, handback_digest: digest, last_origin_seq: 9,
       },
       policy: wireFixtures["policy.get"][1].policy, lineage: [member],
       intents: wireFixtures["swarm.handback.get"][1].intents, deliveries: [],

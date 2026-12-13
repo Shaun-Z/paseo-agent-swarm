@@ -25,7 +25,7 @@ spawnPolicy:
 `;
 export const stopped = source.replace("autoApprove: true", "autoApprove: false");
 /** Every change that the hand-back makes, in order. */
-export const everything = ["archive agent-one", "archive agent-left", "archive agent-two", "receipts", "runtime", "definition"];
+export const everything = ["numbers", "archive agent-one", "archive agent-left", "archive agent-two", "receipts", "runtime", "definition"];
 /** Every place to stop: before or after each change reached the native side. */
 export const stops = everything.flatMap((name, at) => [[name, at, false], [name, at, true]] as const);
 
@@ -49,7 +49,7 @@ export async function saveCutover(fence: FenceStore, text = source) {
 
 /** An in-memory native side. Stop All ended `one` and `two`; `failed` left an unbound session and `lost` is unknown. */
 export function nativeSide(text = source) {
-  const native = { text, receipts: ["one", "two"], runtime: ["lead", "one", "two"],
+  const native = { text, lastSeq: 0, receipts: ["one", "two"], runtime: ["lead", "one", "two"],
     sessions: new Map<string, NativeSession>(["lead", "one", "two"].map(memberId => [`agent-${memberId}`, { state: "live", teamId: "team", memberId }])) };
   native.sessions.set("agent-left", { state: "live", teamId: "team", memberId: "one" });
   const log: string[] = [];
@@ -82,6 +82,9 @@ export function nativeSide(text = source) {
       step("definition", () => { native.text = text; });
       return "written";
     },
+    continueNumbers: async (_row, lastSeq) => {
+      if (native.lastSeq < lastSeq) step("numbers", () => { native.lastSeq = lastSeq; });
+    },
   };
   /** Sessions that the host can find by the replay key of their create. */
   const created = new Map([["failed", "agent-left"]]);
@@ -92,10 +95,12 @@ export function nativeSide(text = source) {
   });
   return { native, log, crash, created, reader, writer, open };
 }
+/** The number in the header of every fixture record. */
+export const lastOriginSeq = 9;
 export type NativeSide = ReturnType<typeof nativeSide>;
 export const liveSessions = ({ native }: Pick<NativeSide, "native">) =>
   [...native.sessions].filter(([, session]) => session.state === "live").map(([id]) => id);
 export function expectResult(x: Pick<NativeSide, "native">, text = stopped) {
-  expect(x.native).toMatchObject({ text, receipts: [], runtime: ["lead"] });
+  expect(x.native).toMatchObject({ text, lastSeq: lastOriginSeq, receipts: [], runtime: ["lead"] });
   expect(liveSessions(x)).toEqual(["agent-lead"]);
 }

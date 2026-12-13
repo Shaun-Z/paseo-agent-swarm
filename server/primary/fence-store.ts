@@ -27,9 +27,13 @@ const scope = z.strictObject({
 const revisions = z.strictObject({
   control: number, mode: number, driver: number, worker: number, placement: number, policy: number, lineage: number,
 });
+/** The kernel accepts no higher `last_native_seq`. */
+export const maximumNativeSeq = 2 ** 40;
 const plan = z.strictObject({
   operationId: ref, paramsDigest: digest, target: mode, approvalExpiresAt: number,
   expected: revisions, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+  /** Only for a cutover: the kernel continues the message numbers after this one. */
+  lastNativeSeq: number.max(maximumNativeSeq).optional(),
 });
 const barrier = z.strictObject({ closedAt: number, deadline: number }).refine(value => value.deadline > value.closedAt);
 const disposition = z.strictObject({

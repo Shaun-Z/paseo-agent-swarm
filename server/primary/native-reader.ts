@@ -7,7 +7,7 @@ import { projectImportText } from "../project-files";
 import { readResearchRuntime, researchContext, withProjectWriteLock } from "../research-team";
 import { liveSettingsMatch } from "../session-sync";
 import { projectOf, teamFileErrors } from "../team-directory";
-import { withMessagingStopped } from "../team-messenger";
+import { highestNativeSeq, withMessagingStopped } from "../team-messenger";
 import type { NativeReader } from "./enrolment";
 
 /** Read the bound Paseo sessions. Nothing constructs this in production before activation. */
@@ -48,6 +48,10 @@ export function paseoNativeReader(paseo: PluginHandlerContext["paseo"]): NativeR
       const text = await projectImportText(root, definition);
       if (text === null) throw new Error(`The saved Swarm definition is missing: ${definition}`);
       return text;
+    },
+    async lastSeq({ projectId, workspaceId, teamId }) {
+      const root = await realpath((await projectOf(paseo, { projectId })).root);
+      return highestNativeSeq({ root, projectId, workspaceId, teamId });
     },
   };
 }

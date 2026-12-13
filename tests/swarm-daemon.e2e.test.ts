@@ -459,7 +459,7 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
         host: { control_revision: 1, worker_ref: "atk-041-fixture", barrier: { closed_at_ms: Date.now(), workers_quiesced: true } },
         manifest_count: 0, manifest_digest: settlementManifestDigest([]), placement, import: [generated.memberId],
         parentless_generated: [], confirmed_differences: [], resulting_policy_digest: policyDigest(resultingPolicy),
-        drivers: [driverCredential.principalId],
+        drivers: [driverCredential.principalId], last_native_seq: 0,
       };
       await expect(operator.request("swarm.mode.begin", begin)).rejects.toMatchObject({ reason: "approval_required" });
 

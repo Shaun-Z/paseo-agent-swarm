@@ -424,6 +424,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       },
       read: vi.fn<EnrolmentPorts["native"]["read"]>(async () => [{ memberId: "lead", pending: false, matches: true }]),
       definition: async () => fixtureDefinition,
+      lastSeq: async () => 0,
     };
     if (mode === "shadow") {
       const { placement: _placement, ...record } = x.authority.record;

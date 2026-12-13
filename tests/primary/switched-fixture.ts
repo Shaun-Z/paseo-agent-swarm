@@ -35,10 +35,9 @@ spawnPolicy:
 export const spawning: typeof policy = { ...policy, roles: [{ role_id: "member", grants: [{ capability: "swarm.spawn" }, { capability: "team.message" }] }],
   spawn_policy: { auto_approve: true, max_generated_members: 4, max_depth: 2, allowed_providers: ["claude"] } };
 
-/** A disposable Swarm that the production planner has switched to the kernel. No Driver ever attaches to it. */
-export async function cutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
+/** A disposable Swarm that is registered with the kernel and still native. */
+export async function native(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
   const x = await baselineFixture(approved, contentDigest(text), leaseMs);
-  const { operator } = x;
   const passphrase = randomBytes(24).toString("base64url");
   await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", x.operatorId],
     ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
@@ -47,29 +46,38 @@ export async function cutover(text = fixtureDefinition, approved = policy, lease
     nodeId: x.driver.session.nodeId, kernelHome: x.home };
   const enrolment = enrolmentFixture(scope, { workspaceId: placement.workspace_ref, mode: "off" });
   enrolment.ports.native.definition.mockResolvedValue(text);
+  enrolment.ports.native.lastSeq.mockResolvedValue(x.begin.last_native_seq!);
   const open = () => {
     const fence = new FenceStore(root, scope, enrolment.control);
     return { fence, planner: new PrimaryTransition(fence, new EffectGate(), () => true, enrolment.ports) };
   };
-  const { fence, planner } = open();
   const { record, policy_revision, lineage_revision } = x.mode;
-  const baseline = await fence.initialize(record.native_mode, { control: 1, mode: record.mode_revision, driver: record.driver_epoch,
+  const baseline = await open().fence.initialize(record.native_mode, { control: 1, mode: record.mode_revision, driver: record.driver_epoch,
     worker: record.worker_generation, placement: record.placement_revision, policy: policy_revision, lineage: lineage_revision });
+  return { ...x, passphrase, enrolment, scope, root, open, baseline };
+}
+
+/** The production planner has switched this Swarm to the kernel. No Driver ever attaches to it. */
+export async function cutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
+  const { baseline, ...x } = await native(text, approved, leaseMs);
+  const { operator, passphrase } = x;
+  const { planner } = x.open();
   const sample = hostClock().sample();
   const begin = { ...x.begin, host: { ...x.begin.host, barrier: { ...x.begin.host.barrier, closed_at_ms: sample.wallMs } } };
   const commit = { operation_id: begin.operation_id, bindings: [] };
   const blocking = await planner.plan(operator, baseline.revision, {
     operationId: begin.operation_id, target: "kernel_primary", expected: baseline.revisions, approvalExpiresAt: sample.wallMs + 60_000,
     paramsDigest: transitionCommitPlanDigest(commit), policyDigest: begin.resulting_policy_digest!, lineageDigest: digest, differencesDigest: digest,
+    lastNativeSeq: begin.last_native_seq!,
   }, { closedAt: sample.wallMs, deadline: sample.wallMs + 60_000 });
   await approve(x, "swarm.mode.begin", begin, passphrase);
   const transition = await planner.begin(operator, blocking.revision, begin);
-  const native = async () => { throw new Error("The empty fixture cannot invoke settlement effects."); };
-  const settled = await planner.settleNative(operator, blocking.revision, transition, sample, [], { lookup: native, execute: native }, () => true, digest);
+  const unexpected = async () => { throw new Error("The empty fixture cannot invoke settlement effects."); };
+  const settled = await planner.settleNative(operator, blocking.revision, transition, sample, [], { lookup: unexpected, execute: unexpected }, () => true, digest);
   const committed = await planner.commit(operator, settled.revision, { ...commit, transition_id: transition.transition_id });
   if (committed.state !== "reconciling") throw new Error(`The fixture cutover ended ${committed.state}.`);
   await planner.finish(operator, committed.record.revision, async () => true);
-  return { ...x, passphrase, enrolment, scope, root, open };
+  return x;
 }
 export type Cutover = Awaited<ReturnType<typeof cutover>>;
 
@@ -101,8 +109,8 @@ export async function startDrain(x: Cutover, drainTimeoutMs: number, operationId
 }
 
 /** Begin the drain and stop at `settling`, without a Driver. */
-export async function drain(x: Cutover, drainTimeoutMs: number) {
-  const started = await startDrain(x, drainTimeoutMs);
+export async function drain(x: Cutover, drainTimeoutMs: number, operationId?: string) {
+  const started = await startDrain(x, drainTimeoutMs, operationId);
   return { ...started, settling: await started.planner.prepareHandback(x.operator, started.revision, digest) };
 }
 

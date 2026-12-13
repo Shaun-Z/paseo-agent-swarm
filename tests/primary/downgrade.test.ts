@@ -119,6 +119,14 @@ it.each(["invalid receipt", "foreign receipt", "invalid record", "changed record
   },
 );
 
+it("says why a record of an earlier kernel without the last number cannot be used", { timeout: 15_000 }, async () => {
+  const x = await fixture();
+  delete (x.record.handback.header as Partial<typeof x.record.handback.header>).last_origin_seq;
+  await expect(x.run()).rejects.toMatchObject({ reason: "handback_number_missing", message: expect.stringContaining("last_origin_seq") });
+  expect(x.consume).not.toHaveBeenCalled();
+  await expect(x.fence.read()).resolves.toMatchObject({ phase: "awaiting_receipt" });
+});
+
 const allowTestStorage = async () => true;
 
 async function fileFixture(fill?: (handback: Handback) => void, kernelHome?: string) {

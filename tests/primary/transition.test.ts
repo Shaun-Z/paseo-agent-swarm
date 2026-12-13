@@ -39,7 +39,7 @@ async function fixture(fromKernel = false) {
     host: { control_revision: 1, worker_ref: "test-driver", barrier: { closed_at_ms: sample.wallMs, workers_quiesced: true } },
     manifest_count: 1, manifest_digest: settlementManifestDigest([nativeItem]), drivers: [], import: [],
     parentless_generated: [], placement,
-    confirmed_differences: [], resulting_policy_digest: digest,
+    confirmed_differences: [], resulting_policy_digest: digest, last_native_seq: 7,
   };
   const owner = {
     transition_id: transitionId, operation_id: operationId, from: "native", to: "kernel",
@@ -122,6 +122,7 @@ async function fixture(fromKernel = false) {
   const plan: FencePlan = {
     operationId, target: fromKernel ? "shadow" : "kernel_primary", expected: stableRevisions, approvalExpiresAt: barrier.deadline,
     paramsDigest: transitionCommitPlanDigest(fromKernel ? { operation_id: operationId } : commit), policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+    ...(!fromKernel && { lastNativeSeq: 7 }),
   };
   return { enrolment, fence, gate, worker, peer, planner, plan, begin, barrier, sample, stable, requests, rows,
     operator: () => peer.client({ versions: ["0.3"], role: "operator" }).openV03(),

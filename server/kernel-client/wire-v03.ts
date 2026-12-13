@@ -192,7 +192,8 @@ const authority_swarm_mode_begin_params = z.strictObject({
   resulting_policy_digest: common_digest.optional(),
   confirmed_differences: z.array(z.enum(["member_level_lease_authorization","label_routing_recovery","manual_approval_pending","round_robin_order","native_provider_block"])).max(5).refine(values => new Set(values).size === values.length).optional(),
   drivers: z.array(common_driver_id).max(16).refine(values => new Set(values).size === values.length).optional(),
-}).refine(value => ((!Object.hasOwn(value, "to") || value["to"] === "kernel") ? hasFields(value, ["manifest_digest","manifest_count","placement","import","parentless_generated","resulting_policy_digest","confirmed_differences","drivers"]) && !(hasFields(value, ["native_mode"])) : hasFields(value, ["native_mode"]) && !((hasFields(value, ["manifest_digest"]) || hasFields(value, ["manifest_count"]) || hasFields(value, ["placement"]) || hasFields(value, ["import"]) || hasFields(value, ["parentless_generated"]) || hasFields(value, ["resulting_policy_digest"]) || hasFields(value, ["confirmed_differences"]) || hasFields(value, ["drivers"]))))).refine(value => ((!Object.hasOwn(value, "import") || !Array.isArray(value["import"]) || value["import"].length >= 1) && hasFields(value, ["import"]) ? (!Object.hasOwn(value, "drivers") || !Array.isArray(value["drivers"]) || value["drivers"].length >= 1) && hasFields(value, ["drivers"]) : true));
+  last_native_seq: z.int().min(0).max(1099511627776).optional(),
+}).refine(value => ((!Object.hasOwn(value, "to") || value["to"] === "kernel") ? hasFields(value, ["manifest_digest","manifest_count","placement","import","parentless_generated","resulting_policy_digest","confirmed_differences","drivers","last_native_seq"]) && !(hasFields(value, ["native_mode"])) : hasFields(value, ["native_mode"]) && !((hasFields(value, ["manifest_digest"]) || hasFields(value, ["manifest_count"]) || hasFields(value, ["placement"]) || hasFields(value, ["import"]) || hasFields(value, ["parentless_generated"]) || hasFields(value, ["resulting_policy_digest"]) || hasFields(value, ["confirmed_differences"]) || hasFields(value, ["drivers"]) || hasFields(value, ["last_native_seq"]))))).refine(value => ((!Object.hasOwn(value, "import") || !Array.isArray(value["import"]) || value["import"].length >= 1) && hasFields(value, ["import"]) ? (!Object.hasOwn(value, "drivers") || !Array.isArray(value["drivers"]) || value["drivers"].length >= 1) && hasFields(value, ["drivers"]) : true));
 
 const authority_swarm_mode_begin_result = z.strictObject({
   transition_id: common_transition_id,
@@ -310,6 +311,7 @@ const authority_handback_header = z.strictObject({
     reason: common_settlement_reason.optional(),
     count: common_uint53,
   })).max(64),
+  last_origin_seq: common_uint53,
   policy_digest: common_digest,
   handback_digest: common_digest,
   consumed: z.strictObject({

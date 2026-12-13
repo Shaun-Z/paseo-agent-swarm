@@ -46,6 +46,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     const scope = { installation, swarmId: x.swarm.swarm_id, projectRef: placement.project_ref,
       nodeId: x.driver.session.nodeId, kernelHome: x.home };
     const enrolment = enrolmentFixture(scope, { workspaceId: placement.workspace_ref, mode: "off" });
+    enrolment.ports.native.lastSeq.mockResolvedValue(begin.last_native_seq!);
     const { control } = enrolment;
     await initializeWorkerGenerations(root, installation);
     const worker = (await WorkerGeneration.start(root, control()))!;
@@ -62,7 +63,7 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
     const blocking = await planner.plan(operator, baseline.revision, {
       operationId: begin.operation_id, target: "kernel_primary", expected: baseline.revisions,
       approvalExpiresAt: sample.wallMs + 60_000, paramsDigest: transitionCommitPlanDigest(commit),
-      policyDigest: begin.resulting_policy_digest!, lineageDigest: digest, differencesDigest: digest,
+      policyDigest: begin.resulting_policy_digest!, lineageDigest: digest, differencesDigest: digest, lastNativeSeq: begin.last_native_seq!,
     }, { closedAt: sample.wallMs, deadline: sample.wallMs + 60_000 });
     await expect(planner.begin(operator, blocking.revision, begin)).rejects.toMatchObject(approvalRequired);
     await approve(x, "swarm.mode.begin", begin, passphrase);

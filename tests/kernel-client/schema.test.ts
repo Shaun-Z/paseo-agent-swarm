@@ -85,9 +85,13 @@ const invalidParamNames = new Set([
   "legacy_absent_evidence_rejected_by_schema", "abandon_with_accept_duplicate"
 ]);
 // The switch digest vector also repeats malformed requests in its grant fixtures.
-const invalidSwitchBeginOperations = new Set(["op-dup", "op-drv-none", "op-drv-dup"]);
-const resultParamPlaceholders = new Map<string, string | number>([
+const invalidSwitchBeginOperations: Record<string, ReadonlySet<unknown> | undefined> = {
+  "switch-begin-digest": new Set(["op-dup", "op-drv-none", "op-drv-dup"]),
+  "switch-message-numbers": new Set(["op-missing", "op-above", "op-negative", "op-fraction", "op-text", "op-null", "op-native"]),
+};
+const resultParamPlaceholders = new Map<string, unknown>([
   ["cursor", "opaque_cursor"],
+  ["from", { session_id: `sess_${suffix}`, epoch: 1 }],
   ["handback_id", `hbk_${suffix}`],
   ["handback_digest", `sha256:${"00".repeat(32)}`],
   ["intent_id", `int_${suffix}`],
@@ -165,8 +169,8 @@ function checkPayload(v: Vector, object: JsonObject, path: string) {
     const invalid = v.id === "errors-unknown-params-member" ||
       v.id === "handshake-credential-in-hello-params" || v.id === "handshake-invalid-role-rejected" ||
       object.schema_invalid === true || invalidParamNames.has(String(object.name)) ||
-      (v.id === "switch-begin-digest" && object.method === "swarm.mode.begin" && isObject(params) &&
-        typeof params.operation_id === "string" && invalidSwitchBeginOperations.has(params.operation_id)) ||
+      (object.method === "swarm.mode.begin" && isObject(params) &&
+        !!invalidSwitchBeginOperations[v.id]?.has(params.operation_id)) ||
       (v.id === "driver-report-wrong-driver-and-outcome-validation" && object.expected_error === "invalid_params") ||
       delegatedCase?.expected?.error_code === "protocol_error";
     check(methodSchema(object.method + ".params"), params, label, !invalid);
@@ -591,8 +595,9 @@ describe("kernel protocol JSON Schema 2020-12", () => {
         mode_revision: revision, policy_revision: revision, lineage_revision: revision,
         placement_revision: revision, driver_epoch: revision,
       },
-      settled: [], policy_digest: handback_digest, handback_digest,
+      settled: [], policy_digest: handback_digest, handback_digest, last_origin_seq: 9,
     } };
+    const { last_origin_seq: _number, ...withoutNumber } = headerPage.header;
     const policyPage = { handback_digest, policy: wireFixtures["policy.get"][1].policy };
     const maxIntents = Array.from({ length: 2815 }, () => page.intents[0]);
     const lineageMember = wireFixtures["lineage.get"][1].members[0];
@@ -607,6 +612,7 @@ describe("kernel protocol JSON Schema 2020-12", () => {
       ["policy part", policyPage, true],
       ["policy part with a cursor", { ...policyPage, next_cursor: "page-3" }, false],
       ["header part", headerPage, true],
+      ["header part without the last number", { ...headerPage, header: withoutNumber }, false],
       ["header part with a cursor", { ...headerPage, next_cursor: "page-3" }, false],
       ["two parts", { ...page, lineage: [] }, false],
       ["no part", { handback_digest }, false],

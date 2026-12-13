@@ -66,6 +66,7 @@ export function enrolmentFixture(scope: Scope, patch: Partial<Enrolment> = {}) {
       exclusive: async <T>(_row: Readonly<Enrolment>, work: () => Promise<T>) => work(),
       read: vi.fn(async (): Promise<NativeMember[]> => []),
       definition: vi.fn(async () => fixtureDefinition),
+      lastSeq: vi.fn(async () => 7),
     },
     mirror: {
       check: vi.fn(async (): Promise<unknown> => undefined),

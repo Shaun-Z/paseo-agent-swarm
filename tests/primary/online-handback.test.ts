@@ -27,7 +27,7 @@ type Page = Record<string, unknown>;
 type Get = KernelV03Params<"swarm.handback.get">;
 type Consume = KernelV03Params<"swarm.handback.consume">;
 /** Change one page as the host reads it, or lose the connection instead. */
-type Edit = (page: Page, params: Get) => void | "drop" | "internal" | "corrupt_store";
+type Edit = (page: Page, params: Get) => void | "drop" | "internal" | "corrupt_store" | "conflict";
 
 const revisions = { control: 1, mode: 1, driver: 4, worker: 2, placement: 1, policy: 3, lineage: 2 };
 /** Stop All and a reattach during the drain moved these floors. */
@@ -38,7 +38,7 @@ function sample(): Handback {
   return {
     header: {
       handback_id: handbackId, node_id: nodeId, kernel_version: "0.3.0", swarm_id: swarmId, transition_id: transitionId,
-      offline: false, committed_at_ms: 100, settled: [], policy_digest: digest, handback_digest: digest,
+      offline: false, committed_at_ms: 100, settled: [], policy_digest: digest, handback_digest: digest, last_origin_seq: 9,
       revisions: {
         mode_revision: { before: revisions.mode, after: after.mode_revision },
         policy_revision: { before: revisions.policy, after: after.policy_revision },
@@ -297,6 +297,19 @@ it.each([
     x.edit();
     await expect(x.planner.finish(x.connection, x.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable" });
   });
+
+it("stays closed and says why when an earlier kernel wrote the record without the last number", slow, async () => {
+  const x = await fixture();
+  const mirror = vi.fn(async () => true);
+  x.edit((_page, { part }) => part === "header" ? "conflict" : undefined);
+  for (const planner of [x.planner, x.open().planner]) {
+    await expect(planner.finish(x.connection, x.record.revision, mirror)).rejects.toMatchObject({ reason: "handback_number_missing",
+      message: expect.stringContaining("last_origin_seq") });
+    expect([await x.saved(), x.consumes]).toEqual([[], []]);
+    await x.expectClosed();
+  }
+  expect(mirror).not.toHaveBeenCalled();
+});
 
 it("starts over after a connection lost between two pages", slow, async () => {
   const x = await fixture();

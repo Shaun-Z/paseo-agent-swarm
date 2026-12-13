@@ -56,6 +56,9 @@ function appendLedger(root: string, rel: string, entry: object, leadingNewline =
   return appendFile(join(root, rel), `${leadingNewline ? "\n" : ""}${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
+/** Every message record is longer than this, so the estimate of lost messages is never too low. */
+const SHORTEST_RECORD_BYTES = 64;
+
 async function readLedger(root: string, rel: string) {
   const info = await projectFileInfo(root, rel);
   const raw = info ? await readFile(join(root, rel), "utf8") : "";
@@ -64,16 +67,16 @@ async function readLedger(root: string, rel: string) {
   const expiryNotices = new Map<string, ExpiryNotice>();
   const noted = new Set<string>();
   let maxSeq = 0;
+  let maybeLost = 0;
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      // Skip malformed partial lines so the feed remains readable.
+    try { entry = JSON.parse(line); } catch { /* Counted below. */ }
+    if (!entry || typeof entry !== "object" || !("seq" in entry) || typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq <= 0) {
+      // Skip damaged lines so the feed remains readable.
+      maybeLost += Math.ceil(Buffer.byteLength(line) / SHORTEST_RECORD_BYTES);
       continue;
     }
-    if (!entry || typeof entry !== "object" || !("seq" in entry) || typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq <= 0) continue;
     const { seq } = entry;
     maxSeq = Math.max(maxSeq, seq);
     const status = "status" in entry ? entry.status : undefined;
@@ -103,13 +106,34 @@ async function readLedger(root: string, rel: string) {
     references.set(seq, { message, status });
     if (status === "delivered") messages.push(message);
   }
-  return { messages, references, maxSeq, expiryNotices, noted, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
+  return { messages, references, maxSeq, maybeLost, expiryNotices, noted, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
 }
 
 export async function readFeedLedger(projectRoot: string, teamId: string): Promise<StructuredFeedMessage[]> {
   const root = await realpath(projectRoot);
   const file = teamFeedFile(teamId, await resolveTeamStorageRoot(root, teamId));
   return (await readLedger(root, file)).messages;
+}
+
+/**
+ * The highest number that a native message of this Swarm can have. Damaged lines may have held higher ones, so the
+ * result can be too high. Call this with messaging stopped. Throws when the ledger or the outbox cannot be read.
+ */
+export async function highestNativeSeq(scope: QueueScope) {
+  const { maxSeq, maybeLost } = await readLedger(scope.root, teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId)));
+  const { items } = await openMessageOutbox(scope, true);
+  return items.reduce((highest, { message }) => Math.max(highest, message.seq), maxSeq) + maybeLost;
+}
+
+/**
+ * After a hand-back, let native numbers continue after the kernel's last one. The new line is not a message, and older
+ * plugin versions respect it too. It can be repeated. Returns the ledger file for the caller to sync.
+ */
+export async function continueNativeSeq(root: string, teamId: string, lastSeq: number) {
+  const rel = teamFeedFile(teamId, await resolveTeamStorageRoot(root, teamId));
+  const { maxSeq, needsNewline } = await readLedger(root, rel);
+  if (maxSeq < lastSeq) await appendLedger(root, rel, { seq: lastSeq, status: "kernel-handback" }, needsNewline);
+  return rel;
 }
 
 export async function readTeamFeed(

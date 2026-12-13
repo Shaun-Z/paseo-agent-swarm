@@ -7,7 +7,7 @@ import type { HandbackRecord } from "../../server/primary/downgrade";
 import type { FenceStore } from "../../server/primary/fence-store";
 import { archivedByMirror, readMirrorRecord } from "../../server/primary/mirror-record";
 import type { Enrolment } from "../../server/shadow/control-store";
-import { everything, expectResult, file, nativeSide, saveCutover, source, stopped, stoppedRecord, stops } from "./mirror-fixture";
+import { everything, expectResult, file, lastOriginSeq, nativeSide, saveCutover, source, stopped, stoppedRecord, stops } from "./mirror-fixture";
 
 const row = { projectId: "project", workspaceId: "workspace", teamId: "team", definition: file } as Enrolment;
 const handback_digest = contentDigest("hand-back");
@@ -20,7 +20,7 @@ async function setup(published = source) {
   const fence = { root, directory, scope: { swarmId: "swarm" } } as unknown as FenceStore;
   await saveCutover(fence, published);
   const side = nativeSide();
-  const record = { format: 1, consumed: null, handback_digest, handback: { header: {}, ...stoppedRecord() } } as unknown as HandbackRecord;
+  const record = { format: 1, consumed: null, handback_digest, handback: { header: { last_origin_seq: lastOriginSeq }, ...stoppedRecord() } } as unknown as HandbackRecord;
   return { ...side, fence, record, apply: () => side.open().apply(fence, row, record, contentDigest(published)),
     verify: () => side.open().verify(fence, record) };
 }
@@ -82,7 +82,7 @@ describe("native mirror", () => {
     const { archive } = x.writer;
     const atArchive: unknown[] = [];
     x.writer.archive = async agentId => { atArchive.push(await readMirrorRecord(x.fence, handback_digest)); return archive(agentId); };
-    x.crash.at = 0;
+    x.crash.at = 1;
     await expect(x.apply()).rejects.toMatchObject({ reason: "sessions_not_archived" });
     const saved = (await readMirrorRecord(x.fence, handback_digest))!;
     expect(saved).toMatchObject({ done: false,
@@ -139,7 +139,7 @@ describe("native mirror", () => {
 
   it("checks the labels again directly before an archive", async () => {
     const x = await setup();
-    x.crash.at = 0;
+    x.crash.at = 1;
     await expect(x.apply()).rejects.toMatchObject({ reason: "sessions_not_archived" });
     x.crash.at = Infinity;
     x.native.sessions.set("agent-one", { state: "live", teamId: "other", memberId: "one" });
@@ -150,7 +150,7 @@ describe("native mirror", () => {
   it("proves an unbound session for journal retention only once the hand-back is done", async () => {
     const x = await setup();
     const proved = (key: string, agentId: string) => archivedByMirror(x.fence, key, agentId);
-    x.crash.at = 4;
+    x.crash.at = 5;
     await expect(x.apply()).rejects.toThrow("fixture crash");
     await expect(proved("failed", "agent-left")).resolves.toBe(false);
     x.crash.at = Infinity;

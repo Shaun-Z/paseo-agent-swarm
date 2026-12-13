@@ -94,6 +94,8 @@ export interface NativeReader {
   read(row: Readonly<Enrolment>): Promise<NativeMember[]>;
   /** The exact text of the saved definition file. Throw when it is missing or unreadable. */
   definition(row: Readonly<Enrolment>): Promise<string>;
+  /** The highest number that a native message can have. Call it inside `exclusive`. Throw when it cannot be read. */
+  lastSeq(row: Readonly<Enrolment>): Promise<number>;
   /** Monotonic milliseconds. */
   now(): number;
 }

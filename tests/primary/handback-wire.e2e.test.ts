@@ -145,12 +145,12 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
 
     // Stop in the middle of the native changes. Another worker finishes them from disk.
     expect(side.log).toEqual([]);
-    side.crash.at = 3;
+    side.crash.at = 4;
     await expect(managed.transition.finish(operator, committed.record.revision, async () => true)).rejects.toThrow("fixture crash");
     expect(x.enrolment.row()).toMatchObject({ primaryFence: true });
     await expect(x.open().planner.finish(operator, committed.record.revision, async () => true)).resolves.toMatchObject({ phase: "stable", mode: "shadow" });
     expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
-    expect([...side.log].sort()).toEqual(["archive agent-helper-a", "archive agent-helper-b", "definition", "receipts", "receipts", "runtime"]);
+    expect([...side.log].sort()).toEqual(["archive agent-helper-a", "archive agent-helper-b", "definition", "numbers", "receipts", "receipts", "runtime"]);
     expect(liveSessions(side)).toEqual(["agent-lead", "agent-worker"]);
     expect(side.native).toMatchObject({ text: spawningSource.replace("autoApprove: true", "autoApprove: false"), receipts: [], runtime: ["lead", "worker"] });
   }, 60_000);

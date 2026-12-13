@@ -8,7 +8,7 @@ import { consumeOfflineDowngrade, consumeUnplannedDowngrade, offlineReceipt, rea
 import { OfflineDowngradeFiles } from "./downgrade-files";
 import type { EffectGate } from "./effect-gate";
 import { assertNativeReady, readMovedWorkspace, type EnrolmentPorts, type RowWrite } from "./enrolment";
-import { switchOutcome, type FencePlan, type FenceRecord, type FenceStore } from "./fence-store";
+import { maximumNativeSeq, switchOutcome, type FencePlan, type FenceRecord, type FenceStore } from "./fence-store";
 import { finishImportedMembers, saveImportedMembers } from "./generated-sessions";
 import { consumeOnlineHandback } from "./online-handback";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
@@ -38,6 +38,18 @@ class DefinitionChanged extends EffectsBlocked {
   constructor() {
     super("definition_changed");
     this.message = "The definition changed since the accepted baseline. Accept a new baseline, then start the switch again.";
+  }
+}
+
+class MessageNumbersRefused extends EffectsBlocked {
+  constructor(reason: "message_numbers_unreadable" | "message_numbers_exhausted" | "message_numbers_changed", cause?: unknown) {
+    super(reason);
+    this.cause = cause;
+    this.message = {
+      message_numbers_unreadable: "The message numbers of this Swarm cannot be read from feed.jsonl or the message queue. Make both readable, then start the switch again.",
+      message_numbers_exhausted: `This Swarm has used message numbers above ${maximumNativeSeq}, and the kernel accepts no higher one. It cannot be switched.`,
+      message_numbers_changed: "The message numbers of this Swarm changed after the switch was reviewed. Abort the switch, then start it again.",
+    }[reason];
   }
 }
 
@@ -81,6 +93,25 @@ export class PrimaryTransition {
     return Math.max(0, this.startQuietPeriod() + nativeQuietMs - this.#ports().native.now());
   }
 
+  /**
+   * The number for `plan.lastNativeSeq` and `last_native_seq`. Read it once the row is protected, because only then does
+   * it stay the same, and before the human approves begin, because the approval covers it.
+   */
+  async lastNativeSeq() {
+    const row = await this.#assertPlacement();
+    return this.#ports().native.exclusive(row, () => this.#readLastSeq(row));
+  }
+
+  async #readLastSeq(row: Readonly<Enrolment>) {
+    const last = await this.#ports().native.lastSeq(row).catch(error => { throw new MessageNumbersRefused("message_numbers_unreadable", error); });
+    if (last > maximumNativeSeq) throw new MessageNumbersRefused("message_numbers_exhausted");
+    return last;
+  }
+
+  async #assertLastSeq(row: Readonly<Enrolment>, plan: FencePlan) {
+    if (await this.#readLastSeq(row) !== plan.lastNativeSeq) throw new MessageNumbersRefused("message_numbers_changed");
+  }
+
   async plan(connection: KernelV03Connection, revision: number, plan: FencePlan, barrier: { closedAt: number; deadline: number }) {
     return this.#exclusive(connection, async () => {
       const local = await this.#local(connection, revision);
@@ -95,6 +126,7 @@ export class PrimaryTransition {
           policy_revision !== plan.expected.policy || lineage_revision !== plan.expected.lineage ||
           record.placement_revision !== plan.expected.placement || record.driver_epoch !== plan.expected.driver ||
           record.worker_generation !== plan.expected.worker) throw new EffectsBlocked("authority_changed");
+      if ((plan.lastNativeSeq === undefined) !== primary) throw new EffectsBlocked("transition_changed");
       if (primary) {
         // The kernel holds this digest exact from begin to commit.
         if ((await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId })).digest !== plan.policyDigest) {
@@ -118,7 +150,7 @@ export class PrimaryTransition {
           params.expected_mode_revision !== plan.expected.mode || params.expected_policy_revision !== plan.expected.policy ||
           params.expected_lineage_revision !== plan.expected.lineage || params.expected_placement_revision !== plan.expected.placement ||
           params.expected_driver_epoch !== plan.expected.driver || params.host.control_revision !== plan.expected.control ||
-          params.host.barrier.closed_at_ms !== barrier.closedAt ||
+          params.host.barrier.closed_at_ms !== barrier.closedAt || params.last_native_seq !== plan.lastNativeSeq ||
           !params.host.barrier.workers_quiesced || Date.now() >= Math.min(barrier.deadline, plan.approvalExpiresAt) ||
           (plan.target === "kernel_primary" ? params.to !== "kernel" || params.resulting_policy_digest !== plan.policyDigest
             : params.to !== "native" || params.native_mode !== plan.target)) throw new EffectsBlocked("transition_changed");
@@ -137,6 +169,7 @@ export class PrimaryTransition {
           if (cutover) {
             await assertNativeReady(native, row, "pending and settings");
             await this.#acceptedDefinition(connection, row);
+            await this.#assertLastSeq(row, plan);
           } else await mirror.check(this.fence, connection, row);
           return this.#begin(connection, revision, params);
         });
@@ -238,6 +271,7 @@ export class PrimaryTransition {
         // A later hand-back compares the file with this copy, so no cutover may commit without it.
         const { row } = await this.fence.enrolment();
         await this.#ports().native.exclusive(row, async () => {
+          await this.#assertLastSeq(row, local.plan);
           const { policy, revision: policyRevision, text } = await this.#acceptedDefinition(connection, row);
           await saveDefinitionCopy(this.fence, { revision: policyRevision, file: row.definition,
             origin: { kind: "cutover", operationId: params.operation_id } }, text);

@@ -29,6 +29,28 @@ export function readBoundary<T>(codec: z.ZodType<T>, bytes: Uint8Array, limit: n
   catch { throw new EffectsBlocked("invalid_handback"); }
 }
 
+/** A kernel before P3-36 wrote the record. Without the number, Paseo would use message numbers twice. */
+export class HandbackNumberMissing extends EffectsBlocked {
+  constructor() {
+    super("handback_number_missing");
+    this.message = "An earlier kernel version wrote this hand-back record without the number of the last message (last_origin_seq). Paseo would use message numbers twice, so the Swarm stays closed.";
+  }
+}
+
+export function readHandbackRecord(bytes: Uint8Array): HandbackRecord {
+  try { return readBoundary(downgradeCliV03.handback_record, bytes, offlineRecordLimit); }
+  catch (error) {
+    if (withoutNumber(bytes)) throw new HandbackNumberMissing();
+    throw error;
+  }
+}
+
+function withoutNumber(bytes: Uint8Array) {
+  const shape = z.looseObject({ handback: z.looseObject({ header: z.looseObject({ handback_id: z.string() }) }) });
+  try { return !("last_origin_seq" in shape.parse(decodeObject(bytes)).handback.header); }
+  catch { return false; }
+}
+
 export function digestHandback({ deliveries, header, intents, lineage, policy }: HandbackRecord["handback"]) {
   const { handback_digest: _digest, consumed: _consumed, ...storedHeader } = header;
   const hash = createHash("sha256");
@@ -51,7 +73,7 @@ export function digestHandback({ deliveries, header, intents, lineage, policy }:
 }
 
 const verifyOfflineRecord = (bytes: Uint8Array, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) =>
-  checkOfflineRecord(readBoundary(downgradeCliV03.handback_record, bytes, offlineRecordLimit), receipt, scope, request);
+  checkOfflineRecord(readHandbackRecord(bytes), receipt, scope, request);
 
 function checkOfflineRecord(result: HandbackRecord, receipt: Receipt, scope: FenceScope, request: DowngradeRequest) {
   const { header } = result.handback;
@@ -97,11 +119,10 @@ export async function saveOfflineRecord(fence: FenceStore, value: HandbackRecord
 
 export async function readOfflineSavedRecord(fence: FenceStore, { handbackId, handbackDigest }: { handbackId: string; handbackDigest: string }) {
   try {
-    const value = readBoundary(downgradeCliV03.handback_record,
-      Buffer.from(await privateRead(offlineRecordPath(fence, handbackId), offlineRecordLimit)), offlineRecordLimit);
+    const value = readHandbackRecord(Buffer.from(await privateRead(offlineRecordPath(fence, handbackId), offlineRecordLimit)));
     if (value.handback.header.handback_id === handbackId && value.handback_digest === handbackDigest &&
         digestHandback(value.handback) === handbackDigest) return value;
-  } catch { /* Reported below. */ }
+  } catch (error) { if (error instanceof HandbackNumberMissing) throw error; }
   throw new EffectsBlocked("saved_handback_invalid");
 }
 

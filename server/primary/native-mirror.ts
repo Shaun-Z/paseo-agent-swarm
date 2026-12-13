@@ -11,6 +11,7 @@ import type { Enrolment } from "../shadow/control-store";
 import { existingRuntimeFile } from "../swarm-paths";
 import { parseTeamConfig } from "../team-config";
 import { projectOf } from "../team-directory";
+import { continueNativeSeq } from "../team-messenger";
 import { readResearchRuntime, readResearchRuntimeFile } from "../team-runtime";
 import { EffectsBlocked } from "./attachment";
 import { approvedDefinition, markPublished, publishedDefinitions, wasPublished } from "./definition-copies";
@@ -77,6 +78,8 @@ export interface MirrorWriter {
   /** Retire the native approvals first, so that a crash never leaves a member that can come back. */
   removeMembers(row: Row, sessions: Pick<MirrorRecord["sessions"], "receipts" | "runtimeRemovals">): Promise<void>;
   writeDefinition(row: Row, definition: MirrorRecord["definition"]): Promise<"written" | "changed">;
+  /** Let native message numbers continue after the kernel's last one. */
+  continueNumbers(row: Row, lastSeq: number): Promise<void>;
 }
 
 /** These writers skip the native fence on purpose. Only `apply` may use them, inside `exclusive` after the consume. */
@@ -109,6 +112,11 @@ export function paseoMirrorWriter(paseo: PluginHandlerContext["paseo"]): MirrorW
       await syncProjectFile(root, file);
     },
     async writeDefinition(row, definition) { return writeMirroredDefinition(await rootOf(row), definition); },
+    async continueNumbers(row, lastSeq) {
+      if (!lastSeq) return;
+      const root = await rootOf(row);
+      await syncProjectFile(root, await continueNativeSeq(root, row.teamId, lastSeq));
+    },
   };
 }
 
@@ -202,6 +210,8 @@ export class NativeMirror implements HandbackMirror {
     };
     let current = await readMirrorRecord(fence, handbackDigest) ?? await save({ format: 1, handbackDigest, done: false,
       ...await this.decide(fence, row, handback, policyDigest, published, "after") });
+    // Native sending opens only after `apply`, so no native message can get a number that the kernel used.
+    await this.writer.continueNumbers(row, handback.header.last_origin_seq);
     if (current.done) return current;
 
     current = await this.#archive(row, current, save);

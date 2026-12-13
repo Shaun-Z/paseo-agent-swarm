@@ -74,6 +74,7 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - Deferred messages expire after 30 minutes by default, and resume on the next swarm activity or panel refresh after a plugin reload.
 - The Feed has no per-member view. Anyone who can call this plugin's RPCs on the host can read the whole Feed of a swarm. No Swarm tool returns it to an agent, but its ledger `feed.jsonl` is a file in the swarm's state directory, so an agent with file access can read it.
 - The Feed of a swarm has no size limit. Each refresh reads and returns all of its messages, so it becomes slower in a long-running swarm.
+- A power loss can remove the last messages from `feed.jsonl` without a trace. Later messages then get the same numbers again, so a `#N` in an agent's conversation can name another message. A damaged line is skipped in the Feed.
 - Timeline-only envelopes retain their display text, and historical deliveries without a matching delivery ID can appear separately from the ledger entry.
 - Structured sends verify the live sender. Uncapped structured sends check existing runtime member bindings and can use unique live session labels during binding recovery, with an Apply reminder.
 - If delivery succeeds and the ledger confirmation cannot be written, the tool reports both outcomes. The recipient's timeline can still supply the message to the feed.

@@ -1,11 +1,10 @@
 import { join } from "node:path";
 import { KernelClientError, type KernelV03Connection, type KernelV03Result } from "../kernel-client";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
-import { downgradeCliV03 } from "../kernel-client/wire-v03";
 import { missing, privateRead, privateWrite } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
 import { contentDigest } from "./content-bundles";
-import { digestHandback, offlineRecordLimit, readBoundary, type HandbackRecord } from "./downgrade";
+import { digestHandback, HandbackNumberMissing, offlineRecordLimit, readHandbackRecord, type HandbackRecord } from "./downgrade";
 import type { FenceRecord, FenceScope, FenceStore } from "./fence-store";
 
 type Page = KernelV03Result<"swarm.handback.get">;
@@ -60,6 +59,7 @@ export async function readHandback(scope: Readonly<FenceScope>, connection: Kern
       if (error instanceof KernelClientError && ["internal", "corrupt_store"].includes(error.code)) {
         throw new EffectsBlocked("handback_unreadable");
       }
+      if (part === "header" && error instanceof KernelClientError && error.code === "conflict" && !error.reason) throw new HandbackNumberMissing();
       throw error;
     });
     if (!(part in page) || page.handback_digest !== handbackDigest) throw new EffectsBlocked("handback_mismatch");
@@ -107,7 +107,7 @@ function savedPath(fence: FenceStore, { handbackId }: Receipt) {
 async function readSaved(fence: FenceStore, record: Readonly<Reconciling>, receipt: Receipt): Promise<HandbackRecord | "missing" | "damaged"> {
   try {
     const bytes = Buffer.from(await privateRead(savedPath(fence, receipt), offlineRecordLimit));
-    const saved = readBoundary(downgradeCliV03.handback_record, bytes, offlineRecordLimit);
+    const saved = readHandbackRecord(bytes);
     if (saved.consumed || saved.handback.header.consumed) return "damaged";
     return verifyRecord(saved, fence.scope, record, receipt);
   } catch (error) { return missing(error) ? "missing" : "damaged"; }
@@ -148,7 +148,7 @@ export async function consumeOnlineHandback(fence: FenceStore, connection: Kerne
   else if (verified === "damaged") {
     // The kernel keeps the committed record unchanged, and the fence holds its digest.
     verified = await save(true).catch(error => {
-      if (error instanceof EffectsBlocked && ["handback_already_consumed", "fence_changed"].includes(error.reason)) throw error;
+      if (error instanceof EffectsBlocked && ["handback_already_consumed", "fence_changed", "handback_number_missing"].includes(error.reason)) throw error;
       throw new EffectsBlocked("saved_handback_invalid");
     });
   }
