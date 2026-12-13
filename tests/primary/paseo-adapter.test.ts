@@ -60,9 +60,11 @@ function intent(kind: Intent["kind"], patch: Partial<Intent> = {}): NativeIntent
   return { intent: value, requestKey: value.replay_key, fingerprint: digest, target: { policyRevision: 4, placementRevision: 2, projectRef: "prj_1" } };
 }
 
+const confirm = async () => {};
+
 async function deliver(x: ReturnType<typeof setup>, command = message()) {
   expect(await x.adapter.messages.verify(command)).toBe(true);
-  return x.adapter.messages.send(command);
+  return x.adapter.messages.send(command, confirm);
 }
 
 it("hands a message to Paseo's queue under its delivery ID, right after a last look at the session", async () => {
@@ -72,6 +74,16 @@ it("hands a message to Paseo's queue under its delivery ID, right after a last l
   expect([id, options]).toEqual(["agent-coder", { sourceAgentId: "agent-lead", activeTurnBehavior: "queue", messageId: deliveryId }]);
   expect(parseTeamEnvelope(text)).toEqual({ seq: 12, threadId: "kernel", replyToSeq: 7, tag: "task", summary: "A short summary", body: "The body." });
   expect(x.calls).toEqual(["queue", "refresh", "queue", "refresh", "send"]);
+});
+
+it("asks whether it is still in charge after its last look, and sends nothing if it is not", async () => {
+  const x = setup();
+  expect(await x.adapter.messages.verify(message())).toBe(true);
+  await expect(x.adapter.messages.send(message(), async () => {
+    expect(x.calls.slice(-2)).toEqual(["queue", "refresh"]);
+    throw new Error("superseded");
+  })).rejects.toThrow("superseded");
+  expect(x.api.send).not.toHaveBeenCalled();
 });
 
 it.each<[string, (x: ReturnType<typeof setup>) => unknown, object]>([
@@ -116,7 +128,7 @@ it.each(blockers)("sends nothing to a session that no longer fits: %s", async (r
   const late = setup();
   expect(await late.adapter.messages.verify(message())).toBe(true);
   change(late);
-  await expect(late.adapter.messages.send(message())).resolves.toEqual({ kind: "refused", reason, evidence: "nothing_sent" });
+  await expect(late.adapter.messages.send(message(), confirm)).resolves.toEqual({ kind: "refused", reason, retryable: false, evidence: "nothing_sent" });
   for (const x of [early, late]) expect(x.api.send).not.toHaveBeenCalled();
 });
 
@@ -164,7 +176,7 @@ it("returns a message for a full queue, and refuses it if the queue filled up af
   x.queues.set("agent-coder", Array.from({ length: 99 }, (_, index) => ({ id: `${index}`, held: false })));
   expect(await x.adapter.messages.verify(message())).toBe(true);
   x.queues.get("agent-coder")!.push({ id: "last", held: false });
-  await expect(x.adapter.messages.send(message())).resolves.toMatchObject({ kind: "refused", reason: "recipient_queue_full" });
+  await expect(x.adapter.messages.send(message(), confirm)).resolves.toMatchObject({ kind: "refused", reason: "recipient_queue_full", retryable: true });
   await expect(x.adapter.messages.verify(message())).rejects.toMatchObject({ reason: "recipient_queue_full" });
   expect(x.api.send).not.toHaveBeenCalled();
 });
@@ -186,7 +198,7 @@ it("returns a message while the host records and the kernel disagree, or Paseo d
   await expect(x.adapter.messages.verify(message())).rejects.toThrow("offline");
   expect(await x.adapter.messages.verify(message())).toBe(true);
   x.api.refresh.mockRejectedValueOnce(new Error("offline"));
-  await expect(x.adapter.messages.send(message())).resolves.toEqual({ kind: "refused", reason: "session_unreadable", evidence: "nothing_sent" });
+  await expect(x.adapter.messages.send(message(), confirm)).resolves.toEqual({ kind: "refused", reason: "session_unreadable", retryable: true, evidence: "nothing_sent" });
   expect(x.api.send).not.toHaveBeenCalled();
 });
 
@@ -194,7 +206,7 @@ it("never shows the message of an ended sender as the user's own", async () => {
   const x = setup();
   x.change({ members: x.view.members.slice(1) });
   await expect(x.adapter.messages.verify(message())).resolves.toBe(false);
-  await expect(x.adapter.messages.send(message())).resolves.toMatchObject({ kind: "refused", reason: "sender_ended" });
+  await expect(x.adapter.messages.send(message(), confirm)).resolves.toMatchObject({ kind: "refused", reason: "sender_ended", retryable: false });
   expect(x.api.send).not.toHaveBeenCalled();
 });
 

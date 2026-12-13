@@ -85,13 +85,17 @@ export class PaseoAdapter implements DrainHost {
       if (reason === "recipient_queue_full") throw new EffectsBlocked(reason);
       return !reason;
     },
-    send: async command => {
+    send: async (command, confirm) => {
       // The executor saves its journal and asks the kernel between `verify` and this call, so look once more.
-      const reason = await this.#undeliverable(command)
-        .catch(error => error instanceof EffectsBlocked ? error.reason : "session_unreadable");
-      if (reason) return { kind: "refused", reason, evidence: "nothing_sent" };
+      let retryable = false;
+      const reason = await this.#undeliverable(command).catch(error => {
+        retryable = true;
+        return error instanceof EffectsBlocked ? error.reason : "session_unreadable";
+      });
+      if (reason) return { kind: "refused", reason, retryable: retryable || reason === "recipient_queue_full", evidence: "nothing_sent" };
       const { delivery_id: deliveryId, message, recipient } = command;
       const agentId = recipient.binding.agent_id;
+      await confirm();
       try {
         await this.paseo.agents.ref(agentId).send(formatDeliveredEnvelope({
           seq: message.message_id.origin_seq, threadId: message.thread_id, summary: message.summary, body: message.body,
@@ -104,6 +108,7 @@ export class PaseoAdapter implements DrainHost {
         return found ? { kind: "handed_off", evidence: `paseo_${found}` } : { kind: "unknown" };
       }
     },
+    find: (agentId, deliveryId) => this.findDelivery(agentId, deliveryId),
   };
 
   readonly intents: NativeIntentAdapter = {

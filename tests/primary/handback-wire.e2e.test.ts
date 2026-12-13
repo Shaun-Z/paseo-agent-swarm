@@ -176,7 +176,7 @@ async function adopt(x: Cutover) {
 function drainHost(session: { session_id: string; epoch: number }, send: DrainHost["messages"]["send"]): DrainHost {
   const unexpected = async () => { throw new Error("The fixture has no intents to run."); };
   return {
-    messages: { verify: async () => true, send }, target: () => undefined,
+    messages: { verify: async () => true, send, find: async () => undefined }, target: () => undefined,
     intents: { verify: unexpected, execute: unexpected, lookup: unexpected },
     occupancy: async () => [{ session, state: "idle" }],
   };
@@ -520,7 +520,7 @@ describe.skipIf(!!skip)(`Online hand-back over the kernel 0.3 socket${skip ? ` (
     const agent = (kind: string, memberId: string) => kind === "rebind" ? `agent-${memberId}` : `next-${memberId}`;
     const execute = vi.fn<DrainHost["intents"]["execute"]>(async ({ intent }) => ({ kind: "bound", ready: true, evidence: "fixture-bound",
       binding: { kind: "paseo", agent_id: agent(intent.kind, intent.member_id!) } }));
-    const host: DrainHost = { messages: { verify: async () => true, send }, occupancy: async () => [],
+    const host: DrainHost = { messages: { verify: async () => true, send, find: async () => undefined }, occupancy: async () => [],
       target: intent => ({ policyRevision: expected.policy, placementRevision: expected.placement, projectRef: placement.project_ref,
         workspaceRef: "moved-workspace", member: { id: intent.member_id!, generation: intent.generation, ...(intent.expected_session && {
           session: intent.expected_session, binding: { kind: "paseo", agent_id: `agent-${intent.member_id}` } }) } }),

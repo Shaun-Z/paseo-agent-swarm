@@ -120,6 +120,8 @@ describe.skipIf(!enabled)("Check A: the Paseo adapters against the development d
       };
       const occupancy = async () => (await adapter.occupancy()).find(item => item.session.session_id === session(2).session_id)?.state;
       const deliveryId = (index: number) => `dlv_${suffix.slice(0, -1)}${index}`;
+      // No kernel takes part in this check, so nothing can replace this worker.
+      const confirm = async () => {};
       const message = (index: number, body: string) => ({ delivery_id: deliveryId(index),
         recipient: { member_id: "worker", session: session(2), binding: { kind: "paseo", agent_id: worker } },
         message: { message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: index }, from_member_id: "lead", to_member_id: "worker",
@@ -129,7 +131,7 @@ describe.skipIf(!enabled)("Check A: the Paseo adapters against the development d
       const deliver = async (index: number, body: string) => {
         turns++;
         if (!await adapter.messages.verify(message(index, body))) throw new Error("The adapter refused a session that fits.");
-        return adapter.messages.send(message(index, body));
+        return adapter.messages.send(message(index, body), confirm);
       };
       const arrivals = async (id: string) => (await ref().timeline.refetch({ direction: "tail", limit: 400 })).entries.filter(({ item }) =>
         (item.type === "user_message" && (item.clientMessageId === id || item.messageId === id)) ||
@@ -159,10 +161,10 @@ describe.skipIf(!enabled)("Check A: the Paseo adapters against the development d
       prove("queued", second.kind === "handed_off" && waiting.place === "queue" && waiting.occupancy === "running", waiting);
       if (!kept) await idle();
       else {
-        const again = await adapter.messages.send(message(3, short));
+        const again = await adapter.messages.send(message(3, short), confirm);
         await idle();
         // Repeat it once more after it has arrived.
-        const late = await adapter.messages.send(message(3, short));
+        const late = await adapter.messages.send(message(3, short), confirm);
         await sleep(3_000);
         await idle();
         const count = await arrivals(deliveryId(3));
@@ -202,7 +204,7 @@ describe.skipIf(!enabled)("Check A: the Paseo adapters against the development d
 
       members = view.members;
       const allowed = await adapter.messages.verify(message(6, long));
-      const refused = await adapter.messages.send(message(6, long));
+      const refused = await adapter.messages.send(message(6, long), confirm);
       prove("refused", !allowed && refused.kind === "refused" && !!(await agent())?.archivedAt, { allowed, refused });
 
       turns++;
@@ -210,7 +212,7 @@ describe.skipIf(!enabled)("Check A: the Paseo adapters against the development d
       await running();
       prove("reopened", !(await agent())?.archivedAt);
       // This message never runs, because the archive removes it.
-      const last = await adapter.messages.send(message(8, short));
+      const last = await adapter.messages.send(message(8, short), confirm);
       const lastPlace = await adapter.findDelivery(worker, deliveryId(8));
       if (lastPlace !== "queue") throw new Error(`The last message was not waiting: ${JSON.stringify({ last, lastPlace })}.`);
       members = view.members.slice(0, 1);

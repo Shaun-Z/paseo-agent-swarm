@@ -1,0 +1,361 @@
+import { accessSync, constants } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
+import { wireV03 } from "../../server/kernel-client/wire-v03";
+import type { DrainHost } from "../../server/primary/drain";
+import type { LoopStatus } from "../../server/primary/driver-loop";
+import { EffectGate } from "../../server/primary/effect-gate";
+import { FenceStore } from "../../server/primary/fence-store";
+import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
+import { ManagedPrimary } from "../../server/primary/managed";
+import type { NativeMessageOutcome } from "../../server/primary/message-executor";
+import { deferred } from "../fixtures/async";
+import { fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
+import { reconcileDelivery, reportDelivery, reportIntent } from "./delivery-rules";
+import { enrolmentFixture } from "./enrolment-fixture";
+
+type State = KernelV03Result<"driver.lease">["leases"][number]["message"]["delivery"]["state"];
+type Intent = KernelV03Result<"driver.intents">["intents"][number];
+type Message = { state: State; unknown: boolean; epoch: number; leasedUnder?: number; closed?: boolean };
+
+const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
+const digest = "sha256:" + "a".repeat(64);
+const id = (prefix: string, index: number) => `${prefix}_${suffix.slice(0, -1)}${index}`;
+const session = { session_id: "sess_" + suffix, epoch: 1 };
+const slow = { timeout: 30_000 };
+const handedOff = async (): Promise<NativeMessageOutcome> => ({ kind: "handed_off", evidence: "paseo-accepted" });
+const until = (check: () => unknown) => vi.waitFor(check, { timeout: 15_000, interval: 20 });
+
+/** The loop flushes three files for every message. In memory, the waits below do not depend on how busy the disk is. */
+const storage = (() => {
+  try { accessSync("/dev/shm", constants.W_OK); return "/dev/shm"; } catch { return tmpdir(); }
+})();
+
+/** A kernel that is in charge of one Swarm, with real lease and attachment rules. */
+async function fixture(options: { count?: number; cleanup?: boolean } = {}) {
+  const root = await mkdtemp(join(storage, "primary-loop-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const expiry = Date.now() + 600_000;
+  const messages = new Map<string, Message>();
+  const queue = (index: number, unknown = false) => messages.set(id("dlv", index), { state: "queued", unknown, epoch: 0 });
+  for (let index = 1; index <= (options.count ?? 0); index++) queue(index);
+  const intents = new Map<string, Intent>(options.cleanup ? [[id("int", 1), { intent_id: id("int", 1), swarm_id: swarmId, kind: "cleanup",
+    origin: "restore", replay_key: "cleanup-key", state: "pending", lease_epoch: 0, outcome_unknown: false, issued_at_ms: 1, expires_at_ms: expiry } as Intent]] : []);
+  const record = { authority: "kernel", native_mode: "off", mode_revision: 1, driver_epoch: 4, worker_generation: 0, placement_revision: 1,
+    placement: { project_ref: "project", workspace_ref: "workspace" } };
+  const requests: RequestFrame[] = [];
+  let attached: { socket: { destroy(): unknown }; event(name: string): void } | undefined;
+  let offline = false;
+  const asOf = () => ({ mode_revision: 1, policy_revision: 3, lineage_revision: 2, placement_revision: 1, driver_epoch: record.driver_epoch, read_at_ms: 1 });
+  const view = (ref: string) => {
+    const row = messages.get(ref)!;
+    return { message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: Number(ref.at(-1)) }, from_member_id: "worker", to_member_id: "lead",
+      thread_id: "thread", summary: "Waiting message", body: `Body of ${ref}`, admitted_at_ms: 1,
+      delivery: { delivery_id: ref, state: row.state, outcome_unknown: row.unknown, expires_at_ms: expiry } };
+  };
+  const count = (state: State) => [...messages.values()].filter(row => row.state === state).length;
+  const lapse = () => {
+    for (const row of messages.values()) if (row.state === "dispatching") Object.assign(row, { state: "uncertain", unknown: true });
+    for (const row of intents.values()) if (row.state === "dispatching") Object.assign(row, { state: "uncertain", outcome_unknown: true });
+  };
+  const peer = await fakeKernel({
+    discovery: { versions: ["0.3"] },
+    hello(frame, connection) {
+      if (offline) return connection.socket.destroy();
+      connection.reply({ id: frame.id, result: signedHello(frame.params as Parameters<typeof signedHello>[0], {
+        version: "0.3", capabilities: [...frame.params.capabilities as string[]].sort() }) });
+    },
+    request(frame, connection) {
+      requests.push(frame);
+      const reply = (result: object) => {
+        // The client would treat a wrong result like a lost one, so a mistake in this fixture has to fail by itself.
+        const checked = wireV03[frame.method as keyof typeof wireV03].result.safeParse(result);
+        if (!checked.success) throw new Error(`The fixture answers ${frame.method} wrongly: ${checked.error.message}`);
+        connection.reply({ id: frame.id, result });
+      };
+      const refuse = (code: string, reason?: string) =>
+        connection.reply({ id: frame.id, error: { code, message: "Fixture refusal", ...(reason && { data: { reason } }) } });
+      const driverOnly = /^driver\.(?!attach)|^message/.test(frame.method) && !(frame.method === "message.get" && !frame.params.viewer);
+      if (driverOnly && attached?.socket !== connection.socket) return refuse("conflict", "not_attached");
+      switch (frame.method) {
+        case "swarm.mode.get": return reply({ record, policy_revision: 3, lineage_revision: 2 });
+        case "operation.lookup": return reply({ status: "absent" });
+        case "swarm.status": return reply({ record, policy_revision: 3, lineage_revision: 2, members: [],
+          providers: [{ provider: "claude", occupied: 0, dispatching: count("dispatching"), queued: count("queued"), uncertain: count("uncertain") }],
+          intents: { pending: [...intents.values()].filter(row => row.state === "pending").length, dispatching: 0, uncertain: 0 },
+          attached: attached !== undefined, as_of: asOf() });
+        case "driver.attach": {
+          const generation = Number(frame.params.worker_generation);
+          if (generation < record.worker_generation) return refuse("conflict", "stale_worker");
+          // A new attachment ends every lease of the one it replaces, also while that connection is still open.
+          lapse();
+          record.worker_generation = generation;
+          record.driver_epoch++;
+          const owner = attached = { socket: connection.socket, event: name => connection.reply({ event: name, params: {} }) };
+          connection.socket.once("close", () => {
+            if (attached !== owner) return;
+            lapse();
+            attached = undefined;
+          });
+          return reply({ driver_epoch: record.driver_epoch, mode_revision: 1 });
+        }
+        case "driver.occupancy": return reply({});
+        case "driver.lease": {
+          const next = [...messages].find(([, row]) => row.state === "queued");
+          if (!next) return reply({ leases: [] });
+          const [ref, row] = next;
+          Object.assign(row, { state: "dispatching", epoch: row.epoch + 1, leasedUnder: record.driver_epoch, closed: false });
+          return reply({ leases: [{ delivery_id: ref, lease_epoch: row.epoch, lease_ttl_ms: 120_000, message: view(ref),
+            recipient: { member_id: "lead", session, binding: { kind: "paseo", agent_id: "agent-lead" } } }] });
+        }
+        case "message.get": return reply({ message: view(id("dlv", (frame.params as KernelV03Params<"message.get">).message_id.origin_seq)), as_of: asOf() });
+        case "driver.report": {
+          const { delivery_id, lease_epoch, outcome } = frame.params as KernelV03Params<"driver.report">;
+          const reported = reportDelivery(messages.get(delivery_id)!, lease_epoch, outcome, record.driver_epoch);
+          return "code" in reported ? refuse(reported.code, reported.reason) : reply(reported);
+        }
+        case "driver.reconcile": return reply({ stale_sessions: [],
+          resolved: (frame.params as KernelV03Params<"driver.reconcile">).deliveries.flatMap(entry => {
+            const state = reconcileDelivery(messages.get(entry.delivery_id)!, entry.lease_epoch, entry.evidence);
+            return state ? [{ delivery_id: entry.delivery_id, state }] : [];
+          }) });
+        case "driver.intents": {
+          const next = [...intents.values()].find(row => row.state === "pending");
+          if (next) Object.assign(next, { state: "dispatching", lease_epoch: next.lease_epoch + 1 });
+          return reply({ intents: next ? [next] : [] });
+        }
+        case "intent.list": return reply({ intents: [...intents.values()], as_of: asOf() });
+        case "driver.intent_report": {
+          const { intent_id, lease_epoch, outcome } = frame.params as KernelV03Params<"driver.intent_report">;
+          const reported = reportIntent(intents.get(intent_id)!, lease_epoch, outcome);
+          return "code" in reported ? refuse(reported.code) : reply(reported);
+        }
+        default: throw new Error(`Unexpected request ${frame.method}`);
+      }
+    },
+  });
+
+  const scope = { installation, swarmId, nodeId, projectRef: "project", kernelHome: peer.home };
+  const enrolment = enrolmentFixture(scope);
+  await initializeWorkerGenerations(root, installation);
+  const send = vi.fn<DrainHost["messages"]["send"]>(handedOff);
+  const find = vi.fn<DrainHost["messages"]["find"]>(async () => undefined);
+  const execute = vi.fn<DrainHost["intents"]["execute"]>(async () => ({ kind: "done", evidence: "cleaned" }));
+  const occupancy = vi.fn<DrainHost["occupancy"]>(async () => [{ session, state: "idle" }]);
+  const host: DrainHost = { messages: { verify: async () => true, send, find }, occupancy,
+    intents: { verify: async () => true, execute, lookup: async () => ({ state: "unknown" }) },
+    target: () => ({ policyRevision: 3, placementRevision: 1, projectRef: "project", workspaceRef: "workspace" }) };
+  // Every call is a new plugin process: a higher worker generation and no shared memory.
+  const process = async () => {
+    const worker = (await WorkerGeneration.start(root, enrolment.control()))!;
+    const fence = new FenceStore(root, scope, enrolment.control);
+    const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), enrolment.ports);
+    const log: string[] = [];
+    const connect = vi.fn(async (wake: () => void) => ({ operator: peer.client({ versions: ["0.3"], role: "operator" }),
+      driver: peer.client({ versions: ["0.3"], capabilities: ["lifecycle"], onEvent: wake }) }));
+    const serve = () => managed.serve({ worker, host, connect, now: () => clock.stopped ?? Date.now(), log: line => log.push(line) });
+    onTestFinished(() => managed.stopServing(1_000).then(() => {}));
+    const clock: { stopped?: number } = {};
+    const reached = (state: LoopStatus["state"], reason?: string) => until(() =>
+      expect(managed.loopStatus).toMatchObject({ state, ...(reason && { reason }) }));
+    return { worker, fence, managed, log, connect, clock, serve, reached, pending: () => new EffectGate().pending(fence) };
+  };
+  const first = await process();
+  await first.fence.initialize("kernel_primary", { control: 1, mode: 1, driver: 4, worker: 0, placement: 1, policy: 3, lineage: 2 });
+  return { ...first, process, peer, record, messages, intents, requests, queue, host, send, find, execute, occupancy,
+    states: () => [...messages.values()].map(row => row.state),
+    /** What `delivery.resolve` with `requeue` does. */
+    requeue: (index: number) => Object.assign(messages.get(id("dlv", index))!, { state: "queued", closed: true }),
+    event: () => attached!.event("delivery.available"),
+    disconnect() { attached?.socket.destroy(); },
+    setOffline(value: boolean) { offline = value; } };
+}
+
+it("delivers what is queued, then rests without reading any session until the kernel has news", slow, async () => {
+  const x = await fixture({ count: 2, cleanup: true });
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off"]));
+  expect(x.execute).toHaveBeenCalledTimes(1);
+  await x.reached("running");
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const [reads, asked] = [x.occupancy.mock.calls.length, x.requests.length];
+  await new Promise(resolve => setTimeout(resolve, 6_000));
+  expect(x.occupancy).toHaveBeenCalledTimes(reads);
+  // One idle pass is one status request, at most every five seconds.
+  expect(x.requests.slice(asked).map(frame => frame.method).filter(method => method !== "swarm.status")).toEqual([]);
+  expect(x.requests.length - asked).toBeLessThanOrEqual(2);
+  // Now no wait of the loop can end by time any more, so only the event can bring the next message out.
+  x.clock.stopped = Date.now();
+  x.queue(3);
+  x.event();
+  await until(() => expect(x.states()[2]).toBe("handed_off"));
+  expect(x.log).toEqual([expect.stringContaining("connecting"), expect.stringContaining("running")]);
+});
+
+it("waits while the kernel is away, says so once, and goes on after it returns", slow, async () => {
+  const x = await fixture();
+  x.serve();
+  await x.reached("running");
+  x.setOffline(true);
+  x.queue(1);
+  x.disconnect();
+  await x.reached("waiting");
+  expect(x.send).not.toHaveBeenCalled();
+  const attempts = x.connect.mock.calls.length;
+  await until(() => expect(x.connect.mock.calls.length).toBeGreaterThan(attempts + 1));
+  expect(x.managed.loopStatus).toMatchObject({ state: "waiting", reason: "kernel_unavailable", since: expect.any(Number) });
+  x.setOffline(false);
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  expect(x.log.filter(line => line.includes("(kernel_unavailable)"))).toHaveLength(1);
+  expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it("goes on after one unclear message, and sends it again only after the human's requeue", slow, async () => {
+  const x = await fixture({ count: 2 });
+  x.send.mockRejectedValueOnce(new Error("The daemon connection closed."));
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["uncertain", "handed_off"]));
+  expect(x.send).toHaveBeenCalledTimes(2);
+  x.requeue(1);
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off"]));
+  expect(x.send.mock.calls.map(([command]) => command.delivery_id)).toEqual([id("dlv", 1), id("dlv", 2), id("dlv", 1)]);
+  expect(x.messages.get(id("dlv", 1))).toMatchObject({ epoch: 2 });
+});
+
+it("lets go of an arrival whose requeue ran out of time before a reconnect, and delivers the next message", slow, async () => {
+  const x = await fixture({ count: 1 });
+  x.send.mockRejectedValueOnce(new Error("The daemon connection closed."));
+  x.find.mockRejectedValue(new Error("offline"));
+  x.serve();
+  await x.reached("blocked");
+  await x.managed.stopServing(5_000);
+  expect(await x.pending()).toMatchObject({ claimId: id("dlv", 1) });
+
+  // The kernel still shows the message as uncertain, but takes no evidence for the old lease any more.
+  Object.assign(x.messages.get(id("dlv", 1))!, { state: "uncertain", closed: true });
+  x.messages.set(id("dlv", 2), { state: "queued", unknown: false, epoch: 0 });
+  x.find.mockReset().mockResolvedValue("timeline");
+  const before = x.requests.length;
+  const next = await x.process();
+  next.serve();
+  await until(() => expect(x.states()).toEqual(["uncertain", "handed_off"]));
+  await until(async () => expect(await x.pending()).toBeUndefined());
+  const asked = x.requests.slice(before).map(frame => frame.method);
+  // One connection and one offer of the evidence were enough.
+  expect([asked.filter(method => method === "driver.attach").length, asked.filter(method => method === "driver.reconcile").length]).toEqual([1, 1]);
+  expect(x.send.mock.calls.map(([command]) => command.delivery_id)).toEqual([id("dlv", 1), id("dlv", 2)]);
+});
+
+it("looks again before it repeats a requeued message: an earlier arrival counts, and a failed look sends nothing", slow, async () => {
+  const x = await fixture({ count: 1 });
+  x.send.mockRejectedValueOnce(new Error("The daemon connection closed."));
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["uncertain"]));
+  await x.reached("running");
+  const looks = x.find.mock.calls.length;
+  x.find.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce("timeline");
+  x.requeue(1);
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  expect(x.find).toHaveBeenCalledTimes(looks + 2);
+  expect(x.send).toHaveBeenCalledTimes(1);
+  // The failed look gave the message back, so a later lease could try again.
+  expect(x.requests.filter(frame => frame.method === "driver.report").map(frame => frame.params.outcome).slice(-2))
+    .toEqual([{ kind: "refused", retryable: true, reason: "not_attempted" }, { kind: "handed_off" }]);
+  // The marker goes only after the kernel has answered the report.
+  await until(async () => expect(await x.pending()).toBeUndefined());
+});
+
+it("stops at an intent with an unknown outcome and keeps the reason", slow, async () => {
+  const x = await fixture({ count: 1, cleanup: true });
+  x.execute.mockResolvedValue({ kind: "unknown" });
+  x.serve();
+  await x.reached("blocked");
+  await until(() => expect(x.connect.mock.calls.length).toBeGreaterThan(1));
+  // The new connection finds the marker of the first attempt and stops there.
+  await until(() => expect(x.managed.loopStatus).toMatchObject({ state: "blocked", reason: "pending_effect" }));
+  expect(x.execute).toHaveBeenCalledTimes(1);
+  expect(x.send).not.toHaveBeenCalled();
+});
+
+it("waits longer after every refusal, without holding up the other kind of work", slow, async () => {
+  const x = await fixture({ count: 1, cleanup: true });
+  const at: number[] = [];
+  x.send.mockImplementation(async () => {
+    at.push(Date.now());
+    return { kind: "refused", reason: "recipient_queue_full", retryable: true, evidence: "nothing_sent" };
+  });
+  x.serve();
+  await until(() => expect(at.length).toBe(3));
+  expect(x.managed.loopStatus).toMatchObject({ state: "waiting", reason: "recipient_queue_full" });
+  expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(950);
+  expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(1_950);
+  expect([...x.intents.values()].map(row => row.state)).toEqual(["done"]);
+  x.send.mockImplementation(handedOff);
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  await x.reached("running");
+});
+
+it("leaves a running native call at the limit, and the next worker settles it without a second send", slow, async () => {
+  const x = await fixture({ count: 1 });
+  const entered = deferred(), leave = deferred();
+  x.send.mockImplementationOnce(async () => { entered.resolve(); await leave.promise; return handedOff(); });
+  x.serve();
+  await entered.promise;
+  // The native call cannot end before `leave`, so only the limit can end this wait.
+  await expect(x.managed.stopServing(200)).resolves.toBe(false);
+  expect(await x.pending()).toMatchObject({ claimId: id("dlv", 1), workerGeneration: x.worker.number });
+  const next = await x.process();
+  next.serve();
+  await until(() => expect(x.states()).toEqual(["uncertain"]));
+  await next.reached("running");
+  expect(await x.pending()).toBeUndefined();
+  leave.resolve();
+  await until(() => expect(x.managed.loopStatus).toMatchObject({ state: "stopped" }));
+  expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it("gives the Swarm up for good once a newer worker has it", slow, async () => {
+  const x = await fixture();
+  x.serve();
+  await x.reached("running");
+  const next = await x.process();
+  next.serve();
+  await next.reached("running");
+  await x.reached("blocked", "stale_worker");
+  const attempts = x.connect.mock.calls.length;
+  x.queue(1);
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  await new Promise(resolve => setTimeout(resolve, 2_500));
+  expect(x.connect).toHaveBeenCalledTimes(attempts);
+  expect(x.record.worker_generation).toBe(next.worker.number);
+});
+
+it("keeps a hand-back, a drain and a Reset out until the loop has ended and no Driver is attached", slow, async () => {
+  const x = await fixture();
+  const operator = await x.peer.client({ versions: ["0.3"], role: "operator" }).openV03();
+  x.serve();
+  await x.reached("running");
+  await expect(x.managed.drain(operator, x.peer.client({ versions: ["0.3"] }), x.worker, 1, x.host)).rejects.toMatchObject({ reason: "driver_loop_running" });
+  await expect(x.managed.reset(operator, operator, x.worker, "lead", {} as never)).rejects.toMatchObject({ reason: "driver_loop_running" });
+  await x.managed.quiesce(operator, 5_000);
+  expect(x.managed.serving).toBe(false);
+  expect((await operator.request("swarm.status", { swarm_id: swarmId })).attached).toBe(false);
+});
+
+it("opens no connection for a Swarm whose fence is not stable", slow, async () => {
+  const x = await fixture({ count: 1 });
+  const operatorId = "op_" + suffix;
+  await x.fence.advance(1, { phase: "requested", operatorId, plan: { operationId: "hand-back", target: "shadow",
+    expected: { control: 1, mode: 1, driver: 4, worker: 0, placement: 1, policy: 3, lineage: 2 }, approvalExpiresAt: Date.now() + 60_000,
+    paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest } });
+  x.serve();
+  await x.reached("blocked", "fence_changed");
+  expect(x.connect).not.toHaveBeenCalled();
+  expect(x.requests).toEqual([]);
+});

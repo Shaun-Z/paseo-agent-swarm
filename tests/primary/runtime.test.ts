@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
+import { DriverLoop } from "../../server/primary/driver-loop";
 import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
@@ -111,6 +112,7 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
   it("keeps a healthy protected route closed before it resolves a native target or reads Driver credentials", async () => {
     const x = await fixture("primary");
     const resolveResetHost = vi.fn(async () => { throw new Error("The disabled route resolved a native target."); });
+    const loop = vi.spyOn(DriverLoop.prototype, "start");
     const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: {
       ...x.values, driverTokenPath: join(x.home, "absent-driver.token"),
     } }) }, x.paths, x.storage, resolveResetHost);
@@ -120,6 +122,9 @@ describe("Reset authority preflight", { timeout: 15_000 }, () => {
     await expect(runtime.withHandback(x.key, x.f.ctx.paseo, plan)).rejects.toMatchObject({ reason: "transition_not_wired" });
     expect(resolveResetHost).not.toHaveBeenCalled();
     expect(plan).not.toHaveBeenCalled();
+    // No Driver connection and no loop, even though this Swarm is recorded as switched.
+    expect(loop).not.toHaveBeenCalled();
+    expect(x.request.mock.calls.map(([method]) => method).filter(method => method.startsWith("driver."))).toEqual([]);
     expect(x.open).toHaveBeenCalledOnce();
     expect(x.f.creates).toEqual([]);
     expect(x.f.sends).toEqual([]);

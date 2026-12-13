@@ -1,7 +1,8 @@
 import type { KernelClient, KernelV03Connection } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, sessionBindingKey } from "./attachment";
 import { ContentBundles, contentDigest } from "./content-bundles";
-import { drainManifest, type DrainHost } from "./drain";
+import { assertDetached, drainManifest, type DrainHost } from "./drain";
+import { DriverLoop, type DriverLoopInput } from "./driver-loop";
 import type { EffectGate } from "./effect-gate";
 import type { EnrolmentPorts } from "./enrolment";
 import type { FenceStore } from "./fence-store";
@@ -20,18 +21,43 @@ export type ResetHost = {
 export class ManagedPrimary {
   #resetting = false;
   #draining = false;
+  #loop?: DriverLoop;
   readonly transition: PrimaryTransition;
   readonly #retention: JournalRetention;
 
   constructor(private readonly fence: FenceStore, private readonly gate: EffectGate, enrolment?: EnrolmentPorts) {
-    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting && !this.#draining, enrolment);
+    this.transition = new PrimaryTransition(fence, gate, () => !this.#resetting && !this.#draining && !this.serving, enrolment);
     this.#retention = new JournalRetention(gate);
+  }
+
+  get serving() { return !!this.#loop && this.#loop.status.state !== "stopped"; }
+
+  get loopStatus() { return this.#loop?.status; }
+
+  /** Start the daily work of a switched Swarm. Nothing calls this before activation. */
+  serve(input: Omit<DriverLoopInput, "fence" | "gate">) {
+    if (this.serving) return;
+    if (this.#resetting || this.#draining) throw new EffectsBlocked(this.#draining ? "drain_in_progress" : "reset_in_progress");
+    this.#loop = new DriverLoop({ ...input, fence: this.fence, gate: this.gate });
+    this.#loop.start();
+  }
+
+  wake() { this.#loop?.wake(); }
+
+  /** For the plugin's cleanup: never longer than the limit, and without proof. */
+  async stopServing(limitMs: number) { return await this.#loop?.stop(limitMs) ?? true; }
+
+  /** Before a hand-back or a Reset: the loop has ended, and the kernel shows no attached Driver. */
+  async quiesce(operator: KernelV03Connection, limitMs: number) {
+    if (!await this.stopServing(limitMs)) throw new EffectsBlocked("driver_not_quiesced");
+    await assertDetached(operator, this.fence.scope.swarmId);
   }
 
   async reset(operator: KernelV03Connection, driver: KernelV03Connection, worker: WorkerGeneration,
     memberId: string, host: ResetHost) {
     if (this.#resetting) throw new EffectsBlocked("reset_in_progress");
     if (this.#draining) throw new EffectsBlocked("drain_in_progress");
+    if (this.serving) throw new EffectsBlocked("driver_loop_running");
     this.#resetting = true;
     try { return await this.#reset(operator, driver, worker, memberId, host); }
     finally { this.#resetting = false; }
@@ -41,6 +67,7 @@ export class ManagedPrimary {
   async drain(operator: KernelV03Connection, driver: Pick<KernelClient, "openV03" | "close">, worker: WorkerGeneration,
     revision: number, host: DrainHost) {
     if (this.#resetting || this.#draining) throw new EffectsBlocked(this.#draining ? "drain_in_progress" : "reset_in_progress");
+    if (this.serving) throw new EffectsBlocked("driver_loop_running");
     this.#draining = true;
     try { return await drainManifest({ fence: this.fence, gate: this.gate, operator, driver, worker, revision, host }); }
     finally { this.#draining = false; }

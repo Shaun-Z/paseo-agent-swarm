@@ -8,6 +8,7 @@ import { finalizerName, releaseReceipt } from "./effect-release";
 import type { EffectGate, EffectMarker } from "./effect-gate";
 import type { FenceStore } from "./fence-store";
 import { endedWithoutBind, readCompletionReceipt } from "./intent-executor";
+import { readDelivery } from "./message-executor";
 import { archivedByMirror } from "./mirror-record";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -98,6 +99,11 @@ async function settledNatively(fence: FenceStore, key: string, marker: EffectMar
 }
 
 async function verifiedSettled(connection: KernelV03Connection, marker: EffectMarker, outcome: string) {
+  // A record without its message has only the proof of a kernel operation, which is checked below.
+  if (marker.kind === "delivery" && marker.message) {
+    // An uncertain message keeps its record.
+    return ["handed_off", "failed", "expired", "pruned"].includes(await readDelivery(connection, marker) ?? "");
+  }
   if (marker.kind === "intent") {
     const seen = new Set<string>();
     let settled = false;

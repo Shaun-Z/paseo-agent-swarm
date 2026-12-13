@@ -1,9 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { KernelClient, KernelV03Connection, KernelV03Params } from "../kernel-client";
+import { KernelClientError, type KernelClient, type KernelV03Connection, type KernelV03Params } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
 import { DrainPermit } from "./drain-permit";
 import type { EffectGate } from "./effect-gate";
+import { runEffect } from "./effect-step";
 import type { FenceStore } from "./fence-store";
 import type { WorkerGeneration } from "./generation";
 import { IntentExecutor, type Intent, type IntentTarget, type NativeIntentAdapter } from "./intent-executor";
@@ -80,9 +81,14 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
   attachment: DriverAttachment, connection: KernelV03Connection, reasons: Map<string, string>): Promise<Outcome> {
   const messages = new MessageExecutor(fence, gate, host.messages);
   const intents = new IntentExecutor(fence, gate, new ContentBundles(fence.root), host.intents, host.target);
-  const recover = async () => await intents.recover(connection) || await messages.recover(attachment, operator, permit);
-  if (!await recover()) {
-    return { state: "blocked", reason: "pending_effect" };
+  const recover = async () => await intents.recover(connection) || await messages.recover(attachment, operator) ||
+    await messages.settleUnknown(attachment, operator);
+  try {
+    if (!await recover()) return { state: "blocked", reason: "pending_effect" };
+  } catch (error) {
+    if (error instanceof KernelClientError) throw error;
+    // The native side cannot be read now. The marker stays, and a later drain looks again.
+    return { state: "blocked", reason: error instanceof EffectsBlocked ? error.reason : "pending_effect" };
   }
   const refusals = { intent: 0, message: 0 };
   let reason = "";
@@ -92,26 +98,22 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
     let progressed = false;
     for (const kind of ["intent", "message"] as const) {
       if (refusals[kind] >= maximumRefusals) continue;
-      const done = kind === "intent" ? await intents.runNext(attachment, permit) : await messages.runNext(attachment, permit);
-      if (done.state === "idle") continue;
-      const itemRef = "deliveryId" in done ? done.deliveryId : "intentId" in done ? done.intentId : undefined;
-      if (itemRef && done.reason) reasons.set(itemRef, done.reason);
-      if (done.state === "paused") {
-        reason = done.reason ?? "effect_paused";
-        if (attachment.signal.aborted) return { state: "blocked", reason };
-        if (await gate.pending(fence)) {
-          // The kernel may have closed the claim while its effect ran, for example after a termination. Nothing is repeated.
-          if (!await recover().catch(() => false)) return { state: "blocked", reason };
-          if (itemRef) reasons.delete(itemRef);
-          // Count it, or a claim that the kernel offers again after every recovery would keep this loop busy.
-          refusals[kind]++;
-          progressed = true;
-          continue;
-        }
+      const step = await runEffect(kind === "intent" ? intents : messages, { fence, gate, attachment, permit, recover });
+      if (step.state === "idle") continue;
+      const { itemRef } = step;
+      if (itemRef && step.reason) reasons.set(itemRef, step.reason);
+      if (step.state === "blocked") return { state: "blocked", reason: step.reason };
+      if (step.state === "paused") {
+        reason = step.reason;
         refusals[kind]++;
         continue;
       }
-      refusals[kind] = 0;
+      if (step.state === "recovered") {
+        reason = step.reason;
+        if (itemRef) reasons.delete(itemRef);
+        // Count it, or a claim that the kernel offers again after every recovery would keep this loop busy.
+        refusals[kind]++;
+      } else refusals[kind] = 0;
       progressed = true;
     }
     if (progressed) continue;
@@ -124,7 +126,7 @@ async function run({ fence, gate, operator, host, now = Date.now, wait = delay }
 }
 
 /** Closing the socket is not proof. The kernel must report that no Driver is attached. */
-async function assertDetached(operator: KernelV03Connection, swarmId: string, wait: NonNullable<Input["wait"]> = delay) {
+export async function assertDetached(operator: KernelV03Connection, swarmId: string, wait: NonNullable<Input["wait"]> = delay) {
   for (let waited = 0; ; waited += 50) {
     const { attached, record } = await operator.request("swarm.status", { swarm_id: swarmId });
     if (!attached) return record;

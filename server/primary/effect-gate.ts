@@ -19,6 +19,8 @@ const claimRecord = z.strictObject({
     method: z.string().regex(/^[a-z][a-z0-9_.]{0,63}$/),
     paramsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   }).optional(),
+  /** The kernel's message behind a delivery. Its state cannot be read by delivery ID. */
+  message: z.strictObject({ origin_node: ref, origin_seq: number.min(1) }).optional(),
 });
 const marker = claimRecord.extend({
   status: z.literal("may_have_run"), journalId: z.uuid(), swarmId: ref, workerGeneration: number.min(1),
@@ -34,6 +36,8 @@ type ResultRecord = z.infer<typeof resultRecord>;
 
 export type NativeResult<T> =
   | { outcome: "accepted" | "refused"; value: T; evidence: string }
+  /** Nothing was sent, and the kernel may offer the work again. */
+  | { outcome: "not_attempted"; value: T }
   | { outcome: "unknown"; value: T };
 
 const journalName = (operationId: string) => `effect-${createHash("sha256").update(operationId).digest("hex")}.json`;
@@ -46,6 +50,8 @@ const resolution = z.discriminatedUnion("source", [
     source: z.literal("operator"), disposition: z.enum(["uncertain", "abandoned"]), actor: ref,
     approvalId: z.uuid(), reason: ref,
   }),
+  /** Only for a delivery: the kernel holds the doubt, so the marker need not stop the Swarm any longer. */
+  z.strictObject({ source: z.literal("kernel"), disposition: z.literal("uncertain"), evidence: ref }),
 ]);
 export type EffectResolution = z.input<typeof resolution>;
 const resolutionRecord = z.strictObject({ marker, decision: resolution, at: number });
@@ -121,8 +127,17 @@ export class EffectGate {
   }
 
   /** Settlement can retire a pending effect without replaying its native call. */
-  async resolvePending(fence: FenceStore, expectedId: string,
-    decide: (pending: Readonly<EffectMarker>) => Promise<EffectResolution | undefined>) {
+  resolvePending(fence: FenceStore, expectedId: string, decide: (pending: Readonly<EffectMarker>) => Promise<EffectResolution | undefined>) {
+    return this.#resolve(fence, expectedId, decide, true);
+  }
+
+  /** Save a decision and keep the marker. `resumeResolution` releases it. */
+  decidePending(fence: FenceStore, expectedId: string, decide: (pending: Readonly<EffectMarker>) => Promise<EffectResolution | undefined>) {
+    return this.#resolve(fence, expectedId, decide, false);
+  }
+
+  async #resolve(fence: FenceStore, expectedId: string,
+    decide: (pending: Readonly<EffectMarker>) => Promise<EffectResolution | undefined>, finish: boolean) {
     return this.withSwarms([fence.scope.swarmId], async () => {
       fence.controlRevision();
       const pending = await this.pending(fence);
@@ -135,21 +150,20 @@ export class EffectGate {
       fence.controlRevision();
       const name = `resolution-${pending.journalId}.json`;
       await privateWrite(join(fence.directory, name), JSON.stringify({ marker: pending, decision, at: this.now() }), false);
-      return this.#finishResolution(fence, pending, decision);
+      return finish ? this.#finishResolution(fence, pending, decision) : true;
     });
   }
 
   /** Resume a spend whose decision reached disk before the journal was released. */
   async resumeResolution(fence: FenceStore, expectedId: string,
-    quiesced: (pending: Readonly<EffectMarker>) => Promise<boolean>, approval?: ApprovedRelease) {
+    quiesced: (pending: Readonly<EffectMarker>, decision: Readonly<z.output<typeof resolution>>) => Promise<boolean>, approval?: ApprovedRelease) {
     return this.withSwarms([fence.scope.swarmId], async () => {
       fence.controlRevision();
       const pending = await this.pending(fence);
       if (!pending || pending.journalId !== expectedId) return false;
       if (await hasReleaseReceipt(fence.directory, pending)) return this.#release(fence, pending, this.recoveryWorker, approval);
-      if (!await quiesced(structuredClone(pending))) return false;
       const saved = await this.#savedResolution(fence, pending);
-      if (!saved) return false;
+      if (!saved || !await quiesced(structuredClone(pending), saved.decision)) return false;
       return this.#finishResolution(fence, pending, saved.decision, approval);
     });
   }
@@ -181,7 +195,7 @@ export class EffectGate {
           throw error;
         });
       if (!saved || JSON.stringify(saved.marker) !== JSON.stringify(pending) ||
-          (saved.result.outcome !== "accepted" && saved.result.outcome !== "refused") ||
+          saved.result.outcome === "unknown" ||
           !await verify(pending, saved.result)) return false;
       fence.controlRevision();
       return this.#release(fence, pending, this.recoveryWorker);
@@ -278,7 +292,8 @@ export class EffectGate {
         throw error;
       }
       // Preserve native evidence even when the socket dies or the report is refused.
-      await save(result.outcome === "unknown" ? { outcome: "unknown" } : { outcome: result.outcome, evidence: result.evidence });
+      await save(result.outcome === "unknown" || result.outcome === "not_attempted" ? { outcome: result.outcome }
+        : { outcome: result.outcome, evidence: result.evidence });
       attachment.assertLive();
       await options.report(result, attachment);
       if (result.outcome !== "unknown") await release();

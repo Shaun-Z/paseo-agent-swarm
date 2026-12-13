@@ -48,7 +48,8 @@ const nativeOutcome = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("unknown") }),
 ]);
 export type NativeIntentOutcome = z.infer<typeof nativeOutcome>;
-type Lookup = { state: "not_attempted" | "unknown" } |
+/** `repeatable`: the earlier attempt may have run, and running it again is proven harmless. Only for `archive` and `cleanup`. */
+type Lookup = { state: "not_attempted" | "repeatable" | "unknown" } |
   { state: "completed"; fingerprint: string; outcome: NativeIntentOutcome };
 
 export interface NativeIntentAdapter {
@@ -95,6 +96,10 @@ function targetKey(target: IntentTarget) {
 
 function bindingIntent(intent: Intent) {
   return intent.kind === "create" || intent.kind === "reset" || intent.kind === "rebind";
+}
+
+function archives(intent: Intent) {
+  return intent.kind === "archive" || intent.kind === "cleanup";
 }
 
 function matchesTarget(intent: Intent, target: IntentTarget) {
@@ -253,7 +258,9 @@ export class IntentExecutor {
             const evidence = await this.adapter.lookup(intent.replay_key);
             if (evidence.state === "completed" && evidence.fingerprint === fingerprint) {
               preparedOutcome = nativeOutcome.parse(evidence.outcome);
-            } else if (evidence.state !== "not_attempted") preparedOutcome = { kind: "unknown" };
+            } else if (evidence.state !== "not_attempted" && !(evidence.state === "repeatable" && archives(intent))) {
+              preparedOutcome = { kind: "unknown" };
+            }
           }
         },
         invoke: async (): Promise<NativeResult<{ outcome: NativeIntentOutcome; completion: Completion }>> => {
