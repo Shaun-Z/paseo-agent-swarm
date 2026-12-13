@@ -12,7 +12,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import { hostClock, readPendingNativeTransition, settlementManifestDigest, type SettlementItem } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
-import { enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
+import { defaultSpawnPolicy, enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const transitionId = "trn_" + suffix;
@@ -97,7 +97,7 @@ async function fixture(fromKernel = false) {
         case "policy.get":
           return reply({ revision: live.policy, digest: fromKernel ? digest : contentDigest(fixtureDefinition), policy_digest: digest, committed_at_ms: 1, policy: {
             format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
-            members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
+            members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 }, spawn_policy: defaultSpawnPolicy,
           } });
         case "driver.attach":
           if (fromKernel) {

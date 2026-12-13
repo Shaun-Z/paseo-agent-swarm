@@ -16,7 +16,7 @@ import { settlementManifestDigest, hostClock } from "../../server/primary/settle
 import { nativeQuietMs, PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import type { Enrolment } from "../../server/shadow/control-store";
 import { fakeKernel, nodeId, signedHello, suffix, swarmId } from "../kernel-client/fake-kernel";
-import { enrolmentFixture, enrolmentRow, fixtureDefinition } from "./enrolment-fixture";
+import { defaultSpawnPolicy, enrolmentFixture, enrolmentRow, fixtureDefinition } from "./enrolment-fixture";
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const digest = "sha256:" + "a".repeat(64);
@@ -39,6 +39,7 @@ type HandbackPage = Extract<KernelV03Result<"swarm.handback.get">, { header: unk
 const policy: HandbackRecord["handback"]["policy"] = {
   format: 1, orchestrator_member_id: "lead", roles: [{ role_id: "lead" }],
   members: [{ member_id: "lead", role_id: "lead", provider: "codex" }], concurrency: { per_provider: {}, expiry_minutes: 60 },
+  spawn_policy: defaultSpawnPolicy,
 };
 
 /** A kernel with one Swarm and real revision arithmetic for both directions. */
@@ -56,6 +57,7 @@ async function kernel(primary: boolean) {
   let changeHandback: ((page: HandbackPage) => void) | undefined;
   let definitionDigest = primary ? digest : contentDigest(fixtureDefinition);
   let policyDigest = digest;
+  let accepted = policy;
   let instance = "inst_" + suffix;
   let lose: { method: string; committed: boolean } | undefined;
   let refuseNext: string | undefined;
@@ -89,7 +91,7 @@ async function kernel(primary: boolean) {
           operations.get(key(String(frame.params.method), frame.params.operation_id)) ?? { status: "absent" } });
         case "policy.get": return connection.reply({ id: frame.id, result: {
           revision: state.policy_revision, digest: definitionDigest, policy_digest: policyDigest, committed_at_ms: 1, policy: imported
-            ? { ...policy, members: [...policy.members, { member_id: imported, role_id: "lead", provider: "codex", parent_member_id: "lead" }] } : policy } });
+            ? { ...accepted, members: [...accepted.members, { member_id: imported, role_id: "lead", provider: "codex", parent_member_id: "lead" }] } : accepted } });
         case "lineage.get": return connection.reply({ id: frame.id, result: { policy_revision: state.policy_revision, lineage_revision: state.lineage_revision,
           members: imported ? [{ member_id: imported, generation: 2, parent_member_id: "lead", provider: "codex", depth: 1, state: "active",
             origin_node: nodeId, admitted_at_ms: 1 }] : [],
@@ -178,6 +180,12 @@ async function kernel(primary: boolean) {
     async restart() {
       instance = "inst_" + suffix.slice(0, -1) + "1";
       await writeFile(peer.file, JSON.stringify({ ...peer.discovery, kernel_instance_id: instance }), { mode: 0o600 });
+    },
+    /** Another baseline was accepted before the switch. */
+    accept(text: string, spawn_policy: typeof policy.spawn_policy) {
+      definitionDigest = contentDigest(text);
+      const { spawn_policy: _previous, ...rest } = policy;
+      accepted = { ...rest, ...(spawn_policy && { spawn_policy }) };
     },
     changeDefinition() { definitionDigest = "sha256:" + "b".repeat(64); },
     /** Stop All commits a narrower policy under the same plugin definition digest (SPEC 14.9). */
@@ -567,6 +575,30 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     await expect(x.advance("begun")).rejects.toMatchObject({ reason: "definition_changed",
       message: expect.stringContaining("Accept a new baseline") });
     expect(x.state.record).not.toHaveProperty("transition");
+  });
+
+  it.each([
+    ["is missing from the accepted baseline", "", undefined, "spawn_policy_outdated", "Accept a new baseline"],
+    ["differs from the accepted baseline", "spawnPolicy: { autoApprove: false }\n", defaultSpawnPolicy, "spawn_policy_outdated", "Accept a new baseline"],
+    ["is above the limits of the kernel", "spawnPolicy: { maxGeneratedMembers: 257, maxDepth: 17 }\n", undefined, "spawn_policy_limit",
+      "spawnPolicy.maxGeneratedMembers is 257, and the kernel allows at most 256; spawnPolicy.maxDepth is 17, and the kernel allows at most 16"],
+  ])("does not begin a cutover when the spawn policy %s", async (_case, settings, accepted, reason, message) => {
+    const x = await fixture();
+    const text = fixtureDefinition + settings;
+    x.accept(text, accepted);
+    x.enrolment.ports.native.definition.mockResolvedValue(text);
+    await expect(x.advance("begun")).rejects.toMatchObject({ reason, message: expect.stringContaining(message) });
+    expect(x.state.record).not.toHaveProperty("transition");
+    expect((await readdir(x.fence.directory)).filter(name => name.startsWith("begin-"))).toEqual([]);
+  });
+
+  it("begins a cutover with the exact limits of the kernel and a spawn rate", async () => {
+    const x = await fixture();
+    const text = `${fixtureDefinition}spawnPolicy: { maxGeneratedMembers: 256, maxDepth: 16, allowedProviders: [pi], rate: { windowMinutes: 5, maxSpawns: 0 } }\n`;
+    x.accept(text, { auto_approve: true, max_generated_members: 256, max_depth: 16, allowed_providers: ["pi"], rate: { window_minutes: 5, max_spawns: 0 } });
+    x.enrolment.ports.native.definition.mockResolvedValue(text);
+    await x.advance("begun");
+    expect(x.state.record).toHaveProperty("transition");
   });
 
   it("refuses a hand-back whose record does not match its receipt, and requires the row writer", async () => {

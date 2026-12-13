@@ -13,7 +13,11 @@ import { finishImportedMembers, saveImportedMembers } from "./generated-sessions
 import { consumeOnlineHandback } from "./online-handback";
 import { readPendingNativeTransition, SettlementLane, type NativeSettlementAdapter, type SettlementItem,
   type SettlementTime } from "./settlement";
+import { canonical, PackageResearchTeamSchema, ResearchTeamSchema } from "../../shared/research-team";
+import { swarmPackageDirectory } from "../../shared/swarm-paths";
 import type { Enrolment } from "../shadow/control-store";
+import { projectSpawnPolicy } from "../shadow/policy";
+import { parseTeamConfig } from "../team-config";
 
 /** The reviewed binding set and operation ID are known before the kernel allocates a transition ID. */
 export function transitionCommitPlanDigest(params: Omit<KernelV03Params<"swarm.mode.commit">, "transition_id">) {
@@ -35,6 +39,27 @@ class DefinitionChanged extends EffectsBlocked {
     super("definition_changed");
     this.message = "The definition changed since the accepted baseline. Accept a new baseline, then start the switch again.";
   }
+}
+
+type AboveLimit = ReturnType<typeof projectSpawnPolicy>["aboveLimit"];
+/** The kernel would refuse or limit spawns differently from this definition. The user repairs it before the switch. */
+export class SpawnPolicyRefused extends EffectsBlocked {
+  constructor(readonly aboveLimit: AboveLimit = []) {
+    super(aboveLimit.length ? "spawn_policy_limit" : "spawn_policy_outdated");
+    this.message = aboveLimit.length
+      ? `The kernel cannot hold these spawn settings: ${aboveLimit.map(({ setting, value, limit }) =>
+        `spawnPolicy.${setting} is ${value}, and the kernel allows at most ${limit}`).join("; ")}. Lower them, accept a new baseline, then start the switch again.`
+      : "The accepted baseline does not contain the current spawn settings. Accept a new baseline, then start the switch again.";
+  }
+}
+
+/** An accepted definition can still lack its spawn settings in the kernel: they are above a limit, or an older plugin sent it. */
+function assertSpawnPolicy(file: string, text: string, accepted: KernelV03Result<"policy.get">["policy"]) {
+  let projected: ReturnType<typeof projectSpawnPolicy>;
+  try { projected = projectSpawnPolicy((swarmPackageDirectory(file) ? PackageResearchTeamSchema : ResearchTeamSchema).parse(parseTeamConfig(file, text))); }
+  catch { throw new EffectsBlocked("native_unverified"); }
+  if (projected.aboveLimit.length) throw new SpawnPolicyRefused(projected.aboveLimit);
+  if (canonical(accepted.spawn_policy ?? null) !== canonical(projected.spawnPolicy)) throw new SpawnPolicyRefused();
 }
 
 /** Compose the host fence, manifest and hand-back checks on the same gate as the Driver. */
@@ -120,11 +145,12 @@ export class PrimaryTransition {
     });
   }
 
-  /** The definition file must still be the exact text whose policy the kernel holds. */
+  /** The definition file must still be the exact text whose policy the kernel holds, including its spawn settings. */
   async #acceptedDefinition(connection: KernelV03Connection, row: Readonly<Enrolment>) {
     const { digest, policy, revision } = await connection.request("policy.get", { swarm_id: this.fence.scope.swarmId });
     const text = await this.#definition(row);
     if (contentDigest(text) !== digest) throw new DefinitionChanged();
+    assertSpawnPolicy(row.definition, text, policy);
     return { policy, revision, text };
   }
 

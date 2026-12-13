@@ -6,7 +6,18 @@ import type { ControlIndex, ControlSnapshot, Enrolment } from "../../server/shad
 import { suffix } from "../kernel-client/fake-kernel";
 
 /** The definition file behind the policy that a fixture kernel holds. */
-export const fixtureDefinition = "version: 2\nid: team\n";
+export const fixtureDefinition = `version: 2
+id: team
+workspace: fixture
+orchestratorMemberId: lead
+roles:
+  - { id: lead, name: Lead }
+members:
+  - { id: lead, roleId: lead, launchSnapshot: { provider: codex, model: big } }
+`;
+/** What the plugin sends for a definition without spawn settings. */
+export const defaultSpawnPolicy = { auto_approve: true, max_generated_members: 6, max_depth: 2,
+  allowed_providers: ["claude", "codex", "antigravity", "antigravity-cli", "pi", "opencode"] };
 export const operatorId = "op_" + suffix;
 const enrolmentKey = "0f1ddc6e-3f0c-4f57-9d7a-5d8d2a0f1c11";
 type Scope = { installation: string; projectRef: string; swarmId: string; nodeId: string };

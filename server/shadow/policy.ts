@@ -2,13 +2,32 @@ import { createHash } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../../shared/research-team";
 import { DEFAULT_EXPIRY_MINUTES } from "../../shared/concurrency-policy";
+import { SpawnPolicySchema } from "../../shared/spawn-policy";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "../generated-layer";
 import { generatedAgentsByReceipt } from "../generated-members";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 
 export const digest = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 
+/** The kernel refuses larger values (SPEC 14.5). The plugin itself has no upper limit for these settings. */
+const kernelSpawnLimits = { maxGeneratedMembers: 256, maxDepth: 16 } as const;
+
+/** The effective spawn settings, written out because the kernel's defaults differ, and those that the kernel cannot hold. */
+export function projectSpawnPolicy(team: Pick<ResearchTeam, "spawnPolicy">) {
+  const settings = SpawnPolicySchema.parse(team.spawnPolicy ?? {});
+  const aboveLimit = (Object.keys(kernelSpawnLimits) as (keyof typeof kernelSpawnLimits)[])
+    .filter(setting => settings[setting] > kernelSpawnLimits[setting])
+    .map(setting => ({ setting, value: settings[setting], limit: kernelSpawnLimits[setting] }));
+  const { rate } = settings;
+  return { aboveLimit, spawnPolicy: {
+    auto_approve: settings.autoApprove, max_generated_members: settings.maxGeneratedMembers, max_depth: settings.maxDepth,
+    allowed_providers: [...new Set(settings.allowedProviders)],
+    ...(rate && { rate: { window_minutes: rate.windowMinutes, max_spawns: rate.maxSpawns } }),
+  } };
+}
+
 export function policyProjection(team: ResearchTeam, parents?: ReadonlyMap<string, string>) {
+  const { aboveLimit, spawnPolicy } = projectSpawnPolicy(team);
   const policy = {
     format: 1,
     orchestrator_member_id: team.orchestratorMemberId,
@@ -25,6 +44,8 @@ export function policyProjection(team: ResearchTeam, parents?: ReadonlyMap<strin
       per_provider: { ...team.concurrency?.perProvider },
       expiry_minutes: team.concurrency?.expiryMinutes ?? DEFAULT_EXPIRY_MINUTES,
     },
+    // Never lower a value silently. Without this part Shadow cannot judge spawns, and a switch to the kernel refuses.
+    ...(!aboveLimit.length && { spawn_policy: spawnPolicy }),
   };
   return { policy, policyDigest: digest(serializeObject(policy, FRAME_MAX, true)) };
 }

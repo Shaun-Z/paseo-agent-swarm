@@ -7,7 +7,7 @@ import { contentDigest } from "../../server/primary/content-bundles";
 import { settlementManifestDigest } from "../../server/primary/settlement";
 import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { runKernelPty } from "../kernel-client/operator-pty";
-import { fixtureDefinition } from "./enrolment-fixture";
+import { defaultSpawnPolicy, fixtureDefinition } from "./enrolment-fixture";
 
 export const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
 export const policy: KernelV03Params<"policy.commit">["policy"] = {
@@ -19,6 +19,7 @@ export const policy: KernelV03Params<"policy.commit">["policy"] = {
     { member_id: "worker", role_id: "member", provider: "claude" },
   ],
   concurrency: { per_provider: {}, expiry_minutes: 30 },
+  spawn_policy: defaultSpawnPolicy,
 };
 export const digest = contentDigest(fixtureDefinition);
 export const placement = { project_ref: "reset-wire-project", workspace_ref: "reset-wire-workspace" };
