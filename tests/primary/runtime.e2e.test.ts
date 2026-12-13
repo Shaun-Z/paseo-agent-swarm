@@ -282,6 +282,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     expect(await decide(item)).toEqual({ state: "decided" });
     await expect(runtime["resumeRun"](x.key, x.paseo, "continue")).resolves.toMatchObject({ state: "returned" });
     expect(x.row()).not.toHaveProperty("primaryFence");
+    expect(x.row()).toMatchObject({ baselineTrusted: false, baselineRevision: 2 });
     // The message stays in doubt, and nobody sends it again.
     x.lose.during = undefined;
     await x.send("After the hand-back");

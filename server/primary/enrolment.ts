@@ -24,6 +24,9 @@ const rowChange = z.strictObject({
   mode: z.enum(["off", "shadow"]).optional(),
   workspaceId: z.string().min(1).max(512).optional(),
   closeWindow: z.literal(true).optional(),
+  /** The kernel's policy revision. A switch raises it, and the next baseline has to name the current one.
+   * The user never approved that policy as the Shadow baseline, so the trust ends with the same write. */
+  baseline: z.strictObject({ revision: number, trusted: z.literal(false) }).optional(),
 });
 /** One predeclared row write. Only the exact predecessor may publish the exact successor. */
 export const rowWrite = z.strictObject({
@@ -55,6 +58,10 @@ function changeRow(row: Readonly<Enrolment>, change: Readonly<RowChange>): Enrol
   if (change.closeWindow) {
     delete next.window;
     delete next.pendingWindow;
+  }
+  if (change.baseline) {
+    next.baselineRevision = change.baseline.revision;
+    next.baselineTrusted = change.baseline.trusted;
   }
   return next;
 }

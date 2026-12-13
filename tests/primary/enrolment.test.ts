@@ -337,6 +337,19 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     await expect(x.ports.writer.publish(x.row().key, failing)).rejects.toThrow("fixture disk failure");
   });
 
+  it("takes over the kernel's policy revision and ends the trust in the old baseline", async () => {
+    const x = enrolmentFixture({ installation, projectRef: "project", swarmId, nodeId });
+    const before = x.row(), { write } = planRowWrite(installation, before, { closeWindow: true, baseline: { revision: 7, trusted: false } });
+    expect(before.baselineTrusted).toBe(true);
+    await x.ports.writer.publish(before.key, write);
+    expect(x.row()).toMatchObject({ baselineRevision: 7, baselineTrusted: false });
+    // A write without it keeps what is there. An older saved write has none.
+    x.edit(row => { row.baselineTrusted = true; });
+    const { write: next } = planRowWrite(installation, x.row(), { mode: "off" });
+    await x.ports.writer.publish(before.key, next);
+    expect(x.row()).toMatchObject({ baselineRevision: 7, baselineTrusted: true });
+  });
+
   it("cuts over a Swarm with earlier local changes while other Swarms edit the index, without writing its row", async () => {
     const x = await fixture();
     const before = structuredClone(x.enrolment.row());

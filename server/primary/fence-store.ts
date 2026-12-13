@@ -521,12 +521,13 @@ export class FenceStore {
 
   /** Declare every row write a hand-back will make before the first one. */
   async declarePublication(expected: number, source: AuthoritySource, verify: VerifyMirror) {
-    const { current } = await this.#verified(expected, source, verify);
+    const { current, authority } = await this.#verified(expected, source, verify);
     const { target } = current.plan;
     if (current.publication || target === "kernel_primary") throw new EffectsBlocked("publication_changed");
     const row = this.#protectedRow();
     const selected = row.mode === target ? undefined : planRowWrite(this.scope.installation, row, { mode: target });
-    const { write: release } = planRowWrite(this.scope.installation, selected?.next ?? row, { primaryFence: false, closeWindow: true });
+    const { write: release } = planRowWrite(this.scope.installation, selected?.next ?? row,
+      { primaryFence: false, closeWindow: true, baseline: { revision: authority.policy_revision, trusted: false } });
     const next: Reconciling = { ...current, revision: expected + 1,
       publication: { ...(selected && { select: selected.write }), release } };
     await this.#next(next, expected);

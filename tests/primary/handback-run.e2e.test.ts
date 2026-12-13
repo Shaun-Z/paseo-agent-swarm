@@ -274,8 +274,22 @@ describe.skipIf(!binary)("the run back to Paseo with the real kernel", { timeout
     const [, , record] = x.enrolment.ports.mirror.apply.mock.calls.at(-1) as unknown as [unknown, unknown, { handback: { deliveries: object[] } }];
     expect(record.handback.deliveries).toHaveLength(1);
     await restart();
+    expect(x.enrolment.row()).toMatchObject({ baselineTrusted: false, baselineRevision: (await x.now().request("swarm.mode.get", x.swarm)).policy_revision });
     expect((await x.now().request("swarm.mode.get", x.swarm)).record).toMatchObject({ authority: "native", mode_revision: (await x.local()).revisions.mode });
     await expect(x.again()).resolves.toMatchObject({ state: "switched" });
+  });
+
+  it("takes over the ledger's policy revision without any kernel, also if the policy changed after the switch", async () => {
+    const x = await switched();
+    const { policy_revision } = await x.now().request("swarm.mode.get", x.swarm);
+    const changed = { ...x.swarm, operation_id: "changed-policy", expected_revision: policy_revision, policy, digest: contentDigest("another definition"), plan: [] };
+    await approve(x.fixture, "policy.commit", changed, x.passphrase);
+    await x.now().request("policy.commit", changed);
+    const restart = await downgrade(x, false, false);
+    await expect(offline(x)).resolves.toMatchObject({ state: "returned" });
+    expect(x.enrolment.row()).toMatchObject({ baselineTrusted: false, baselineRevision: policy_revision + 1 });
+    await restart();
+    expect(await x.now().request("swarm.mode.get", x.swarm)).toMatchObject({ policy_revision: policy_revision + 1 });
   });
 
   it.each([0, 5, 20, 60])("finishes after the consume was killed %d ms after its start", async delay => {
@@ -329,5 +343,6 @@ describe.skipIf(!binary)("the run back to Paseo with the real kernel", { timeout
     expect(y.host.close).toHaveBeenCalledOnce();
     await expect(y.back()).resolves.toMatchObject({ state: "returned" });
     expect(y.protectedNow()).toBe(false);
+    expect(y.enrolment.row()).toMatchObject({ baselineTrusted: false, baselineRevision: policy_revision + 1 });
   });
 });
