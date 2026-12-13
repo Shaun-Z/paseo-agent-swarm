@@ -77,8 +77,8 @@ export function FeedMessageRow({
   const { t } = useTranslation(messages);
   const toast = useToast();
 
-  const delivery = message.structured && ["queued", "delivered", "expired", "uncertain"].includes(message.status ?? "")
-    ? t(`concurrency.${message.status as "queued" | "delivered" | "expired" | "uncertain"}`) : undefined;
+  const delivery = message.structured && ["queued", "delivered", "expired", "uncertain", "failed"].includes(message.status ?? "")
+    ? t(`concurrency.${message.status as "queued" | "delivered" | "expired" | "uncertain" | "failed"}`) : undefined;
   const summary = delivery ? `${delivery} · ${message.summary}` : message.summary;
   const isBlocker = message.tags.includes("blocker");
   const isRight = align === "right";

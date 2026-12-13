@@ -10,8 +10,12 @@ import { openMessageOutbox } from "../../server/provider-queue";
 import { prepareShadow } from "../../server/shadow/operator";
 import { shadowPaths } from "../../server/shadow/paths";
 import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
-import { ensureTeamStorage } from "../../server/team-environment";
-import { createTeamSendMessageTool, drainTeamQueue, registerConcurrencyHooks, withMessagingStopped } from "../../server/team-messenger";
+import { ensureTeamStorage, teamSessionEnvironment } from "../../server/team-environment";
+import { KERNEL_MESSAGING_PROMPT } from "../../server/kernel-messages";
+import { KernelClientError } from "../../server/kernel-client";
+import { EffectsBlocked } from "../../server/primary/attachment";
+import type { SwitchedSwarm } from "../../server/primary/switched";
+import { createTeamSendMessageTool, drainTeamQueue, readTeamFeed, registerConcurrencyHooks, withMessagingStopped } from "../../server/team-messenger";
 import { deleteTeam, reconnectTeam, restoreTeam } from "../../server/team-directory";
 import { serializeTeamConfig } from "../../server/team-config";
 import { runtimeFile, type ResearchTeam } from "../../shared/research-team";
@@ -346,5 +350,115 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
     await draining;
     expect(x.f.sends).toEqual([]);
     expect((await x.items())[0]).toMatchObject({ status: "queued" });
+  });
+
+  describe("while the kernel delivers", () => {
+    const own = { seq: 7, deliveryId: "dlv_fixture", threadId: "kernel", fromMemberId: "lead", fromAgentId: "a", toMemberId: "coder-a", toAgentId: "b",
+      summary: "From the kernel", body: "Body", timestamp: 1, deliveryStatus: "queued" as const };
+    async function switched() {
+      const x = await queued();
+      const swarm = {
+        send: vi.fn(async (_message: object) => ({ seq: 8, toAgentId: "agent-coder" })),
+        feed: vi.fn(async (): Promise<object> => ({ live: true, confirmedAt: 5, messages: [own] })),
+        status: vi.fn(async (): Promise<object> => ({ as_of: { read_at_ms: 5 }, providers: [{ provider: "test", occupied: 1, queued: 2, dispatching: 1, uncertain: 0 }] })),
+      };
+      const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined) };
+      const lead = x.f.agents.find(item => item.id === x.agentId)!;
+      const tool = (patch: object = {}) => createTeamSendMessageTool({ projectRoot: x.f.root, projectId: "prj_1", projectName: "Demo", workspaceId: "wks",
+        teamId: x.team.id, teamFile: x.file, senderMemberId: "lead", senderAgentId: lead.id, paseo: x.f.ctx.paseo, kernel,
+        ensureStorage: ensureTeamStorage, ...patch });
+      const input = { toMemberId: "coder-a", threadId: "wait", summary: "Hello", body: "Hello." };
+      const send = (patch: object = {}, scope: object = {}, agentId = lead.id) =>
+        tool(scope).execute({ ...input, ...patch } as never, { agent: { id: agentId, workspaceId: "wks" } } as never);
+      const open = async () => {
+        const opened = await teamSessionEnvironment({ request: { agentId: lead.id, workspaceId: "wks", cwd: x.f.root, provider: lead.provider,
+          purpose: "interactive", reason: "resume", title: "lead", background: false, labels: lead.labels, metadata: {}, tools: [], mcpServers: {},
+          env: {} } } as never, x.f.ctx as never, kernel);
+        return { prompt: (opened as { appendSystemPrompt: string[] }).appendSystemPrompt, request: opened };
+      };
+      // Opened before the switch, with the closure that its session keeps.
+      const before = { tool: tool(), open: await open() };
+      await x.protect();
+      return { ...x, swarm, kernel, lead, send, open, before, input };
+    }
+
+    it("sends only through the kernel, also from a session that opened before the switch", async () => {
+      const x = await switched();
+      const effects = await x.effects();
+      const result = await x.before.tool.execute({ ...x.input, replyTo: "#3", summary: "Two\tparts" } as never,
+        { agent: { id: x.lead.id, workspaceId: "wks" } } as never);
+      expect(result).toMatchObject({ structuredContent: { seq: 8, messageId: "#8", replyTo: "#3", deliveryStatus: "queued" } });
+      expect(x.swarm.send).toHaveBeenCalledExactlyOnceWith({ senderMemberId: "lead", senderAgentId: x.lead.id, toMemberId: "coder-a",
+        thread_id: "wait", summary: "Two parts", body: "Hello.", replyToSeq: 3, key: expect.any(String) });
+      expect(await x.effects()).toEqual(effects);
+    });
+
+    it("still makes every native check of the sender first", async () => {
+      const x = await switched();
+      const other = x.f.agents.find(item => item.labels["paseo-agent-team.member"] === "coder-a")!;
+      expect(await x.send({}, {}, other.id)).toMatchObject({ isError: true });
+      expect(await x.send({}, { senderMemberId: "coder-a" })).toMatchObject({ isError: true });
+      expect(await x.send({ toMemberId: "stranger" })).toMatchObject({ isError: true });
+      expect(await x.send({ toMemberId: "lead" })).toMatchObject({ isError: true });
+      expect(x.swarm.send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [new KernelClientError("forbidden", "x"), /requires a team\.message grant.*was not sent/],
+      [new KernelClientError("conflict", "x", { reason: "transition_in_progress" }), /is switching.*was not sent/],
+      [new KernelClientError("busy", "x"), /Too many messages.*was not sent/],
+      [new KernelClientError("kernel_unavailable", "x"), /cannot be reached.*was not sent/],
+      [new EffectsBlocked("sender_changed"), /does not know this session.*was not sent/],
+      [new EffectsBlocked("outcome_unknown"), /may have it or not\. Do not send it again/],
+    ])("explains %s and never falls back to Paseo", async (error, text) => {
+      const x = await switched();
+      const effects = await x.effects();
+      x.swarm.send.mockRejectedValueOnce(error);
+      expect(await x.send()).toMatchObject({ isError: true, text: expect.stringMatching(text) });
+      expect(await x.effects()).toEqual(effects);
+    });
+
+    it("refuses when the kernel's side cannot be found", async () => {
+      const x = await switched();
+      const effects = await x.effects();
+      const refused = { isError: true, text: expect.stringMatching(/was not sent.*Do not use send_agent_prompt instead/) };
+      x.kernel.switched.mockResolvedValueOnce(undefined);
+      expect(await x.send()).toMatchObject(refused);
+      x.kernel.switched.mockRejectedValueOnce(new Error("fixture"));
+      expect(await x.send()).toMatchObject(refused);
+      expect(await x.effects()).toEqual(effects);
+    });
+
+    it("shows the kernel's messages and counts, and says when it does not answer", async () => {
+      const x = await switched();
+      const effects = await x.effects();
+      const feed = () => readTeamFeed({ workspaceId: "wks" }, x.f.ctx, x.kernel);
+      const read = () => readResearch({ workspaceId: "wks" }, x.f.ctx, x.kernel);
+      expect(await feed()).toMatchObject({ kernel: { state: "connected", confirmedAt: 5 }, messages: [{ summary: "Wait" }, own] });
+      expect(await read()).toMatchObject({ kernel: { state: "connected" }, concurrencyStatus: { available: true, providers: [{ provider: "test", running: 1, queued: 2 }] } });
+
+      x.swarm.feed.mockResolvedValue({ live: false, confirmedAt: 5, messages: [own] });
+      x.swarm.status.mockRejectedValue(new Error("fixture outage"));
+      expect(await feed()).toMatchObject({ kernel: { state: "unavailable", confirmedAt: 5 }, messages: { length: 2 } });
+      expect(await read()).toMatchObject({ kernel: { state: "unavailable" }, concurrencyStatus: { available: false, providers: [] } });
+      x.kernel.switched.mockRejectedValue(new Error("fixture"));
+      expect(await feed()).toMatchObject({ kernel: { state: "unavailable" }, messages: [{ summary: "Wait" }] });
+      expect(await x.effects()).toEqual(effects);
+    });
+
+    it("tells a session that opens now to use only team_send_message, and drops that text after a hand-back", async () => {
+      const x = await switched();
+      const fallback = /Fall back to `send_agent_prompt`/;
+      expect(x.before.open.prompt.join("\n")).toMatch(fallback);
+      const { prompt, request } = await x.open();
+      expect(prompt.at(-1)).toBe(KERNEL_MESSAGING_PROMPT);
+      expect(prompt.join("\n")).not.toMatch(fallback);
+      // The model guide tools refuse now, so nothing may ask for them.
+      expect(x.before.open.prompt.join("\n")).toContain("swarm_propose_model_guide");
+      expect(prompt.join("\n")).not.toContain("swarm_propose_model_guide");
+      await x.protect(false);
+      const again = await teamSessionEnvironment({ request } as never, x.f.ctx as never, x.kernel) as { appendSystemPrompt: string[] };
+      expect(again.appendSystemPrompt).not.toContain(KERNEL_MESSAGING_PROMPT);
+    });
   });
 });

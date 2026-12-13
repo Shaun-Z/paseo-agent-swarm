@@ -1,4 +1,4 @@
-import type { KernelClient, KernelV03Connection } from "../kernel-client";
+import type { KernelClient, KernelV03Connection, KernelV03Params } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, sessionBindingKey } from "./attachment";
 import { ContentBundles, contentDigest } from "./content-bundles";
 import { assertDetached, drainManifest, type DrainHost } from "./drain";
@@ -43,6 +43,12 @@ export class ManagedPrimary {
   }
 
   wake() { this.#loop?.wake(); }
+
+  /** See `DriverLoop.send`. Without a running loop, nothing can reach the kernel. */
+  async send(params: KernelV03Params<"message.send">, limitMs: number) {
+    if (!this.#loop || !this.serving) throw new EffectsBlocked("kernel_unavailable");
+    return this.#loop.send(params, limitMs);
+  }
 
   /** For the plugin's cleanup: never longer than the limit, and without proof. */
   async stopServing(limitMs: number) { return await this.#loop?.stop(limitMs) ?? true; }

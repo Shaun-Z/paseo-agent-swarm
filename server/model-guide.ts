@@ -24,6 +24,7 @@ import { parseTeamConfig, serializeCommentedConfig } from "./team-config";
 import { projectOf, teamFileErrors, type Project } from "./team-directory";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { observeNative, observedEffect } from "./shadow/runtime";
+import { HAND_BACK_FIRST, nativeFence } from "./shadow/native-guard";
 
 export { MODEL_GUIDE_TOOL, PROPOSE_MODEL_GUIDE_TOOL };
 const denied = { isError: true, text: "The current Role requires swarm.propose or paseo.read to read the model guide." };
@@ -152,6 +153,12 @@ async function guideActor(scope: OrchestratorToolScope, project: Project) {
   if (auth) return { team: own.team, chain: auth.chain };
 }
 
+/** The native grants no longer decide for a switched Swarm, and the kernel cannot decide about the model guide yet. */
+async function guideFence(scope: OrchestratorToolScope, project: Project) {
+  const fenced = await nativeFence(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId });
+  return fenced && { isError: true, text: `${fenced.message} ${HAND_BACK_FIRST}` };
+}
+
 export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
   return defineAgentTool({
     name: MODEL_GUIDE_TOOL,
@@ -162,6 +169,8 @@ export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
       try {
         const project = await toolProject(scope, context);
         if (!project) return denied;
+        const fenced = await guideFence(scope, project);
+        if (fenced) return fenced;
         const actor = await guideActor(scope, project);
         const observe = observeNative(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, "model_guide");
         const data = { actor_member_id: scope.senderMemberId, action: "read" };
@@ -192,6 +201,8 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
         const project = await toolProject(scope, context);
         if (!project) return proposalDenied;
         return await withProjectWriteLock(project.root, async () => {
+          const fenced = await guideFence(scope, project);
+          if (fenced) return fenced;
           const observe = observeNative(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, "model_guide");
           const data = { actor_member_id: scope.senderMemberId, action: "propose" };
           const actor = await guideActor(scope, project);

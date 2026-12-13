@@ -15,6 +15,7 @@ import { inOverviewWindow, isDirectedMessage, OverviewRangeSchema, type Overview
 import { USER_PARTICIPANT } from "../shared/team-history";
 import { FeedMessageRow, formatShortTime } from "./FeedMessageRow";
 import { messages } from "./i18n";
+import { KernelNotice } from "./KernelNotice";
 import { StickyAvatarRail, useProviderIcons } from "./MemberAvatar";
 import type { TeamHistorySource, useTeamHistory } from "./useTeamHistory";
 import { TeamHistoryStatus } from "./TeamHistoryStatus";
@@ -97,7 +98,7 @@ export function useTeamFeedMessages(
     });
   }, [orchestratorMemberId, pages, ledgerData?.messages, ledgerData?.events, identities, t]);
 
-  return { merged, loading: ledger.isLoading, updatedAt: Math.max(ledger.dataUpdatedAt, ledger.errorUpdatedAt) };
+  return { merged, kernel: ledgerData?.kernel, loading: ledger.isLoading, updatedAt: Math.max(ledger.dataUpdatedAt, ledger.errorUpdatedAt) };
 }
 
 function dayKeyOf(timestamp: number | null): string {
@@ -1134,6 +1135,7 @@ export function TeamFeedPanel({
           </View>
         ) : null}
 
+        <KernelNotice kernel={source.kernel} color={c.statusWarning} fontSize={11} />
         {(data.errors ?? []).map(err => (
           <Text key={err} style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text>
         ))}

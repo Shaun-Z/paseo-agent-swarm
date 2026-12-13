@@ -23,7 +23,9 @@ import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession }
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
+import { kernelSide, sendThroughKernel } from "./kernel-messages";
 import { assertNoPendingMigration } from "./migration-guard";
+import type { SwitchedSwarms } from "./primary/switched";
 import { assertNativeOwned, nativeFence } from "./shadow/native-guard";
 import { serializeTeamConfig } from "./team-config";
 import { nativeOutcome, observedDefinitionChange, shadowRuntime } from "./shadow/runtime";
@@ -113,6 +115,7 @@ export async function readFeedLedger(projectRoot: string, teamId: string): Promi
 export async function readTeamFeed(
   target: RpcInput<typeof researchFeedRpc>,
   { paseo }: PluginHandlerContext,
+  kernel?: SwitchedSwarms,
 ): Promise<RpcOutput<typeof researchFeedRpc>> {
   const { project, own, workspace } = await researchContext(target, paseo);
   if (!own) return { teamId: null, messages: [] };
@@ -122,6 +125,15 @@ export async function readTeamFeed(
     const scope = { root, projectId: project.id, workspaceId: workspace.id, teamId: own.team.id };
     const outbox = await openMessageOutbox(scope);
     messages.push(...outbox.items.map(item => ({ ...item.message, deliveryStatus: deliveryStatusOf(item) })));
+    const { swarm, unavailable } = await kernelSide(kernel, paseo, { ...scope, definition: own.file });
+    if (swarm || unavailable) {
+      // What Paseo delivered before the switch stays as history. Nothing here may wake the native queue.
+      const feed = await swarm?.feed();
+      messages.push(...feed?.messages ?? []);
+      messages.sort((a, b) => a.seq - b.seq);
+      return { teamId: own.team.id, messages, ...(events.length ? { events } : {}),
+        kernel: { state: feed?.live ? "connected" : "unavailable", ...(feed?.confirmedAt !== undefined && { confirmedAt: feed.confirmedAt }) } };
+    }
     messages.sort((a, b) => a.seq - b.seq);
     if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, paseo);
     nativeOutcome(paseo, scope, "feed", "allow", { source: "available", rows: messages.length,
@@ -165,6 +177,7 @@ type MessengerScope = {
   senderAgentId: string;
   generatedKey?: string;
   paseo: Api;
+  kernel?: SwitchedSwarms;
   ensureStorage: (projectRoot: string, teamId: string) => Promise<Record<string, string>>;
 };
 
@@ -224,7 +237,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
   return defineAgentTool({
     name: TEAM_SEND_MESSAGE_TOOL,
     title: "Send structured swarm message",
-    description: "Send a tracked swarm message with a threadId and summary. Accepted means Paseo queued the message for the recipient, who may still be mid-turn. Queued means the message is waiting for a Swarm provider slot.",
+    description: "Send a tracked swarm message with a threadId and summary. Accepted means Paseo queued the message for the recipient, who may still be mid-turn. Queued means the message is waiting for delivery, for example for a Swarm provider slot.",
     input: ToolInputSchema,
     async execute(input, context) {
       const observer = shadowRuntime(params.paseo)?.observer;
@@ -255,8 +268,10 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const senderError = await checkSender(params, root, own, generated, input.toMemberId, context.agent);
         if (senderError) return { isError: true, text: senderError };
         // A switch takes the feed and outbox locks before it protects the swarm, so this holds until the send ends.
-        const fenced = await nativeFence(params.paseo, { projectId: params.projectId, workspaceId: params.workspaceId, teamId: params.teamId, definition: own.file });
-        if (fenced) {
+        const target = { projectId: params.projectId, workspaceId: params.workspaceId, teamId: params.teamId, definition: own.file };
+        const fenced = await nativeFence(params.paseo, target);
+        const { swarm } = fenced ? await kernelSide(params.kernel, params.paseo, target) : {};
+        if (fenced && !swarm) {
           return { isError: true, text: `${fenced.message} This message was not sent. Send it again later with team_send_message. Do not use send_agent_prompt instead.` };
         }
 
@@ -266,6 +281,15 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         }
         if (!validRecipients.includes(input.toMemberId)) {
           return { isError: true, text: `Unknown swarm member "${input.toMemberId}". Valid recipients: ${validRecipients.join(", ") || "none"}.` };
+        }
+
+        if (swarm) {
+          // The kernel keeps the order and the numbers, so this needs none of the native locks.
+          attributed = true;
+          return { drain: () => sendThroughKernel(swarm, { senderMemberId: params.senderMemberId, senderAgentId: params.senderAgentId,
+            toMemberId: input.toMemberId, thread_id: input.threadId, ...(input.threadTitle && { thread_title: input.threadTitle }),
+            summary: input.summary, body: input.body, ...(input.tag && { tag: input.tag }),
+            ...(input.replyTo && { replyToSeq: Number(input.replyTo.slice(1)) }) }) };
         }
 
         const scope = { ...params, root };

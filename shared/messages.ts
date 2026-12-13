@@ -237,6 +237,9 @@ export const en = {
     delivered: "Accepted by Paseo (may wait for the recipient’s current turn)",
     expired: "Expired",
     uncertain: "Delivery unconfirmed",
+    failed: "Not delivered",
+    kernelUnavailable: "The swarm kernel cannot be reached. Messages sent through it wait or are refused.",
+    kernelConfirmed: "Last confirmed state: {{time}}",
     timeline: "#{{seq}} to {{recipient}} · {{state}}",
   },
   applyWarnings: {
@@ -935,6 +938,9 @@ export const ko: Shape<typeof en> = {
     delivered: "Paseo에서 접수함 (받는 멤버의 현재 턴이 끝날 때까지 기다릴 수 있음)",
     expired: "만료됨",
     uncertain: "전달 확인 안 됨",
+    failed: "전달되지 않음",
+    kernelUnavailable: "스웜 커널에 연결할 수 없습니다. 커널을 통해 보내는 메시지는 대기하거나 거부됩니다.",
+    kernelConfirmed: "마지막으로 확인된 상태: {{time}}",
     timeline: "#{{seq}} → {{recipient}} · {{state}}",
   },
   applyWarnings: {
@@ -1627,6 +1633,9 @@ export const ja: Shape<typeof en> = {
     delivered: "Paseo が受付済み（受信側の現在のターンが終わるまで待つ場合があります）",
     expired: "期限切れ",
     uncertain: "配信未確認",
+    failed: "未配信",
+    kernelUnavailable: "スウォームカーネルに接続できません。カーネル経由のメッセージは待機するか拒否されます。",
+    kernelConfirmed: "最後に確認した状態: {{time}}",
     timeline: "#{{seq}} → {{recipient}} · {{state}}",
   },
   applyWarnings: {
@@ -2319,6 +2328,9 @@ export const zh: Shape<typeof en> = {
     delivered: "Paseo 已接收（可能要等待接收方当前轮次结束）",
     expired: "已过期",
     uncertain: "送达未确认",
+    failed: "未送达",
+    kernelUnavailable: "无法连接 Swarm 内核。经内核发送的消息会等待或被拒绝。",
+    kernelConfirmed: "最后确认的状态：{{time}}",
     timeline: "#{{seq}} 发给 {{recipient}} · {{state}}",
   },
   applyWarnings: {

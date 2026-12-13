@@ -10,6 +10,9 @@ type Api = PluginHandlerContext["paseo"];
 /** Any one of the saved identities is enough: a protected definition stays protected under another Workspace or Team ID. */
 export type NativeTarget = { projectId: string; workspaceId?: string; teamId?: string; definition?: string };
 
+/** For actions that the kernel does not carry out yet. */
+export const HAND_BACK_FIRST = "To do this, hand the swarm back to Paseo first.";
+
 export class NativeFenced extends Error {
   constructor(readonly reason: "primary_fence" | "control_unavailable") {
     super(reason === "primary_fence"
@@ -64,5 +67,7 @@ export async function nativeFence(paseo: Api, target: NativeTarget): Promise<Nat
  */
 export async function assertNativeOwned(paseo: Api, target: NativeTarget) {
   const fenced = await nativeFence(paseo, target);
-  if (fenced) throw fenced;
+  if (!fenced) return;
+  if (fenced.reason === "primary_fence") fenced.message += ` ${HAND_BACK_FIRST}`;
+  throw fenced;
 }

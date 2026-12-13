@@ -31,6 +31,8 @@ import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, swarmPackageDi
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
+import { kernelConcurrency, kernelSide } from "./kernel-messages";
+import type { SwitchedSwarms } from "./primary/switched";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
@@ -210,7 +212,7 @@ export async function dismissResearchHint(input: RpcInput<typeof researchDismiss
     return { hintId };
   });
 }
-export async function readResearch(target: RpcInput<typeof researchReadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchReadRpc>> {
+export async function readResearch(target: RpcInput<typeof researchReadRpc>, { paseo }: PluginHandlerContext, kernel?: SwitchedSwarms): Promise<RpcOutput<typeof researchReadRpc>> {
   const { project, workspaces, workspace, listing, own, resolution } = await researchContext(target, paseo);
   const errors = [...listing.errors];
   let profiles: z.infer<typeof AgentProfileSchema>[] = [];
@@ -230,6 +232,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   let dismissedHints: HintId[] | undefined;
   let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
   let rateStatus: RpcOutput<typeof researchReadRpc>["spawnRateStatus"];
+  let kernelState: RpcOutput<typeof researchReadRpc>["kernel"];
   if (team && workspace && own) {
     try {
       const dismissed = await readHintDismissals(project.root, team.id);
@@ -250,7 +253,9 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       rateStatus = spawnRateStatus(team.spawnPolicy?.rate, history, Date.now());
       effective = generated.team;
       generatedMembers = generated.members;
-      concurrencyStatus = await teamConcurrencyStatus({ root: await realpath(project.root), projectId: project.id,
+      const { swarm, unavailable } = await kernelSide(kernel, paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
+      if (swarm || unavailable) ({ status: concurrencyStatus, kernel: kernelState } = await kernelConcurrency(swarm));
+      else concurrencyStatus = await teamConcurrencyStatus({ root: await realpath(project.root), projectId: project.id,
         workspaceId: workspace.id, teamId: team.id }, paseo, generated, entries.map(entry => entry.agent)).catch(() => ({ available: false, providers: [] }));
     } catch (error) { errors.push(String(error)); }
     const belongs = (agent: Awaited<ReturnType<typeof allAgents>>[number]["agent"]) => {
@@ -300,7 +305,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   return { project, titleConflicts: resolution.titleConflicts, bindingWarnings: resolution.bindingWarnings, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
     ...(dismissedHints?.length ? { dismissedHints } : {}),
     ...(rateStatus ? { spawnRateStatus: rateStatus } : {}),
-    ...(concurrencyStatus ? { concurrencyStatus } : {}) };
+    ...(concurrencyStatus ? { concurrencyStatus } : {}), ...(kernelState ? { kernel: kernelState } : {}) };
 }
 /** Apply using a context read under the caller's Project write lock. */
 export type AppliedPlacement = { member_id: string; agent_ref: string; provider: string; live: boolean };

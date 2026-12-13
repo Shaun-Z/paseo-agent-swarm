@@ -1,0 +1,118 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { StructuredFeedMessage } from "../../shared/team-feed";
+import { KernelClientError, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
+import type { NativeTarget } from "../shadow/native-guard";
+import { EffectsBlocked } from "./attachment";
+import { readSwarmView } from "./paseo-adapter";
+
+type Page = KernelV03Result<"message.list">;
+type Message = Page["messages"][number];
+type CachedPage = { cursor?: string; page: Page };
+type SendParams = KernelV03Params<"message.send">;
+
+/** Finds the kernel's side of a Swarm. Everything outside `server/primary` reaches a switched Swarm through this. */
+export interface SwitchedSwarms {
+  /** Undefined while Paseo serves the Swarm, and while a switch is open. Throws when the host's records cannot say. */
+  switched(paseo: PluginHandlerContext["paseo"], target: NativeTarget): Promise<SwitchedSwarm | undefined>;
+}
+
+export type OutgoingMessage = Pick<SendParams, "thread_id" | "thread_title" | "summary" | "tag" | "body"> & {
+  senderMemberId: string; senderAgentId: string; toMemberId: string; replyToSeq?: number;
+  /** One for each message. A repeated call with the same key returns the first result. */
+  key: string;
+};
+
+const pageSize = 200;
+/** How long a sender waits for a Driver connection, or for the answer after a lost one. */
+const sendLimitMs = 10_000;
+const final = new Set<Message["delivery"]["state"]>(["handed_off", "failed", "expired"]);
+const deliveryStatus = { admitted: "queued", queued: "queued", dispatching: "queued", handed_off: "delivered",
+  uncertain: "uncertain", failed: "failed", expired: "expired" } as const satisfies Record<Message["delivery"]["state"], StructuredFeedMessage["deliveryStatus"]>;
+
+/** The messages, Feed and status of one Swarm that the kernel is in charge of. Nothing here falls back to Paseo. */
+export class SwitchedSwarm {
+  #pages: CachedPage[] = [];
+  #confirmedAt?: number;
+  #reading?: Promise<void>;
+  /** The last known session of each member, also after it has ended. */
+  readonly #agents = new Map<string, string>();
+
+  constructor(private readonly swarmId: string, private readonly nodeId: string, private readonly ports: {
+    reader(): Promise<KernelV03Connection>;
+    bindings: Parameters<typeof readSwarmView>[2];
+    send(params: SendParams, limitMs: number): Promise<KernelV03Result<"message.send">>;
+  }) {}
+
+  async status(params: KernelV03Params<"swarm.status"> = { swarm_id: this.swarmId }) {
+    const status = await (await this.ports.reader()).request("swarm.status", params);
+    if (status.record.authority !== "kernel") throw new EffectsBlocked("authority_changed");
+    return status;
+  }
+
+  /** The kernel decides about grants. This adds that the calling session is the one that the kernel has bound for the member. */
+  async send({ senderMemberId, senderAgentId, toMemberId, replyToSeq, key, ...content }: OutgoingMessage) {
+    const { members } = await this.#view();
+    const sender = members.find(member => member.memberId === senderMemberId);
+    if (!sender?.session || sender.binding?.agentId !== senderAgentId) throw new EffectsBlocked("sender_changed");
+    const recipient = members.find(member => member.memberId === toMemberId);
+    if (!recipient?.session || !recipient.binding) throw new EffectsBlocked("recipient_inactive");
+    const { message_id } = await this.ports.send({ swarm_id: this.swarmId, from: sender.session, to: toMemberId, ...content,
+      ...(replyToSeq !== undefined && { reply_to: { swarm_id: this.swarmId, origin_node: this.nodeId, origin_seq: replyToSeq } }),
+      idempotency_key: key }, sendLimitMs);
+    return { seq: message_id.origin_seq, toAgentId: recipient.binding.agentId };
+  }
+
+  /** The kernel's messages. If it cannot answer, the last confirmed ones with `live: false`. */
+  async feed(): Promise<{ messages: StructuredFeedMessage[]; live: boolean; confirmedAt?: number }> {
+    const live = await (this.#reading ??= this.#refresh().finally(() => { this.#reading = undefined; })).then(() => true, () => false);
+    const agent = (memberId: string) => this.#agents.get(memberId) ?? `kernel:${memberId}`;
+    return { live, ...(this.#confirmedAt !== undefined && { confirmedAt: this.#confirmedAt }),
+      messages: this.#pages.flatMap(({ page }) => page.messages.map(({ message_id, reply_to, delivery, ...message }) => ({
+        seq: message_id.origin_seq, deliveryId: delivery.delivery_id, threadId: message.thread_id,
+        ...(message.thread_title && { threadTitle: message.thread_title }), ...(reply_to && { replyToSeq: reply_to.origin_seq }),
+        fromMemberId: message.from_member_id, fromAgentId: agent(message.from_member_id),
+        toMemberId: message.to_member_id, toAgentId: agent(message.to_member_id),
+        summary: message.summary, body: message.body, ...(message.tag && { tag: message.tag }),
+        timestamp: message.admitted_at_ms, deliveryStatus: deliveryStatus[delivery.state],
+      }))) };
+  }
+
+  async #view() {
+    const view = await readSwarmView(this.swarmId, params => this.status(params), this.ports.bindings);
+    for (const { memberId, binding } of view.members) if (binding) this.#agents.set(memberId, binding.agentId);
+    return view;
+  }
+
+  /** Read only pages that can still change. A full page of finished messages never does. */
+  async #refresh() {
+    await this.status();
+    // The sessions only link a message to its place in a conversation, so the Feed does not depend on them.
+    await this.#view().catch(() => {});
+    const reader = await this.ports.reader();
+    const pages: CachedPage[] = [];
+    let known = this.#pages;
+    let cursor: string | undefined;
+    for (;;) {
+      let page = known[pages.length]?.page;
+      if (!page?.next_cursor || page.messages.some(message => !final.has(message.delivery.state))) {
+        try { page = await reader.request("message.list", { swarm_id: this.swarmId, limit: pageSize, ...(cursor && { cursor }) }); }
+        catch (error) {
+          if (!cursor || !known.length || !(error instanceof KernelClientError) || error.code !== "invalid_params") throw error;
+          // The kernel no longer takes a saved cursor, for example after an update. Start again without any.
+          pages.length = 0;
+          known = [];
+          cursor = undefined;
+          continue;
+        }
+        // A page is also limited by its size, so a changed state can move its end.
+        if (page.next_cursor !== known[pages.length]?.page.next_cursor) known = [];
+      }
+      pages.push({ ...(cursor && { cursor }), page });
+      if (!page.next_cursor) break;
+      if (pages.some(item => item.cursor === page.next_cursor)) throw new EffectsBlocked("message_page_cycle");
+      cursor = page.next_cursor;
+    }
+    this.#pages = pages;
+    this.#confirmedAt = pages.at(-1)!.page.as_of.read_at_ms;
+  }
+}

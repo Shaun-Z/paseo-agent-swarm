@@ -714,4 +714,45 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     await x.route["runTransition"]("handback", { key: x.key }, x.paseo, work);
     expect(work).toHaveBeenCalledOnce();
   });
+
+  it("finds the kernel's side of a switched Swarm only, and reads through one connection", async () => {
+    const x = await loopFixture();
+    const row = { projectId: "prj_1", workspaceId: "wks" };
+    // Behind the activation check, so nothing in production finds it yet.
+    await expect(x.route.switched(x.paseo, row)).resolves.toBeUndefined();
+    const find = (target: object = row) => x.route["findSwitched"](x.paseo, target as never);
+    await expect(find({ projectId: "prj_1", workspaceId: "another" })).resolves.toBeUndefined();
+    const swarm = await find();
+    expect(swarm).toBeDefined();
+    expect(await find()).toBe(swarm);
+    expect(x.open).not.toHaveBeenCalled();
+
+    const record = await x.fence!.read();
+    const digest = `sha256:${hash("plan")}`;
+    await x.fence!.advance(record.revision, { phase: "requested", operatorId: `op_${suffix}`, plan: { operationId: randomUUID(), paramsDigest: digest,
+      target: "shadow", expected: record.revisions, approvalExpiresAt: Date.now() + 60_000, policyDigest: digest,
+      lineageDigest: digest, differencesDigest: digest } });
+    await expect(find()).resolves.toBeUndefined();
+  });
+
+  it("closes the connection for reads after a transition", async () => {
+    const x = await loopFixture();
+    x.request.mockImplementation(async method => (method === "swarm.status" ? { ...x.authority, attached: false } : x.authority) as never);
+    const target = { projectId: "prj_1", workspaceId: "wks" };
+    const swarm = await x.route["findSwitched"](x.paseo, target);
+    await swarm!.status();
+    const opened = x.open.mock.contexts.at(-1) as KernelClient;
+    const close = vi.spyOn(opened, "close");
+    await swarm!.status();
+    expect(close).not.toHaveBeenCalled();
+    await x.route["runTransition"]("handback", { key: x.key }, x.paseo, async () => {});
+    await vi.waitFor(() => expect(close).toHaveBeenCalled());
+    expect(await x.route["findSwitched"](x.paseo, target)).not.toBe(swarm);
+  });
+
+  it("does not guess when the kernel home is missing", async () => {
+    const x = await loopFixture();
+    Reflect.deleteProperty(x.values, "kernelHome");
+    await expect(x.route["findSwitched"](x.paseo, { projectId: "prj_1", workspaceId: "wks" })).rejects.toMatchObject({ reason: "kernel_home_not_configured" });
+  });
 });

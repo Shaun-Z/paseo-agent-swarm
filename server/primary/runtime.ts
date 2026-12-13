@@ -8,6 +8,7 @@ import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Conn
 import { canonicalBytes } from "../kernel-client/handshake";
 import { ControlStore, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
+import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/native-guard";
 import { rejectCheckoutOverlap, shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
@@ -22,6 +23,7 @@ import { ManagedPrimary, type ResetHost } from "./managed";
 import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
 import { unboundSessions } from "./stop";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
+import { SwitchedSwarm, type SwitchedSwarms } from "./switched";
 import type { PrimaryTransition } from "./transition";
 
 type Api = PluginHandlerContext["paseo"];
@@ -118,7 +120,7 @@ async function readPrimaryToken(path: string, checkouts: readonly string[], chec
 }
 
 /** Resolve Reset authority before the native handler can acquire the Project lock. */
-export class PrimaryRuntime {
+export class PrimaryRuntime implements SwitchedSwarms {
   readonly #control?: ControlStore;
   readonly #protectedWorkspaces = new Map<string, Pick<Enrolment, "key" | "modeRevision">>();
   readonly #fences = new Map<string, FenceStore>();
@@ -132,6 +134,9 @@ export class PrimaryRuntime {
   #starting?: Promise<void>;
   #nextStart = 0;
   #stopped = false;
+  readonly #switched = new Map<FenceStore, SwitchedSwarm>();
+  /** One Operator connection for each Swarm, only for reads. */
+  readonly #readers = new Map<FenceStore, Promise<KernelClient>>();
   /** Why a loop did not start, by enrolment key. Each reason is logged once. */
   readonly #refused = new Map<string, string>();
 
@@ -169,6 +174,81 @@ export class PrimaryRuntime {
   async stop() {
     this.#stopped = true;
     await Promise.all([...this.#managed.values()].map(operations => operations.stopServing(stopLimitMs)));
+    for (const reader of this.#readers.values()) void reader.then(client => client.close(), () => {});
+    this.#readers.clear();
+  }
+
+  async switched(paseo: Api, target: NativeTarget) {
+    if (!primaryActivationEnabled || !await nativeFence(paseo, target)) return;
+    return this.findSwitched(paseo, target);
+  }
+
+  private async findSwitched(paseo: Api, target: NativeTarget) {
+    this.#paseo = paseo;
+    const snapshot = await this.#witness();
+    if (snapshot.state === "unavailable" || !this.paths) throw new PrimaryUnavailable("fence_untrusted");
+    const row = snapshot.state === "ready" ? protectedEnrolment(snapshot.index.enrolments, target) : undefined;
+    if (!row) return;
+    if (row.retired) throw new PrimaryUnavailable("fence_untrusted");
+    const settings = await this.settings.read();
+    const kernelHome = settings.status === "ready" ? settings.values.kernelHome : undefined;
+    if (!absolutePath(kernelHome)) throw new PrimaryUnavailable(kernelHome ? "kernel_configuration_invalid" : "kernel_home_not_configured");
+    const fence = this.#fenceFor(this.#ready().installation, row, kernelHome, this.paths);
+    const record = await this.#readFence(fence);
+    if (record.phase !== "stable" || record.mode !== "kernel_primary" || record.release) {
+      this.#forget(row.swarmId);
+      return;
+    }
+    let swarm = this.#switched.get(fence);
+    if (!swarm) {
+      const { key, swarmId, nodeId } = row;
+      const bindings = this.bindings(paseo);
+      swarm = new SwitchedSwarm(swarmId, nodeId, {
+        reader: () => this.#reader(fence, key, paseo),
+        bindings: members => {
+          const current = this.#ready().enrolments.find(item => item.key === key);
+          if (!current) throw new EffectsBlocked("enrolment_changed");
+          return bindings(fence, current, members);
+        },
+        send: async (params, limitMs) => {
+          await this.serveSwitched(paseo);
+          const operations = this.#managed.get(fence);
+          if (!operations) throw new EffectsBlocked("kernel_unavailable");
+          return operations.send(params, limitMs);
+        },
+      });
+      this.#switched.set(fence, swarm);
+    }
+    return swarm;
+  }
+
+  /** Close the connection for reads. If the kernel stays in charge, the next read opens another one. */
+  #forget(swarmId: string) {
+    for (const [fence, opening] of this.#readers) {
+      if (fence.scope.swarmId !== swarmId) continue;
+      this.#readers.delete(fence);
+      void opening.then(client => client.close(), () => {});
+    }
+    for (const fence of this.#switched.keys()) if (fence.scope.swarmId === swarmId) this.#switched.delete(fence);
+  }
+
+  async #reader(fence: FenceStore, key: string, paseo: Api) {
+    let opening = this.#readers.get(fence);
+    if (!opening) {
+      if (this.#stopped) throw new EffectsBlocked("kernel_unavailable");
+      opening = this.#withFence({ key }, paseo, "serve", trusted => this.#client("operator", trusted, paseo)).then(client => {
+        if (!client) throw new EffectsBlocked("fence_changed");
+        return client;
+      });
+      this.#readers.set(fence, opening);
+    }
+    try { return await (await opening).openV03(); }
+    catch (error) {
+      // The next read checks the host and the settings again.
+      if (this.#readers.get(fence) === opening) this.#readers.delete(fence);
+      void opening.then(client => client.close(), () => {});
+      throw error;
+    }
   }
 
   private async serveSwitched(paseo: Api) {
@@ -265,8 +345,13 @@ export class PrimaryRuntime {
   private async runTransition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
     return this.#withFence(target, paseo, purpose, async trusted => {
       const { connection, worker } = trusted;
-      return this.#withoutLoop(trusted, operations => work(operations.transition, connection, async (revision, host) =>
-        operations.drain(connection, await this.#driver(trusted, paseo), worker, revision, host)));
+      try {
+        return await this.#withoutLoop(trusted, operations => work(operations.transition, connection, async (revision, host) =>
+          operations.drain(connection, await this.#driver(trusted, paseo), worker, revision, host)));
+      } finally {
+        // After a hand-back nothing asks for the kernel's side of this Swarm again.
+        this.#forget(trusted.fence.scope.swarmId);
+      }
     });
   }
 
@@ -329,6 +414,27 @@ export class PrimaryRuntime {
     return matches[0];
   }
 
+  #fenceFor(installation: string, { projectId, swarmId, nodeId }: Enrolment, kernelHome: string, paths: ShadowPaths) {
+    const scope = { installation, projectRef: projectId, swarmId, nodeId, kernelHome };
+    const key = JSON.stringify(scope);
+    let fence = this.#fences.get(key);
+    if (!fence) {
+      fence = new FenceStore(paths.control, scope, () => this.#snapshot, Date.now, () => this.#witness());
+      this.#fences.set(key, fence);
+    }
+    return fence;
+  }
+
+  async #readFence(fence: FenceStore) {
+    return fence.read().catch(error => {
+      if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
+      if (error instanceof EffectsBlocked) {
+        throw new PrimaryUnavailable(error.reason === "binding_missing" ? "transition_in_progress" : "revision_mismatch");
+      }
+      throw new PrimaryUnavailable("fence_untrusted");
+    });
+  }
+
   #ready() {
     if (this.#snapshot.state !== "ready") throw new PrimaryUnavailable("fence_untrusted");
     return this.#snapshot.index;
@@ -362,27 +468,15 @@ export class PrimaryRuntime {
     } catch { throw new PrimaryUnavailable("fence_untrusted"); }
     await this.#checkPlatform([this.paths.control]);
 
-    const scope = { installation: snapshot.index.installation, projectRef: row.projectId, swarmId: row.swarmId,
-      nodeId: row.nodeId, kernelHome };
-    const scopeKey = JSON.stringify(scope);
-    let fence = this.#fences.get(scopeKey);
-    if (!fence) {
-      fence = new FenceStore(this.paths.control, scope, () => this.#snapshot, Date.now, () => this.#witness());
-      this.#fences.set(scopeKey, fence);
-    }
+    const fence = this.#fenceFor(snapshot.index.installation, row, kernelHome, this.paths);
+    const { scope } = fence;
     const present = await lstat(fence.directory).then(() => true, error => {
       if (missing(error) && purpose === "cutover") return false;
       throw new PrimaryUnavailable(missing(error) ? "fence_missing" : "fence_untrusted");
     });
     // A transition may need to repair an interrupted publication or inspect a changed row after it connects.
     const switched = purpose === "reset" || purpose === "serve";
-    const record = switched ? await fence.read().catch(error => {
-      if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
-      if (error instanceof EffectsBlocked) {
-        throw new PrimaryUnavailable(error.reason === "binding_missing" ? "transition_in_progress" : "revision_mismatch");
-      }
-      throw new PrimaryUnavailable("fence_untrusted");
-    }) : undefined;
+    const record = switched ? await this.#readFence(fence) : undefined;
     // A protected Swarm that Paseo serves, or one in a transition, has no loop. That is no fault.
     if (purpose === "serve" && record && (record.phase !== "stable" || record.mode !== "kernel_primary" || record.release)) return;
     if (record && record.phase !== "stable") throw new PrimaryUnavailable("transition_in_progress");

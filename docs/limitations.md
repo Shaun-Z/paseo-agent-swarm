@@ -72,6 +72,8 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - The Swarm feed combines structured `feed.jsonl` entries with causal timeline reconstruction for native or historical messages. It may fall back to time-window inference when multiple unrelated tasks run concurrently without `replyTo`/`threadId`.
 - Native sends, human turns and provider subagents bypass the provider concurrency cap.
 - Deferred messages expire after 30 minutes by default, and resume on the next swarm activity or panel refresh after a plugin reload.
+- The Feed has no per-member view. Anyone who can call this plugin's RPCs on the host can read the whole Feed of a swarm. No Swarm tool returns it to an agent, but its ledger `feed.jsonl` is a file in the swarm's state directory, so an agent with file access can read it.
+- The Feed of a swarm has no size limit. Each refresh reads and returns all of its messages, so it becomes slower in a long-running swarm.
 - Timeline-only envelopes retain their display text, and historical deliveries without a matching delivery ID can appear separately from the ledger entry.
 - Structured sends verify the live sender. Uncapped structured sends check existing runtime member bindings and can use unique live session labels during binding recovery, with an Apply reminder.
 - If delivery succeeds and the ledger confirmation cannot be written, the tool reports both outcomes. The recipient's timeline can still supply the message to the feed.

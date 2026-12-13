@@ -11,6 +11,9 @@ import { projectFileInfo, projectImportText, writeProjectFile } from "./project-
 import { teamIgnoreWrite } from "./prompt-storage";
 import { projectOf, projectTeams, teamFileErrors } from "./team-directory";
 import { createTeamSendMessageTool, teamMessengerPrompt } from "./team-messenger";
+import { KERNEL_MESSAGING_PROMPT } from "./kernel-messages";
+import { nativeFence } from "./shadow/native-guard";
+import type { SwitchedSwarms } from "./primary/switched";
 import { workspaceLabel } from "../shared/apply-plan";
 import { resolveTeamWorkspaces } from "./team-workspaces";
 import { resolveTeamStorageRoot } from "./swarm-paths";
@@ -55,7 +58,8 @@ export async function ensureTeamStorage(projectRoot: string, teamId: string) {
 }
 
 /** Refresh plugin-owned env, messenger tool, and launch-only prompt on interactive open. */
-export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext) {
+export async function teamSessionEnvironment({ request }: { request: PluginSessionOpenRequest }, { paseo }: PluginHookContext,
+  kernel?: SwitchedSwarms) {
   if (request.purpose !== "interactive" || !request.workspaceId) return;
   let generatedCodex = false;
   try {
@@ -119,6 +123,7 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       senderAgentId: request.agentId,
       generatedKey: approved?.key,
       paseo,
+      kernel,
       ensureStorage: ensureTeamStorage,
     });
     const isOrchestrator = memberId === team.orchestratorMemberId;
@@ -163,14 +168,17 @@ export async function teamSessionEnvironment({ request }: { request: PluginSessi
       provider: request.provider, generation: placement.placementRevision });
     nativeOutcome(paseo, custody, "agent_open", "allow", { member_id: memberId, agent_ref: request.agentId,
       provider: request.provider, wake_source: "open", placement_known: true });
+    // Every call checks again who is in charge. This only decides what the session reads at its start.
+    const managed = !!await nativeFence(paseo, { ...custody, definition: file });
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
       env: { ...request.env, ...env },
       tools: [...request.tools.filter(existing => !ownedTools.includes(existing.name)), ...(messaging ? [tool] : []), ...guideTools, ...lifecycleTools],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt), ...(applied ? [updatedInstructionsPrompt(applied)] : []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved)] : []),
-        ...(mayProposeGuide ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
-        ...(maySpawn ? [SPAWN_GUIDANCE] : [])],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []).filter(prompt => prompt !== swarmProposalPrompt && prompt !== KERNEL_MESSAGING_PROMPT), ...(applied ? [updatedInstructionsPrompt(applied)] : []), ...(messaging ? [teamMessengerPrompt(team, memberId, !approved && !managed)] : []),
+        ...(mayProposeGuide && !managed ? ["Use swarm_propose_model_guide to propose sourced Project model guide additions for human review when you discover them during a task."] : []),
+        ...(maySpawn && !managed ? [SPAWN_GUIDANCE] : []),
+        ...(managed ? [KERNEL_MESSAGING_PROMPT] : [])],
     };
   } catch (error) {
     if (generatedCodex) throw new Error("The generated Codex sandbox could not be verified.");

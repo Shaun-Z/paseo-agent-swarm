@@ -25,6 +25,7 @@ import { canonical, launchFromProfile, PackageResearchTeamSchema, ResearchIdSche
 import { rolesWithSpawnGrant, SwarmGrantsSchema } from "../shared/swarm-grants";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
+import { KernelNotice } from "./KernelNotice";
 import { OverviewRangeSchema, overviewWindow, summarizeOverview, type OverviewRange } from "../shared/team-overview";
 import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
 import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel, useTeamFeedMessages, type OverviewFeedFilter } from "./TeamFeedPanel";
@@ -621,6 +622,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     <ScrollView onScroll={dismissTipOnScroll} contentContainerStyle={{ padding: surface.layout.compact ? 12 : 20, gap: 14, width: "100%", maxWidth: 980, alignSelf: "center" }}>
     {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
+    <KernelNotice kernel={data.kernel} color={c.statusWarning} />
     {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} colors={c} />}
     {visibleSection === "steward" && proposalWorkspace && <StewardPanel workspaceId={proposalWorkspace} cwd={data.project.root} colors={c}
       onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined} onApplied={stewardApplied} />}

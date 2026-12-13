@@ -89,6 +89,8 @@ export const researchDismissHintRpc = defineRpc({
     }),
   output: z.object({ hintId: HintIdSchema }),
 });
+/** Present only while the swarm kernel is in charge of the Swarm. `confirmedAt` is when the kernel last answered. */
+const KernelStateSchema = z.object({ state: z.enum(["connected", "unavailable"]), confirmedAt: z.number().optional() });
 export const researchReadRpc = defineRpc({ name: "research.read", input: target, output: z.object({
   project: z.object({ id: z.string(), name: z.string(), root: z.string() }), workspace: z.string().nullable(),
   file: z.string().nullable(), team: PackageResearchTeamSchema.nullable(),
@@ -96,6 +98,7 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   bindingWarnings: z.array(z.string()).optional(),
   generatedMembers: z.array(MemberSchema).optional(),
   concurrencyStatus: ConcurrencyStatusSchema.optional(),
+  kernel: KernelStateSchema.optional(),
   spawnRateStatus: SpawnRateStatusSchema.optional(),
   dismissedHints: DismissedHintsSchema.optional(),
   teamIdEditable: z.boolean().optional(),
@@ -128,7 +131,8 @@ export const researchExportRpc = defineRpc({ name: "research.export", input: z.o
 export const researchFeedRpc = defineRpc({
   name: "research.feed",
   input: target,
-  output: z.object({ teamId: z.string().nullable(), messages: z.array(StructuredFeedMessageSchema), events: z.array(GeneratedFeedEventSchema).optional() }),
+  output: z.object({ teamId: z.string().nullable(), messages: z.array(StructuredFeedMessageSchema), events: z.array(GeneratedFeedEventSchema).optional(),
+    kernel: KernelStateSchema.optional() }),
 });
 
 export const teamProjectsRpc = defineRpc({ name: "team.projects", input: z.object({}), output: z.array(z.object({

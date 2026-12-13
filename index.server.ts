@@ -57,11 +57,11 @@ export default function contribute(server: PluginServerContext) {
     shadowRuntime(context.paseo);
     primary.wake(context.paseo);
     void resumeConcurrencyOnOpen(input.request, context.paseo).catch(() => {});
-    return teamSessionEnvironment(input, context);
+    return teamSessionEnvironment(input, context, primary);
   });
   server.handle(researchReadRpc, (input, context) => {
     primary.wake(context.paseo);
-    return readResearch(input, context);
+    return readResearch(input, context, primary);
   });
   server.handle(researchDismissHintRpc, dismissResearchHint);
   server.handle(researchProposalsRpc, readSwarmProposals);
@@ -76,7 +76,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
   server.handle(researchConcurrencySetRpc, setTeamConcurrency);
   server.handle(researchStopGeneratedRpc, stopGenerated);
-  server.handle(researchFeedRpc, readTeamFeed);
+  server.handle(researchFeedRpc, (input, context) => readTeamFeed(input, context, primary));
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, (input, context) => resetResearchMember(input, context, primary));
   server.handle(researchLiveSyncRpc, confirmLiveSync);

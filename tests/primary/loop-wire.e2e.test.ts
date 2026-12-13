@@ -2,11 +2,12 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import type { KernelV03Params } from "../../server/kernel-client";
+import { KernelClientError, type KernelV03Params, type KernelV03Result } from "../../server/kernel-client";
 import type { DrainHost } from "../../server/primary/drain";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { WorkerGeneration } from "../../server/primary/generation";
 import { ManagedPrimary } from "../../server/primary/managed";
+import { SwitchedSwarm } from "../../server/primary/switched";
 import { deferred } from "../fixtures/async";
 import { operatorPtySkipReason } from "../kernel-client/operator-pty";
 import { approve, binary, digest, placement } from "./kernel-fixture";
@@ -34,7 +35,7 @@ const switched = (text?: string, approved?: Parameters<typeof cutover>[1]) => cu
 
 /** The production loop of one plugin process, with a fake native side. */
 function startLoop(x: Cutover, worker: WorkerGeneration, session: Session, send: Send, find: DrainHost["messages"]["find"] = async () => undefined,
-  lifecycle: Partial<Pick<DrainHost, "intents" | "target">> = {}) {
+  lifecycle: Partial<Pick<DrainHost, "intents" | "target">> = {}, openDriver = x.openDriver) {
   const { fence } = x.open();
   const gate = new EffectGate(Date.now, worker);
   const managed = new ManagedPrimary(fence, gate, x.enrolment.ports);
@@ -42,7 +43,7 @@ function startLoop(x: Cutover, worker: WorkerGeneration, session: Session, send:
   host.messages.find = find;
   const lines: string[] = [];
   managed.serve({ worker, host, log: line => { lines.push(line); }, connect: async wake => ({
-    operator: x.kernel.client("operator", x.operatorToken, { versions: ["0.3"] }), driver: x.openDriver(wake) }) });
+    operator: x.kernel.client("operator", x.operatorToken, { versions: ["0.3"] }), driver: openDriver(wake) }) });
   onTestFinished(async () => { await managed.stopServing(1_000); });
   explain.push(async () => lines.join("\n"), async () => {
     const operator = await x.openOperator();
@@ -119,6 +120,66 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
       expect(sent(send)).toEqual(["Queued message 2", "Queued message 1"]);
       expect(old.events.filter(event => event.kind === "sent")).toHaveLength(late);
     }, slow);
+
+  it("carries a member's message and its reply, and shows both with their state", async () => {
+    const x = await switched();
+    const { worker, sessions } = await queueMessages(x, 1);
+    const send = sendSpy();
+    const loop = startLoop(x, worker, sessions.get("worker")!, send);
+    let reader = x.operator;
+    const swarm = new SwitchedSwarm(x.swarm.swarm_id, x.scope.nodeId, { reader: async () => reader,
+      send: (params, limitMs) => loop.managed.send(params, limitMs),
+      bindings: async members => new Map(members.map(({ memberId }) => [memberId, { agentId: `agent-${memberId}`, provider: "claude" }])) });
+    const message = { senderMemberId: "lead", senderAgentId: "agent-lead", toMemberId: "worker", thread_id: "thread", summary: "Through the loop", body: "Hello.", key: "one" };
+    await expect(swarm.send(message)).resolves.toEqual({ seq: 2, toAgentId: "agent-worker" });
+    // The same key is the same message.
+    await expect(swarm.send(message)).resolves.toMatchObject({ seq: 2 });
+    await expect(swarm.send({ ...message, key: "two", summary: "Citing", replyToSeq: 2 })).resolves.toMatchObject({ seq: 3 });
+    await expect(swarm.send({ ...message, key: "three", replyToSeq: 99 })).rejects.toMatchObject({ code: "not_found" });
+    await expect(swarm.send({ ...message, key: "four", senderAgentId: "agent-old" })).rejects.toMatchObject({ reason: "sender_changed" });
+    await until(() => expect(sent(send)).toEqual(["Queued message 1", "Through the loop", "Citing"]));
+    await until(async () => expect((await swarm.feed()).messages.map(item => [item.seq, item.replyToSeq, item.deliveryStatus])).toEqual(
+      [[1, undefined, "delivered"], [2, undefined, "delivered"], [3, 2, "delivered"]]));
+
+    await x.kernel.stop();
+    await expect(swarm.feed()).resolves.toMatchObject({ live: false, messages: { length: 3 } });
+    await x.kernel.start();
+    reader = await x.openOperator();
+    await until(async () => expect(await swarm.feed()).toMatchObject({ live: true, messages: { length: 3 } }));
+  }, slow);
+
+  it("makes one message when the connection is lost after the kernel has taken it", async () => {
+    const x = await switched();
+    const { worker, sessions } = await queueMessages(x, 1);
+    const send = sendSpy();
+    const answers: { seq: number; duplicate: boolean }[] = [];
+    const loop = startLoop(x, worker, sessions.get("worker")!, send, undefined, {}, onEvent => {
+      const client = x.openDriver(onEvent);
+      const open = client.openV03.bind(client);
+      vi.spyOn(client, "openV03").mockImplementation(async () => {
+        const connection = await open();
+        const request: typeof connection.request = async (method, params) => {
+          const result = await connection.request(method, params);
+          if (method !== "message.send") return result;
+          const { message_id, duplicate } = result as KernelV03Result<"message.send">;
+          answers.push({ seq: message_id.origin_seq, duplicate });
+          if (answers.length > 1) return result;
+          // The kernel has stored the message. Its answer never reaches the loop, and the connection really ends.
+          client.close();
+          throw new KernelClientError("kernel_unavailable", "The fixture lost the answer.");
+        };
+        return new Proxy(connection, { get: (target, key) => key === "request" ? request : Reflect.get(target, key, target) });
+      });
+      return client;
+    });
+    await until(() => expect(loop.state()).toBe("running"));
+    await expect(loop.managed.send({ ...x.swarm, from: sessions.get("lead")!, to: "worker", thread_id: "thread", summary: "Once",
+      body: "Hello.", idempotency_key: "once" }, 45_000)).resolves.toMatchObject({ message_id: { origin_seq: 2 }, duplicate: true });
+    expect(answers).toEqual([{ seq: 2, duplicate: false }, { seq: 2, duplicate: true }]);
+    await until(async () => expect(await states(x, 2)).toEqual({ "Queued message 1": "handed_off", Once: "handed_off" }));
+    expect((await x.operator.request("message.list", x.swarm)).messages).toHaveLength(2);
+    expect(sent(send)).toEqual(["Queued message 1", "Once"]);
+  }, slow);
 
   it.each(["killed", "blocked"] as const)("waits while the kernel is %s, then reports the finished send and goes on", async outage => {
     const x = await switched();

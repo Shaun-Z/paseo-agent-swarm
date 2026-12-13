@@ -1,4 +1,4 @@
-import type { KernelClient, KernelV03Connection } from "../kernel-client";
+import type { KernelClient, KernelV03Connection, KernelV03Params } from "../kernel-client";
 import { KernelClientError } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
@@ -25,9 +25,13 @@ export type DriverLoopInput = {
 const idleMs = 5_000;
 const firstRetryMs = 1_000;
 const maximumRetryMs = 30_000;
+const sendRetryMs = 250;
 /** These do not pass with time alone. */
 const blocking = new Set(["pending_effect", "outcome_unknown", "unresolved_effect", "fence_changed", "authority_changed", "stale_worker",
   "invalid_driver_connection", "release_pending", "release_owner_unknown"]);
+
+/** The kernel may have done what was asked, but its answer did not arrive. */
+const unanswered = new Set(["kernel_unavailable", "request_timeout", "protocol_error", "client_closed", "internal"]);
 
 function reasonOf(error: unknown) {
   if (error instanceof EffectsBlocked) return error.reason;
@@ -58,6 +62,8 @@ export class DriverLoop {
   #woken = false;
   #wake?: () => void;
   #close?: () => void;
+  #attachment?: DriverAttachment;
+  readonly #onAttached = new Set<() => void>();
   readonly #now: () => number;
 
   constructor(private readonly input: DriverLoopInput) {
@@ -72,6 +78,49 @@ export class DriverLoop {
     this.#woken = true;
     this.#wake?.();
   };
+
+  /**
+   * Give a member's message to the kernel, which takes it only from the attached connection. After a lost answer this asks
+   * again with the same idempotency key, so it never makes a second message. `outcome_unknown` means that the kernel may have
+   * the message. Every other error means that it does not.
+   */
+  async send(params: KernelV03Params<"message.send">, limitMs: number) {
+    const until = this.#now() + limitMs;
+    let mayHaveIt = false;
+    for (;;) {
+      const attachment = await this.#attached(until);
+      if (!attachment) throw new EffectsBlocked(mayHaveIt ? "outcome_unknown" : "kernel_unavailable");
+      try {
+        const admitted = await attachment.request("message.send", params);
+        this.wake();
+        return admitted;
+      } catch (error) {
+        if (error instanceof KernelClientError && !unanswered.has(error.code)) {
+          // The kernel checks the session, the recipient, the grants and an open switch before it looks for a repeated key
+          // (SPEC §7.1). So a refusal says nothing about an earlier request without an answer.
+          throw mayHaveIt ? new EffectsBlocked("outcome_unknown") : error;
+        }
+        // Also when the attachment was lost: that can happen after the kernel answered.
+        mayHaveIt = true;
+        await new Promise(resolve => setTimeout(resolve, Math.min(sendRetryMs, Math.max(0, until - this.#now()))));
+      }
+    }
+  }
+
+  /** The live attachment, or undefined if there is none before `until`. */
+  async #attached(until: number) {
+    while (!this.#stopping && this.#now() < until) {
+      if (this.#attachment && !this.#attachment.signal.aborted) return this.#attachment;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let attached!: () => void;
+      await new Promise<void>(resolve => {
+        this.#onAttached.add(attached = resolve);
+        timer = setTimeout(resolve, until - this.#now());
+      });
+      clearTimeout(timer);
+      this.#onAttached.delete(attached);
+    }
+  }
 
   start() {
     if (this.#status.state !== "stopped") throw new EffectsBlocked("driver_loop_running");
@@ -157,10 +206,12 @@ export class DriverLoop {
       }
       attachment = await new AttachmentManager(worker, fence.scope.nodeId, async () => driver, undefined, this.#now)
         .attach(fence.scope.swarmId, record.revisions.mode);
+      this.#attachment = attachment;
+      for (const attached of this.#onAttached) attached();
       await this.#serve(attachment, operator, driver, retry);
     } finally {
       close();
-      this.#close = undefined;
+      this.#close = this.#attachment = undefined;
     }
   }
 

@@ -50,6 +50,9 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   let attached: { socket: { destroy(): unknown }; event(name: string): void } | undefined;
   let offline = false;
   let lost: string | undefined;
+  let lostAnswer: string | undefined;
+  const admitted = new Map<unknown, number>();
+  let refusal: readonly [code: string, reason?: string] | undefined;
   const asOf = () => ({ mode_revision: 1, policy_revision: 3, lineage_revision: 2, placement_revision: 1, driver_epoch: record.driver_epoch, read_at_ms: 1 });
   const view = (ref: string) => {
     const row = messages.get(ref)!;
@@ -79,7 +82,9 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
         // The client would treat a wrong result like a lost one, so a mistake in this fixture has to fail by itself.
         const checked = wireV03[frame.method as keyof typeof wireV03].result.safeParse(result);
         if (!checked.success) throw new Error(`The fixture answers ${frame.method} wrongly: ${checked.error.message}`);
-        connection.reply({ id: frame.id, result });
+        if (frame.method !== lostAnswer) return connection.reply({ id: frame.id, result });
+        lostAnswer = undefined;
+        connection.socket.destroy();
       };
       const refuse = (code: string, reason?: string) =>
         connection.reply({ id: frame.id, error: { code, message: "Fixture refusal", ...(reason && { data: { reason } }) } });
@@ -115,6 +120,18 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
           Object.assign(row, { state: "dispatching", epoch: row.epoch + 1, leasedUnder: record.driver_epoch, closed: false });
           return reply({ leases: [{ delivery_id: ref, lease_epoch: row.epoch, lease_ttl_ms: 120_000, message: view(ref),
             recipient: { member_id: "lead", session, binding: { kind: "paseo", agent_id: "agent-lead" } } }] });
+        }
+        case "message.send": {
+          const { idempotency_key, to } = frame.params as KernelV03Params<"message.send">;
+          // Like the kernel, refuse before looking for a repeated key.
+          if (refusal && (to === "stranger" || admitted.has(idempotency_key))) return refuse(...refusal);
+          const duplicate = admitted.has(idempotency_key);
+          if (!duplicate) {
+            admitted.set(idempotency_key, messages.size + 1);
+            queue(messages.size + 1);
+          }
+          return reply({ message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: admitted.get(idempotency_key)! },
+            delivery_id: id("dlv", admitted.get(idempotency_key)!), state: "admitted", duplicate });
         }
         case "message.get": return reply({ message: view(id("dlv", (frame.params as KernelV03Params<"message.get">).message_id.origin_seq)), as_of: asOf() });
         case "driver.report": {
@@ -180,6 +197,8 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   return { ...first, process, peer, record, messages, intents, requests, queue, host, send, find, execute, lookup, ended, occupancy,
     intent: () => intents.get(id("int", 1))!,
     lose(method: string) { lost = method; },
+    loseAnswer(method: string) { lostAnswer = method; },
+    refuseSends(...value: [code: string, reason?: string]) { refusal = value; },
     states: () => [...messages.values()].map(row => row.state),
     /** What `delivery.resolve` with `requeue` does. */
     requeue: (index: number) => Object.assign(messages.get(id("dlv", index))!, { state: "queued", closed: true }),
@@ -420,3 +439,49 @@ it("opens no connection for a Swarm whose fence is not stable", slow, async () =
   expect(x.connect).not.toHaveBeenCalled();
   expect(x.requests).toEqual([]);
 });
+
+const outgoing = (key: string, to = "lead"): KernelV03Params<"message.send"> => ({ swarm_id: swarmId, from: session, to, thread_id: "thread",
+  summary: "From a member", body: "Hello.", idempotency_key: key });
+
+it.each(["lose", "loseAnswer"] as const)("sends a member's message once when the connection breaks (%s)", slow, async how => {
+  const x = await fixture();
+  x.serve();
+  await x.reached("running");
+  x[how]("message.send");
+  await expect(x.managed.send(outgoing("one"), 15_000)).resolves.toMatchObject({ message_id: { origin_seq: 1 } });
+  const asked = x.requests.filter(frame => frame.method === "message.send");
+  expect(asked.map(frame => frame.params.idempotency_key)).toEqual(["one", "one"]);
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  expect(x.send).toHaveBeenCalledTimes(1);
+});
+
+it("says whether the kernel can have a message that was not confirmed", slow, async () => {
+  const x = await fixture();
+  await expect(x.managed.send(outgoing("early"), 300)).rejects.toMatchObject({ reason: "kernel_unavailable" });
+  x.serve();
+  await x.reached("running");
+  x.refuseSends("forbidden");
+  await expect(x.managed.send(outgoing("refused", "stranger"), 5_000)).rejects.toMatchObject({ code: "forbidden" });
+  expect(x.requests.filter(frame => frame.method === "message.send")).toHaveLength(1);
+
+  x.loseAnswer("message.send");
+  x.setOffline(true);
+  await expect(x.managed.send(outgoing("unclear"), 1_500)).rejects.toMatchObject({ reason: "outcome_unknown" });
+  await expect(x.managed.send(outgoing("later"), 300)).rejects.toMatchObject({ reason: "kernel_unavailable" });
+  expect(x.messages.size).toBe(1);
+});
+
+it.each([["forbidden", "not_live"], ["forbidden"], ["not_found"], ["conflict", "transition_in_progress"]] as [string, string?][])(
+  "does not call a message unsent when %s %s follows a lost answer", slow, async (...refusal) => {
+    const x = await fixture();
+    x.serve();
+    await x.reached("running");
+    x.refuseSends(...refusal);
+    // Without a lost answer before it, the same refusal is certain.
+    await expect(x.managed.send(outgoing("refused", "stranger"), 5_000)).rejects.toMatchObject({ code: refusal[0] });
+    x.loseAnswer("message.send");
+    await expect(x.managed.send(outgoing("one"), 15_000)).rejects.toMatchObject({ reason: "outcome_unknown" });
+    expect(x.messages.size).toBe(1);
+    // The refusal ended it, not the time limit.
+    expect(x.requests.filter(frame => frame.params.idempotency_key === "one")).toHaveLength(2);
+  });

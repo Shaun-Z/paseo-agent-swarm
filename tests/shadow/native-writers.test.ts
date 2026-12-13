@@ -67,12 +67,12 @@ const unguardedRpcs: Record<string, string> = {
   "shadow.operator.stages": READ_ONLY,
 };
 const unguardedTools: Record<string, string> = {
-  swarm_model_guide: READ_ONLY,
-  swarm_propose_model_guide: "stores a proposal for the Project model guide",
   swarm_steward_context: READ_ONLY,
   swarm_submit_draft: DRAFT,
   swarm_propose_change: STEWARD,
 };
+/** Reads that a protected swarm refuses, because the kernel cannot decide about their grants yet. */
+const guardedReads = ["swarm_model_guide"];
 const hooksReviewed: Record<string, string> = {
   "agent.open.before": "adds env and tools to a session that is opening; each tool is classified above",
   "agent.turn.after": "runs the guarded delayed reload and outbox (native-guard.test.ts)",
@@ -234,6 +234,10 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
   };
   const guardedTools: Record<string, Case> = {
     team_send_message: async x => () => x.leadTools.get("team_send_message")!({ toMemberId: "coder-a", threadId: "thread", summary: "Hello", body: "Hello." }),
+    swarm_propose_model_guide: async x => () => x.leadTools.get("swarm_propose_model_guide")!({ upserts: [{ modelId: "m", vendor: "Vendor",
+      displayName: "M", routes: [{ provider: "test", model: "m" }], strengths: ["coding"], weaknesses: ["long-context"],
+      costTier: { value: 3, basis: "inferred" }, speedTier: { value: 3, basis: "inferred" },
+      sources: [{ title: "Card", url: "https://example.com/card", publishedAt: "2026-11-01" }], verifiedAt: "2026-11-25" }] }),
     swarm_spawn_member: async x => () => x.spawn("second"),
     swarm_terminate_member: async x => () => x.leadTools.get("swarm_terminate_member")!({ memberId: "helper" }),
   };
@@ -246,13 +250,33 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     expect(sorted(x.hooks.keys())).toEqual(sorted(Object.keys(hooksReviewed)));
 
     const { agentId } = await x.call("research.steward.start", { workspaceId: "wks", launch: { provider: "test", model: "m" } });
-    const classified = sorted(Object.keys(guardedTools), Object.keys(unguardedTools));
+    const classified = sorted(Object.keys(guardedTools), guardedReads, Object.keys(unguardedTools));
     expect(sorted(x.leadTools.keys(), (await x.tools(agentId)).keys())).toEqual(classified);
     // A tool that only some sessions receive still appears in the sources.
     const server = join(__dirname, "../../server");
     const sources = (await readdir(server, { recursive: true })).filter(name => name.endsWith(".ts"));
     const defined = await Promise.all(sources.map(async name => (await readFile(join(server, name), "utf8")).split("defineAgentTool(").length - 1));
     expect(defined.reduce((sum, count) => sum + count, 0)).toBe(classified.length);
+  });
+
+  it.each(guardedReads)("%s answers again after the swarm is no longer protected", async name => {
+    const x = await setup();
+    await x.enrol(true);
+    await expect(x.leadTools.get(name)!({})).rejects.toThrow(/managed by the swarm kernel.*hand the swarm back to Paseo first/);
+    await x.enrol(false);
+    await expect(x.leadTools.get(name)!({})).resolves.toBeDefined();
+  });
+
+  it("gives no agent tool the whole Feed, which only the app may read", async () => {
+    const server = join(__dirname, "../../server");
+    const uses = async (pattern: RegExp) => {
+      const names = (await readdir(server, { recursive: true })).filter(name => name.endsWith(".ts"));
+      const found = await Promise.all(names.map(async name => (await readFile(join(server, name), "utf8")).match(pattern)?.map(() => name) ?? []));
+      return found.flat();
+    };
+    expect(await uses(/\breadTeamFeed\b/g)).toEqual(["team-messenger.ts"]);
+    expect(await uses(/\.feed\(/g)).toEqual(["team-messenger.ts"]);
+    expect(await uses(/request\("message\.list"/g)).toEqual(["primary/switched.ts"]);
   });
 
   it.each(cases)("%s changes nothing while the swarm is protected", async (name, prepare) => {
