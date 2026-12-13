@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { isObject } from "../../server/kernel-client/errors";
-import { wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
+import { downgradeCliV03, wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { shadowWindowPage } from "../../shared/shadow-rpc";
 import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
@@ -121,7 +121,7 @@ function substituteResults(v: Vector, params: unknown, path: string) {
   return resolved;
 }
 
-const cliStepDirectives = ["offline_downgrade", "receipt_show", "receipt_consume"] as const;
+const cliStepDirectives = ["offline_downgrade", "swarm_show", "receipt_show", "receipt_consume"] as const;
 
 function checkCliStep(v: Vector, step: JsonObject, path: string) {
   for (const directive of cliStepDirectives) {
@@ -132,6 +132,9 @@ function checkCliStep(v: Vector, step: JsonObject, path: string) {
     if (!isObject(params)) throw new Error(`${label}: params must be an object`);
     if (directive === "offline_downgrade") {
       check({ name: "authority", key: "downgrade_request" }, params, label);
+    } else if (directive === "swarm_show") {
+      expect(Object.keys(params), label).toEqual(["swarm_id"]);
+      check(common("swarm_id"), params.swarm_id, label);
     } else if (directive === "receipt_show") {
       expect(Object.keys(params), label).toEqual(["handback_id"]);
       check(common("handback_id"), params.handback_id, label);
@@ -233,16 +236,18 @@ function checkExtraPayloads(v: Vector) {
     })),
   ]) {
     if (!Array.isArray(steps) || !Array.isArray(checks)) continue;
-    const cliSteps = new Set(steps.filter(step => isObject(step) &&
-      cliStepDirectives.some(directive => Object.hasOwn(step, directive))).map(step => step.name));
+    // `swarm show` prints its own record; the other commands print a hand-back record.
+    const printed = new Map(steps.filter(step => isObject(step) &&
+      cliStepDirectives.some(directive => Object.hasOwn(step, directive))).map(step =>
+      [step.name, Object.hasOwn(step, "swarm_show") ? "swarm_show_record" : "handback_record"]));
     for (const item of checks) {
       // `error_data` names the exact `data` object of a 0.3 error.
       if (isObject(item) && Object.hasOwn(item, "error_data")) {
         check({ name: "error", key: "error_v0_3" }, { code: item.error_code, message: "refused", data: item.error_data },
           `${id}/${item.name}/error_data`);
       }
-      if (isObject(item) && cliSteps.has(item.name) && Object.hasOwn(item, "result")) {
-        check({ name: "authority", key: "handback_record" }, item.result, `${id}/${item.name}/result`);
+      if (isObject(item) && printed.has(item.name) && Object.hasOwn(item, "result")) {
+        check({ name: "authority", key: printed.get(item.name)! }, item.result, `${id}/${item.name}/result`);
       }
     }
   }
@@ -674,9 +679,43 @@ describe("kernel protocol JSON Schema 2020-12", () => {
     } } }, "/input/steps/2")).toThrow(/operation_id/);
     expect(() => checkPayload(fixture, { method: "swarm.downgrade", params: downgrade }, "/input/steps/0"))
       .toThrow("No schema for swarm.downgrade.params");
-    for (const name of ["swarm.downgrade", "downgrade_request", "downgrade_receipt", "handback_record"]) {
+    for (const name of ["swarm.downgrade", "swarm.show", "downgrade_request", "downgrade_receipt", "handback_record",
+      "swarm_show_record"]) {
       expect(Object.hasOwn(wireV03, name), name).toBe(false);
     }
+  });
+
+  it("validates the record of an offline swarm show against the wire results that it repeats", () => {
+    const [, mode] = wireFixtures["swarm.mode.get"];
+    const [, policy] = wireFixtures["policy.get"];
+    const record = { format: 1, mode, policy };
+    const ref = { name: "authority", key: "swarm_show_record" };
+    const { policy: _policy, ...withoutPolicy } = record;
+    for (const [label, value, valid] of [
+      ["a committed policy", record, true],
+      ["no policy yet", { ...record, policy: null }, true],
+      ["no policy member", withoutPolicy, false],
+      ["another format", { ...record, format: 2 }, false],
+      ["an extra member", { ...record, extra: true }, false],
+      ["no mode", { ...record, mode: null }, false],
+      ["a policy with an extra member", { ...record, policy: { ...policy, extra: true } }, false],
+    ] as const) {
+      check(ref, value, label, valid);
+      expect(downgradeCliV03.swarm_show_record.safeParse(value).success, label).toBe(valid);
+    }
+    const fixture = (params: JsonObject, result: unknown): Vector => ({
+      id: "offline-show-fixture", spec_section: "12.5", applies_to: "kernel", description: "swarm show",
+      input: { steps: [{ name: "show", swarm_show: { params } }] },
+      expected: { step_expectations: [{ name: "show", result }] },
+    });
+    const validate = (value: Vector) => {
+      walk(value, (object, path) => checkPayload(value, object, path));
+      checkExtraPayloads(value);
+    };
+    const swarm_id = wireFixtures["swarm.mode.get"][0].swarm_id;
+    expect(() => validate(fixture({ swarm_id }, record))).not.toThrow();
+    expect(() => validate(fixture({ swarm_id }, offlineFixtures.record))).toThrow(/offline-show-fixture/);
+    expect(() => validate(fixture({ swarm_id, handback_id: "x" }, record))).toThrow(/swarm_show/);
   });
 
   it("matches optional opaque status member cursors and the 512-member page bound", () => {

@@ -194,7 +194,7 @@ export function generateWireV03() {
   }
   const find = (name: string) => documents.find(document => document.name === name)!;
   const lifecycleEvent = reference(find("events"), "/$defs/lifecycle.available.params");
-  const cliDefinitions = ["downgrade_request", "downgrade_receipt", "handback_record"].map(key =>
+  const cliDefinitions = ["downgrade_request", "downgrade_receipt", "handback_record", "swarm_show_record"].map(key =>
     `  ${key}: ${reference(find("authority"), `/$defs/${key}`)},`);
   const reasons = ["forbidden", "conflict", "invalid_params"].map(code =>
     `  ${code}: ${reference(find("error"), `/$defs/${code}_data`)},`);

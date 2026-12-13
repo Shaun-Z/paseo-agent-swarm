@@ -1140,6 +1140,15 @@ const authority_handback_record = z.strictObject({
   ]),
 });
 
+const authority_swarm_show_record = z.strictObject({
+  format: z.literal(1),
+  mode: authority_swarm_mode_get_result,
+  policy: z.xor([
+    z.null(),
+    policy_policy_get_result,
+  ]),
+});
+
 const error_spawn_refused_data = z.strictObject({
   reason: z.literal("spawn_refused"),
   reasons: z.array(z.enum(["disabled","count","depth","provider","rate"])).min(1).max(5).refine(values => new Set(values).size === values.length),
@@ -1206,6 +1215,7 @@ export const downgradeCliV03 = {
   downgrade_request: authority_downgrade_request,
   downgrade_receipt: authority_downgrade_receipt,
   handback_record: authority_handback_record,
+  swarm_show_record: authority_swarm_show_record,
 } as const;
 
 export const wireReasonsV03 = {
