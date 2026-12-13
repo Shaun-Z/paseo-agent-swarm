@@ -58,8 +58,8 @@ export async function native(text = fixtureDefinition, approved = policy, leaseM
   return { ...x, passphrase, enrolment, scope, root, open, baseline };
 }
 
-/** The production planner has committed a switch to the kernel, and this host has not finished it. */
-export async function commitCutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
+/** The production planner has settled a switch to the kernel. Only the commit is missing. */
+export async function settleCutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
   const { baseline, ...x } = await native(text, approved, leaseMs);
   const { operator, passphrase } = x;
   const { planner } = x.open();
@@ -78,7 +78,13 @@ export async function commitCutover(text = fixtureDefinition, approved = policy,
   const transition = await planner.begin(operator, blocking.revision, begin);
   const unexpected = async () => { throw new Error("The empty fixture cannot invoke settlement effects."); };
   const settled = await planner.settleNative(operator, blocking.revision, transition, sample, [], { lookup: unexpected, execute: unexpected }, () => true, digest);
-  const committed = await planner.commit(operator, settled.revision, { ...commit, transition_id: transition.transition_id });
+  return { ...x, settled, commit: { ...commit, transition_id: transition.transition_id } };
+}
+
+/** The production planner has committed a switch to the kernel, and this host has not finished it. */
+export async function commitCutover(...args: Parameters<typeof settleCutover>) {
+  const { settled, commit, ...x } = await settleCutover(...args);
+  const committed = await x.open().planner.commit(x.operator, settled.revision, commit);
   if (committed.state !== "reconciling") throw new Error(`The fixture cutover ended ${committed.state}.`);
   return { ...x, committed: committed.record };
 }

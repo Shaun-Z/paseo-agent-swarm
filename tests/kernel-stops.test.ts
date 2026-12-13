@@ -1,17 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { KernelClientError } from "../server/kernel-client";
 import { GENERATED_LABEL } from "../server/generated-layer";
 import { EffectsBlocked } from "../server/primary/attachment";
-import type { SwitchedSwarm } from "../server/primary/switched";
+import { PrimaryUnavailable } from "../server/primary/runtime";
+import { StopClicks } from "../server/primary/stop-click";
+import type { SwitchedSwarm, SwitchStopAnswer } from "../server/primary/switched";
 import { applyResearch } from "../server/research-team";
 import { ControlStore } from "../server/shadow/control-store";
 import { shadowPaths } from "../server/shadow/paths";
-import { createSpawnMemberTool, createTerminateMemberTool, removeGeneratedMember, stopGenerated } from "../server/swarm-spawn";
+import { createSpawnMemberTool, createTerminateMemberTool, removeGeneratedMember, runSavedStop, setSpawnPolicy, stopGenerated } from "../server/swarm-spawn";
 import { MEMBER_LABEL } from "../shared/research-team";
+import { SpawnPolicySchema } from "../shared/spawn-policy";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 import { nodeId, suffix, swarmId } from "./kernel-client/fake-kernel";
@@ -48,7 +51,8 @@ describe.skipIf(process.platform !== "linux")("Remove, terminate and Stop All of
       stop: vi.fn(async (_request: object): Promise<object> => ({ terminated: [{ member_id: "helper", generation: 1, reason: "stop_all" }], running: [] })),
       terminate: vi.fn(async (..._ids: string[]): Promise<object[]> => [{ member_id: "helper" }]),
     };
-    const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined) };
+    const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined),
+      stopWhileSwitching: vi.fn(async (..._args: unknown[]): Promise<SwitchStopAnswer | undefined> => undefined), stopPending: vi.fn(async () => false) };
     const call = (create: typeof createTerminateMemberTool | typeof createSpawnMemberTool, memberId: string, input: object, agentId = session(memberId).id) =>
       create({ projectRoot: f.root, workspaceId: "wks", teamId: team.id, senderMemberId: memberId, senderAgentId: session(memberId).id,
         paseo: f.ctx.paseo, kernel } as never).execute(input as never, { agent: { id: agentId, workspaceId: "wks" } } as never);
@@ -67,7 +71,9 @@ describe.skipIf(process.platform !== "linux")("Remove, terminate and Stop All of
       });
     };
     const effects = async () => structuredClone({ files: await tree(f.root), home: await tree(home), agents: f.agents, sends: f.sends, reloads: f.reloads });
-    return { f, swarm, kernel, session, protect, effects,
+    const spawn = (memberId: string) => call(createSpawnMemberTool, "lead", { memberId,
+      role: { id: `${memberId}-role`, name: "Helper", promptBody: "Help.", grants: [] }, launchSnapshot: { provider: "claude", model: "sonnet", modeId: "default" } });
+    return { f, swarm, kernel, session, protect, effects, spawn, definition: applied.file,
       stop: () => stopGenerated({ workspaceId: "wks" }, f.ctx, kernel),
       remove: (memberId = "helper") => removeGeneratedMember({ workspaceId: "wks", memberId }, f.ctx, kernel),
       end: (by = "lead", memberId = "helper", agentId?: string) => call(createTerminateMemberTool, by, { memberId }, agentId) };
@@ -164,9 +170,108 @@ describe.skipIf(process.platform !== "linux")("Remove, terminate and Stop All of
     const before = await x.effects();
     x.kernel.switched.mockResolvedValue(undefined);
     expect(await x.end()).toMatchObject({ isError: true, text: expect.stringContaining("switch_in_progress") });
+    // Paseo serves the Swarm by the runtime's record, but the native path checks again and refuses.
     await expect(x.stop()).rejects.toMatchObject({ reason: "primary_fence" });
     await expect(x.remove()).rejects.toMatchObject({ reason: "primary_fence" });
     expect(await x.effects()).toEqual(before);
+  });
+
+  const helper = (x: Setup) => ({ memberId: "helper", agentId: x.session("helper").id });
+  it.each([
+    [{ state: "after_switch", unsaved: true }, { terminated: [], failed: [] }, { state: "after_switch", unsaved: true }],
+    [{ state: "after_handback" }, { terminated: [], failed: [] }, { state: "after_handback" }],
+    [{ state: "switch_cancelled", terminated: ["other"], failed: ["helper"] }, { terminated: ["other"], failed: ["helper"] }, { state: "switch_cancelled" }],
+    [{ state: "stopped", result: { terminated: [{ member_id: "helper" }] }, sessionsEnd: "switch" }, { terminated: ["helper"], failed: [] },
+      { state: "stopped", sessionsEnd: "switch" }],
+  ] as const)("answers Stop All during a switch with $state and the sessions", async (answer, result, kernel) => {
+    const x = await setup();
+    await x.protect();
+    const before = await x.effects();
+    x.kernel.switched.mockResolvedValue(undefined);
+    x.kernel.stopWhileSwitching.mockResolvedValue(answer as never);
+    await expect(x.stop()).resolves.toEqual({ ...result, kernel: { ...kernel, sessions: [helper(x)] } });
+    expect(await x.effects()).toEqual(before);
+  });
+
+  it("names the session when a member cannot be removed during a switch", async () => {
+    const x = await setup();
+    await x.protect();
+    x.kernel.switched.mockResolvedValue(undefined);
+    x.kernel.stopWhileSwitching.mockResolvedValue({ state: "switching" });
+    await expect(x.remove()).resolves.toEqual({ memberId: "helper", kernel: { state: "switching", sessions: [helper(x)] } });
+    x.kernel.stopWhileSwitching.mockRejectedValue(new PrimaryUnavailable("kernel_unavailable"));
+    await expect(x.remove()).resolves.toEqual({ memberId: "helper", kernel: { state: "unavailable", sessions: [helper(x)] } });
+  });
+
+  it.each(["handback_unfinished", "switch_in_progress", "not_kernel_primary"])("continues in the open hand-back after %s", async reason => {
+    const x = await setup();
+    await x.protect();
+    x.swarm.stop.mockRejectedValue(new EffectsBlocked(reason));
+    x.kernel.stopWhileSwitching.mockResolvedValue({ state: "after_handback" });
+    await expect(x.stop()).resolves.toMatchObject({ terminated: [], kernel: { state: "after_handback" } });
+    expect(x.kernel.stopWhileSwitching).toHaveBeenCalledExactlyOnceWith(x.f.ctx.paseo, { projectId: "prj_1", workspaceId: "wks" }, { scope: "stop_all" });
+  });
+
+  async function saved() {
+    const x = await setup();
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "paseo-stop-click-")));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const clicks = new StopClicks({ directory }, () => {});
+    const { click } = await clicks.save({ kind: "handback", handbackId: "hnd_1", modeRevision: 2 });
+    const run = async (paseo = x.f.ctx.paseo) => runSavedStop(paseo, "wks", clicks, (await clicks.read())!);
+    const policy = async () => /autoApprove: (\w+)/.exec(await readFile(resolve(x.f.root, x.definition), "utf8"))?.[1];
+    return { ...x, clicks, click, run, policy };
+  }
+
+  it("runs a saved Stop All in Paseo: spawning off first, then the saved sessions", async () => {
+    const x = await saved();
+    const agentId = x.session("helper").id;
+    await expect(x.run()).resolves.toEqual({ terminated: ["helper"], failed: [] });
+    expect(x.session("helper").archivedAt).toBeTruthy();
+    expect(await x.policy()).toBe("false");
+    expect((await x.clicks.read())?.targets).toMatchObject([{ memberId: "helper", agentIds: [agentId] }]);
+    // A crash came before the click was removed. The repeat ends nothing more, and spawning may be on again.
+    await setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({ autoApprove: true }) }, x.f.ctx);
+    expect(await x.spawn("later")).not.toHaveProperty("isError");
+    await expect(x.run()).resolves.toEqual({ terminated: [], failed: [] });
+    expect(x.session("later").archivedAt).toBeFalsy();
+    expect(await x.policy()).toBe("true");
+  });
+
+  it("archives nothing when the list of sessions cannot be read, and keeps the click", async () => {
+    const x = await saved();
+    const paseo = { ...x.f.ctx.paseo, agents: { ...x.f.ctx.paseo.agents, list: async () => { throw new Error("fixture"); } } };
+    await expect(x.run(paseo as never)).rejects.toThrow("fixture");
+    expect(await x.clicks.read()).toEqual(x.click);
+    expect(x.session("helper").archivedAt).toBeFalsy();
+  });
+
+  it("leaves a member alone that has a newer session than the saved list", async () => {
+    const x = await saved();
+    const key = x.session("helper").labels[GENERATED_LABEL]!;
+    await x.clicks.saveTargets(x.click, [{ receiptKey: key, memberId: "helper", agentIds: ["an-ended-session"] }]);
+    await expect(x.run()).resolves.toEqual({ terminated: [], failed: [] });
+    expect(x.session("helper").archivedAt).toBeFalsy();
+  });
+
+  it("does not run while the swarm is protected", async () => {
+    const x = await saved();
+    await x.protect();
+    const before = await x.effects();
+    await expect(x.run()).rejects.toMatchObject({ reason: "primary_fence" });
+    expect(await x.effects()).toEqual(before);
+  });
+
+  it("refuses spawns and spawn settings while a saved Stop All has not chosen its sessions", async () => {
+    const x = await setup();
+    x.kernel.stopPending.mockResolvedValue(true);
+    const before = await x.effects();
+    const text = /Stop All of this swarm is still waiting.*Nothing was changed/;
+    expect(await x.spawn("later")).toMatchObject({ isError: true, text: expect.stringMatching(text) });
+    await expect(setSpawnPolicy({ workspaceId: "wks", policy: SpawnPolicySchema.parse({}) }, x.f.ctx, x.kernel)).rejects.toThrow(text);
+    expect(await x.effects()).toEqual(before);
+    // Ending members is still possible.
+    await expect(x.stop()).resolves.toEqual({ terminated: ["helper"], failed: [] });
   });
 
   it.each([

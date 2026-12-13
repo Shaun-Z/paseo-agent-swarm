@@ -10,6 +10,7 @@ import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primar
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { PrimaryRuntime } from "../../server/primary/runtime";
+import { StopClicks } from "../../server/primary/stop-click";
 import { applyResearch, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
 import { ControlStore } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
@@ -430,14 +431,17 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       const { placement: _placement, ...record } = x.authority.record;
       x.authority.record = { ...record, authority: "native", native_mode: "off", mode_revision: 0, placement_revision: 0, driver_epoch: 0 };
     }
+    const lines: string[] = [];
+    const nativeStop = vi.fn(async (..._args: unknown[]): Promise<{ terminated: string[]; failed: string[] }> => ({ terminated: ["helper"], failed: [] }));
     const route = () => new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) },
-      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } });
+      x.paths, x.storage, undefined, { writer: { publish }, placement: { read }, native, mirror: { check: async () => {}, apply: async () => {}, verify: async () => true } },
+      undefined, line => { lines.push(line); }, nativeStop);
     const row = async () => {
       const snapshot = await x.store.refresh(paseo);
       if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
       return snapshot.index.enrolments.find(item => item.key === x.key)!;
     };
-    return { ...x, paseo, publish, read, native, held, route, row };
+    return { ...x, paseo, publish, read, native, held, route, row, nativeStop, lines };
   }
 
   it("protects the row first, bootstraps from kernel counters and reopens native Reset after a verified cancel", async () => {
@@ -467,6 +471,82 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
 
     expect((await cutover()).record).toMatchObject({ revision: 3, phase: "stable" });
     expect(await x.row()).toMatchObject({ primaryFence: true, modeRevision: 8 });
+  });
+
+  describe("Stop All while a switch is open", () => {
+    const place = { projectId: "prj_1", workspaceId: "wks" };
+    const all = { scope: "stop_all" } as const;
+    async function openSwitch() {
+      const x = await transitionFixture("shadow");
+      const route = x.route();
+      await route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      expect(await x.row()).toMatchObject({ primaryFence: true });
+      const name = (await readdir(x.paths.control)).find(entry => entry.startsWith("fence-"))!;
+      return { ...x, first: route, clicks: new StopClicks({ directory: join(x.paths.control, name) }, () => {}) };
+    }
+
+    it("stays behind the activation check", async () => {
+      const x = await openSwitch();
+      await expect(x.first.stopWhileSwitching(x.paseo, place, all)).resolves.toBeUndefined();
+      await expect(x.first.stopPending(x.paseo, place)).resolves.toBe(false);
+      expect(await x.row()).toMatchObject({ primaryFence: true });
+    });
+
+    it("cancels the switch and then runs once in Paseo", async () => {
+      const x = await openSwitch();
+      x.nativeStop.mockImplementation(async () => {
+        expect(await x.row()).not.toHaveProperty("primaryFence");
+        await expect(x.first["savedStop"](x.paseo, place)).resolves.toBe(true);
+        return { terminated: ["helper"], failed: [] };
+      });
+      await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "switch_cancelled", terminated: ["helper"], failed: [] });
+      expect(x.nativeStop).toHaveBeenCalledExactlyOnceWith(x.paseo, "wks", expect.anything(), expect.objectContaining({ waitsFor: { kind: "switch", modeRevision: 0 } }));
+      await expect(x.first["savedStop"](x.paseo, place)).resolves.toBe(false);
+      // Paseo serves the Swarm now, so a second click takes today's path.
+      await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).resolves.toBeUndefined();
+    });
+
+    it("continues after a restart, and starts no new switch before the stop has finished", async () => {
+      const x = await openSwitch();
+      x.nativeStop.mockRejectedValue(new Error("fixture"));
+      await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "after_switch" });
+      const restarted = x.route();
+      const work = vi.fn(async () => {});
+      await expect(restarted["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work)).rejects.toMatchObject({ reason: "stop_unfinished" });
+      expect(await x.row()).not.toHaveProperty("primaryFence");
+
+      // Some sessions could not be archived. The click stays for the next wake.
+      x.nativeStop.mockResolvedValue({ terminated: [], failed: ["helper"] });
+      await x.route()["serveSwitched"](x.paseo);
+      await vi.waitFor(() => expect(x.lines.at(-1)).toContain("sessions_not_archived"));
+      x.nativeStop.mockResolvedValue({ terminated: ["helper"], failed: [] });
+      await x.route()["serveSwitched"](x.paseo);
+      await vi.waitFor(async () => expect(await restarted["savedStop"](x.paseo, place)).toBe(false));
+      const calls = x.nativeStop.mock.calls.length;
+      await restarted["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
+      expect(work).toHaveBeenCalledOnce();
+      expect(x.nativeStop).toHaveBeenCalledTimes(calls);
+    });
+
+    it("runs a saved click when the transition that it waits for ends", async () => {
+      const x = await openSwitch();
+      await x.clicks.save({ kind: "switch", modeRevision: 0 });
+      await x.first["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, (planner, connection) => planner.cancel(connection, 1));
+      expect(x.nativeStop).toHaveBeenCalledOnce();
+    });
+
+    it("changes nothing without the kernel, and says so when an earlier click still waits", async () => {
+      const x = await openSwitch();
+      x.open.mockRejectedValue(new KernelClientError("kernel_unavailable", "fixture outage"));
+      await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).rejects.toMatchObject({ reason: "kernel_unavailable" });
+      await expect(x.first["savedStop"](x.paseo, place)).resolves.toBe(false);
+
+      // With an earlier click on disk, the answer is that it still waits.
+      await x.clicks.save({ kind: "handback", handbackId: "hnd_1", modeRevision: 7 });
+      await expect(x.first["stopOpenSwitch"](x.paseo, place, all)).resolves.toEqual({ state: "after_handback" });
+      expect(x.nativeStop).not.toHaveBeenCalled();
+      expect(await x.row()).toMatchObject({ primaryFence: true });
+    });
   });
 
   it("leaves the row alone while an update is pending, and checks and protects it in one exclusive section", async () => {

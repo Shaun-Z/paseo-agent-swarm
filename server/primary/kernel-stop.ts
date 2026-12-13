@@ -48,10 +48,10 @@ export async function settleStop(fence: FenceStore, request: SavedRequest, ask: 
   }
 }
 
-/** Stop members as the Operator. After a lost answer this repeats the same operation until `limitMs`. */
-export function stopAsOperator(fence: FenceStore, connect: () => Promise<KernelV03Connection>, request: StopRequest, limitMs: number,
+/** Send one operation as the Operator. After a lost answer this repeats the same operation until `limitMs`. */
+export function askAsOperator(fence: FenceStore, connect: () => Promise<KernelV03Connection>, request: StopRequest, limitMs: number,
   now = Date.now) {
-  return settleStop(fence, request, async operationId => {
+  return async (operationId: string) => {
     const until = now() + limitMs;
     let mayHaveIt = false;
     for (;;) {
@@ -71,7 +71,13 @@ export function stopAsOperator(fence: FenceStore, connect: () => Promise<KernelV
         await new Promise(resolve => setTimeout(resolve, retryMs));
       }
     }
-  }, async () => {
+  };
+}
+
+/** Stop members as the Operator, with an operation ID that is saved until the answer is known. */
+export function stopAsOperator(fence: FenceStore, connect: () => Promise<KernelV03Connection>, request: StopRequest, limitMs: number,
+  now = Date.now) {
+  return settleStop(fence, request, askAsOperator(fence, connect, request, limitMs, now), async () => {
     const { members } = await (await connect()).request("lineage.get", { swarm_id: fence.scope.swarmId });
     return members.some(member => member.state !== "terminated" && (request.scope === "stop_all" || member.member_id === request.memberId));
   });

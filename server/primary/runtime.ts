@@ -21,19 +21,23 @@ import { WorkerGeneration } from "./generation";
 import { hostLocalStorage } from "./local-storage";
 import { ManagedPrimary, type ResetHost } from "./managed";
 import { PaseoAdapter, readSwarmView } from "./paseo-adapter";
-import { unboundSessions } from "./stop";
+import { unboundSessions, type StopRequest } from "./stop";
+import { StopClicks, type StopClick } from "./stop-click";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
-import { SwitchedSwarm, type SwitchedSwarms } from "./switched";
+import { stopAfterRecordedHandback, stopDuringSwitch, waitingFor, type SwitchStop } from "./switch-stop";
+import { SwitchedSwarm, type NativeStopResult, type SwitchedSwarms, type SwitchStopAnswer } from "./switched";
 import type { PrimaryTransition } from "./transition";
 
 type Api = PluginHandlerContext["paseo"];
-type Purpose = "reset" | "serve" | "cutover" | "handback";
+type Purpose = "reset" | "serve" | "cutover" | "handback" | "stop";
 type Target = { workspaceId: string } | { key: string };
-type Trusted = { connection: KernelV03Connection; fence: FenceStore; worker: WorkerGeneration;
+type Trusted = { connection: KernelV03Connection; connect: () => Promise<KernelV03Connection>; fence: FenceStore; worker: WorkerGeneration;
   values: PrimarySettingsValues; paths: ShadowPaths };
 /** Deliver the open manifest of a hand-back that has begun. It opens and closes its own Driver connection. */
 type Drain = (revision: number, host: DrainHost) => Promise<DrainResult>;
 type TransitionWork<T> = (planner: PrimaryTransition, connection: KernelV03Connection, drain: Drain) => Promise<T>;
+/** Carry out a saved Stop All in Paseo. It refuses while the Swarm is protected. */
+type NativeStop = (paseo: Api, workspaceId: string, clicks: StopClicks, click: StopClick) => Promise<NativeStopResult>;
 type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => Promise<ResetHost | undefined>;
 
 // Activation requires a later change. There is no setting or environment override.
@@ -43,6 +47,8 @@ const primaryActivationEnabled: boolean = false;
 const startIntervalMs = 5_000;
 /** How long the plugin's cleanup, a hand-back or a Reset waits for a native call that still runs. */
 const stopLimitMs = 5_000;
+/** How long a Stop All waits for the kernel's answer while a switch is open. */
+const memberStopLimitMs = 10_000;
 
 export const primarySettings = defineSettings({
   id: "kernel-primary", scope: "host", version: 1,
@@ -73,6 +79,7 @@ const unavailableMessages = {
   reset_not_wired: "Kernel-primary Reset is unavailable.",
   transition_not_wired: "Switching Swarm authority is unavailable.",
   enrolment_missing: "The Swarm is not enrolled with the kernel.",
+  stop_unfinished: "A Stop All of this Swarm has not finished. Start the switch again when its sessions have ended.",
 } as const;
 
 export class PrimaryUnavailable extends Error {
@@ -139,11 +146,15 @@ export class PrimaryRuntime implements SwitchedSwarms {
   readonly #readers = new Map<FenceStore, Promise<KernelClient>>();
   /** Why a loop did not start, by enrolment key. Each reason is logged once. */
   readonly #refused = new Map<string, string>();
+  /** One Stop All at a time for each Swarm, so that a saved click never runs twice. */
+  readonly #stops = new Map<FenceStore, Promise<unknown>>();
+  /** Enrolment keys whose saved click is being continued after a wake. */
+  readonly #resuming = new Set<string>();
 
   constructor(private readonly settings: Pick<Settings, "read">, private readonly paths = shadowPaths(process.env.PASEO_HOME),
     private readonly checkStorage = supportedStorage, private readonly resolveResetHost?: ResolveResetHost,
     private readonly enrolment?: EnrolmentPorts, private readonly bindings: (paseo: Api) => SwarmBindings = swarmBindings,
-    private readonly log: (line: string) => void = line => console.info(line)) {
+    private readonly log: (line: string) => void = line => console.info(line), private readonly nativeStop?: NativeStop) {
     if (paths) this.#control = new ControlStore(paths);
   }
 
@@ -183,17 +194,141 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return this.findSwitched(paseo, target);
   }
 
-  private async findSwitched(paseo: Api, target: NativeTarget) {
+  /** The row and its fence, from the host's records and settings alone. */
+  async #located(paseo: Api, find: (rows: readonly Enrolment[]) => Enrolment | undefined) {
     this.#paseo = paseo;
     const snapshot = await this.#witness();
     if (snapshot.state === "unavailable" || !this.paths) throw new PrimaryUnavailable("fence_untrusted");
-    const row = snapshot.state === "ready" ? protectedEnrolment(snapshot.index.enrolments, target) : undefined;
+    const row = snapshot.state === "ready" ? find(snapshot.index.enrolments) : undefined;
     if (!row) return;
     if (row.retired) throw new PrimaryUnavailable("fence_untrusted");
     const settings = await this.settings.read();
     const kernelHome = settings.status === "ready" ? settings.values.kernelHome : undefined;
     if (!absolutePath(kernelHome)) throw new PrimaryUnavailable(kernelHome ? "kernel_configuration_invalid" : "kernel_home_not_configured");
-    const fence = this.#fenceFor(this.#ready().installation, row, kernelHome, this.paths);
+    return { row, fence: this.#fenceFor(this.#ready().installation, row, kernelHome, this.paths) };
+  }
+
+  async stopWhileSwitching(paseo: Api, target: NativeTarget, request: StopRequest) {
+    if (!primaryActivationEnabled) return;
+    return this.stopOpenSwitch(paseo, target, request);
+  }
+
+  private async stopOpenSwitch(paseo: Api, target: NativeTarget, request: StopRequest): Promise<SwitchStopAnswer | undefined> {
+    const located = await this.#located(paseo, rows => protectedEnrolment(rows, target));
+    if (!located) return;
+    const { row: { key }, fence } = located;
+    return this.#oneStop(fence, async () => {
+      const stopped = await this.#switchStop(fence, key, paseo, request);
+      if (stopped.state === "outdated") throw new EffectsBlocked("transition_changed");
+      if (stopped.state !== "native") return stopped;
+      // The click is saved. Whatever fails now, the next wake continues with it.
+      const ended = await this.#runClick(key, paseo).catch(error => {
+        this.#logStop(fence, error);
+        return undefined;
+      });
+      return ended ? { state: "switch_cancelled", ...ended } : { state: "after_switch" };
+    });
+  }
+
+  async stopPending(paseo: Api, target: NativeTarget) {
+    if (!primaryActivationEnabled) return false;
+    return this.savedStop(paseo, target);
+  }
+
+  private async savedStop(paseo: Api, target: NativeTarget) {
+    const located = await this.#located(paseo, rows => {
+      const found = protectedEnrolment(rows.filter(row => !row.retired).map(row => ({ ...row, primaryFence: true as const })), target);
+      return rows.find(row => row.key === found?.key);
+    }).catch(error => {
+      // Without readable records or settings there is no saved click to find, and the native guard decides.
+      if (error instanceof PrimaryUnavailable) return undefined;
+      throw error;
+    });
+    if (!located) return false;
+    const click = await this.#clicks(located.fence).read();
+    return !!click && !click.targets;
+  }
+
+  #clicks(fence: FenceStore) {
+    return new StopClicks(fence, line => this.log(`Swarm ${fence.scope.swarmId}: ${line}`));
+  }
+
+  #logStop(fence: FenceStore, error: unknown) {
+    this.log(`Swarm ${fence.scope.swarmId}: the saved Stop All has not finished (${
+      error instanceof PrimaryUnavailable || error instanceof EffectsBlocked ? error.reason : String(error).replace(/\s+/g, " ").slice(0, 300)})`);
+  }
+
+  #oneStop<T>(fence: FenceStore, work: () => Promise<T>): Promise<T> {
+    const run = (this.#stops.get(fence) ?? Promise.resolve()).then(work, work);
+    this.#stops.set(fence, run.catch(() => {}));
+    return run;
+  }
+
+  /** This ends no loop and does not wait for a running transition: the Swarm's gate orders their steps. */
+  async #switchStop(fence: FenceStore, key: string, paseo: Api, request: StopRequest, resumed?: StopClick): Promise<SwitchStop> {
+    const clicks = this.#clicks(fence);
+    const local = await fence.inspect().catch(() => undefined);
+    const recorded = !resumed && local && await stopAfterRecordedHandback(local, clicks, request);
+    if (recorded) return recorded;
+    const answer = await this.#withFence({ key }, paseo, "stop", ({ worker, connect }) => stopDuringSwitch({ fence, clicks, connect,
+      planner: this.#operations(fence, worker).transition, log: this.log, limitMs: memberStopLimitMs }, request, resumed)).catch(async error => {
+      // An earlier click still waits, so the answer is not that nothing will happen.
+      const earlier = error instanceof PrimaryUnavailable && request.scope === "stop_all" && await clicks.read().catch(() => undefined);
+      if (earlier) return waitingFor(earlier);
+      throw error;
+    });
+    if (!answer) throw new PrimaryUnavailable("kernel_unavailable");
+    return answer;
+  }
+
+  /** Continue with the saved click of this Swarm, if there is one. Undefined: there is none, or it still waits. */
+  async #runClick(key: string, paseo: Api): Promise<NativeStopResult | undefined> {
+    const find = () => this.#located(paseo, rows => rows.find(row => row.key === key && !row.retired));
+    let located = await find();
+    if (!located) return;
+    const { fence } = located;
+    const clicks = this.#clicks(fence);
+    const click = await clicks.read();
+    if (!click) return;
+    if (located.row.primaryFence) {
+      if ((await this.#switchStop(fence, key, paseo, { scope: "stop_all" }, click)).state !== "native") return;
+      located = await find();
+      if (!located) return;
+    }
+    const local = await fence.inspect();
+    if (local.phase !== "stable" || local.mode === "kernel_primary" || local.revisions.mode !== click.waitsFor.modeRevision) {
+      this.log(`Swarm ${fence.scope.swarmId}: a saved Stop All belongs to an earlier switch and was dropped.`);
+      await clicks.remove(click);
+      return;
+    }
+    if (!this.nativeStop) throw new PrimaryUnavailable("transition_not_wired");
+    const ended = await this.nativeStop(paseo, located.row.workspaceId, clicks, click);
+    if (!ended.failed.length) await clicks.remove(click);
+    return ended;
+  }
+
+  /** After a transition, and on every wake. Each failure is logged once, and the next wake tries again. */
+  async #resumeClick(key: string, paseo: Api) {
+    if (this.#stopped) return;
+    const located = await this.#located(paseo, rows => rows.find(row => row.key === key && !row.retired)).catch(() => undefined);
+    if (!located) return;
+    const { fence } = located;
+    const name = `stop:${key}`;
+    try {
+      const ended = await this.#oneStop(fence, () => this.#runClick(key, paseo));
+      if (ended?.failed.length) throw new EffectsBlocked("sessions_not_archived");
+      this.#refused.delete(name);
+    } catch (error) {
+      const reason = error instanceof PrimaryUnavailable || error instanceof EffectsBlocked ? error.reason : String(error);
+      if (this.#refused.get(name) !== reason) this.#logStop(fence, error);
+      this.#refused.set(name, reason);
+    }
+  }
+
+  private async findSwitched(paseo: Api, target: NativeTarget) {
+    const located = await this.#located(paseo, rows => protectedEnrolment(rows, target));
+    if (!located) return;
+    const { row, fence } = located;
     const record = await this.#readFence(fence);
     if (record.phase !== "stable" || record.mode !== "kernel_primary" || record.release) {
       this.#forget(row.swarmId);
@@ -267,7 +402,13 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const snapshot = await this.#witness();
     if (snapshot.state !== "ready") return;
     for (const { key, swarmId, primaryFence, retired } of snapshot.index.enrolments) {
-      if (!primaryFence || retired || this.#held.has(swarmId)) continue;
+      if (retired || this.#held.has(swarmId)) continue;
+      // A delivery loop does not wait for this.
+      if (!this.#resuming.has(key)) {
+        this.#resuming.add(key);
+        void this.#resumeClick(key, paseo).finally(() => this.#resuming.delete(key));
+      }
+      if (!primaryFence) continue;
       if (this.#serving(swarmId).length) continue;
       try {
         await this.#withFence({ key }, paseo, "serve", async trusted => this.#serve(trusted, key, paseo));
@@ -346,6 +487,22 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   private async runTransition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
+    const located = await this.#located(paseo, rows => {
+      const matches = rows.filter(row => !row.retired && ("key" in target ? row.key === target.key : row.workspaceId === target.workspaceId));
+      return matches.find(row => row.primaryFence) ?? matches[0];
+    }).catch(() => undefined);
+    const key = located?.row.key;
+    // A new switch would take over the members that this click has to end.
+    if (located && key && purpose === "cutover" && !located.row.primaryFence && await this.#clicks(located.fence).read()) {
+      await this.#resumeClick(key, paseo);
+      if (await this.#clicks(located.fence).read()) throw new PrimaryUnavailable("stop_unfinished");
+    }
+    try { return await this.#transition(purpose, target, paseo, work); }
+    // The Swarm may be back with Paseo now, also when the transition ended with an error.
+    finally { if (key) await this.#resumeClick(key, paseo); }
+  }
+
+  async #transition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
     return this.#withFence(target, paseo, purpose, async trusted => {
       const { connection, worker } = trusted;
       try {
@@ -503,7 +660,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
           throw new PrimaryUnavailable("revision_mismatch");
         }
       }
-      if (current.authority === "kernel" && (current.placement?.project_ref !== row.projectId ||
+      // A stop must also work after the Swarm has moved.
+      if (purpose !== "stop" && current.authority === "kernel" && (current.placement?.project_ref !== row.projectId ||
           current.placement.workspace_ref !== row.workspaceId)) throw new PrimaryUnavailable("revision_mismatch");
       if (connection.signal.aborted) throw new PrimaryUnavailable("kernel_unavailable");
       // Another Swarm may advance the index meanwhile. This row may not change.
@@ -519,7 +677,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
         await this.#protect(fence, present, latest, connection, authority, worker);
         await this.#checkProtected(fence, latest.key, connection, worker);
       }
-      return await work({ connection, fence, worker, values, paths: this.paths });
+      return await work({ connection, connect: () => client.openV03(), fence, worker, values, paths: this.paths });
     } catch (error) {
       if (error instanceof PrimaryUnavailable || (!switched && error instanceof EffectsBlocked)) throw error;
       if (error instanceof KernelNodeMismatch) throw new PrimaryUnavailable("node_mismatch");

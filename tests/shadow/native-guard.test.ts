@@ -362,7 +362,8 @@ describe.skipIf(process.platform !== "linux")("native changes to a swarm under k
         feed: vi.fn(async (): Promise<object> => ({ live: true, confirmedAt: 5, messages: [own] })),
         status: vi.fn(async (): Promise<object> => ({ as_of: { read_at_ms: 5 }, providers: [{ provider: "test", occupied: 1, queued: 2, dispatching: 1, uncertain: 0 }] })),
       };
-      const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined) };
+      const kernel = { switched: vi.fn(async () => swarm as never as SwitchedSwarm | undefined), stopWhileSwitching: async () => undefined,
+        stopPending: async () => false };
       const lead = x.f.agents.find(item => item.id === x.agentId)!;
       const tool = (patch: object = {}) => createTeamSendMessageTool({ projectRoot: x.f.root, projectId: "prj_1", projectName: "Demo", workspaceId: "wks",
         teamId: x.team.id, teamFile: x.file, senderMemberId: "lead", senderAgentId: lead.id, paseo: x.f.ctx.paseo, kernel,

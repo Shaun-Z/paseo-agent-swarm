@@ -7,6 +7,7 @@ import type { FenceStore } from "./fence-store";
 import { settleStop, stopAsOperator } from "./kernel-stop";
 import { readSwarmView } from "./paseo-adapter";
 import type { StopRequest } from "./stop";
+import type { SwitchStop } from "./switch-stop";
 
 type Page = KernelV03Result<"message.list">;
 type Message = Page["messages"][number];
@@ -17,7 +18,15 @@ type SendParams = KernelV03Params<"message.send">;
 export interface SwitchedSwarms {
   /** Undefined while Paseo serves the Swarm, and while a switch is open. Throws when the host's records cannot say. */
   switched(paseo: PluginHandlerContext["paseo"], target: NativeTarget): Promise<SwitchedSwarm | undefined>;
+  /** Remove or Stop All while a switch or a hand-back is open. Undefined if Paseo serves the Swarm by now. */
+  stopWhileSwitching(paseo: PluginHandlerContext["paseo"], target: NativeTarget, request: StopRequest): Promise<SwitchStopAnswer | undefined>;
+  /** Whether a saved Stop All has not chosen its sessions yet. A member that starts now could be ended by it. */
+  stopPending(paseo: PluginHandlerContext["paseo"], target: NativeTarget): Promise<boolean>;
 }
+
+export type NativeStopResult = { terminated: string[]; failed: string[] };
+/** As `SwitchStop`, but a Stop All that returned to Paseo has run. */
+export type SwitchStopAnswer = Exclude<SwitchStop, { state: "native" | "outdated" }> | ({ state: "switch_cancelled" } & NativeStopResult);
 
 export type OutgoingMessage = Pick<SendParams, "thread_id" | "thread_title" | "summary" | "tag" | "body"> & {
   senderMemberId: string; senderAgentId: string; toMemberId: string; replyToSeq?: number;

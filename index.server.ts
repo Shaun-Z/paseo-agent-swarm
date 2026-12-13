@@ -4,7 +4,7 @@ import { startSwarmDraft, swarmDraftStatus, swarmDraftContext, cancelSwarmDraft 
 import { drafterPreferences, researchDraftContextRpc, researchDraftStartRpc, researchDraftStatusRpc, researchDraftCancelRpc } from "./shared/swarm-draft";
 import { memberMigrationTargets, previewMemberMigration, confirmMemberMigration, cancelLegacyMemberMigration } from "./server/member-migration";
 import { researchMigrationTargetsRpc, researchMigrationPreviewRpc, researchMigrationConfirmRpc, researchMigrationCancelRpc } from "./shared/research-rpc";
-import { setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
+import { runSavedStop, setSpawnPolicy, stopGenerated } from "./server/swarm-spawn";
 import { researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
@@ -44,7 +44,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchCreateDraftDiscardRpc, discardCreateDraft);
   server.handle(researchCreateDraftListRpc, listCreateDrafts);
   server.registerSettings(drafterPreferences);
-  const primary = new PrimaryRuntime(server.registerSettings(primarySettings));
+  const primary = new PrimaryRuntime(server.registerSettings(primarySettings), undefined, undefined, undefined, undefined, undefined, undefined, runSavedStop);
   server.handle(researchDraftContextRpc, swarmDraftContext);
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
@@ -73,7 +73,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(researchMigrationPreviewRpc, previewMemberMigration);
   server.handle(researchMigrationConfirmRpc, confirmMemberMigration);
   server.handle(researchMigrationCancelRpc, cancelLegacyMemberMigration);
-  server.handle(researchSpawnPolicyRpc, setSpawnPolicy);
+  server.handle(researchSpawnPolicyRpc, (input, context) => setSpawnPolicy(input, context, primary));
   server.handle(researchConcurrencySetRpc, setTeamConcurrency);
   server.handle(researchStopGeneratedRpc, (input, context) => stopGenerated(input, context, primary));
   server.handle(researchFeedRpc, (input, context) => readTeamFeed(input, context, primary));

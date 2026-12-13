@@ -24,6 +24,7 @@ import { researchContext, withProjectWriteLock } from "./research-team";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { serializeTeamConfig } from "./team-config";
 import { projectOf, teamFileErrors } from "./team-directory";
+import type { StopClick, StopClicks, StopTarget } from "./primary/stop-click";
 import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
 import { assertNativeOwned } from "./shadow/native-guard";
 import { observedDefinitionChange, observeNative, observedEffect, shadowRuntime } from "./shadow/runtime";
@@ -307,12 +308,21 @@ async function savePolicy(state: PolicyState, policy: SpawnPolicy) {
   return policy;
 }
 
-export function setSpawnPolicy({ workspaceId, policy }: RpcInput<typeof researchSpawnPolicyRpc>, { paseo }: PluginHandlerContext) {
+/** A saved Stop All must first turn spawning off and choose its sessions. Until then nothing may start or turn it on. */
+const noSavedStop = (kernel: SwitchedSwarms | undefined): typeof assertNativeOwned => async (paseo, target) => {
+  await assertNativeOwned(paseo, target);
+  if (await kernel?.stopPending(paseo, target)) {
+    throw new Error("A Stop All of this swarm is still waiting to run. Nothing was changed. Try again when it has finished.");
+  }
+};
+
+export function setSpawnPolicy({ workspaceId, policy }: RpcInput<typeof researchSpawnPolicyRpc>, { paseo }: PluginHandlerContext,
+  kernel?: SwitchedSwarms) {
   return inSwarm(workspaceId, paseo, async state => {
     const result = await savePolicy(state, policy);
     observedDefinitionChange(paseo, nativeScope(state), "other");
     return result;
-  });
+  }, undefined, undefined, noSavedStop(kernel));
 }
 
 function generatedNodes(state: SwarmState) {
@@ -377,7 +387,10 @@ async function assertMayTerminate(state: SwarmState, nodes: Nodes, target: strin
   }
 }
 
-async function terminate(state: SwarmState, target: string | undefined, byMemberId?: string, agentId?: string) {
+const liveNodes = (nodes: Nodes) => [...nodes].filter(([id, { receipt }]) => !receipt.removed.includes(id));
+
+/** `only` limits a Stop All to the sessions that it has saved. */
+async function terminate(state: SwarmState, target: string | undefined, byMemberId?: string, agentId?: string, only?: readonly StopTarget[]) {
   const { paseo, root, own, context } = state;
   const observe = observeNative(paseo, nativeScope(state), "terminate");
   const data = { scope: !target ? "stop_all" : byMemberId ? "one" : "remove", actor_member_id: byMemberId, target_member_id: target };
@@ -392,8 +405,9 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
   }
   const removedByReceipt = new Map(state.receipts.map(receipt => [receipt.key,
     receipt.removed.filter(id => !receipt.promotions?.some(item => item.memberId === id))]));
-  const matches = [...nodes].filter(([id, node]) => !node.receipt.removed.includes(id) &&
-    (target === undefined || id === target || descendsFrom(nodes, id, target)));
+  const listed = (id: string, key: string) => only?.find(item => item.memberId === id && item.receiptKey === key)?.agentIds;
+  const matches = liveNodes(nodes).filter(([id, { receipt }]) => (target === undefined || id === target || descendsFrom(nodes, id, target)) &&
+    (!only || listed(id, receipt.key)));
   const depths = new Map(matches.map(([id]) => [id, generationDepth(nodes, id)]));
   matches.sort(([a], [b]) => depths.get(b)! - depths.get(a)! || a.localeCompare(b));
   observe?.("submit", "allow", { ...data, cascade: matches.slice(0, 64).map(([id]) => id), total: matches.length, truncated: matches.length > 64 });
@@ -414,14 +428,17 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
     const outcomes = await Promise.allSettled(batch.map(async ([memberId, { receipt }]) => {
       const candidates = agentsByReceipt ? agentsByReceipt.get(receipt.key) ?? [] : await generatedAgents(paseo, root, receipt.intent);
       const agents = candidates.filter(agent => agent.labels[MEMBER_LABEL] === memberId);
-      const active = agents.filter(agent => !agent.archivedAt);
+      const running = agents.filter(agent => !agent.archivedAt);
+      const chosen = listed(memberId, receipt.key);
+      const active = chosen ? running.filter(agent => chosen.includes(agent.id)) : running;
       let archiveFailed = false;
       for (const agent of active) {
         try { await paseo.agents.ref(agent.id).archive(); }
         catch { archiveFailed = true; }
       }
       if (archiveFailed) throw new Error("Could not archive generated sessions.");
-      return { agentIds: agents.map(agent => agent.id), agentId: (active[0] ?? agents.at(-1))?.id ?? "" };
+      // The member has a session that is newer than the saved list, so it goes on.
+      return { kept: active.length < running.length, agentIds: agents.map(agent => agent.id), agentId: (active[0] ?? agents.at(-1))?.id ?? "" };
     }));
 
     // The runtime file and approval mirrors can be shared. Persist each success serially.
@@ -432,7 +449,8 @@ async function terminate(state: SwarmState, target: string | undefined, byMember
         continue;
       }
       try {
-        const { agentIds, agentId } = outcome.value;
+        const { agentIds, agentId, kept } = outcome.value;
+        if (kept) continue;
         await pruneGeneratedRuntime(root, receipt.intent, agentIds);
         await recordGeneratedEvent(root, own.team.id, {
           kind: "generated-member-terminated", eventId: generatedHash([receipt.key, memberId, "terminated"]),
@@ -467,11 +485,29 @@ export async function removeGeneratedMember({ workspaceId, memberId }: RpcInput<
 export async function stopGenerated({ workspaceId }: RpcInput<typeof researchStopGeneratedRpc>, { paseo }: PluginHandlerContext,
   kernel?: SwitchedSwarms): Promise<RpcOutput<typeof researchStopGeneratedRpc>> {
   const ended = await stopThroughKernel(kernel, paseo, workspaceId, { scope: "stop_all" });
-  if (ended) return { ...ended, failed: [] };
+  if (ended) return ended;
   return inSwarm(workspaceId, paseo, state => terminate(state, undefined), undefined, async state => {
     const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
     if (policy.autoApprove) await savePolicy(state, { ...policy, autoApprove: false });
   });
+}
+
+/** Carry out a Stop All that waited until Paseo serves the Swarm again. A retry ends only the sessions of the first list. */
+export function runSavedStop(paseo: Api, workspaceId: string, clicks: StopClicks, click: StopClick) {
+  return inSwarm(workspaceId, paseo, async state => {
+    const { targets } = click.targets ? click : await clicks.saveTargets(click, await stopTargets(state));
+    return terminate(state, undefined, undefined, undefined, targets);
+  }, undefined, async state => {
+    const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
+    // After the list is saved, the user may have turned spawning on again.
+    if (!click.targets && policy.autoApprove) await savePolicy(state, { ...policy, autoApprove: false });
+  });
+}
+
+async function stopTargets(state: SwarmState): Promise<StopTarget[]> {
+  const agents = await generatedAgentsByReceipt(state.paseo, state.receipts);
+  return liveNodes(generatedNodes(state)).map(([memberId, { receipt }]) => ({ receiptKey: receipt.key, memberId,
+    agentIds: (agents.get(receipt.key) ?? []).filter(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === memberId).map(agent => agent.id) }));
 }
 
 // The SDK parses the outer shape before executing. Strict validation follows the redacted scan.
@@ -482,7 +518,7 @@ const spawnToolInput = z.looseObject({
 });
 const errorResult = (error: unknown) => ({ isError: true as const, text: error instanceof Error ? error.message : "The Swarm operation failed." });
 
-export function createSpawnMemberTool(scope: OrchestratorToolScope, clock = Date.now) {
+export function createSpawnMemberTool(scope: OrchestratorToolScope & { kernel?: SwitchedSwarms }, clock = Date.now) {
   return defineAgentTool({
     name: SWARM_SPAWN_TOOL, title: "Spawn a Swarm member",
     description: "Start one generated member now. Supply a new member and Role ID, a Role prompt and grants within your current grants, and a selectable launch snapshot. No user approval is needed; a request outside the Swarm's spawn limits (turned off, provider not allowed, member count, depth or rate) is refused with the reason so you can adjust it or continue with existing members.",
@@ -492,7 +528,8 @@ export function createSpawnMemberTool(scope: OrchestratorToolScope, clock = Date
         const request = proposalInput(input);
         const project = await toolProject(scope, context);
         if (!project) throw new Error("The caller's Swarm session could not be verified.");
-        const result = await inSwarm(scope.workspaceId, scope.paseo, state => spawn(state, request, scope, clock), { root: project.root, teamId: scope.teamId });
+        const result = await inSwarm(scope.workspaceId, scope.paseo, state => spawn(state, request, scope, clock),
+          { root: project.root, teamId: scope.teamId }, undefined, noSavedStop(scope.kernel));
         return { text: JSON.stringify(result), structuredContent: result, ...(result.status === "refused" ? { isError: true } : {}) };
       } catch (error) { return errorResult(error); }
     },

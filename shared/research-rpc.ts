@@ -51,8 +51,15 @@ export const researchConcurrencySetRpc = defineRpc({ name: "research.concurrency
 /**
  * Present only if the swarm kernel is involved. `unknown`: the members may have ended, and the same click checks again.
  * `unavailable`: nothing was changed. The sessions may still be running.
+ * `switching`: a member cannot be removed at this point of a switch or hand-back. Nothing was changed.
+ * `switch_cancelled`: Stop All cancelled the open switch and ended the members in Paseo.
+ * `after_switch`, `after_handback`: Stop All is saved and continues by itself, at the latest when the switch or hand-back ends.
  */
-const KernelStopSchema = z.object({ state: z.enum(["stopped", "unknown", "unavailable"]),
+const KernelStopSchema = z.object({ state: z.enum(["stopped", "unknown", "unavailable", "switching", "switch_cancelled", "after_switch", "after_handback"]),
+  /** What has to finish before the sessions of the ended members are archived. */
+  sessionsEnd: z.enum(["switch", "handback"]).optional(),
+  /** The waiting Stop All could not be saved. A restart of the plugin loses it. */
+  unsaved: z.literal(true).optional(),
   sessions: z.array(z.object({ memberId: ResearchIdSchema.optional(), agentId: z.string().optional() })),
   /** Paseo could not list its sessions, so an empty list proves nothing. */
   unlisted: z.literal(true).optional() });
