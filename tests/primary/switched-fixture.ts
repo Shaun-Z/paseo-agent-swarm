@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
 import type { KernelClientOptions, KernelV03Params } from "../../server/kernel-client";
+import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { AttachmentManager, type DriverAttachment } from "../../server/primary/attachment";
 import { contentDigest } from "../../server/primary/content-bundles";
 import type { DrainHost } from "../../server/primary/drain";
@@ -57,14 +58,17 @@ export async function native(text = fixtureDefinition, approved = policy, leaseM
   return { ...x, passphrase, enrolment, scope, root, open, baseline };
 }
 
-/** The production planner has switched this Swarm to the kernel. No Driver ever attaches to it. */
-export async function cutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
+/** The production planner has committed a switch to the kernel, and this host has not finished it. */
+export async function commitCutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
   const { baseline, ...x } = await native(text, approved, leaseMs);
   const { operator, passphrase } = x;
   const { planner } = x.open();
   const sample = hostClock().sample();
-  const begin = { ...x.begin, host: { ...x.begin.host, barrier: { ...x.begin.host.barrier, closed_at_ms: sample.wallMs } } };
-  const commit = { operation_id: begin.operation_id, bindings: [] };
+  const imported = approved.members.filter(member => member.parent_member_id).map(member => member.member_id);
+  const begin = { ...x.begin, ...(imported.length && { import: imported, resulting_policy_digest: contentDigest(serializeObject(
+    { ...approved, members: approved.members.filter(member => !member.parent_member_id) }, FRAME_MAX, true)) }), host: { ...x.begin.host, barrier: { ...x.begin.host.barrier, closed_at_ms: sample.wallMs } } };
+  const commit = { operation_id: begin.operation_id, bindings: imported.map(member_id =>
+    ({ member_id, driver_id: x.driverId, binding: { kind: "paseo" as const, agent_id: `agent-${member_id}` } })) };
   const blocking = await planner.plan(operator, baseline.revision, {
     operationId: begin.operation_id, target: "kernel_primary", expected: baseline.revisions, approvalExpiresAt: sample.wallMs + 60_000,
     paramsDigest: transitionCommitPlanDigest(commit), policyDigest: begin.resulting_policy_digest!, lineageDigest: digest, differencesDigest: digest,
@@ -76,7 +80,13 @@ export async function cutover(text = fixtureDefinition, approved = policy, lease
   const settled = await planner.settleNative(operator, blocking.revision, transition, sample, [], { lookup: unexpected, execute: unexpected }, () => true, digest);
   const committed = await planner.commit(operator, settled.revision, { ...commit, transition_id: transition.transition_id });
   if (committed.state !== "reconciling") throw new Error(`The fixture cutover ended ${committed.state}.`);
-  await planner.finish(operator, committed.record.revision, async () => true);
+  return { ...x, committed: committed.record };
+}
+
+/** The production planner has switched this Swarm to the kernel. No Driver ever attaches to it. */
+export async function cutover(...args: Parameters<typeof commitCutover>) {
+  const { committed, ...x } = await commitCutover(...args);
+  await x.open().planner.finish(x.operator, committed.revision, async () => true);
   return x;
 }
 export type Cutover = Awaited<ReturnType<typeof cutover>>;

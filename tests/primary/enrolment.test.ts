@@ -912,6 +912,109 @@ describe("primary enrolment binding", { timeout: 20_000 }, () => {
     expect(x.enrolment.row()).not.toHaveProperty("primaryFence");
   });
 
+  describe("a member that ended between the commit of a switch to the kernel and its finish", () => {
+    /** The commit has landed. Either its reply was lost, or the host saved it before the member ended. */
+    async function committed(reply: "lost" | "saved") {
+      const x = await fixture();
+      const { connection, record } = await x.advance(reply === "lost" ? "settling" : "reconciling");
+      if (reply === "lost") {
+        x.lose("swarm.mode.commit", true);
+        await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ code: "protocol_error" });
+      }
+      return x;
+    }
+    const causes = { "Stop All": x => x.stopAll(), "a member that nobody bound": x => { x.state.lineage_revision++; } } satisfies
+      Record<string, (x: Awaited<ReturnType<typeof fixture>>) => void>;
+
+    it.each((["lost", "saved"] as const).flatMap(reply => (Object.keys(causes) as (keyof typeof causes)[]).map(cause => [cause, reply] as const)))(
+      "does not close the Swarm: %s, commit reply %s", async (cause, reply) => {
+        const x = await committed(reply);
+        causes[cause](x);
+        const connection = await x.connect();
+        const { planner } = x.open();
+        const recovered = await planner.recover(connection);
+        if (recovered.state !== "reconciling") throw new Error(`The switch was not recovered: ${JSON.stringify(recovered)}.`);
+        const { policy_revision: policy, lineage_revision: lineage } = x.state;
+        await expect(planner.finish(connection, recovered.record.revision, verified)).resolves.toMatchObject({
+          phase: "stable", mode: "kernel_primary", revisions: { policy, lineage } });
+      });
+
+    it.each(["lost", "saved"] as const)("does not close the Swarm after `swarm adopt` either, commit reply %s", async reply => {
+      const x = await committed(reply);
+      x.stopAll();
+      await x.adopt();
+      const adopter = await x.connect();
+      const { fence, planner } = x.open();
+      const next = await planner.takeOver(adopter, (await fence.read()).revision);
+      x.stopAll();
+      await expect(planner.recover(adopter)).resolves.toEqual({ state: "reconciling", record: next });
+      await expect(planner.finish(adopter, next.revision, verified)).resolves.toMatchObject({ phase: "stable", mode: "kernel_primary" });
+    });
+
+    it.each(["lost", "saved"] as const)("refuses a take-over after another policy, commit reply %s", async reply => {
+      const x = await committed(reply);
+      x.stopAll();
+      x.changeDefinition();
+      await x.adopt();
+      const { fence, planner } = x.open();
+      const before = await fence.read();
+      await expect(planner.takeOver(await x.connect(), before.revision)).rejects.toMatchObject({ reason: "policy_changed" });
+      await expect(fence.read()).resolves.toEqual(before);
+    });
+
+    it.each(["lost", "saved"] as const)("refuses another policy with its own reason, commit reply %s", async reply => {
+      const x = await committed(reply);
+      x.stopAll();
+      x.changeDefinition();
+      const connection = await x.connect();
+      const { fence, planner } = x.open();
+      const before = await snapshot(fence);
+      await expect(planner.recover(connection)).resolves.toEqual({ state: "blocked", reason: "policy_changed" });
+      if (reply === "saved") {
+        await expect(planner.finish(connection, (await fence.read()).revision, verified)).rejects.toMatchObject({ reason: "policy_changed" });
+      }
+      expect((await snapshot(fence)).filter(([name]) => name.endsWith(".checkpoint"))).toEqual(before.filter(([name]) => name.endsWith(".checkpoint")));
+    });
+
+    it("refuses when the definition of the switch is not saved here", async () => {
+      const x = await committed("saved");
+      x.stopAll();
+      for (const name of await readdir(x.fence.directory)) if (name.startsWith("definition-copy-")) await rm(join(x.fence.directory, name));
+      await expect(x.open().planner.recover(await x.connect())).resolves.toEqual({ state: "blocked", reason: "policy_changed" });
+    });
+
+    it("still refuses lower revisions and every other change", async () => {
+      const x = await committed("saved");
+      const { record } = x.state;
+      const connection = await x.connect();
+      const recover = () => x.open().planner.recover(connection);
+      for (const [target, field, by] of [[x.state, "policy_revision", -1], [x.state, "lineage_revision", -1], [record, "mode_revision", 1],
+        [record, "driver_epoch", 1], [record, "worker_generation", 1], [record, "placement_revision", 1]] as const) {
+        const values = target as unknown as Record<string, number>;
+        values[field] += by;
+        await expect(recover(), field).resolves.toEqual({ state: "blocked", reason: "conflict" });
+        values[field] -= by;
+      }
+      await expect(recover()).resolves.toMatchObject({ state: "reconciling" });
+    });
+  });
+
+  it.each(["lost", "saved"] as const)("still refuses any movement after a hand-back has committed, reply %s", async reply => {
+    const x = await fixture(true);
+    const { connection, record } = await x.advance(reply === "lost" ? "settling" : "reconciling");
+    if (reply === "lost") {
+      x.lose("swarm.mode.commit", true);
+      await expect(x.planner.commit(connection, record.revision, x.commitParams)).rejects.toMatchObject({ code: "protocol_error" });
+    }
+    const next = await x.connect();
+    for (const field of ["policy_revision", "lineage_revision"] as const) {
+      x.state[field]++;
+      await expect(x.open().planner.recover(next), field).resolves.toEqual({ state: "blocked", reason: "conflict" });
+      x.state[field]--;
+    }
+    await expect(x.open().planner.recover(next)).resolves.toMatchObject({ state: "reconciling" });
+  });
+
   it.each(["stable", "blocking"] as const)("cancels from %s and corrects an unclaimed Workspace move in one write", async phase => {
     const x = await fixture();
     const connection = await x.connect();

@@ -8,6 +8,7 @@ import { wireV03 } from "../kernel-client/wire-v03";
 import type { ControlSnapshot, Enrolment } from "../shadow/control-store";
 import { missing, privateDirectory, privateRead, privateWrite, syncDirectory } from "../shadow/private-files";
 import { EffectsBlocked } from "./attachment";
+import { cutoverDefinition } from "./definition-copies";
 import { enrolmentBinding, enrolmentDigest, planRowWrite, rowWrite } from "./enrolment";
 import { initializeCompactedIndex } from "./journal-retention";
 import { onlineHandbackConsumed } from "./online-handback";
@@ -100,7 +101,7 @@ type LocalUpdate =
 
 export type FenceRecovery =
   | { state: "blocked"; reason: "unavailable" | "conflict" | "lost_local_records" | "settlement_required" |
-      "binding_missing" | "fence_changed" | "foreign_operator" | "offline_receipt_required" }
+      "binding_missing" | "fence_changed" | "foreign_operator" | "offline_receipt_required" | "policy_changed" }
   | { state: "stable"; record: Extract<FenceRecord, { phase: "stable" }> }
   | { state: "resume" | "approval_required"; operationId: string }
   | { state: "reconciling"; record: Extract<FenceRecord, { phase: "reconciling" }> };
@@ -113,11 +114,17 @@ function matchesAuthority(current: ModeResult, local: FenceRecord["mode"]) {
   return (current.record.authority === "kernel") === (local === "kernel_primary");
 }
 
+/**
+ * After a switch to the kernel has committed, a member can still end before this host finishes the switch: by a Stop All or
+ * Remove, or because nobody bound it in time (SPEC §14.6). That raises the lineage, and Stop All also the policy revision.
+ * `#assertPolicyKept` then rules out a real change of policy. After a hand-back nothing may move.
+ */
 function matchesReceipt(current: ModeResult, pending: PendingReceipt, result: CommitResult) {
   const transition = current.last_transition;
   const { expected, target } = pending.plan;
   const native = target !== "kernel_primary";
   const { record } = current;
+  const kept = (now: number, committed: number) => native ? now === committed : now >= committed;
   return !record.transition && transition?.phase === "committed" &&
     transition.operation_id === pending.plan.operationId &&
     (!pending.commitRequest || transition.transition_id === pending.commitRequest.transitionId) &&
@@ -128,8 +135,8 @@ function matchesReceipt(current: ModeResult, pending: PendingReceipt, result: Co
     // A drain may attach a newer worker. A cutover has no attachment.
     (native ? record.worker_generation >= expected.worker : record.worker_generation === expected.worker) &&
     record.placement_revision === expected.placement + (native ? 0 : 1) &&
-    current.policy_revision === result.policy_revision && current.policy_revision >= expected.policy &&
-    current.lineage_revision === result.lineage_revision && current.lineage_revision >= expected.lineage &&
+    kept(current.policy_revision, result.policy_revision) && current.policy_revision >= expected.policy &&
+    kept(current.lineage_revision, result.lineage_revision) && current.lineage_revision >= expected.lineage &&
     (!native || (result.handback_digest !== undefined && result.handback_id !== undefined)) && actualMode(current) === target;
 }
 
@@ -386,7 +393,9 @@ export class FenceStore {
       }
       if (current.phase !== "awaiting_receipt" && current.phase !== "reconciling") return blocked("settlement_required");
       if (current.phase === "reconciling" && ("offline" in current.receipt || current.receipt.adopted)) {
-        return !damaged && matchesSaved(authority, current) ? { state: "reconciling", record: current } : blocked("conflict");
+        if (damaged || !matchesSaved(authority, current)) return blocked("conflict");
+        await this.#assertPolicyKept(connection, authority, current);
+        return { state: "reconciling", record: current };
       }
       if (current.plan.target !== "kernel_primary" && !current.commitRequest) return blocked("offline_receipt_required");
       const found = await connection.request("operation.lookup", { method: "swarm.mode.commit", operation_id: current.plan.operationId });
@@ -399,6 +408,7 @@ export class FenceStore {
           !matchesReceipt(authority, current, result.data)) {
         return blocked("conflict");
       }
+      await this.#assertPolicyKept(connection, authority, current, result.data);
       if (current.phase === "reconciling" && !damaged) {
         return matchesSaved(authority, current) && "result" in current.receipt &&
           JSON.stringify(current.receipt.result) === JSON.stringify(result.data) ? { state: "reconciling", record: current } : blocked("conflict");
@@ -410,8 +420,18 @@ export class FenceStore {
       await this.#next(recovered, current.revision, damaged);
       return { state: "reconciling", record: recovered };
     } catch (error) {
-      return blocked(error instanceof EffectsBlocked ? "fence_changed" : "unavailable");
+      if (!(error instanceof EffectsBlocked)) return blocked("unavailable");
+      return blocked(error.reason === "policy_changed" ? "policy_changed" : "fence_changed");
     }
+  }
+
+  /** Stop All keeps the digest of the definition that this host saved before the commit. Any other new policy has its own. */
+  async #assertPolicyKept(connection: KernelV03Connection, authority: ModeResult, pending: PendingReceipt,
+    committed: Pick<CommitResult, "policy_revision"> | undefined =
+      "receipt" in pending && "result" in pending.receipt ? pending.receipt.result : undefined) {
+    if (pending.plan.target !== "kernel_primary" || authority.policy_revision === committed?.policy_revision) return;
+    const { digest } = await connection.request("policy.get", { swarm_id: this.scope.swarmId });
+    if (digest !== await cutoverDefinition(this, pending.plan.operationId)) throw new EffectsBlocked("policy_changed");
   }
 
   /** A drain may raise the driver, worker, policy and lineage. Everything that identifies the switch stays exact. */
@@ -456,11 +476,14 @@ export class FenceStore {
     const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
     let next: Reconciling;
     if (current.phase === "reconciling" && matchesSaved(authority, current)) {
+      await this.#assertPolicyKept(connection, authority, current);
       next = { ...current, revision: expected + 1, binding, receipt: "offline" in current.receipt ? current.receipt : { ...current.receipt, adopted: true } };
     } else {
       const result = adoptedResult(authority);
       if (current.phase !== "awaiting_receipt" || switchOutcome(authority, current)?.kind !== "committed" ||
           !matchesReceipt(authority, current, result)) throw new EffectsBlocked("transition_changed");
+      // The result repeats the kernel's record of now, so it cannot show what changed since the commit.
+      await this.#assertPolicyKept(connection, authority, current);
       next = { ...current, revision: expected + 1, binding, phase: "reconciling", receipt: { result, authority, adopted: true }, reconciled: [] };
     }
     await this.#next(next, expected);
@@ -494,6 +517,7 @@ export class FenceStore {
     }
     const authority = await connection.request("swarm.mode.get", { swarm_id: this.scope.swarmId });
     if (!matchesSaved(authority, current)) throw new Error("The kernel fence changed.");
+    await this.#assertPolicyKept(connection, authority, current);
     if (current.plan.target !== "kernel_primary" && "result" in current.receipt &&
         !await onlineHandbackConsumed(this.scope, connection, current)) throw new EffectsBlocked("handback_unconsumed");
     return { current, authority };

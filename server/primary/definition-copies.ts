@@ -44,6 +44,25 @@ export async function approvedDefinition(fence: FenceStore, digest: string): Pro
   }
 }
 
+async function copyRecords(fence: FenceStore): Promise<Entry[]> {
+  await privateDirectory(fence.directory);
+  const entries: Entry[] = [];
+  for (const name of await readdir(fence.directory)) {
+    if (!entryName.test(name)) continue;
+    try {
+      const bytes = await privateRead(join(fence.directory, name), 8192);
+      if (name !== `definition-copy-${contentDigest(bytes).slice(7)}.json`) throw new Error("The copy record changed.");
+      entries.push(entry.parse(JSON.parse(bytes)));
+    } catch { throw new EffectsBlocked("definition_copy_damaged"); }
+  }
+  return entries;
+}
+
+/** The plugin digest that this switch to the kernel committed, or undefined if its copy was never saved. */
+export async function cutoverDefinition(fence: FenceStore, operationId: string): Promise<string | undefined> {
+  return (await copyRecords(fence)).find(({ origin }) => origin.kind === "cutover" && origin.operationId === operationId)?.digest;
+}
+
 const publishedPath = (fence: FenceStore, replayKey: string) => join(fence.directory, `definition-published-${contentDigest(replayKey).slice(7)}.json`);
 
 /** Keep the proof that a `publish` is done. Call this only after the kernel confirmed it. */
@@ -67,16 +86,7 @@ export async function wasPublished(fence: FenceStore, replayKey: string) {
  * one commits on the same revision with the same text, or on a higher revision.
  */
 export async function publishedDefinitions(fence: FenceStore, publishDone: (replayKey: string) => boolean | Promise<boolean>): Promise<DefinitionCopy[]> {
-  await privateDirectory(fence.directory);
-  const entries: Entry[] = [];
-  for (const name of await readdir(fence.directory)) {
-    if (!entryName.test(name)) continue;
-    try {
-      const bytes = await privateRead(join(fence.directory, name), 8192);
-      if (name !== `definition-copy-${contentDigest(bytes).slice(7)}.json`) throw new Error("The copy record changed.");
-      entries.push(entry.parse(JSON.parse(bytes)));
-    } catch { throw new EffectsBlocked("definition_copy_damaged"); }
-  }
+  const entries = await copyRecords(fence);
   entries.sort((left, right) => right.revision - left.revision);
   const found: Entry[] = [];
   let cutover: number | undefined;
