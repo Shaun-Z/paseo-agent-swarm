@@ -145,7 +145,7 @@ export function teamMessengerPrompt(team: ResearchTeam, memberId: string, allowN
   ].join("\n");
 }
 
-function formatDeliveredEnvelope(record: StructuredFeedMessage & { threadId: string }): string {
+export function formatDeliveredEnvelope(record: Pick<StructuredFeedMessage, "seq" | "replyToSeq" | "tag" | "summary" | "body"> & { threadId: string }): string {
   const parts = [`#${record.seq}`, `thread: ${record.threadId}`];
   if (record.replyToSeq !== undefined) parts.push(`re: #${record.replyToSeq}`);
   if (record.tag) parts.push(record.tag);
