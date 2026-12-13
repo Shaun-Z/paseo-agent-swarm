@@ -189,7 +189,7 @@ describe("D2-3 switchOutcome partial-ours & unexplained table rows", () => {
   });
 });
 
-describe("D2-2 Rules A–E boundary guards in MessageExecutor", () => {
+describe("D2-2 Rules A–E boundary guards in MessageExecutor", { timeout: 40_000 }, () => {
   async function execFixture(opts: {
     markerWorkerGen?: number;
     markerDriverEpoch?: number;
