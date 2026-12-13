@@ -32,6 +32,8 @@ const named = new Set<string>(["member_without_session", "member_without_parent"
 
 export function reasonText(code: string, reasons: Texts["reason"], detailed = false): ReasonText {
   const text = Object.hasOwn(texts, code) ? texts[code]! : Object.hasOwn(reasons, code) ? code as ReasonText : "failed";
+  // Only the check names the folder.
+  if (text === "kernel_home_changed" && !detailed) return "kernel_home_other";
   return named.has(text) && !detailed ? "changed_after_check" : text;
 }
 
@@ -42,8 +44,8 @@ export function resultText(code: string, to: "kernel" | "native", reasons: Texts
   return reasonText(code, reasons);
 }
 
-export const reasonValues = ({ members, operations }: Pick<SwitchReason, "members" | "operations">) =>
-  ({ members: members?.join(", ") ?? "", operations: operations?.join(", ") ?? "" });
+export const reasonValues = ({ members, operations, home }: Pick<SwitchReason, "members" | "operations" | "home">) =>
+  ({ home: home ?? "", members: members?.join(", ") ?? "", operations: operations?.join(", ") ?? "" });
 
 export type PanelView = { state: StateText; primary?: PanelButton; secondary: PanelButton[]; attention?: boolean };
 

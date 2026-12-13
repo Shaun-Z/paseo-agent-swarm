@@ -17,6 +17,7 @@ import { contentDigest } from "./content-bundles";
 import { NativeNotReady, readMovedWorkspace, type EnrolmentPorts } from "./enrolment";
 import type { ControlIndex, Enrolment } from "../shadow/control-store";
 import { assertNativeSeq, assertSpawnPolicy, SpawnPolicyRefused } from "./transition";
+import { KernelHomeChanged } from "./unavailable";
 
 type Api = PluginHandlerContext["paseo"];
 
@@ -46,7 +47,7 @@ export const repeatedBy = {
   transition_in_progress: "authority", authority_changed: "authority",
   kernel_home_not_configured: "access", kernel_configuration_invalid: "access", unsupported_platform: "access", credential_rejected: "access",
   foreign_operator: "access", kernel_unavailable: "access", unsupported_version: "access", node_mismatch: "access",
-  enrolment_missing: "access", fence_untrusted: "access", stop_unfinished: "access",
+  enrolment_missing: "access", fence_untrusted: "access", kernel_home_changed: "access", stop_unfinished: "access",
   pending_effect: "gate",
 } as const satisfies Record<SwitchRefusal, string>;
 
@@ -67,6 +68,7 @@ export class SwitchReasons {
     } catch (error) {
       if (error instanceof CredentialRejected) this.add("credential_rejected", { role: error.role });
       else if (error instanceof NativeNotReady) this.add(error.reason as SwitchRefusal, { members: [...error.members] });
+      else if (error instanceof KernelHomeChanged) this.add("kernel_home_changed", { home: error.home });
       else if (error instanceof SpawnPolicyRefused && error.aboveLimit.length) this.add("spawn_policy_limit", { limits: error.aboveLimit });
       else {
         const reason = error instanceof Error && "reason" in error ? error.reason : undefined;

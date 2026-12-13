@@ -59,7 +59,8 @@ afterEach(async () => {
   } finally {
     for (const method of processMethods) vi.mocked(childProcess[method]).mockClear();
     vi.restoreAllMocks();
-    await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
+    // The newest first: a plugin that still stops can write to the home that the first one removes.
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
     // A run that ends only now would otherwise count for the next test.
     for (const mock of [switchToKernel, approveHandback, handBack, settleAuthority, finishOffline]) vi.mocked(mock as () => unknown).mockReset();
   }
@@ -781,7 +782,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       const good = { ...x.values, driverTokenPath }, home = good.kernelHome!, other = join(x.home, "other-kernel");
       await mkdir(other, { mode: 0o700 });
       const check = (values?: object) => x.route["readSettings"](values, x.paseo);
-      expect(await check()).toEqual({ suggested: { kernelHome: x.paths.kernel }, problems: [] });
+      expect(await check()).toEqual({ suggested: { kernelHome: x.paths.kernel }, left: [], problems: [] });
       expect((await check({ ...good, kernelHome: other })).problems).toEqual([]);
       await x.route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
       expect((await check()).home).toEqual({ path: home, teams: ["team"] });
@@ -790,6 +791,58 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       x.values.kernelHome = other;
       expect((await check()).home).toEqual({ path: home, teams: ["team"] });
       expect((await check(good)).problems).toEqual([]);
+    });
+
+    it("tells another kernel home from damaged records, and warns before it leaves a Swarm behind", async () => {
+      const x = await transitionFixture("shadow"), route = x.route(), home = x.values.kernelHome!, other = join(x.home, "other-kernel");
+      await mkdir(other, { mode: 0o700 });
+      const check = async () => (await route["runCheck"]("wks", x.paseo)).reasons;
+      const left = async (kernelHome: string) => (await route["readSettings"]({ ...x.values, kernelHome }, x.paseo)).left;
+      expect(await left(other)).toEqual([]);
+      await route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      // The form keeps the home of a protected Swarm, so there is nothing to warn about.
+      expect(await left(other)).toEqual([]);
+      const protect = async (primaryFence: boolean | undefined) => {
+        const snapshot = await x.store.refresh(x.paseo);
+        if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+        await x.store.update(x.paseo, snapshot.index.revision, { id: randomUUID(), action: "test" }, draft => { draft.enrolments[0]!.primaryFence = primaryFence as true; });
+      };
+      await protect(undefined);
+      expect(await left(other)).toEqual(["team"]);
+      expect(await left(home)).toEqual([]);
+
+      const changed = { reason: "kernel_home_changed", home }, damaged = { reason: "fence_untrusted" };
+      expect(await check()).not.toContainEqual(damaged);
+      x.values.kernelHome = other;
+      const opened = x.open.mock.calls.length;
+      expect(await check()).toContainEqual(changed);
+      expect(await check()).not.toContainEqual(damaged);
+      // Nothing asks the other kernel, and nothing adopts the recorded home.
+      expect(x.open).toHaveBeenCalledTimes(opened);
+      expect(x.values.kernelHome).toBe(other);
+      expect(await left(other)).toEqual([]);
+      expect(await left(home)).toEqual([]);
+      await protect(true);
+      expect(await route["readState"]("wks", x.paseo)).toMatchObject({ charge: "closed", blocked: "kernel_home_changed" });
+      await protect(undefined);
+
+      const directory = join(x.paths.control, (await readdir(x.paths.control)).find(name => name.startsWith("fence-"))!);
+      const keep = async (name: string, change: (text: string) => string, expected: object) => {
+        const path = join(directory, name), text = await readFile(path, "utf8");
+        await writeFile(path, change(text));
+        const found = await check();
+        await writeFile(path, text);
+        expect(found).toContainEqual(expected);
+      };
+      const checkpoint = (await readdir(directory)).find(name => name.endsWith(".checkpoint"))!;
+      await keep(checkpoint, () => "{}", damaged);
+      await keep(checkpoint, text => text.replace('"mode":"shadow"', '"mode":"oops"'), damaged);
+      // A home that the history does not confirm is no explanation.
+      await keep("current.json", text => text.replaceAll(home, join(x.home, "invented")), damaged);
+      x.values.kernelHome = home;
+      await keep(checkpoint, () => "{}", damaged);
+      expect(await check()).not.toContainEqual(damaged);
+      expect(await check()).not.toContainEqual(changed);
     });
 
     it("lists a switched Swarm whose Workspace is gone, but not one that cannot be read", async () => {

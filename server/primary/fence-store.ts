@@ -296,6 +296,12 @@ export class FenceStore {
     return top.value.record;
   }
 
+  /** Check every checkpoint, but not the snapshot. A crash can leave that one step behind, and `recover` repairs it. */
+  async checkpoints() {
+    this.controlRevision();
+    await this.#history();
+  }
+
   async read() {
     await this.witness();
     const record = await this.inspect();

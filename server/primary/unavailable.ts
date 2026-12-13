@@ -5,6 +5,7 @@ const unavailableMessages = {
   fence_missing: "The kernel-primary fence is missing.",
   fence_untrusted: "The kernel-primary fence cannot be verified.",
   transition_in_progress: "The Swarm authority transition has not finished.",
+  kernel_home_changed: "The settings name another kernel home than the Swarm's record.",
   installation_mismatch: "The kernel-primary installation does not match.",
   node_mismatch: "The kernel node does not match the protected Swarm.",
   generation_mismatch: "The kernel-primary worker generation cannot be verified.",
@@ -26,4 +27,9 @@ export class PrimaryUnavailable extends Error {
     super(unavailableMessages[reason] + detail);
     this.name = "PrimaryUnavailable";
   }
+}
+
+/** The record is intact and belongs to another kernel home. The path is only for the message, and nothing adopts it. */
+export class KernelHomeChanged extends PrimaryUnavailable {
+  constructor(readonly home: string) { super("kernel_home_changed", ` Recorded: ${home}.`); }
 }

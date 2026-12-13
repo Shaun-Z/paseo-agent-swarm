@@ -1,7 +1,7 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/runtime.e2e.test.ts
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -67,10 +67,13 @@ async function plugin() {
   await approveNext("policy.commit");
   await approveNext("shadow.window.open");
   await x.settled({ baseline: true, window: true });
-  const { continuation } = await x.act({ action: "diagnostics", workspaceId });
-  const asked = await x.confirm(continuation, [...shadowOperations]);
-  if (asked.state === "approval") await approve(asked.command);
-  expect(await x.confirm(continuation, [...shadowOperations])).toMatchObject({ state: "saved", differences: [], missing: [] });
+  const confirmReport = async () => {
+    const { continuation } = await x.act({ action: "diagnostics", workspaceId });
+    const asked = await x.confirm(continuation, [...shadowOperations]);
+    if (asked.state === "approval") await approve(asked.command);
+    expect(await x.confirm(continuation, [...shadowOperations])).toMatchObject({ state: "saved", differences: [], missing: [] });
+  };
+  await confirmReport();
 
   const token = async (name: string, value: string) => {
     const path = join(x.home, name);
@@ -115,7 +118,7 @@ async function plugin() {
     await approve(command);
   };
   const feed = () => readTeamFeed({ workspaceId }, context, switched);
-  return { ...x, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
+  return { ...x, values, confirmReport, approveNext, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
 }
 
 describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped: ${skip})` : ""}`, () => {
@@ -163,6 +166,42 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     expect(feed.kernel).toBeUndefined();
     await vi.waitFor(async () => expect((await x.feed()).kernelHistory).toBeUndefined());
   }, 180_000);
+
+  it("names the recorded kernel home after a hand-back, and switches again once the settings name it", async () => {
+    const x = await plugin(), home = x.values.kernelHome, other = join(x.home, "other-kernel");
+    const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), there]);
+    await expect(there).resolves.toMatchObject({ state: "switched" });
+    // The first attach of the Driver changes the kernel's record, and a hand-back that was planned before it is cancelled.
+    await vi.waitFor(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"), { timeout: 20_000, interval: 100 });
+    const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+    await Promise.race([x.approveRun(), back]);
+    await expect(back).resolves.toMatchObject({ state: "returned" });
+    const check = async () => (await x.runtime["runCheck"](workspaceId, x.paseo)).reasons;
+
+    await mkdir(other, { mode: 0o700 });
+    expect((await x.runtime["readSettings"]({ ...x.values, kernelHome: other }, x.paseo)).left).toEqual([x.teamId]);
+    x.values.kernelHome = other;
+    expect(await check()).toContainEqual({ reason: "kernel_home_changed", home });
+    expect(await check()).not.toContainEqual({ reason: "fence_untrusted" });
+
+    x.values.kernelHome = home;
+    // The user approved an earlier policy as the baseline, and off and on does not bring that trust back.
+    expect(await check()).toEqual([{ reason: "baseline_missing" }]);
+    for (const mode of ["off", "shadow"] as const) await x.act({ action: "mode", workspaceId, mode, host: "mixed", membersSandboxed: false });
+    expect(x.row()).toMatchObject({ mode: "shadow", baselineTrusted: false });
+    expect([x.row()!.window, x.row()!.pendingWindow]).toEqual([undefined, undefined]);
+    expect(await check()).toEqual([{ reason: "baseline_missing" }]);
+    await x.act({ action: "apply", workspaceId });
+    await x.approveNext("policy.commit");
+    await x.approveNext("shadow.window.open");
+    await x.settled({ baseline: true, window: true });
+    await x.confirmReport();
+    expect(await check()).toEqual([]);
+    const again = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), again]);
+    await expect(again).resolves.toMatchObject({ state: "switched" });
+  }, 300_000);
 
   it("lets the user decide about unclear messages with the kernel and after the hand-back", async () => {
     const x = await plugin();

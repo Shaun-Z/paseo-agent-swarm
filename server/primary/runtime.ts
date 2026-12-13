@@ -18,7 +18,7 @@ import { downgradeCommands, type DowngradeChoice } from "./downgrade-commands";
 import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
 import { assertNativeReady, enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
-import { FenceInstallationMismatch, FenceStore, recordedHome, switchOutcome, type FenceRecord } from "./fence-store";
+import { FenceInstallationMismatch, FenceStore, recordedHome, switchOutcome, type FenceRecord, type FenceScope } from "./fence-store";
 import { generatedSessions } from "./generated-sessions";
 import { provisionWorkerGenerations, WorkerGeneration } from "./generation";
 import { saveKernelMessages, unsavedMessages } from "./kernel-period";
@@ -44,7 +44,7 @@ import { SwitchedSwarm, type NativeStopResult, type SwitchedSwarms, type SwitchS
 import { approveHandback, finishOffline, handBack, settleAuthority, type HandbackResult } from "./handback-run";
 import { switchToKernel, type RunInput, type CutoverHost, type SwitchResult, type SwitchRunInput, type SwitchStep } from "./switch-run";
 import type { PrimaryTransition } from "./transition";
-import { PrimaryUnavailable } from "./unavailable";
+import { KernelHomeChanged, PrimaryUnavailable } from "./unavailable";
 
 type Api = PluginHandlerContext["paseo"];
 type Purpose = "reset" | "serve" | "cutover" | "handback" | "stop" | "feed" | "decide";
@@ -54,6 +54,8 @@ type Trusted = { connection: KernelV03Connection; connect: () => Promise<KernelV
 /** Deliver the open manifest of a hand-back that has begun. It opens and closes its own Driver connection. */
 type Drain = (revision: number, host: DrainHost, signal?: AbortSignal) => Promise<DrainResult>;
 type TransitionWork<T> = (planner: PrimaryTransition, connection: KernelV03Connection, drain: Drain, trusted: Trusted) => Promise<T>;
+const hasRecord = async (fence: FenceStore) => (await readdir(fence.directory)).some(name => name.endsWith(".checkpoint") || name === "current.json");
+
 /** What the panel showed last of the kernel's side. */
 type PanelRead = { reading?: Promise<void>; decisions: Decisions; kernel?: NonNullable<KernelState["kernel"]> };
 /** A switch that this process is carrying out. */
@@ -206,6 +208,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
       throw new PrimaryUnavailable("fence_untrusted");
     });
     if (present) {
+      const intact = await reasons.run(() => this.#checkRecord(fence), "fence_untrusted");
+      // Every answer of another kernel would only hide the cause.
+      if (!intact && reasons.found.some(item => item.reason === "kernel_home_changed")) return;
       await reasons.run(async () => { if (await this.#clicks(fence).read({ readOnly: true })) throw new PrimaryUnavailable("stop_unfinished"); }, "fence_untrusted");
       await reasons.run(async () => { if (await new EffectGate().pending(fence)) throw new EffectsBlocked("pending_effect"); }, "fence_untrusted");
     }
@@ -251,7 +256,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       const located = await this.#located(paseo, all => all.find(item => item.key === key));
       if (!located) throw new PrimaryUnavailable("enrolment_missing");
       ({ fence } = located);
-      record = row.primaryFence ? await fence.inspect().catch(() => { throw new PrimaryUnavailable("fence_untrusted"); }) : undefined;
+      record = row.primaryFence ? await fence.inspect().catch(async () => { throw await this.#untrusted(fence); }) : undefined;
     } catch (error) {
       return { charge: row.primaryFence ? "closed" : "paseo", ...common, ...nothing, ...failure, blocked: codeOf(error) };
     }
@@ -322,7 +327,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   private async readSettings(values: PrimarySettings | undefined, paseo: Api) {
     this.#paseo = paseo;
     const snapshot = await this.#witness();
-    if (!this.paths || snapshot.state === "unavailable") return { suggested: {}, problems: [{ problem: "host_unchecked" as const }] };
+    if (!this.paths || snapshot.state === "unavailable") return { suggested: {}, left: [], problems: [{ problem: "host_unchecked" as const }] };
     const index = snapshot.state === "ready" ? snapshot.index : undefined;
     const inUse = index && await this.#homeInUse(index);
     const { binary } = index ?? {};
@@ -330,6 +335,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       // The Shadow setup of this host. The user decides whether the switch uses the same.
       suggested: { ...(index && { kernelHome: this.paths.kernel }), ...(binary && { binaryPath: binary.path, ...(binary.sha256 && { binarySha256: binary.sha256 }) }) },
       ...(inUse && { home: inUse }),
+      left: index && values?.kernelHome ? await this.#leftBehind(index, values.kernelHome) : [],
       problems: values ? await checkSettings(values, this.paths, paseo, this.checkStorage, inUse) : [],
     };
   }
@@ -344,6 +350,17 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const recorded = await Promise.all(rows.map(row => recordedHome(root, row.swarmId)));
     const path = recorded.find(home => home !== undefined) ?? saved;
     return path === undefined ? undefined : { path, teams: rows.map(row => row.teamId) };
+  }
+
+  /** Swarms that cannot switch with a new home, because their records name another one. Saving the same home again leaves nobody behind. */
+  async #leftBehind({ enrolments }: ControlIndex, home: string) {
+    const settings = await this.settings.read().catch(() => undefined);
+    if (settings?.status === "ready" && settings.values.kernelHome === home) return [];
+    const found = await Promise.all(enrolments.filter(row => !row.retired && !row.primaryFence).map(async row => {
+      const recorded = await recordedHome(this.paths!.control, row.swarmId);
+      return recorded === undefined || recorded === home ? [] : [row.teamId];
+    }));
+    return found.flat();
   }
 
   /** Start a switch or a hand-back. The run goes on after the answer, and `state` shows it. */
@@ -1312,23 +1329,40 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   #fenceFor(installation: string, { projectId, swarmId, nodeId }: Enrolment, kernelHome: string, paths: ShadowPaths) {
-    const scope = { installation, projectRef: projectId, swarmId, nodeId, kernelHome };
+    return this.#fenceOf({ installation, projectRef: projectId, swarmId, nodeId, kernelHome }, paths.control);
+  }
+
+  #fenceOf(scope: FenceScope, root: string) {
     const key = JSON.stringify(scope);
     let fence = this.#fences.get(key);
     if (!fence) {
-      fence = new FenceStore(paths.control, scope, () => this.#snapshot, Date.now, () => this.#witness());
+      fence = new FenceStore(root, scope, () => this.#snapshot, Date.now, () => this.#witness());
       this.#fences.set(key, fence);
     }
     return fence;
   }
 
+  /** A record that cannot be read here can be intact and belong to another kernel home. The same strict check decides that. */
+  async #untrusted(fence: FenceStore) {
+    const home = await recordedHome(fence.root, fence.scope.swarmId);
+    if (home !== undefined && home !== fence.scope.kernelHome &&
+        await this.#fenceOf({ ...fence.scope, kernelHome: home }, fence.root).checkpoints().then(() => true, () => false)) return new KernelHomeChanged(home);
+    return new PrimaryUnavailable("fence_untrusted");
+  }
+
+  /** Without a checkpoint, an earlier switch stopped before it recorded anything, and the next one starts afresh. */
+  async #checkRecord(fence: FenceStore) {
+    if (!await hasRecord(fence)) return;
+    await fence.checkpoints().catch(async () => { throw await this.#untrusted(fence); });
+  }
+
   async #readFence(fence: FenceStore) {
-    return fence.read().catch(error => {
+    return fence.read().catch(async error => {
       if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
       if (error instanceof EffectsBlocked) {
         throw new PrimaryUnavailable(error.reason === "binding_missing" ? "transition_in_progress" : "revision_mismatch");
       }
-      throw new PrimaryUnavailable("fence_untrusted");
+      throw await this.#untrusted(fence);
     });
   }
 
@@ -1518,9 +1552,11 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   /** Returns undefined only when an interrupted bootstrap published no checkpoint. */
   async #readOrRepair(fence: FenceStore, connection: KernelV03Connection) {
-    if (!(await readdir(fence.directory)).some(name => name.endsWith(".checkpoint") || name === "current.json")) return;
+    if (!await hasRecord(fence)) return;
     return fence.inspect().catch(async error => {
       if (error instanceof FenceInstallationMismatch) throw new PrimaryUnavailable("installation_mismatch");
+      const untrusted = await this.#untrusted(fence);
+      if (untrusted instanceof KernelHomeChanged) throw untrusted;
       await fence.recover(connection);
       return fence.inspect().catch(() => { throw new PrimaryUnavailable("fence_untrusted"); });
     });

@@ -24,7 +24,7 @@ export const behaviourDifferences = ["member_level_lease_authorization", "label_
 export const switchRefusals = [
   "kernel_home_not_configured", "kernel_configuration_invalid", "unsupported_platform", "credential_rejected", "foreign_operator",
   "kernel_unavailable", "unsupported_version", "node_mismatch",
-  "enrolment_missing", "fence_untrusted", "transition_in_progress", "authority_changed", "pending_effect", "stop_unfinished",
+  "enrolment_missing", "fence_untrusted", "kernel_home_changed", "transition_in_progress", "authority_changed", "pending_effect", "stop_unfinished",
   "placement_unverified", "placement_changed", "placement_claimed", "native_unverified",
   "member_without_session", "member_without_parent", "spawn_unfinished", "too_many_members", "update_pending", "settings_changed",
   "spawn_policy_limit", "spawn_policy_outdated", "definition_changed",
@@ -38,6 +38,8 @@ const switchReason = z.strictObject({
   members: z.array(z.string()).optional(),
   limits: z.array(z.strictObject({ setting: z.string(), value: z.number(), limit: z.number() })).optional(),
   role: z.enum(["operator", "driver"]).optional(),
+  /** The kernel home that the Swarm's record names. */
+  home: z.string().optional(),
   operations: z.array(z.enum(shadowOperations)).optional(),
 });
 export type SwitchReason = z.infer<typeof switchReason>;
@@ -76,6 +78,8 @@ export const kernelSettingsRpc = defineRpc({ name: "kernel.check-settings",
       suggested: z.strictObject({ kernelHome: z.string().optional(), binaryPath: z.string().optional(), binarySha256: z.string().optional() }),
       /** Protected Swarms, and those in a run, need exactly this home. */
       home: z.strictObject({ path: z.string(), teams: z.array(z.string()) }).optional(),
+      /** Swarms that Paseo serves, if their records name another home than the new one in `values`. They cannot switch with it. */
+      left: z.array(z.string()),
       problems: z.array(settingProblem) }),
   ]) });
 export type SettingsCheck = z.infer<(typeof kernelSettingsRpc)["output"]>;
@@ -101,7 +105,7 @@ export const kernelConfirmRpc = defineRpc({ name: "kernel.confirm-comparison",
 /** Why the kernel's side could not be read or changed. */
 export const decisionRefusals = [
   "kernel_home_not_configured", "kernel_configuration_invalid", "unsupported_platform", "credential_rejected", "foreign_operator",
-  "kernel_unavailable", "unsupported_version", "node_mismatch", "enrolment_missing", "fence_missing", "fence_untrusted",
+  "kernel_unavailable", "unsupported_version", "node_mismatch", "enrolment_missing", "fence_missing", "fence_untrusted", "kernel_home_changed",
   "installation_mismatch", "generation_mismatch", "revision_mismatch", "transition_in_progress",
   // Only for an earlier action without a kernel: what its ledger, read by the configured binary, says against it.
   "kernel_running", "downgrade_required", "process_running", "home_unusable", "ledger_missing", "ledger_unusable", "ledger_older", "ledger_newer", "corrupt_store",

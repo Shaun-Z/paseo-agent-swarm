@@ -108,6 +108,12 @@ describe("texts for the server's reasons", () => {
     expect(await screen.findByText(p("reason.failed"))).toBeDefined();
     expect(screen.getByText(p("code", { code: "never_seen" }))).toBeDefined();
   });
+  it("names the recorded kernel folder after a check, and no empty one elsewhere", async () => {
+    answers.set("kernel.check", { ...ready, reasons: [{ reason: "kernel_home_changed", home: "/old" }] });
+    show({ ...paseo, decisions: { items: [], refusal: "kernel_home_changed" } });
+    expect(await screen.findByText(p("reason.kernel_home_changed", { home: "/old" }))).toBeDefined();
+    expect(screen.getByText(p("reason.kernel_home_other"))).toBeDefined();
+  });
   it("never shows an empty list of members", () => {
     expect(reasonText("member_without_session", reasons)).toBe("changed_after_check");
     expect(reasonText("member_without_session", reasons, true)).toBe("member_without_session");
@@ -325,7 +331,7 @@ describe("the kernel paths", () => {
     mockSettings.mockReturnValue({ status: "ready", values, revision: "r1", saving: false, saveError: null, save });
     return save;
   };
-  const answer = (value: object) => { answers.set("kernel.check-settings", { available: true, suggested: {}, problems: [], ...value }); };
+  const answer = (value: object) => { answers.set("kernel.check-settings", { available: true, suggested: {}, left: [], problems: [], ...value }); };
   const field = (name: string) => screen.getByLabelText(p(`setting.${name}`));
   const open = async (state: KernelState) => {
     show(state);
@@ -363,6 +369,24 @@ describe("the kernel paths", () => {
     press(p("button.save"));
     for (const text of ["problem.not_found", "problem.sha_mismatch", "unusable.operatorTokenPath"]) expect(await screen.findByText(p(text))).toBeDefined();
     expect(save).not.toHaveBeenCalled();
+  });
+
+  it("names the Swarms that a new folder leaves behind, and saves only on a second click for the same folder", async () => {
+    const save = settings({ kernelHome: "/old", binaryPath: "/bin/kernel" });
+    answer({ left: ["alpha", "beta"] });
+    await open({ ...paseo, missing: ["driverTokenPath"] });
+    const warning = p("hint.leftBehind", { teams: "alpha, beta" });
+    fireEvent.change(field("kernelHome"), { target: { value: "/new" } });
+    press(p("button.save"));
+    expect(await screen.findByText(warning)).toBeDefined();
+    // Another folder asks again.
+    fireEvent.change(field("kernelHome"), { target: { value: "/newer" } });
+    expect(screen.queryByText(warning)).toBeNull();
+    press(p("button.save"));
+    expect(await screen.findByText(warning)).toBeDefined();
+    expect(save).not.toHaveBeenCalled();
+    press(p("button.saveAnyway"));
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ kernelHome: "/newer", binaryPath: "/bin/kernel" }, "r1"));
   });
 
   it("keeps the kernel folder of protected Swarms, and changes the rest", async () => {

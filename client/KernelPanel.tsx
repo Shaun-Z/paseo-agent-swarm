@@ -232,6 +232,7 @@ function KernelPaths({ s, colors, onSaved }: { s: Styles; colors: PluginWorkspac
   const known = useQuery({ queryKey: ["kernel-settings"], queryFn: () => checkSettings({}), retry: false, gcTime: 0, staleTime: Infinity });
   const [draft, setDraft] = useState<PrimarySettings>({});
   const [problems, setProblems] = useState<SettingProblem[]>([]);
+  const [left, setLeft] = useState<{ home: string; teams: string[] }>();
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const editable = settings.status === "ready" || settings.status === "invalid";
@@ -246,6 +247,8 @@ function KernelPaths({ s, colors, onSaved }: { s: Styles; colors: PluginWorkspac
     if (!found.available) throw new Error();
     setProblems(found.problems);
     if (found.problems.length) return void known.refetch();
+    // The second click has to be about the same folder and the same Swarms.
+    if (found.left.length && (left?.home !== values.kernelHome || found.left.some(team => !left?.teams.includes(team)))) return setLeft({ home: values.kernelHome ?? "", teams: found.left });
     if (!await settings.save(values, settings.revision)) throw new Error();
     onSaved();
   };
@@ -261,7 +264,7 @@ function KernelPaths({ s, colors, onSaved }: { s: Styles; colors: PluginWorkspac
         <Text selectable style={s.text}>{home.path}</Text>
         <Text style={s.muted}>{t("kernelPanel.hint.homeInUse", { teams: home.teams.join(", ") })}</Text>
       </> : <TextInput accessibilityLabel={t(`kernelPanel.setting.${name}`)} value={shown(name)} autoCapitalize="none" autoCorrect={false}
-        onChangeText={text => { setDraft({ ...draft, [name]: text }); setProblems(problems.filter(item => item.setting !== name)); }}
+        onChangeText={text => { setDraft({ ...draft, [name]: text }); if (name === "kernelHome") setLeft(undefined); setProblems(problems.filter(item => item.setting !== name)); }}
         style={s.input} placeholderTextColor={colors.foregroundMuted} />}
       {!home || name !== "kernelHome" ? draft[name] === undefined && saved[name] === undefined && suggested[name] !== undefined
         && <Text style={s.muted}>{t("kernelPanel.hint.suggested")}</Text> : null}
@@ -269,7 +272,8 @@ function KernelPaths({ s, colors, onSaved }: { s: Styles; colors: PluginWorkspac
     </View>)}
     {problems.filter(item => !item.setting).map(problem)}
     {failed && <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.hint.saveFailed")}</Text>}
-    <Button s={s} label={t("kernelPanel.button.save")} disabled={busy || known.isPending || settings.saving || !editable} onPress={() => {
+    {left && <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t("kernelPanel.hint.leftBehind", { teams: left.teams.join(", ") })}</Text>}
+    <Button s={s} label={t(left ? "kernelPanel.button.saveAnyway" : "kernelPanel.button.save")} disabled={busy || known.isPending || settings.saving || !editable} onPress={() => {
       setFailed(false);
       setBusy(true);
       void save().catch(() => setFailed(true)).finally(() => setBusy(false));
