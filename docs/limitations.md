@@ -108,6 +108,7 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 
 - Shadow is opt-in per Swarm. The plugin and Paseo still authorize and deliver messages, even if the separately running kernel is stopped, slow or incompatible. A handoff means Paseo accepted the prompt into its queue.
 - Comparisons cover instrumented plugin decisions. Native `send_agent_prompt` bypasses capture, so its total volume can remain unknown. Shadow reports show which plugin operations were compared and which observations are missing, late or expired. Native sends and model consumption are outside that comparison.
+- Shadow cannot compare spawns for a Swarm whose spawn limits exceed 256 generated members or a depth of 16, even with a new baseline. The plugin does not lower the limits.
 - After a Workspace move, Feed and status comparisons remain incomplete in the previous window until the Operator applies a new baseline. Stage details show decision metadata and comparison codes.
 - The Shadow panel uses an explicit host-local approval for every privileged action. The Operator and Observer tokens belong in owner-only files outside the checkout.
 - An unsandboxed member running as the same OS user can impersonate the Operator, tamper with comparisons or replace a writable kernel binary.
