@@ -4,7 +4,7 @@ import { saveDefinitionCopy } from "../../server/primary/definition-copies";
 import type { HandbackRecord } from "../../server/primary/downgrade";
 import type { FenceStore } from "../../server/primary/fence-store";
 import { finishImportedMembers, saveImportedMembers } from "../../server/primary/generated-sessions";
-import { NativeMirror, type MirrorReader, type MirrorWriter } from "../../server/primary/native-mirror";
+import { NativeMirror, type EndedMember, type MirrorReader, type MirrorWriter } from "../../server/primary/native-mirror";
 import type { NativeSession } from "../../server/primary/session-mirror";
 import { policyProjection } from "../../server/shadow/policy";
 import { parseTeamConfig } from "../../server/team-config";
@@ -50,6 +50,7 @@ export async function saveCutover(fence: FenceStore, text = source) {
 /** An in-memory native side. Stop All ended `one` and `two`; `failed` left an unbound session and `lost` is unknown. */
 export function nativeSide(text = source) {
   const native = { text, lastSeq: 0, receipts: ["one", "two"], runtime: ["lead", "one", "two"],
+    ended: new Map<string, EndedMember>(),
     sessions: new Map<string, NativeSession>(["lead", "one", "two"].map(memberId => [`agent-${memberId}`, { state: "live", teamId: "team", memberId }])) };
   native.sessions.set("agent-left", { state: "live", teamId: "team", memberId: "one" });
   const log: string[] = [];
@@ -75,6 +76,7 @@ export function nativeSide(text = source) {
       step("receipts", () => { native.receipts = native.receipts.filter(id => !receipts.some(item => item.memberId === id)); });
       step("runtime", () => { native.runtime = native.runtime.filter(id => !runtimeRemovals.some(item => item.memberId === id)); });
     },
+    recordEnded: async (_row, members) => { for (const member of members) native.ended.set(member.eventId, member); },
     writeDefinition: async (_row, { before, after, text }) => {
       const now = contentDigest(native.text);
       if (now === after) return "written";
@@ -103,4 +105,6 @@ export const liveSessions = ({ native }: Pick<NativeSide, "native">) =>
 export function expectResult(x: Pick<NativeSide, "native">, text = stopped) {
   expect(x.native).toMatchObject({ text, lastSeq: lastOriginSeq, receipts: [], runtime: ["lead"] });
   expect(liveSessions(x)).toEqual(["agent-lead"]);
+  // One entry for each member, whatever number of attempts the hand-back took.
+  expect([...x.native.ended.values()].map(item => item.memberId).sort()).toEqual(["one", "two"]);
 }

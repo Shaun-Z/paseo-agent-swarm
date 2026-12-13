@@ -11,6 +11,7 @@ import type { ResearchTeam } from "../shared/research-team";
 import { messages } from "./i18n";
 import { invalidateTeamQueries } from "./team-cache";
 import { TeamAction } from "./TeamControls";
+import { KernelStopNotice } from "./KernelStopNotice";
 import { GuidanceTip, type HintPreferences } from "./GuidanceTip";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
@@ -21,9 +22,10 @@ const limitKeys = {
   unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
-export function SpawnControls({ preferences, saved, rateStatus, hasMembers, roles, colors, pendingSpawnRole, beforeAllowSpawn, onAllowSpawn }: {
+export function SpawnControls({ preferences, saved, rateStatus, hasMembers, roles, colors, pendingSpawnRole, beforeAllowSpawn, onAllowSpawn, onOpenAgent }: {
   preferences: HintPreferences; saved?: SpawnPolicy; rateStatus?: SpawnRateStatus; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
   pendingSpawnRole?: string; beforeAllowSpawn?: ReactNode; onAllowSpawn?: () => void;
+  onOpenAgent?: (agentId: string) => void;
 }) {
   const { t } = useTranslation(messages);
   const { workspaceId } = preferences;
@@ -126,6 +128,7 @@ export function SpawnControls({ preferences, saved, rateStatus, hasMembers, role
       <TeamAction colors={colors} label={t("spawn.stopAll")} icon="Square" danger disabled={busy || (!hasMembers && !policy.autoApprove)} onPress={() => stopAll.mutate()} />
     </View>
     {!!stopAll.data?.failed.length && <Text style={{ color: colors.statusDanger }}>{t("spawn.stopFailed", { members: stopAll.data.failed.join(", ") })}</Text>}
+    <KernelStopNotice stop={stopAll.data?.kernel} colors={colors} onOpenAgent={onOpenAgent} />
     {(save.error || stopAll.error) && <Text style={{ color: colors.statusDanger }}>{String(save.error ?? stopAll.error)}</Text>}
   </View>;
 }

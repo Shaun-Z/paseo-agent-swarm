@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -220,7 +220,7 @@ describe.skipIf(process.platform !== "linux")("Remove, terminate and Stop All of
     const { click } = await clicks.save({ kind: "handback", handbackId: "hnd_1", modeRevision: 2 });
     const run = async (paseo = x.f.ctx.paseo) => runSavedStop(paseo, "wks", clicks, (await clicks.read())!);
     const policy = async () => /autoApprove: (\w+)/.exec(await readFile(resolve(x.f.root, x.definition), "utf8"))?.[1];
-    return { ...x, clicks, click, run, policy };
+    return { ...x, directory, clicks, click, run, policy };
   }
 
   it("runs a saved Stop All in Paseo: spawning off first, then the saved sessions", async () => {
@@ -236,6 +236,28 @@ describe.skipIf(process.platform !== "linux")("Remove, terminate and Stop All of
     await expect(x.run()).resolves.toEqual({ terminated: [], failed: [] });
     expect(x.session("later").archivedAt).toBeFalsy();
     expect(await x.policy()).toBe("true");
+  });
+
+  it("leaves out members that started after the click, when nothing refused the spawn meanwhile", async () => {
+    const x = await saved();
+    // As while the kernel home is missing from the settings: `stopPending` finds no click.
+    expect(await x.spawn("later")).not.toHaveProperty("isError");
+    await expect(x.run()).resolves.toEqual({ terminated: ["helper"], failed: [] });
+    expect((await x.clicks.read())?.targets?.map(item => item.memberId)).toEqual(["helper"]);
+    expect(x.session("later").archivedAt).toBeFalsy();
+  });
+
+  it.skipIf(process.geteuid?.() === 0)("lets a second Stop All end the members when the list of the first cannot be written", async () => {
+    const x = await saved();
+    await chmod(x.directory, 0o500);
+    try {
+      await expect(x.run()).rejects.toMatchObject({ reason: "stop_request_unsaved" });
+      expect(x.session("helper").archivedAt).toBeFalsy();
+      await expect(x.stop()).resolves.toEqual({ terminated: ["helper"], failed: [] });
+      expect(x.session("helper").archivedAt).toBeTruthy();
+    } finally { await chmod(x.directory, 0o700); }
+    // The click is still saved and has nothing left to end.
+    await expect(x.run()).resolves.toEqual({ terminated: [], failed: [] });
   });
 
   it("archives nothing when the list of sessions cannot be read, and keeps the click", async () => {

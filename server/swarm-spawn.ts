@@ -495,7 +495,7 @@ export async function stopGenerated({ workspaceId }: RpcInput<typeof researchSto
 /** Carry out a Stop All that waited until Paseo serves the Swarm again. A retry ends only the sessions of the first list. */
 export function runSavedStop(paseo: Api, workspaceId: string, clicks: StopClicks, click: StopClick) {
   return inSwarm(workspaceId, paseo, async state => {
-    const { targets } = click.targets ? click : await clicks.saveTargets(click, await stopTargets(state));
+    const { targets } = click.targets ? click : await clicks.saveTargets(click, await stopTargets(state, Date.parse(click.savedAt)));
     return terminate(state, undefined, undefined, undefined, targets);
   }, undefined, async state => {
     const policy = SpawnPolicySchema.parse(state.own.team.spawnPolicy ?? {});
@@ -504,9 +504,11 @@ export function runSavedStop(paseo: Api, workspaceId: string, clicks: StopClicks
   });
 }
 
-async function stopTargets(state: SwarmState): Promise<StopTarget[]> {
+/** Spawning is possible while the kernel is switched off in the settings, so a click can wait while new members start. */
+async function stopTargets(state: SwarmState, savedAt: number): Promise<StopTarget[]> {
   const agents = await generatedAgentsByReceipt(state.paseo, state.receipts);
-  return liveNodes(generatedNodes(state)).map(([memberId, { receipt }]) => ({ receiptKey: receipt.key, memberId,
+  return liveNodes(generatedNodes(state)).filter(([, { receipt }]) => Date.parse(receipt.intent.approvedAt) <= savedAt)
+    .map(([memberId, { receipt }]) => ({ receiptKey: receipt.key, memberId,
     agentIds: (agents.get(receipt.key) ?? []).filter(agent => !agent.archivedAt && agent.labels[MEMBER_LABEL] === memberId).map(agent => agent.id) }));
 }
 

@@ -10,7 +10,7 @@ import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primar
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { PrimaryRuntime } from "../../server/primary/runtime";
-import { StopClicks } from "../../server/primary/stop-click";
+import { StopClicks, type StopClick } from "../../server/primary/stop-click";
 import { applyResearch, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
 import { ControlStore } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
@@ -526,6 +526,29 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await restarted["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
       expect(work).toHaveBeenCalledOnce();
       expect(x.nativeStop).toHaveBeenCalledTimes(calls);
+    });
+
+    it("finds the click again when the kernel home comes back, and refuses no spawn without it", async () => {
+      const x = await openSwitch();
+      x.nativeStop.mockRejectedValue(new Error("fixture"));
+      await x.first["stopOpenSwitch"](x.paseo, place, all);
+      const { kernelHome } = x.values;
+      Reflect.deleteProperty(x.values, "kernelHome");
+      await expect(x.route()["savedStop"](x.paseo, place)).resolves.toBe(false);
+      x.values.kernelHome = kernelHome;
+      await expect(x.route()["savedStop"](x.paseo, place)).resolves.toBe(true);
+    });
+
+    it("names the sessions that keep a new switch from starting", async () => {
+      const x = await openSwitch();
+      x.f.agents.push({ id: "agent-live", labels: {} } as never);
+      x.nativeStop.mockImplementation(async (_paseo, _workspace, clicks, click) => {
+        await (clicks as StopClicks).saveTargets(click as StopClick, [{ receiptKey: "key", memberId: "lead", agentIds: ["agent-live", "agent-gone"] }]);
+        return { terminated: [], failed: ["lead"] };
+      });
+      await x.first["stopOpenSwitch"](x.paseo, place, all);
+      await expect(x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, vi.fn())).rejects.toMatchObject({
+        reason: "stop_unfinished", message: expect.stringContaining("Still running: lead (agent-live).") });
     });
 
     it("runs a saved click when the transition that it waits for ends", async () => {

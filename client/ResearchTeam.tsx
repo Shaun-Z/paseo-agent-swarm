@@ -8,6 +8,7 @@ import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
 import { ConcurrencyControls } from "./ConcurrencyControls";
 import { SpawnControls } from "./SpawnControls";
+import { KernelStopNotice } from "./KernelStopNotice";
 import { RolePermissionSummary, RolePermissions, SharedRolePermissionWarning } from "./RolePermissions";
 import { deriveConstellation } from "../shared/constellation";
 import type { RpcOutput } from "@getpaseo/plugin";
@@ -656,6 +657,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       </View>}
     </View>}
     {visibleSection === "team" && hintPreferences && <SpawnControls key={proposalWorkspace} preferences={hintPreferences}
+      onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
       saved={data.team?.spawnPolicy} rateStatus={data.spawnRateStatus} roles={data.team?.roles ?? []}
       pendingSpawnRole={pendingSpawnRole && (pendingSpawnRole.name || pendingSpawnRole.id)}
       beforeAllowSpawn={sharedOrchestratorRoleMembers.length > 0 ? <View style={{ gap: 4 }}>
@@ -827,6 +829,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
           {button(t("review.cancel"), () => setRemoveId(null), remove.isPending, "X", true)}
         </> : button(t("generatedMembers.remove"), () => { remove.reset(); setRemoveId(member.id); }, remove.isPending, "Trash2", false, false, true)}
       </View>)}
+      <KernelStopNotice stop={remove.data?.kernel} colors={c} onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined} />
       {remove.error && <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>{t("generatedMembers.removeError")} {String(remove.error)}</Text>}
     </View>}
     </>}

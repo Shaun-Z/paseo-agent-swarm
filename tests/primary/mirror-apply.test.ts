@@ -11,6 +11,7 @@ import { everything, expectResult, file, lastOriginSeq, nativeSide, saveCutover,
 
 const row = { projectId: "project", workspaceId: "workspace", teamId: "team", definition: file } as Enrolment;
 const handback_digest = contentDigest("hand-back");
+const committedAt = "2026-12-01T00:00:00.000Z";
 
 async function setup(published = source) {
   const root = await mkdtemp(join(tmpdir(), "mirror-apply-"));
@@ -20,7 +21,7 @@ async function setup(published = source) {
   const fence = { root, directory, scope: { swarmId: "swarm" } } as unknown as FenceStore;
   await saveCutover(fence, published);
   const side = nativeSide();
-  const record = { format: 1, consumed: null, handback_digest, handback: { header: { last_origin_seq: lastOriginSeq }, ...stoppedRecord() } } as unknown as HandbackRecord;
+  const record = { format: 1, consumed: null, handback_digest, handback: { header: { last_origin_seq: lastOriginSeq, committed_at_ms: Date.parse(committedAt) }, ...stoppedRecord() } } as unknown as HandbackRecord;
   return { ...side, fence, record, apply: () => side.open().apply(fence, row, record, contentDigest(published)),
     verify: () => side.open().verify(fence, record) };
 }
@@ -33,6 +34,7 @@ describe("native mirror", () => {
       sessions: { mayStillRun: [{ memberId: "two", replayKey: "lost", candidates: ["agent-hint"] }] } });
     expect(x.log).toEqual(everything);
     expectResult(x);
+    expect([...x.native.ended.values()]).toMatchObject([{ memberId: "one", agentId: "agent-one", at: committedAt }, { memberId: "two", agentId: "agent-two", at: committedAt }]);
     await expect(x.verify()).resolves.toBe(true);
   });
 

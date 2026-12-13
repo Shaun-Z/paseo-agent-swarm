@@ -85,10 +85,12 @@ export function useTeamFeedMessages(
       events: ledgerData?.events?.map(event => {
         const summary = event.kind === "generated-member-refused"
           ? [t("spawn.refused", { member: event.memberId }), ...event.reasons.map(reason => t(`spawn.${reason}Reason`))].join(" · ")
-          : t(event.kind === "generated-member-terminated" ? "spawn.terminated"
+          : t(event.kind === "generated-member-ended" ? "spawn.ended" : event.kind === "generated-member-terminated" ? "spawn.terminated"
             : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
         return {
-          id: event.eventId, kind: "event", from: event.byMemberId ?? USER_PARTICIPANT,
+          id: event.eventId, kind: "event",
+          // Nobody knows who ended a member under the kernel, so that entry names only the member.
+          from: event.kind === "generated-member-ended" ? event.memberId : event.byMemberId ?? USER_PARTICIPANT,
           agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,
           summary, body: summary, truncated: false, tags: [], fileCount: 0, structured: true,
         };

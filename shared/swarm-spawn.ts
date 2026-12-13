@@ -28,6 +28,8 @@ export const GeneratedFeedEventSchema = z.object({
 }).and(z.discriminatedUnion("kind", [
   z.object({ kind: z.literal(["generated-member-spawned", "generated-member-restored"]), parentMemberId: ResearchIdSchema, parentAgentId: z.string(), depth: z.number().int().positive() }),
   z.object({ kind: z.literal("generated-member-terminated"), cause: z.enum(["tool", "stop-all"]) }),
+  // Written once at a hand-back, for a member that ended under the kernel. `at` is the hand-back. It names no cause.
+  z.object({ kind: z.literal("generated-member-ended") }),
   // A spawn outside the policy limits: no member exists; agentId is the requesting session.
   z.object({ kind: z.literal("generated-member-refused"), reasons: z.array(SpawnPolicyReasonSchema).min(1) }),
 ]));

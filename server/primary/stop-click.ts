@@ -11,6 +11,8 @@ const revision = z.int().min(0);
 const target = z.strictObject({ receiptKey: id, memberId: id, agentIds: z.array(id) });
 const click = z.strictObject({
   format: z.literal(1), clickId: z.uuid(),
+  /** A member approved after this is not part of the click, also if the list is made much later. */
+  savedAt: z.iso.datetime(),
   /** What the click waits for. `modeRevision` is the kernel's while Paseo serves the Swarm: before the switch, or after the hand-back. */
   waitsFor: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("switch"), operationId: id.optional(), modeRevision: revision }),
@@ -60,7 +62,7 @@ export class StopClicks {
     if (earlier && !earlier.targets && JSON.stringify(earlier.waitsFor) === JSON.stringify(click.shape.waitsFor.parse(waitsFor))) {
       return { click: earlier, saved: !unsaved.has(this.#path) };
     }
-    const value = click.parse({ format: 1, clickId: randomUUID(), waitsFor });
+    const value = click.parse({ format: 1, clickId: randomUUID(), savedAt: new Date().toISOString(), waitsFor });
     return { click: value, saved: await this.#write(value) };
   }
 

@@ -84,8 +84,8 @@ const unavailableMessages = {
 
 export class PrimaryUnavailable extends Error {
   readonly code = "primary_unavailable";
-  constructor(readonly reason: keyof typeof unavailableMessages) {
-    super(unavailableMessages[reason]);
+  constructor(readonly reason: keyof typeof unavailableMessages, detail = "") {
+    super(unavailableMessages[reason] + detail);
     this.name = "PrimaryUnavailable";
   }
 }
@@ -247,6 +247,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
     if (!located) return false;
     const click = await this.#clicks(located.fence).read();
     return !!click && !click.targets;
+  }
+
+  /** Names the sessions that a saved click still has to end. One that cannot be read counts as running. */
+  async #stillRunning(paseo: Api, { targets }: StopClick) {
+    if (!targets) return " It has not chosen its sessions yet.";
+    const running = await Promise.all(targets.flatMap(({ memberId, agentIds }) => agentIds.map(async agentId => {
+      const found = await paseo.agents.ref(agentId).refresh().then(value => ({ value }), () => undefined);
+      return !found || (found.value && !found.value.agent.archivedAt) ? [`${memberId} (${agentId})`] : [];
+    })));
+    return running.flat().length ? ` Still running: ${running.flat().join(", ")}.` : "";
   }
 
   #clicks(fence: FenceStore) {
@@ -495,7 +505,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     // A new switch would take over the members that this click has to end.
     if (located && key && purpose === "cutover" && !located.row.primaryFence && await this.#clicks(located.fence).read()) {
       await this.#resumeClick(key, paseo);
-      if (await this.#clicks(located.fence).read()) throw new PrimaryUnavailable("stop_unfinished");
+      const click = await this.#clicks(located.fence).read();
+      if (click) throw new PrimaryUnavailable("stop_unfinished", await this.#stillRunning(paseo, click));
     }
     try { return await this.#transition(purpose, target, paseo, work); }
     // The Swarm may be back with Paseo now, also when the transition ended with an error.

@@ -2,7 +2,8 @@ import { realpath } from "node:fs/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { MEMBER_LABEL, PackageResearchTeamSchema, ResearchTeamSchema, TEAM_LABEL } from "../../shared/research-team";
 import { swarmPackageDirectory } from "../../shared/swarm-paths";
-import { activeGenerated, finishGeneratedApproval, generatedEntries, generatedStore, writeGeneratedMirror } from "../generated-layer";
+import { recordGeneratedEvent } from "../generated-events";
+import { activeGenerated, finishGeneratedApproval, generatedEntries, generatedHash, generatedStore, writeGeneratedMirror } from "../generated-layer";
 import type { KernelV03Connection } from "../kernel-client";
 import { assertNoPendingMigration } from "../migration-guard";
 import { allPages } from "../pagination";
@@ -72,12 +73,16 @@ export function paseoMirrorReader(paseo: PluginHandlerContext["paseo"]): MirrorR
 const teamOf = (file: string, text: string) => (swarmPackageDirectory(file) ? PackageResearchTeamSchema : ResearchTeamSchema)
   .parse(parseTeamConfig(file, text));
 
+export type EndedMember = { eventId: string; at: string; memberId: string; agentId: string };
+
 /** Change the native side of a hand-back. Every call can be repeated, and its result is on disk when it returns. */
 export interface MirrorWriter {
   archive(agentId: string): Promise<void>;
   /** Retire the native approvals first, so that a crash never leaves a member that can come back. */
   removeMembers(row: Row, sessions: Pick<MirrorRecord["sessions"], "receipts" | "runtimeRemovals">): Promise<void>;
   writeDefinition(row: Row, definition: MirrorRecord["definition"]): Promise<"written" | "changed">;
+  /** One Feed entry for each member. A repeat adds nothing, and a failure never holds up the hand-back. */
+  recordEnded(row: Row, members: readonly EndedMember[]): Promise<void>;
   /** Let native message numbers continue after the kernel's last one. */
   continueNumbers(row: Row, lastSeq: number): Promise<void>;
 }
@@ -111,6 +116,12 @@ export function paseoMirrorWriter(paseo: PluginHandlerContext["paseo"]): MirrorW
       if (members.length !== runtime.members.length) await writeProjectFile(root, file, JSON.stringify({ ...runtime, members }, null, 2) + "\n");
       await syncProjectFile(root, file);
     },
+    async recordEnded(row, members) {
+      try {
+        const root = await rootOf(row);
+        for (const member of members) await recordGeneratedEvent(root, row.teamId, { kind: "generated-member-ended", ...member });
+      } catch (error) { console.info(`Swarm ${row.swarmId}: the Feed has no entry for every member that ended under the kernel (${String(error)})`); }
+    },
     async writeDefinition(row, definition) { return writeMirroredDefinition(await rootOf(row), definition); },
     async continueNumbers(row, lastSeq) {
       if (!lastSeq) return;
@@ -134,6 +145,16 @@ export class PublishOpen extends EffectsBlocked {
     super("publish_open");
     this.message = `Wait until these changes have been written to the Project, or resolve them, then try again: ${replayKeys.join(", ")}.`;
   }
+}
+
+/** The members whose native approval ends with this hand-back. The same record always gives the same entries. */
+function endedMembers({ handbackDigest, sessions: { receipts, archive, runtimeRemovals } }: MirrorRecord, committedAt: number): EndedMember[] {
+  return [...new Set(receipts.map(item => item.memberId))].map(memberId => {
+    const own = archive.filter(item => item.memberId === memberId);
+    const { agentId, generation } = own.find(item => item.generation !== undefined) ?? { generation: undefined,
+      ...own[0] ?? runtimeRemovals.find(item => item.memberId === memberId) };
+    return { eventId: generatedHash([handbackDigest, memberId, generation ?? null, "ended"]), at: new Date(committedAt).toISOString(), memberId, agentId: agentId ?? "" };
+  });
 }
 
 /** Decide what a hand-back writes to the native side. */
@@ -222,6 +243,7 @@ export class NativeMirror implements HandbackMirror {
       const { definition } = await this.#definition(fence, row, handback.policy, policyDigest, published, "after");
       current = await save({ ...current, definition });
     }
+    await this.writer.recordEnded(row, endedMembers(current, handback.header.committed_at_ms));
     // A stop between the write above and this record leaves one gap: if the user switches spawning on again before the
     // repeat, the file looks like the old one and the repeat switches spawning off again. It can never switch it on.
     // From here the file belongs to the user. Nothing writes it again for this hand-back.
