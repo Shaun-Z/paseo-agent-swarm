@@ -1,5 +1,6 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/kernel-client/e2e.test.ts
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { access, mkdtemp, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
@@ -196,11 +197,18 @@ describe.skipIf(!binary)("kernel client against the swarm-kernel binary", () => 
     await expect(driver.request("message.send", params)).resolves.toEqual({ ...sent, duplicate: true });
   }, 55_000);
 
-  it("refuses the rotated-out token on an open connection and a new handshake", async () => {
-    const { kernel, driver, driverCredential } = await setup();
-    const session = await driver.connect();
+  it("ends the connection of a rotated-out token and refuses that token in a new handshake", async () => {
+    const { kernel, driverCredential } = await setup();
+    const driver = kernel.client("driver", driverCredential.token, { versions: ["0.3"] });
+    const { session, signal } = await driver.openV03();
     const rotated = await kernel.rotateDriver(driverCredential);
 
+    // The connection is idle. A request sent while the kernel closes it would get either error, so wait for the end first.
+    // Kernels before P3-33 could also drop an idle connection 5 s after `auth`, so wait clearly less than that.
+    if (!signal.aborted) await once(signal, "abort", { signal: AbortSignal.timeout(2_000) });
+    expect(signal.reason).toMatchObject({ code: "kernel_unavailable" });
+
+    // The client reconnects with the old token.
     await expect(driver.request("driver.lease", { max: 1 })).rejects.toMatchObject({ code: "unauthenticated" });
     await expect(kernel.client("driver", driverCredential.token).connect()).rejects.toMatchObject({ code: "unauthenticated" });
     await expect(kernel.client("driver", rotated.token).connect()).resolves.toMatchObject({
