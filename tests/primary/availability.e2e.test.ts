@@ -6,8 +6,8 @@ import { DriverAttachment } from "../../server/primary/attachment";
 import type { KernelV03Params } from "../../server/kernel-client";
 import { openOutages, recordTurn, registerOutages, releaseMember } from "../../server/member-outage";
 import { exclusive, readResearch } from "../../server/research-team";
-import { outboxLock } from "../../server/provider-queue";
-import { registerConcurrencyHooks, setTeamConcurrency } from "../../server/team-messenger";
+import { openMessageOutbox, outboxLock, type QueueScope } from "../../server/provider-queue";
+import { registerConcurrencyHooks, setTeamConcurrency, wakeTeamQueue } from "../../server/team-messenger";
 import { hold } from "../fixtures/async";
 import { workspaceId } from "../shadow/passphrase-fixture";
 import { plugin, skip } from "./plugin-fixture";
@@ -20,22 +20,29 @@ const until = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 3
 });
 
 /** A Swarm under the real kernel. Turns end only where a test says so, and Paseo's hook is called by hand. */
-async function switched(...prepare: Parameters<typeof plugin>) {
+const switched = (...prepare: Parameters<typeof plugin>) => swarm(prepare);
+
+/** With `before`, the members work under Paseo first. It returns the messages that the user gives up. */
+async function swarm(prepare: Parameters<typeof plugin>, before?: (x: Awaited<ReturnType<typeof plugin>>, scope: QueueScope) => Promise<ReadonlySet<number>>) {
   const notices: string[] = [];
   const notifications = { send: async ({ title, body }: { title: string; body: string }) => { notices.push(`${title}: ${body}`); return { status: "sent" }; } };
   for (const stop of [registerOutages({ notifications } as never), registerConcurrencyHooks({ notifications, addHook: () => () => {} } as never)]) onTestFinished(stop);
   const x = await plugin(...prepare);
-  const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
-  await Promise.race([x.approveRun(), there]);
-  await expect(there).resolves.toMatchObject({ state: "switched" });
   const scope = { root: await realpath(x.root), projectId: "prj_1", workspaceId, teamId: x.teamId };
+  const givenUp = await before?.(x, scope);
+  const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, { givenUp });
+  await Promise.race([x.approveRun(), there]);
+  const result = await there;
+  expect(result).toMatchObject({ state: "switched" });
   const end = (memberId: string, outcome: object) => recordTurn(scope, x.paseo, { agentId: x.agent(memberId).id, memberId, provider: "claude",
     turnId: randomUUID(), outcome: outcome as never });
   const token = (await readFile(x.values.operatorTokenPath, "utf8")).trim();
   const open = () => x.kernel.client("operator", token, { versions: ["0.3"], capabilities: ["availability"] }).openV03();
   let operator = await open();
-  explain = async () => [...x.lines, JSON.stringify(await openOutages(scope)), JSON.stringify(await operator.request("swarm.status", { swarm_id: x.row()!.swarmId }))].join("\n");
-  return { ...x, notices, capable: operator.session.capabilities.includes("availability"),
+  explain = async () => [...x.lines, JSON.stringify(await openOutages(scope)), JSON.stringify((await openMessageOutbox(scope, true)).items),
+    // After a hand-back, the kernel refuses this.
+    await operator.request("swarm.status", { swarm_id: x.row()!.swarmId }).then(JSON.stringify, String)].join("\n");
+  return { ...x, result, notices, capable: operator.session.capabilities.includes("availability"),
     scope,
     status: () => operator.request("swarm.status", { swarm_id: x.row()!.swarmId }),
     release: (memberId: string) => operator.request("member.release", { swarm_id: x.row()!.swarmId, member_id: memberId, operation_id: randomUUID() }),
@@ -219,6 +226,57 @@ describe.skipIf(!!skip)(`members that cannot work, under the real kernel${skip ?
     x.agent("lead").status = "idle";
     expect((await x.send("Next")).text).toContain(`Note: Your message #${structuredContent!.seq} to coder-a expired after 1 min.`);
     expect((await x.send("Last")).text).not.toContain("Note:");
+  }, 240_000);
+
+  it("switches and hands back while a member is out: nothing is sent to it, and the user and the senders know what ended", async context => {
+    const failed = (scope: QueueScope, x: Awaited<ReturnType<typeof plugin>>) => recordTurn(scope, x.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude",
+      turnId: randomUUID(), outcome: { kind: "failed", error: { message: "Not logged in · Please run /login" } } as never });
+    let started = 0;
+    const x = await swarm([], async (x, scope) => {
+      await failed(scope, x);
+      await x.send("Native");
+      const { waiting } = await x.runtime["runCheck"](workspaceId, x.paseo);
+      expect(waiting).toEqual([expect.objectContaining({ to: "coder-a", summary: "Native", out: true })]);
+      started = Date.now();
+      return new Set(waiting.map(({ seq }) => seq));
+    });
+    // Less than the time that a waiting message gets.
+    expect(Date.now() - started).toBeLessThan(55_000);
+    expect(x.result).toMatchObject({ messages: [{ to: "coder-a", summary: "Native", outcome: "not_sent" }] });
+    expect(x.got()).toEqual([]);
+    if (!x.capable) return context.skip("this kernel does not know SPEC 14.15");
+    await until(async () => expect(await x.availability("coder-a")).toMatchObject({ state: "unavailable", reason: "signed_out" }));
+    const { structuredContent } = await x.send("Held");
+    await x.send("Peer", "lead", "coder-b");
+    await until(() => expect(x.got()).toEqual(["other:Peer"]));
+    expect(await x.runtime["readHeld"](workspaceId, x.paseo)).toEqual({ state: "read", messages: [{ seq: structuredContent!.seq, from: "lead", to: "coder-a", summary: "Held" }] });
+    const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+    await Promise.race([x.approveRun(), back]);
+    await expect(back).resolves.toMatchObject({ state: "returned" });
+    const ended = `Your message #${structuredContent!.seq} to coder-a was not delivered before this Swarm returned to Paseo.`;
+    await until(() => expect(x.notices).toContain(`Swarm message expired: ${ended}`));
+    // Paseo's side knows about the outage and holds the next message itself.
+    const next = await x.send("Next");
+    expect(next.text).toContain(ended);
+    expect(next.structuredContent).toMatchObject({ deliveryStatus: "queued", recipientAvailability: { state: "unavailable" } });
+    expect(x.got()).toEqual(["other:Peer"]);
+    expect(x.notices.filter(text => text.includes(ended))).toHaveLength(1);
+    await x.good("coder-a");
+    // The hook for a finished turn does this after it has recorded the turn.
+    wakeTeamQueue(x.scope, x.paseo);
+    await until(() => expect(x.got()).toEqual(["other:Peer", "coder-a:Next"]));
+  }, 240_000);
+
+  it("lists a message that waited the whole time of the switch for a member that is out", async () => {
+    const x = await swarm([], async (x, scope) => {
+      await recordTurn(scope, x.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude", turnId: randomUUID(),
+        outcome: { kind: "failed", error: { message: "Not logged in · Please run /login" } } as never });
+      await x.send("Waits");
+      // The user was not asked about this one, for example because the member failed after the check.
+      return new Set();
+    });
+    expect(x.result).toMatchObject({ messages: [{ to: "coder-a", summary: "Waits", outcome: "not_sent" }] });
+    expect(x.got()).toEqual([]);
   }, 240_000);
 
   it("delivers as before over a kernel without this capability", async context => {

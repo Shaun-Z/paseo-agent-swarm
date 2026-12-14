@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { closeSettledMessages, nativeSettlementAdapter, nativeSettlementItems } from "../../server/primary/native-outbox";
@@ -76,7 +77,7 @@ it("freezes every unfinished message by number and leaves out the finished ones"
     [1, "direct_pending"], [3, "sending"], [4, "uncertain"], [5, "accepted"], [12, "queued"]]);
   expect(items[0]!.originalId).toBe(direct);
   expect(items.map(({ item_ref }) => item_ref)).toEqual(items.map(({ item_ref }) => item_ref).sort());
-  expect(items[4]).toMatchObject({ kind: "message", queue: x.agent("coder-a").provider, evidence: "outbox_not_sent", deadlineMs: expect.any(Number) });
+  expect(items[4]).toMatchObject({ kind: "message", queue: x.agent("coder-a").provider, recipient: "coder-a", evidence: "outbox_not_sent", deadlineMs: expect.any(Number) });
   // The kernel gets these references, so they carry no name of the Swarm.
   expect(items.every(({ item_ref }) => !item_ref.includes(x.team.id))).toBe(true);
 });
@@ -185,4 +186,40 @@ it("closes the settled messages, so that a later hand-back sends none of them", 
 
   await drainTeamQueue(x.scope, x.paseo);
   expect(x.sent()).toEqual([]);
+});
+
+it("ends only the messages that the user gave up, and only while the recipient cannot work", async () => {
+  const x = await waiting();
+  const turn = (outcome: object) => recordTurn(x.scope, x.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude", turnId: randomUUID(), outcome: outcome as never });
+  const ids = [await x.put(2, "coder-a", "queued"), await x.put(3, "coder-a", "queued"), await x.put(4, "coder-b", "queued")];
+  await turn({ kind: "failed", error: { message: "Not logged in · Please run /login" } });
+  const items = await x.items(), adapter = await nativeSettlementAdapter(x.paseo, x.row, x.fenced, new Set([2, 4]));
+  const send = (index: number) => adapter.execute(item(items, ids[index]!), x.signal.signal);
+  expect(await send(0)).toEqual({ state: "not_attempted", evidence: "recipient_unavailable" });
+  expect(await send(1)).toEqual({ state: "waiting", evidence: "recipient_unavailable", held: true });
+  expect(await send(2)).toMatchObject({ state: "accepted" });
+  // The switch can still be cancelled, so the outbox keeps the message.
+  expect(await x.outbox()).toMatchObject({ 2: ["queued", undefined] });
+  await turn({ kind: "completed" });
+  expect(await send(0)).toMatchObject({ state: "accepted" });
+  expect(x.sent()).toEqual([ids[2], ids[0]]);
+});
+
+it("says whether the recipient or the limit of the provider stops a message, and never exceeds the limit", async () => {
+  const x = await waiting(1);
+  for (const memberId of ["coder-b", "lead"]) x.agent(memberId).provider = x.agent("coder-a").provider;
+  const ids = [await x.put(2, "coder-a", "queued"), await x.put(3, "coder-b", "queued")];
+  await recordTurn(x.scope, x.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude", turnId: randomUUID(),
+    outcome: { kind: "failed", error: { message: "Not logged in · Please run /login" } } as never });
+  // The user gave up the second message while its recipient could not work. It can work again now.
+  const items = await x.items(), adapter = await nativeSettlementAdapter(x.paseo, x.row, x.fenced, new Set([3]));
+  const send = (index: number) => adapter.execute(item(items, ids[index]!), x.signal.signal);
+  expect(new Set(items.map(({ queue }) => queue)).size).toBe(1);
+  expect(await send(0)).toEqual({ state: "waiting", evidence: "recipient_unavailable", held: true });
+  x.agent("lead").status = "running";
+  expect(await send(1)).toEqual({ state: "waiting", evidence: "outbox_not_sent" });
+  expect(x.sent()).toEqual([]);
+  x.agent("lead").status = "idle";
+  expect(await send(1)).toMatchObject({ state: "accepted" });
+  expect(x.sent()).toEqual([ids[1]]);
 });

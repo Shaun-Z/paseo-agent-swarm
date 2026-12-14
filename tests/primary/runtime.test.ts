@@ -808,6 +808,55 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       expect(new Set([working(), working(0), working(1)]).size).toBe(3);
     });
 
+    it("starts with messages for members that cannot work only if the user gives them up", async () => {
+      const x = await panel();
+      const message = (seq: number, out?: true) => ({ seq, from: "lead", to: "worker", summary: "S", ...(out && { out }) });
+      const found = { ...passed, waiting: [message(1), message(2, true)] };
+      x.check.mockResolvedValue(found as never);
+      const start = (more: object) => x.route["startRun"]({ to: "kernel", workspaceId: "wks", digest: checkDigest(found), confirmed, endBackgroundWork: false, ...more }, x.paseo);
+      expect(await start({})).toEqual({ state: "changed" });
+      expect(await start({ giveUp: false })).toEqual({ state: "changed" });
+      expect(run).not.toHaveBeenCalled();
+      // The fence does not move here, so the plugin may try to go on with this run.
+      run.mockResolvedValue({ state: "switched", messages: [] });
+      expect(await start({ giveUp: true })).toEqual({ state: "started" });
+      await until(async () => expect(await x.read()).toMatchObject({ last: { state: "switched" } }));
+      expect(run.mock.calls[0]![0].givenUp).toEqual(new Set([2]));
+    });
+
+    it("asks again before a hand-back only about a message that the user has not seen, and never waits for the list", async () => {
+      const x = await panel();
+      await x.route["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
+      const back = vi.spyOn(x.route as unknown as { runHandback(): Promise<unknown> }, "runHandback").mockResolvedValue({ state: "cancelled", reason: "cancelled" });
+      const held = vi.spyOn(SwitchedSwarm.prototype, "held").mockResolvedValue([{ seq: 4, from: "lead", to: "worker", summary: "S" }]);
+      cleanups.push(async () => { held.mockRestore(); });
+      const start = async (seen?: number[]) => {
+        back.mockClear();
+        const answer = await x.route["startRun"]({ to: "native", workspaceId: "wks", ...(seen && { seen }) }, x.paseo);
+        if (answer.state === "started") await until(async () => expect((await x.read()).run?.running).toBeFalsy());
+        return [answer.state, back.mock.calls.length];
+      };
+      expect(await x.route["readHeld"]("wks", x.paseo)).toEqual({ state: "read", messages: [{ seq: 4, from: "lead", to: "worker", summary: "S" }] });
+      expect(await start([3])).toEqual(["changed", 0]);
+      expect(await start([])).toEqual(["changed", 0]);
+      // Message 3 has left the list since.
+      expect(await start([3, 4])).toEqual(["started", 1]);
+      const asked = held.mock.calls.length;
+      expect(await start()).toEqual(["started", 1]);
+      expect(held).toHaveBeenCalledTimes(asked);
+      held.mockRejectedValue(new KernelClientError("kernel_unavailable", "fixture outage"));
+      expect(await start([3])).toEqual(["started", 1]);
+      expect(await x.route["readHeld"]("wks", x.paseo)).toEqual({ state: "unknown" });
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        held.mockReturnValue(new Promise(() => {}));
+        const answer = start([3]);
+        await vi.waitFor(() => expect(held.mock.calls.length).toBeGreaterThan(asked + 2));
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await answer).toEqual(["started", 1]);
+      } finally { vi.useRealTimers(); }
+    });
+
     it("shows a run from the click to its result, and keeps the result after a restart", async () => {
       const x = await panel();
       let end = () => {};

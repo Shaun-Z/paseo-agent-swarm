@@ -165,6 +165,18 @@ it("names who cannot work, and says when the kernel does not know about it", asy
   expect(x.swarm.holdsMessages).toBe(true);
 });
 
+it("lists the messages that wait for members that cannot work, and only those", async () => {
+  const x = fixture();
+  x.add("queued", "handed_off", "queued", "dispatching");
+  expect(await x.swarm.held()).toEqual([]);
+  Object.assign(x.members[1]!, { availability: { state: "probing", reason: "network", for_ms: 1, held: 2 } });
+  expect(await x.swarm.held()).toEqual([1, 3].map(seq => ({ seq, from: "lead", to: "coder", summary: `Message ${seq}` })));
+  x.members.splice(1, 1, { member_id: "other", state: "active", session: session("other"), availability: { state: "unavailable", reason: "network", for_ms: 1, held: 0 } } as never);
+  expect(await x.swarm.held()).toEqual([]);
+  x.kernel.online = false;
+  await expect(x.swarm.held()).rejects.toMatchObject({ code: "kernel_unavailable" });
+});
+
 it("releases a member with one operation for each click, also after a lost answer", async () => {
   const x = fixture();
   x.kernel.lost = 1;

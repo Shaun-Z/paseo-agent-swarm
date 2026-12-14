@@ -6,6 +6,7 @@ import { effectiveGenerated, generatedApprovalState } from "../generated-layer";
 import { generatedAgentsByReceipt } from "../generated-members";
 import { KernelClientError, type KernelV03Connection, type KernelV03Result } from "../kernel-client";
 import { isWaiting, openMessageOutbox } from "../provider-queue";
+import { openOutages } from "../member-outage";
 import { readResearchRuntime, researchContext } from "../research-team";
 import { sessionsWithBackgroundWork } from "../session-sync";
 import { readConfirmation } from "../shadow/confirmation";
@@ -100,10 +101,14 @@ async function generatedMembers(paseo: Api, { projectId, workspaceId, definition
   const open = history.filter(entry => entry.status !== "approved" && entry.intent.workspaceId === workspaceId && entry.sessions.size);
   const unfinished = open.length ? [...(await generatedAgentsByReceipt(paseo, open)).values()].flat().filter(agent => !agent.archivedAt)
     .map(agent => agent.labels[MEMBER_LABEL]!) : [];
-  const outbox = await openMessageOutbox({ root, projectId, workspaceId, teamId: own.team.id });
+  const scope = { root, projectId, workspaceId, teamId: own.team.id };
+  const [outbox, outages] = await Promise.all([openMessageOutbox(scope), openOutages(scope)]);
+  // Also while the member may be tested: one message can go out then, and the next one waits for the end of that turn.
+  const out = (memberId: string, agentId: string) => outages.find(memberId)?.agentId === agentId;
   return { live, unfinished: [...new Set(unfinished)], orphans: live.filter(({ memberId }) => !parented.has(memberId)).map(({ memberId }) => memberId), others: own.team.members.length,
     waiting: outbox.items.filter(isWaiting).map(({ message }) =>
-      ({ seq: message.seq, from: message.fromMemberId, to: message.toMemberId, summary: message.summary })),
+      ({ seq: message.seq, from: message.fromMemberId, to: message.toMemberId, summary: message.summary,
+        ...(out(message.toMemberId, message.toAgentId) && { out: true as const }) })),
     sessions: await sessionsWithBackgroundWork(paseo, runtime?.members ?? []) };
 }
 

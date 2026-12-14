@@ -8,7 +8,7 @@ import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Conn
 import { ControlStore, type ControlIndex, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
 import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/native-guard";
-import { memberTurns, noticeOutages } from "../member-outage";
+import { checkOutages, memberTurns, noticeOutages } from "../member-outage";
 import type { QueueScope } from "../provider-queue";
 import { noteKernelExpiry } from "../team-messenger";
 import { ExpiryWatch } from "./expiry-watch";
@@ -41,7 +41,7 @@ import { StopClicks, type StopClick } from "./stop-click";
 import { checkKernelSide, checkNativeSide, SwitchReasons, type SwitchDetails } from "./switch-check";
 import { workspaceLabel } from "../../shared/apply-plan";
 import { behaviourDifferences, decisionRefusals, primarySettingNames, primarySettings, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions, type WithdrawResult,
-  type kernelConfirmRpc, type kernelReloadRpc, type kernelRunRpc, type kernelSettingsRpc, type kernelStartRpc, type KernelState, type kernelStateRpc, type LastRun,
+  type kernelConfirmRpc, type kernelHeldRpc, type kernelReloadRpc, type kernelRunRpc, type kernelSettingsRpc, type kernelStartRpc, type KernelState, type kernelStateRpc, type LastRun,
   type PrimarySettings, type SwitchCheck } from "../../shared/kernel-rpc";
 import { savedRecipients, settleKernelMessage, uncertainKernelMessages } from "../kernel-feed";
 import { ApprovalStore } from "../shadow/approvals";
@@ -82,6 +82,7 @@ const retryIntervalMs = 30_000;
 const copyIntervalMs = 60_000;
 /** How long the plugin's cleanup, a hand-back or a Reset waits for a native call that still runs. */
 const stopLimitMs = 5_000;
+const heldLimitMs = 10_000;
 /** How long the panel waits for the kernel before it shows what was known last. */
 const panelWaitMs = 2_000;
 /** How long a Stop All waits for the kernel's answer while a switch is open. */
@@ -387,6 +388,21 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return found.flat();
   }
 
+  async heldMessages(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelHeldRpc>> {
+    return primaryActivationEnabled ? this.readHeld(workspaceId, paseo) : { state: "unavailable" };
+  }
+
+  private async readHeld(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelHeldRpc>> {
+    const messages = await this.#panelRow(workspaceId, paseo).then(located => this.#readHeld(located, paseo)).catch(() => undefined);
+    return messages ? { state: "read", messages } : { state: "unknown" };
+  }
+
+  /** Undefined without an answer in time: a kernel that cannot answer is a reason to hand back, so nothing waits for it. */
+  async #readHeld({ fence, row }: { fence: FenceStore; row: Readonly<Enrolment> }, paseo: Api) {
+    if (!row.primaryFence) return;
+    return Promise.race([this.#swarmOf(fence, row, paseo).held().catch(() => undefined), sleep(heldLimitMs, undefined, { ref: false })]);
+  }
+
   /** Start a switch or a hand-back. The run goes on after the answer, and `state` shows it. */
   async start(input: RpcInput<typeof kernelStartRpc>, paseo: Api): Promise<RpcOutput<typeof kernelStartRpc>> {
     return primaryActivationEnabled ? this.startRun(input, paseo) : { state: "unavailable" };
@@ -398,6 +414,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
       const located = await this.#panelRow(workspaceId, paseo);
       if (input.to === "native") {
         if (!located.row.primaryFence) throw new PrimaryUnavailable("fence_missing");
+        if (input.seen) {
+          const seen = new Set(input.seen), held = await this.#readHeld(located, paseo);
+          if (held?.some(({ seq }) => !seen.has(seq))) return { state: "changed" };
+        }
         return this.#launch(located.row.key, paseo, () => this.runHandback(located.row.key, paseo, {}));
       }
       if (behaviourDifferences.some(item => !input.confirmed.includes(item))) return { state: "changed" };
@@ -405,8 +425,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
       const found = await this.runCheck(workspaceId, paseo);
       if (checkDigest(found) !== input.digest) return { state: "changed" };
       if (found.reasons[0]) return { state: "refused", reason: found.reasons[0].reason };
+      const out = found.waiting.flatMap(message => message.out ? [message.seq] : []);
+      if (out.length && !input.giveUp) return { state: "changed" };
       return this.#launch(located.row.key, paseo, () => this.runSwitch({ workspaceId }, paseo,
-        { confirmedDifferences: [...behaviourDifferences], endBackgroundWork: input.endBackgroundWork }));
+        { confirmedDifferences: [...behaviourDifferences], endBackgroundWork: input.endBackgroundWork, givenUp: new Set(out) }));
     } catch (error) { return { state: "refused", reason: codeOf(error) }; }
   }
 
@@ -792,12 +814,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
     // `#withFence` logs the cause of a failed connection.
     await this.#withFence({ key }, paseo, "feed", async ({ fence, connection }) => {
       if (!await unsavedMessages(fence)) return;
-      const { projectId, teamId, swarmId } = this.#ready().enrolments.find(row => row.key === key)!;
+      const { projectId, workspaceId, teamId, swarmId } = this.#ready().enrolments.find(row => row.key === key)!;
       const root = await realpath((await projectOf(paseo, { projectId })).root);
       const [runtime, generated] = await Promise.all([readResearchRuntime(root, teamId), generatedSessions(fence).catch(() => undefined)]);
       const agents = new Map([...generated ?? [], ...(runtime?.members ?? []).map(({ id, agentId }) => ({ memberId: id, agentId }))]
         .flatMap(({ memberId, agentId }) => agentId ? [[memberId, agentId] as const] : []));
-      await saveKernelMessages(fence, connection, swarmId, root, teamId, agents);
+      await saveKernelMessages(fence, connection, swarmId, root, teamId, agents, messages => noteKernelExpiry({ root, projectId, workspaceId, teamId },
+        messages.flatMap(({ seq, deliveryId, deliveryStatus, fromMemberId, toMemberId }) => {
+          const openAgentId = agents.get(fromMemberId);
+          return deliveryStatus === "expired" ? [{ seq, deliveryId, senderMemberId: fromMemberId, recipient: toMemberId, returned: true as const, ...(openAgentId && { openAgentId }) }] : [];
+        })));
     }).catch(() => {});
   }
 
@@ -1108,7 +1134,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   /** Switch a Swarm to the kernel. The result also comes when the user has not approved it in time. */
-  async startSwitch(workspaceId: string, paseo: Api, choices: Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork">): Promise<SwitchResult> {
+  async startSwitch(workspaceId: string, paseo: Api, choices: Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork" | "givenUp">): Promise<SwitchResult> {
     if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
     return this.runSwitch({ workspaceId }, paseo, choices);
   }
@@ -1268,7 +1294,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   private async runSwitch(target: { workspaceId: string }, paseo: Api,
-    choices: Partial<Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork" | "resume">>): Promise<SwitchResult> {
+    choices: Partial<Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork" | "givenUp" | "resume">>): Promise<SwitchResult> {
     const located = await this.#located(paseo, rows => rows.find(row => !row.retired && row.workspaceId === target.workspaceId));
     if (!located) throw new PrimaryUnavailable("enrolment_missing");
     const { key } = located.row;
@@ -1276,10 +1302,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   async #switch(run: ActiveSwitch, key: string, workspaceId: string, paseo: Api,
-    { confirmedDifferences = [], endBackgroundWork, resume = false }: Parameters<PrimaryRuntime["runSwitch"]>[2]) {
+    { confirmedDifferences = [], endBackgroundWork, givenUp, resume = false }: Parameters<PrimaryRuntime["runSwitch"]>[2]) {
     run.to = "kernel";
     const result = await this.runTransition("cutover", { workspaceId }, paseo, (planner, connection, _drain, trusted) => switchToKernel({
-      ...this.#runInput(run, planner, connection, trusted), host: this.cutoverHost(paseo), confirmedDifferences, endBackgroundWork, resume,
+      ...this.#runInput(run, planner, connection, trusted), host: this.cutoverHost(paseo), confirmedDifferences, endBackgroundWork, givenUp, resume,
       driver: () => this.#driverId(trusted, paseo),
       stillFenced: () => !this.#stopped && this.#snapshot.state === "ready" &&
         this.#snapshot.index.enrolments.some(row => row.key === key && row.primaryFence && !row.retired),
@@ -1307,6 +1333,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     if (result.state === "returned") {
       this.#nextCopy.delete(key);
       void this.#keepMessages(key, paseo);
+      // Paseo's side holds the messages and gives the notices again.
+      void this.#scopeOf(() => this.#ready().enrolments.find(row => row.key === key)!, paseo)().then(scope => checkOutages(scope, paseo)).catch(() => {});
     }
     return result;
   }

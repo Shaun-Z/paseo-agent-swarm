@@ -1,6 +1,7 @@
 import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import type { StructuredFeedMessage } from "../../shared/team-feed";
 import type { KernelV03Connection, KernelV03Result } from "../kernel-client";
 import { missing, privateDirectory, privateRead, privateWrite } from "../shadow/private-files";
 import { saveKernelFeed } from "../kernel-feed";
@@ -60,9 +61,11 @@ export async function unsavedMessages(fence: Directory) {
   return found && { first: found.first, last: found.last };
 }
 
-/** Copy the kernel's messages into the Project. The kernel keeps them, so this can be repeated at any time. */
+/** Copy the kernel's messages into the Project, then call `note`. The kernel keeps them, so all of it can be repeated at any time. */
 export async function saveKernelMessages(fence: Directory, connection: KernelV03Connection, swarmId: string, root: string, teamId: string,
-  agents: ReadonlyMap<string, string>) {
-  await saveKernelFeed(root, teamId, await readEveryMessage(connection, swarmId, agents));
+  agents: ReadonlyMap<string, string>, note?: (messages: readonly StructuredFeedMessage[]) => Promise<unknown>) {
+  const messages = await readEveryMessage(connection, swarmId, agents);
+  await saveKernelFeed(root, teamId, messages);
+  await note?.(messages);
   await unsaved.remove(fence);
 }

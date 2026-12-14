@@ -24,10 +24,10 @@ async function nativeScope(paseo: Api, { projectId, workspaceId, teamId }: Reado
 /** The frozen list for a switch to the kernel. Call it inside `NativeReader.exclusive` once the row is protected. */
 export async function nativeSettlementItems(paseo: Api, row: Readonly<Enrolment>): Promise<SettlementItem[]> {
   const open = await openNativeMessages(await nativeScope(paseo, row));
-  return open.map(({ message: { seq, deliveryId }, state, provider, expiresAt }) => ({
+  return open.map(({ message: { seq, deliveryId, toMemberId }, state, provider, expiresAt }) => ({
     item_ref: itemRef(seq, deliveryId), kind: "message", state, originalId: deliveryId, requestKey: deliveryId,
     workspaceRef: row.workspaceId, sourceRevision: row.placementRevision,
-    ...(state === "queued" && { evidence: "outbox_not_sent", deadlineMs: expiresAt, queue: provider }),
+    ...(state === "queued" && { evidence: "outbox_not_sent", deadlineMs: expiresAt, queue: provider, recipient: toMemberId }),
     ...(state === "accepted" && { evidence: "outbox_accepted" }),
     ...(state === "uncertain" && { evidence: "outbox_uncertain" }),
   }));
@@ -35,7 +35,7 @@ export async function nativeSettlementItems(paseo: Api, row: Readonly<Enrolment>
 
 /** Deliver or look up the frozen messages through Paseo. The settlement lane decides what may start and until when. */
 export async function nativeSettlementAdapter(paseo: Api, row: Readonly<Enrolment>,
-  stillFenced: () => boolean): Promise<NativeSettlementAdapter> {
+  stillFenced: () => boolean, givenUp?: ReadonlySet<number>): Promise<NativeSettlementAdapter> {
   const scope = await nativeScope(paseo, row);
   const unknown: SettlementObservation = { state: "unknown" };
 
@@ -59,7 +59,12 @@ export async function nativeSettlementAdapter(paseo: Api, row: Readonly<Enrolmen
       });
       if (!sent) return unknown;
       if (sent.status === "delivered") return { state: "accepted", evidence: "paseo_accepted" };
-      if (sent.status === "queued") return { state: "waiting", evidence: "outbox_not_sent" };
+      if (sent.status === "queued") {
+        // After the cutoff, the reason no longer matters.
+        if (!sent.held || signal.aborted) return { state: "waiting", evidence: "outbox_not_sent" };
+        return givenUp?.has(sent.message.seq) ? { state: "not_attempted", evidence: "recipient_unavailable" }
+          : { state: "waiting", evidence: "recipient_unavailable", held: true };
+      }
       if (sent.status === "expired") return { state: "not_attempted", evidence: `outbox_expired_${sent.expiryReason ?? "inactive"}` };
       // Paseo's error is only a text, and the message may have arrived before it.
       return lookup(item);
@@ -92,7 +97,7 @@ export function paseoCutoverHost(paseo: Api): CutoverHost {
       if (runtime?.workspaceId !== row.workspaceId) throw new EffectsBlocked("native_unverified");
       return runtime.members.map(({ id, agentId }) => ({ memberId: id, agentId }));
     },
-    adapter: (row, stillFenced) => nativeSettlementAdapter(paseo, row, stillFenced),
+    adapter: (row, stillFenced, givenUp) => nativeSettlementAdapter(paseo, row, stillFenced, givenUp),
     close: (row, settled) => closeSettledMessages(paseo, row, settled),
   };
 }

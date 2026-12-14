@@ -182,6 +182,28 @@ describe("a switch", () => {
     await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "kernel", workspaceId: "wks", digest: ready.digest, confirmed: [...behaviourDifferences], endBackgroundWork: false }]));
   });
 
+  it("starts with messages for members that cannot work only after the user gives them up, for exactly this check", async () => {
+    const check = { ...ready, waiting: [...ready.waiting, { seq: 9, from: "lead", to: "qa", summary: "Later", out: true as const }] };
+    answers.set("kernel.check", check);
+    answers.set("kernel.start", { state: "changed" });
+    show(paseo);
+    await screen.findByText(p("state.ready"));
+    press(p("button.switch"));
+    expect(screen.getByText(p("ask.waiting", { count: 1 }))).toBeDefined();
+    expect(screen.getByText(p("ask.out", { count: 1 }))).toBeDefined();
+    const start = () => screen.getByRole("button", { name: p("button.switch") }) as unknown as { disabled?: boolean };
+    expect(start().disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(p("ask.giveUp")));
+    expect(start().disabled).toBeFalsy();
+    answers.set("kernel.check", { ...check, digest: "sha256:newer" });
+    press(p("button.switch"));
+    await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "kernel", workspaceId: "wks", digest: ready.digest, confirmed: [...behaviourDifferences], endBackgroundWork: false, giveUp: true }]));
+    await screen.findByText(p("ask.changed"));
+    await waitFor(() => expect(calls("kernel.check")).toHaveLength(2));
+    await pressNext(p("button.switch"));
+    expect(start().disabled).toBe(true);
+  });
+
   it("checks again and says so when the list has changed", async () => {
     answers.set("kernel.start", { state: "changed" });
     show(paseo);
@@ -212,8 +234,59 @@ describe("a hand-back", () => {
     press(p("button.handBack"));
     expect(screen.getByText(p("ask.handBackText"))).toBeDefined();
     expect(calls("kernel.start")).toEqual([]);
+    // Without the list, the question is a general one and the hand-back can still start.
+    expect(await screen.findByText(p("ask.heldUnknown"))).toBeDefined();
     press(p("button.handBack"));
     await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "native", workspaceId: "wks" }]));
+  });
+
+  it("names the messages that wait for members that cannot work, and sends the numbers that were shown", async () => {
+    answers.set("kernel.start", { state: "changed" });
+    let messages = [{ seq: 4, from: "lead", to: "dev", summary: "Wait" }];
+    answers.set("kernel.held", () => ({ state: "read", messages }));
+    show(inCharge);
+    await screen.findByText(p("state.kernel"));
+    press(p("button.handBack"));
+    expect(await screen.findByText(p("ask.held", { count: 1 }))).toBeDefined();
+    expect(screen.getByText(p("last.message", messages[0]!))).toBeDefined();
+    await pressNext(p("button.handBack"));
+    await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "native", workspaceId: "wks", seen: [4] }]));
+    expect(await screen.findByText(p("ask.changed"))).toBeDefined();
+    // The next question reads the list again.
+    messages = [];
+    await pressNext(p("button.handBack"));
+    await waitFor(() => expect(calls("kernel.held")).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByText(p("loading"))).toBeNull());
+    expect(screen.queryByText(p("ask.heldUnknown"))).toBeNull();
+    expect(screen.queryByText(p("ask.held", { count: 1 }))).toBeNull();
+    await pressNext(p("button.handBack"));
+    await waitFor(() => expect(calls("kernel.start")[1]).toEqual({ to: "native", workspaceId: "wks", seen: [] }));
+  });
+
+  it("waits for the list, so that nobody starts without having seen it", async () => {
+    answers.set("kernel.held", () => new Promise(() => {}));
+    show(inCharge);
+    await screen.findByText(p("state.kernel"));
+    press(p("button.handBack"));
+    expect((screen.getByRole("button", { name: p("button.handBack") }) as unknown as { disabled?: boolean }).disabled).toBe(true);
+  });
+
+  it("lets the user hand back while the browser believes that it is offline", async () => {
+    answers.set("kernel.held", { state: "read", messages: [{ seq: 4, from: "lead", to: "dev", summary: "Never read" }] });
+    const { onlineManager } = await import("@tanstack/react-query");
+    show(inCharge);
+    await screen.findByText(p("state.kernel"));
+    onlineManager.setOnline(false);
+    try {
+      press(p("button.handBack"));
+      await screen.findByText(p("ask.heldUnknown"));
+      await pressNext(p("button.handBack"));
+      await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "native", workspaceId: "wks" }]));
+      expect(calls("kernel.held")).toEqual([]);
+    } finally {
+      cleanup();
+      onlineManager.setOnline(true);
+    }
   });
 
   it("shows the command and cancels the open run", async () => {

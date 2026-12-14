@@ -37,6 +37,8 @@ export const frozenItem = z.strictObject({
   deadlineMs: number.optional(), evidence: ref.optional(),
   /** Items with the same queue keep their order. Different queues do not wait for each other. */
   queue: ref.optional(),
+  /** One recipient that cannot work does not hold up the others of its queue. */
+  recipient: ref.optional(),
 });
 const manifest = z.strictObject({
   scope: scopeSchema, operatorId: ref, transitionId: ref, operationId: ref, fenceRevision: number, controlRevision: number,
@@ -57,7 +59,8 @@ const observation = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("cleaned"), evidence: ref }),
   z.strictObject({ state: z.literal("unknown"), evidence: ref.optional() }),
   // Proof that nothing was sent yet. The item may still be sent within its time.
-  z.strictObject({ state: z.literal("waiting"), evidence: ref }),
+  // `held`: because of the recipient, not because the queue is full.
+  z.strictObject({ state: z.literal("waiting"), evidence: ref, held: z.literal(true).optional() }),
 ]);
 export type SettlementItem = z.infer<typeof frozenItem>;
 type Manifest = z.infer<typeof manifest>;
@@ -350,7 +353,7 @@ export class SettlementLane {
   }
 
   async #settleItem(value: Manifest, item: SettlementItem, attempted: boolean, connection: KernelV03Connection,
-    adapter: NativeSettlementAdapter, stillFenced: () => boolean) {
+    adapter: NativeSettlementAdapter, stillFenced: () => boolean, held: () => void) {
     const outcome = (disposition: Record["disposition"], reason: Record["reason"], evidence?: string, blocksCutover = false) =>
       record.parse({ item_ref: item.item_ref, kind: item.kind, disposition, reason, at: this.#at(value),
         ...(evidence !== undefined && { evidence }), blocksCutover });
@@ -399,6 +402,7 @@ export class SettlementLane {
         else if (!result) evidence = { state: "unknown" };
         else evidence = result;
         attempted = true;
+        if (evidence.state === "waiting" && evidence.held) held();
       }
     }
     if (reservation) {
@@ -436,18 +440,44 @@ export class SettlementLane {
         if (queue) queue.push(item);
         else queues.set(item.queue, [item]);
       }
-      const settled = await Promise.allSettled([...queues.values()].map(async items => {
-        for (const item of items) {
-          let entry = await this.#outcome(item);
-          if (!entry) {
-            if (!stillFenced()) throw new Error("The old worker has not been fenced.");
-            const attempt = await optionalRead(join(this.directory, `attempt-${hash(item.item_ref)}.json`), 16 * 1024);
-            entry = await this.#settleItem(value, item, attempt !== undefined, connection, adapter, stillFenced);
-            if (!stillFenced()) throw new Error("The old worker has not been fenced.");
-            await publishOnce(this.#recordPath(item), entry);
-          }
-          records.push(entry);
+      const settle = async (item: SettlementItem, held: () => void) => {
+        let entry = await this.#outcome(item);
+        if (!entry) {
+          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+          const attempt = await optionalRead(join(this.directory, `attempt-${hash(item.item_ref)}.json`), 16 * 1024);
+          entry = await this.#settleItem(value, item, attempt !== undefined, connection, adapter, stillFenced, held);
+          if (!stillFenced()) throw new Error("The old worker has not been fenced.");
+          await publishOnce(this.#recordPath(item), entry);
         }
+        records.push(entry);
+      };
+      const settled = await Promise.allSettled([...queues.values()].map(async items => {
+        // The items for a recipient that cannot work, in their order. Only items after them in the queue can pass them.
+        const aside = new Map<string, Promise<void>>();
+        const inOrder = async () => {
+          for (const item of items) {
+            const { recipient } = item;
+            const before = recipient !== undefined && aside.get(recipient);
+            if (before) {
+              const after = before.then(() => settle(item, () => {}));
+              // Its failure is reported below.
+              after.catch(() => {});
+              aside.set(recipient, after);
+              continue;
+            }
+            await new Promise<void>((resolve, reject) => {
+              const running = settle(item, () => {
+                if (recipient === undefined || aside.has(recipient)) return;
+                aside.set(recipient, running);
+                resolve();
+              });
+              running.then(resolve, reject);
+            });
+          }
+        };
+        const main = await Promise.allSettled([inOrder()]);
+        const failed = [...main, ...await Promise.allSettled(aside.values())].find(result => result.status === "rejected");
+        if (failed) throw failed.reason;
       }));
       // Every queue has ended here, so no native call outlives the lock of this drain.
       const failed = settled.find(result => result.status === "rejected");

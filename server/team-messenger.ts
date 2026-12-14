@@ -53,7 +53,7 @@ const deliveryKey = (seq: number, deliveryId: string) => JSON.stringify([seq, de
 const ExpiryNoticeSchema = z.object({
   seq: z.number().int().positive(), deliveryId: z.string(), senderAgentId: z.string().optional(), senderMemberId: z.string().optional(),
   recipient: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/), minutes: z.number().int().positive().optional(),
-  switched: z.boolean().optional(),
+  switched: z.boolean().optional(), returned: z.boolean().optional(),
 });
 type ExpiryNotice = z.infer<typeof ExpiryNoticeSchema>;
 
@@ -616,7 +616,8 @@ function queueExpiryNotice(item: QueueItem): ExpiryNotice {
     ...(item.settled && item.expiryReason !== "timeout" ? { switched: true } : {}) };
 }
 
-function formatExpiryNotice({ seq, recipient, minutes, switched }: ExpiryNotice) {
+function formatExpiryNotice({ seq, recipient, minutes, switched, returned }: ExpiryNotice) {
+  if (returned) return `Your message #${seq} to ${recipient} was not delivered before this Swarm returned to Paseo.`;
   if (switched) return `Your message #${seq} to ${recipient} was not delivered before this Swarm switched to the kernel.`;
   return minutes ? `Your message #${seq} to ${recipient} expired after ${minutes} min.`
     : `Your message #${seq} to ${recipient} expired because its session or permissions changed.`;
@@ -789,16 +790,17 @@ export async function nativeMessage(scope: QueueScope, deliveryId: string) {
 
 /**
  * Try one waiting outbox message for a switch, with the checks of the normal queue. `owned` stands for the native
- * ownership, because the Swarm is already protected. Returns the outbox status; `queued` means that nothing was sent yet.
+ * ownership, because the Swarm is already protected. Returns the outbox status; `queued` means that nothing was sent yet, and
+ * `held` that this is because the recipient cannot work.
  */
 export function sendWaitingMessage(scope: QueueScope, paseo: Api, deliveryId: string, owned: () => Promise<void>) {
   return exclusive(outboxLock(scope), async () => {
     const outbox = await openMessageOutbox(scope, true);
     const item = outbox.items.find(entry => entry.message.deliveryId === deliveryId);
-    if (item?.status !== "queued") return item;
+    if (item?.status !== "queued") return item && { ...item, held: false };
     const { listing, byWorkspaceId } = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
     const { own, errors } = resolveProjectTeam(listing, scope.teamId);
-    if (errors.length || !own || byWorkspaceId.get(scope.workspaceId)?.file !== own.file) return item;
+    if (errors.length || !own || byWorkspaceId.get(scope.workspaceId)?.file !== own.file) return { ...item, held: false };
     const effective = effectiveGenerated(own.team, await activeGenerated(scope.root, scope.projectId, own.team, scope.workspaceId));
     const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
     const sessions = countableSessions(scope, effective, agents.map(entry => entry.agent));
@@ -809,9 +811,16 @@ export function sendWaitingMessage(scope: QueueScope, paseo: Api, deliveryId: st
     }
     // A cancelled switch leaves the message here, so its expiry must go on standing still during an outage.
     const gate = await outageGate(scope, own.team.orchestratorMemberId, outbox.items);
+    let held = false;
     await drainMessageOutbox({ items: outbox.items.filter(entry => entry === item || (entry.reserved && !isWaiting(entry))), save: outbox.save },
-      own.team.concurrency, { ...nativeDelivery(scope, paseo, effective, owned), out: gate?.out, sessions });
-    return item;
+      own.team.concurrency, { ...nativeDelivery(scope, paseo, effective, owned), ...gate, sessions,
+        // What the drain itself decided: the waiting time can end while it runs.
+        ...(gate && { held: (entry, recipient) => {
+          const answer = gate.held(entry, recipient);
+          if (entry === item) held = answer;
+          return answer;
+        } }) });
+    return { ...item, held };
   });
 }
 

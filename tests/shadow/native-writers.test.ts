@@ -66,6 +66,7 @@ const unguardedRpcs: Record<string, string> = {
   "kernel.check": READ_ONLY,
   "kernel.state": READ_ONLY,
   "kernel.check-settings": READ_ONLY,
+  "kernel.held": READ_ONLY,
   "kernel.start": "answers unavailable until activation; the run protects the Swarm itself",
   "kernel.run": "answers unavailable until activation; it continues or cancels an open run",
   "kernel.reload": "answers unavailable until activation; it only marks a reload for the Driver loop",

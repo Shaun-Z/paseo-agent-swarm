@@ -40,7 +40,8 @@ export type UnclearMessage = { seq: number; toMemberId: string };
  * `minutes` is how long it waited. Without it, something else than its time ended it. The kernel knows the sender only as a member;
  * `openAgentId` is the last known session of this member, which need not be the one that sent the message.
  */
-export type ExpiredMessage = { seq: number; deliveryId: string; senderMemberId: string; recipient: string; minutes?: number; openAgentId?: string };
+export type ExpiredMessage = { seq: number; deliveryId: string; senderMemberId: string; recipient: string; minutes?: number; openAgentId?: string;
+  /** The Swarm is back with Paseo, and nobody was told before. */ returned?: true };
 
 export type OutgoingMessage = Pick<SendParams, "thread_id" | "thread_title" | "summary" | "tag" | "body"> & {
   senderMemberId: string; senderAgentId: string; toMemberId: string; replyToSeq?: number;
@@ -182,6 +183,15 @@ export class SwitchedSwarm {
     if (!await this.#outageReader()) return;
     const rows = await memberRows(this.swarmId, params => this.status(params));
     return new Map(rows.flatMap(({ member_id, availability }) => availability ? [[member_id, availability] as const] : []));
+  }
+
+  /** Every message that waits for a member that cannot work. Throws without a current answer. */
+  async held() {
+    const outages = await this.outages();
+    if (!outages?.size) return [];
+    await this.#read();
+    return this.#pages.flatMap(({ page }) => page.messages.flatMap(({ message_id, from_member_id, to_member_id, summary, delivery }) =>
+      delivery.state === "queued" && outages.has(to_member_id) ? [{ seq: message_id.origin_seq, from: from_member_id, to: to_member_id, summary }] : []));
   }
 
   /** False once a kernel has answered that does not know about outages. */

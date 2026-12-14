@@ -18,7 +18,7 @@ type Api = PluginHandlerContext["paseo"];
 type Checked = Omit<SwitchCheck & { available: true }, "digest">;
 
 /** What the user agrees to. The number of background commands changes all the time, so only whether there are any counts. */
-export const checkDigest = ({ reasons, waiting, confirmation, sessions }: Checked) => contentDigest(JSON.stringify([reasons, waiting.map(({ seq }) => seq),
+export const checkDigest = ({ reasons, waiting, confirmation, sessions }: Checked) => contentDigest(JSON.stringify([reasons, waiting.map(({ seq, out }) => out ? [seq, "out"] : seq),
   confirmation ?? null, sessions.map(({ memberId, agentId, backgroundWork }) => [memberId, agentId, backgroundWork === undefined ? null : backgroundWork > 0])]));
 
 export const codeOf = (error: unknown) => error instanceof EffectsBlocked || error instanceof PrimaryUnavailable ? error.reason

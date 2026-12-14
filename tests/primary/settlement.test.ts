@@ -608,6 +608,58 @@ describe("frozen settlement lane", { timeout: 15_000 }, () => {
     expect((await lane.outcomes(x.connection)).map(({ outcome }) => outcome.disposition)).toEqual(["abandoned", "abandoned", "delivered"]);
   });
 
+  it("lets the others of a queue pass a recipient that cannot work, and keeps the order for each recipient", async () => {
+    const x = await fixture();
+    const to = (recipient: string) => ({ queue: "claude", recipient });
+    const lane = await x.freeze([item("a-out", "queued", to("out")), item("b-fine", "queued", to("fine")), item("c-out", "queued", to("out")),
+      item("d-busy", "queued", to("busy")), item("e-fine", "queued", to("fine"))]);
+    const native = adapter(), state = { out: true, busy: true }, done: string[] = [], tried: string[] = [];
+    native.execute.mockImplementation(async ({ item_ref, recipient }) => {
+      tried.push(item_ref);
+      if (recipient === "out" && state.out) return { state: "waiting", evidence: "recipient_unavailable", held: true };
+      if (recipient === "busy" && state.busy) return { state: "waiting", evidence: "outbox_not_sent" };
+      done.push(item_ref);
+      return { state: "accepted", evidence: "native" };
+    });
+    const draining = lane.drain(x.connection, native, fenced);
+    const ticking = setInterval(() => x.clock.set({ monotonicMs: x.clock.clock.sample().monotonicMs + 1_000 }), 5);
+    try {
+      await vi.waitFor(() => expect(tried.filter(ref => ref === "d-busy").length).toBeGreaterThan(2));
+      // Nothing passes a full queue, and nothing for the same recipient passes the one that waits.
+      expect(done).toEqual(["b-fine"]);
+      expect(tried).not.toContain("c-out");
+      expect(tried).not.toContain("e-fine");
+      state.busy = false;
+      await vi.waitFor(() => expect(done).toEqual(["b-fine", "d-busy", "e-fine"]));
+      state.out = false;
+      await expect(draining).resolves.toEqual({ complete: true, count: 5 });
+    } finally { clearInterval(ticking); }
+    expect(done).toEqual(["b-fine", "d-busy", "e-fine", "a-out", "c-out"]);
+  });
+
+  it("gives up what waits for a recipient at the cutoff, and reports an error only after every call has ended", async () => {
+    const x = await fixture();
+    const lane = await x.freeze([item("a-out", "queued", { queue: "claude", recipient: "out" }), item("b-out", "queued", { queue: "claude", recipient: "out" }),
+      item("c-fine", "queued", { queue: "claude", recipient: "fine" })]);
+    const native = adapter();
+    native.execute.mockImplementation(async ({ recipient }) => recipient === "out" ? { state: "waiting", evidence: "recipient_unavailable", held: true }
+      : { state: "accepted", evidence: "native" });
+    let open = true;
+    const first = lane.drain(x.connection, native, () => open);
+    await vi.waitFor(async () => expect((await lane.list(x.connection, "abandoned")).unresolved).toBe(2));
+    open = false;
+    const ticking = setInterval(() => x.clock.set({ monotonicMs: x.clock.clock.sample().monotonicMs + 1_000 }), 5);
+    try {
+      await expect(first).rejects.toThrow("not been fenced");
+      const calls = native.execute.mock.calls.length;
+      native.lookup.mockResolvedValue({ state: "waiting", evidence: "outbox_not_sent" });
+      await expect(lane.drain(x.connection, native, fenced)).resolves.toEqual({ complete: true, count: 3 });
+      expect(native.execute.mock.calls.length).toBeGreaterThan(calls);
+    } finally { clearInterval(ticking); }
+    expect((await lane.list(x.connection, "abandoned")).rows).toMatchObject([
+      { item_ref: "a-out", reason: "deadline", evidence: "recipient_unavailable" }, { item_ref: "b-out", reason: "deadline" }]);
+  });
+
   it.each([["boot-1", "delivered", 1], ["boot-2", "uncertain", 0]] as const)(
     "after an interrupted try, trusts \"not sent yet\" only in the same boot (%s)", async (boot, disposition, calls) => {
       const x = await fixture();

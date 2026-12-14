@@ -50,7 +50,8 @@ export const switchCheck = z.discriminatedUnion("available", [
     available: z.literal(true),
     reasons: z.array(switchReason),
     /** No refusals. The user decides about these. */
-    waiting: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string() })),
+    waiting: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string(),
+      /** The recipient stopped after an error and has not shown yet that it can work again. The switch starts only if the user gives these messages up. */ out: z.literal(true).optional() })),
     /** Absent without a confirmation for this window and baseline. `accepted` lists the operations that nobody compared. */
     confirmation: z.strictObject({ confirmedAt: z.number(), accepted: z.array(z.enum(shadowOperations)) }).optional(),
     /** Of everything that the user agrees to. A switch names it, and starts only if a new check gives the same one. */
@@ -240,13 +241,24 @@ export const kernelStateRpc = defineRpc({ name: "kernel.state",
 const runAnswer = [z.strictObject({ state: z.literal("unavailable") }), z.strictObject({ state: z.literal("started") }),
   z.strictObject({ state: z.literal("refused"), reason: code })] as const;
 
+/** The messages that wait in the kernel for members that cannot work. A hand-back ends them. */
+export const kernelHeldRpc = defineRpc({ name: "kernel.held",
+  input: z.strictObject({ workspaceId: workspace }),
+  output: z.discriminatedUnion("state", [z.strictObject({ state: z.literal("unavailable") }),
+    /** The kernel did not answer. This never holds up a hand-back. */ z.strictObject({ state: z.literal("unknown") }),
+    z.strictObject({ state: z.literal("read"), messages: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string() })) })]) });
+
 /** Start a switch to the kernel, or a hand-back to Paseo. */
 export const kernelStartRpc = defineRpc({ name: "kernel.start",
   input: z.discriminatedUnion("to", [
     z.strictObject({ to: z.literal("kernel"), workspaceId: workspace, digest: z.string().max(100), confirmed: z.array(z.enum(behaviourDifferences)).max(behaviourDifferences.length),
       /** Reloads after the switch may end background commands. Otherwise each one waits for them. */
-      endBackgroundWork: z.boolean() }),
-    z.strictObject({ to: z.literal("native"), workspaceId: workspace }),
+      endBackgroundWork: z.boolean(),
+      /** Give up the messages that the check marks as `out`. */
+      giveUp: z.boolean().optional() }),
+    z.strictObject({ to: z.literal("native"), workspaceId: workspace,
+      /** The numbers of `kernel.held` that the user has seen. Absent if that list could not be read, and then nothing is compared. */
+      seen: z.array(z.int().min(1)).optional() }),
   ]),
   output: z.discriminatedUnion("state", [...runAnswer, /** The check finds something else than the user saw. */ z.strictObject({ state: z.literal("changed") })]) });
 

@@ -13,6 +13,8 @@ import { PrimaryRuntime } from "../../server/primary/runtime";
 import { repeatedBy } from "../../server/primary/switch-check";
 import type { SwitchReason } from "../../shared/kernel-rpc";
 import { StopClicks } from "../../server/primary/stop-click";
+import { memberTurns, recordTurn, releaseMember } from "../../server/member-outage";
+import { checkDigest } from "../../server/primary/panel";
 import { openMessageOutbox } from "../../server/provider-queue";
 import { saveConfirmation, type Confirmation } from "../../server/shadow/confirmation";
 import { ControlStore, type Enrolment } from "../../server/shadow/control-store";
@@ -324,13 +326,36 @@ it("shows waiting messages and background work without refusing the switch", asy
   const item = (seq: number, summary: string, status: "queued" | "delivered") => ({ provider: "test", expiresAt: Date.now() + 60_000, status,
     message: { seq, deliveryId: `delivery-${seq}`, threadId: "t", fromMemberId: "lead", fromAgentId: x.agent("lead").id, toMemberId: "coder-a",
       toAgentId: x.agent("coder-a").id, summary, body: "b", timestamp: 1 } });
-  outbox.items.push(item(1, "queued one", "queued"), item(2, "done", "delivered"));
+  outbox.items.push(item(1, "queued one", "queued"), item(2, "done", "delivered"), item(3, "queued two", "queued"));
   await outbox.save();
   Object.assign(x.agent("lead"), { backgroundWork: { count: 2 } });
   Object.assign(x.agent("coder-a"), { backgroundWork: { count: 0 } });
   const result = await x.check();
   expect(result.reasons).toEqual([]);
-  expect(result.waiting).toEqual([{ seq: 1, from: "lead", to: "coder-a", summary: "queued one" }]);
+  const shown = { seq: 1, from: "lead", to: "coder-a", summary: "queued one" };
+  const second = { ...shown, seq: 3, summary: "queued two" };
+  expect(result.waiting).toEqual([shown, second]);
+  const scope = { root: x.f.root, projectId: "prj_1", workspaceId: "wks", teamId: x.team.id };
+  const turn = (outcome: object) => recordTurn(scope, x.f.ctx.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude", turnId: randomUUID(), outcome: outcome as never });
+  await turn({ kind: "failed", error: { message: "Not logged in · Please run /login" } });
+  const out = await x.check();
+  expect(out.waiting).toEqual([{ ...shown, out: true }, { ...second, out: true }]);
+  expect(checkDigest(out)).not.toBe(checkDigest(result));
+  // The outage says nothing about another session of the member.
+  outbox.items[2]!.message.toAgentId = "agent-new";
+  await outbox.save();
+  expect((await x.check()).waiting).toEqual([{ ...shown, out: true }, second]);
+  outbox.items[2]!.message.toAgentId = x.agent("coder-a").id;
+  await outbox.save();
+  // It may be tested now. One message can go out, and the other one waits for the end of that turn, so the user is still asked about both.
+  await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, x.f.ctx);
+  expect((await x.check()).waiting).toEqual(out.waiting);
+  await memberTurns(async () => scope, async () => "lead").testing("coder-a", x.agent("coder-a").id, "delivery-1", Date.now());
+  expect((await x.check()).waiting).toEqual(out.waiting);
+  // A good turn ends the outage.
+  await turn({ kind: "completed" });
+  expect(await x.check()).toMatchObject({ waiting: result.waiting });
+  expect(checkDigest(await x.check())).toBe(checkDigest(result));
   expect(result.sessions.map(({ memberId, backgroundWork }) => [memberId, backgroundWork])).toEqual([["lead", 2], ["coder-a", 0], ["coder-b", undefined]]);
 });
 

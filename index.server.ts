@@ -29,7 +29,7 @@ import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
 import { PrimaryRuntime, primarySettings } from "./server/primary/runtime";
 import { reportCalls } from "./server/primary/called";
 import { paseoEnrolmentPorts } from "./server/primary/enrolment-ports";
-import { kernelCheckRpc, kernelConfirmRpc, kernelDecideRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, kernelWithdrawRpc } from "./shared/kernel-rpc";
+import { kernelCheckRpc, kernelConfirmRpc, kernelDecideRpc, kernelHeldRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, kernelWithdrawRpc } from "./shared/kernel-rpc";
 import { cancelShadowApproval, confirmComparison, consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
 import { shadowCancelRpc, shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
@@ -58,6 +58,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(kernelCheckRpc, ({ workspaceId }, { paseo }) => primary.check(workspaceId, paseo));
   server.handle(kernelStateRpc, ({ workspaceId }, { paseo }) => primary.state(workspaceId, paseo));
   server.handle(kernelSettingsRpc, (input, { paseo }) => primary.checkSettings(input, paseo));
+  server.handle(kernelHeldRpc, ({ workspaceId }, { paseo }) => primary.heldMessages(workspaceId, paseo));
   server.handle(kernelStartRpc, (input, { paseo }) => primary.start(input, paseo));
   server.handle(kernelRunRpc, (input, { paseo }) => primary.run(input, paseo));
   server.handle(kernelReloadRpc, (input, { paseo }) => primary.reload(input, paseo));

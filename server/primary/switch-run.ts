@@ -78,7 +78,8 @@ export interface CutoverHost {
   freeze(row: Readonly<Enrolment>): Promise<SettlementItem[]>;
   /** The bound session of every member. */
   sessions(row: Readonly<Enrolment>): Promise<{ memberId: string; agentId: string }[]>;
-  adapter(row: Readonly<Enrolment>, stillFenced: () => boolean): Promise<NativeSettlementAdapter>;
+  /** `givenUp`: these messages do not wait for a recipient that cannot work. */
+  adapter(row: Readonly<Enrolment>, stillFenced: () => boolean, givenUp?: ReadonlySet<number>): Promise<NativeSettlementAdapter>;
   /** Write the outcomes to the native records and return what did not certainly arrive. It can be repeated. */
   close(row: Readonly<Enrolment>, settled: Awaited<ReturnType<SettlementLane["outcomes"]>>): Promise<LostMessage[]>;
 }
@@ -111,6 +112,8 @@ export type SwitchRunInput = RunInput & {
   /** Whether this process still holds the protected Swarm. */
   stillFenced(): boolean;
   endBackgroundWork?: boolean;
+  /** The numbers of the messages that the user gives up, because their recipients cannot work. After a restart, they wait until the end of the drain. */
+  givenUp?: ReadonlySet<number>;
   confirmedDifferences: NonNullable<KernelV03Params<"swarm.mode.begin">["confirmed_differences"]>;
   /** Continue what an earlier call left behind, and start nothing new. */
   resume?: boolean;
@@ -282,7 +285,7 @@ async function move(input: SwitchRunInput, run: Run | undefined) {
     input.progress({ step: "moving" });
     const { row } = await fence.enrolment();
     const { closedAt } = local.barrier;
-    local = await planner.settleNative(connection, local.revision, begun, answeredAt, run.items, await host.adapter(row, held),
+    local = await planner.settleNative(connection, local.revision, begun, answeredAt, run.items, await host.adapter(row, held, input.givenUp),
       held, contentDigest(JSON.stringify({ closedAt, worker: input.workerRef })));
   }
   if (local.phase === "settling" || local.phase === "awaiting_receipt") {

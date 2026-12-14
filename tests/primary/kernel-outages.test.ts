@@ -270,6 +270,15 @@ it("gives the sender's line to the member, also in a new session and after a res
   expect((await t.send()).text).not.toContain("#7");
 });
 
+it("tells the sender of a message that the hand-back ended, and says nothing twice", async () => {
+  const t = await setup();
+  await noteKernelExpiry(t.scope, [expired(t, 7)]);
+  await noteKernelExpiry(t.scope, [expired(t, 7, { minutes: undefined, returned: true }), expired(t, 8, { minutes: undefined, returned: true })]);
+  expect(t.told()).toEqual([expect.stringContaining("#7"), "Swarm message expired: Your message #8 to coder-a was not delivered before this Swarm returned to Paseo."]);
+  fence.on = false;
+  expect((await t.send()).text).toContain("Note: Your message #7 to coder-a expired after 30 min. Your message #8 to coder-a was not delivered before this Swarm returned to Paseo.");
+});
+
 it("keeps the line of a native message for the session that sent it", async () => {
   const t = await setup();
   const line = (seq: number, senderAgentId: string) => JSON.stringify({ seq, deliveryId: `native_${seq}`, senderAgentId, recipient: "coder-a", minutes: 30, status: "queue-expired" }) + "\n";

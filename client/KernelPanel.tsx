@@ -3,8 +3,8 @@ import { Pressable, Switch, Text, View } from "react-native";
 import { useRpc, useSettings, useTranslation, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { RpcOutput } from "@getpaseo/plugin";
-import { useQuery } from "@tanstack/react-query";
-import { behaviourDifferences, kernelCheckRpc, kernelDecideRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, kernelWithdrawRpc, primarySettingNames, primarySettings,
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { behaviourDifferences, kernelCheckRpc, kernelDecideRpc, kernelHeldRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, kernelWithdrawRpc, primarySettingNames, primarySettings,
   sessionGroups, type DecisionChoice, type DecisionItem, type DecisionResult, type KernelState, type PrimarySettings, type SettingProblem, type SwitchCheck, type SwitchReason, type WaitingReload } from "../shared/kernel-rpc";
 import { en } from "../shared/messages";
 import { CommandBox } from "./CommandBox";
@@ -74,15 +74,15 @@ function Reason({ code, reason, fields, s, result }: { code: string; reason?: Sw
   </View>;
 }
 
-function Ask({ title, children, confirm, onConfirm, onCancel, busy, s }: {
-  title: string; children?: ReactNode; confirm: string; onConfirm(): void; onCancel(): void; busy: boolean; s: Styles;
+function Ask({ title, children, confirm, onConfirm, onCancel, busy, blocked, s }: {
+  title: string; children?: ReactNode; confirm: string; onConfirm(): void; onCancel(): void; busy: boolean; /** The question is not complete yet. */ blocked?: boolean; s: Styles;
 }) {
   const { t } = useTexts();
   return <View style={s.card}>
     <Text accessibilityRole="header" style={s.title}>{title}</Text>
     {children}
     <View style={s.row}>
-      <Button s={s} label={confirm} disabled={busy} onPress={onConfirm} />
+      <Button s={s} label={confirm} disabled={busy || blocked} onPress={onConfirm} />
       <Button s={s} secondary label={t("kernelPanel.button.cancel")} disabled={busy} onPress={onCancel} />
     </View>
   </View>;
@@ -99,11 +99,18 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
   const found = asksCheck && !check.isFetching && check.data?.available ? check.data : undefined;
   const [asking, setAsking] = useState<"switch" | "handBack">();
   const [endBackgroundWork, setEndBackgroundWork] = useState(false);
+  /** The check whose messages the user gives up. Another check asks again. */
+  const [givenUp, setGivenUp] = useState<string>();
   const [editing, setEditing] = useState(false);
   const [commands, setCommands] = useState<Commands>();
   const [busy, setBusy] = useState(false);
   const [answer, setAnswer] = useState<{ refused: string } | "changed" | "error">();
   const view = panelView(state, found);
+  const readHeld = useRpc(kernelHeldRpc);
+  const cache = useQueryClient();
+  const held = useQuery({ queryKey: ["kernel-held", workspaceId], queryFn: () => readHeld({ workspaceId }), enabled: asking === "handBack", retry: false, gcTime: 0 });
+  // After a failed read, the query can still have the list of an earlier one.
+  const seen = held.isSuccess && held.data.state === "read" ? held.data.messages : undefined;
 
   const ask = (work: () => Promise<RpcOutput<typeof kernelStartRpc> | RpcOutput<typeof kernelRunRpc>>) => {
     setBusy(true);
@@ -121,7 +128,11 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
   };
   const press: Record<PanelButton, () => void> = {
     switch: () => setAsking("switch"),
-    handBack: () => setAsking("handBack"),
+    handBack: () => {
+      // Each question starts without a list. A read that waits for the network would leave the earlier one in place.
+      cache.removeQueries({ queryKey: ["kernel-held", workspaceId] });
+      setAsking("handBack");
+    },
     check: () => { setAnswer(undefined); refresh(); if (asksCheck) void check.refetch(); },
     cancel: () => ask(() => act({ workspaceId, action: "cancel" })),
     continue: () => ask(() => act({ workspaceId, action: "continue" })),
@@ -170,10 +181,17 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
       {state.ledgerBytes !== undefined && <Text style={s.muted}>{t("kernelPanel.facts.ledger", { size: readableSize(state.ledgerBytes) })}</Text>}
     </View>
     {asking === "switch" && found && <AskSwitch found={found} s={s} busy={busy} endBackgroundWork={endBackgroundWork} onEndBackgroundWork={setEndBackgroundWork}
-      onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "kernel", workspaceId, digest: found.digest, confirmed: [...behaviourDifferences], endBackgroundWork }))} />}
-    {asking === "handBack" && <Ask title={t("kernelPanel.ask.handBack")} confirm={t("kernelPanel.button.handBack")} busy={busy} s={s}
-      onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "native", workspaceId }))}>
+      giveUp={givenUp === found.digest} onGiveUp={value => setGivenUp(value ? found.digest : undefined)}
+      onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "kernel", workspaceId, digest: found.digest, confirmed: [...behaviourDifferences], endBackgroundWork,
+        ...(givenUp === found.digest && { giveUp: true }) }))} />}
+    {asking === "handBack" && <Ask title={t("kernelPanel.ask.handBack")} confirm={t("kernelPanel.button.handBack")} busy={busy} blocked={held.isFetching} s={s}
+      onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "native", workspaceId, ...(seen && { seen: seen.map(({ seq }) => seq) }) }))}>
       <Text style={s.text}>{t("kernelPanel.ask.handBackText")}</Text>
+      {held.isFetching ? <Text style={s.muted}>{t("kernelPanel.loading")}</Text> : !seen ? <Text style={s.text}>{t("kernelPanel.ask.heldUnknown")}</Text>
+        : seen.length > 0 && <>
+          <Text style={s.text}>{t("kernelPanel.ask.held", { count: seen.length })}</Text>
+          <MessageLines items={seen} s={s} />
+        </>}
     </Ask>}
     {commands && <View style={s.card}>
       <Text accessibilityRole="header" style={s.title}>{t("kernelPanel.offline.title")}</Text>
@@ -203,22 +221,31 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
   </>;
 }
 
-function AskSwitch({ found, endBackgroundWork, onEndBackgroundWork, s, ...ask }: {
-  found: Ready; endBackgroundWork: boolean; onEndBackgroundWork(value: boolean): void; s: Styles; busy: boolean; onConfirm(): void; onCancel(): void;
+function AskSwitch({ found, endBackgroundWork, onEndBackgroundWork, giveUp, onGiveUp, s, ...ask }: {
+  found: Ready; endBackgroundWork: boolean; onEndBackgroundWork(value: boolean): void; giveUp: boolean; onGiveUp(value: boolean): void; s: Styles; busy: boolean; onConfirm(): void; onCancel(): void;
 }) {
   const { t } = useTexts();
   const unknown = found.sessions.filter(session => session.backgroundWork === undefined);
   const working = found.sessions.filter(session => session.backgroundWork);
-  return <Ask {...ask} s={s} title={t("kernelPanel.ask.switch")} confirm={t("kernelPanel.button.switch")}>
+  const out = found.waiting.filter(message => message.out), waiting = found.waiting.filter(message => !message.out);
+  return <Ask {...ask} s={s} blocked={out.length > 0 && !giveUp} title={t("kernelPanel.ask.switch")} confirm={t("kernelPanel.button.switch")}>
     <Text style={s.text}>{t("kernelPanel.ask.switchText")}</Text>
     <Text style={s.text}>{t("kernelPanel.ask.differences")}</Text>
     {behaviourDifferences.map(item => <Text key={item} style={s.muted}>• {t(`kernelPanel.difference.${item}`)}</Text>)}
     <Text style={s.text}>{t("kernelPanel.ask.stage")}</Text>
     <Text style={s.text}>{t("kernelPanel.ask.native")}</Text>
     <Text style={s.text}>{t("kernelPanel.ask.composer")}</Text>
-    {found.waiting.length > 0 && <>
-      <Text style={s.text}>{t("kernelPanel.ask.waiting", { count: found.waiting.length })}</Text>
-      <MessageLines items={found.waiting} s={s} />
+    {waiting.length > 0 && <>
+      <Text style={s.text}>{t("kernelPanel.ask.waiting", { count: waiting.length })}</Text>
+      <MessageLines items={waiting} s={s} />
+    </>}
+    {out.length > 0 && <>
+      <Text style={s.text}>{t("kernelPanel.ask.out", { count: out.length })}</Text>
+      <MessageLines items={out} s={s} />
+      <View style={s.row}>
+        <Switch accessibilityLabel={t("kernelPanel.ask.giveUp")} value={giveUp} onValueChange={onGiveUp} />
+        <Text style={s.text}>{t("kernelPanel.ask.giveUp")}</Text>
+      </View>
     </>}
     {working.map(({ memberId, backgroundWork }) => <Text key={memberId} style={s.text}>{t("kernelPanel.ask.background", { member: memberId, count: backgroundWork! })}</Text>)}
     {unknown.length > 0 && <Text style={s.muted}>{t("kernelPanel.ask.backgroundUnknown", { members: unknown.map(session => session.memberId).join(", ") })}</Text>}
