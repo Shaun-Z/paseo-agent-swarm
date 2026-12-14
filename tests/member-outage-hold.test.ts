@@ -638,6 +638,46 @@ describe("the expiry of a held message", () => {
     expect(healthy.status).toBe("delivered");
   });
 
+  it("does not add lifetime before a message was admitted when recording the outage", () => {
+    const queued = item(31 * minute);
+    queued.message = { ...queued.message, timestamp: minute };
+
+    expect(holdExpiry(queued, true, 0)).toBe(true);
+    expect(queued.hold).toEqual({ hardEnd: minute + 24 * hour, remainingMs: 30 * minute });
+  });
+
+  it("does not claim a probe if authorization reaches the held message's hard end", async () => {
+    const queued = item(30 * minute);
+    expect(holdExpiry(queued, true, 0)).toBe(true);
+    const hardEnd = 24 * hour;
+    let now = hardEnd - 1;
+    const send = vi.fn(async (_queued: QueueItem) => {});
+    const claiming = vi.fn(async (_queued: QueueItem) => {});
+    const outbox = { items: [queued], save: async () => {} };
+    const delivery = {
+      sessions: new Map([["b", { provider: "claude", running: false, occupied: false }]]),
+      authorized: async () => {
+        now = hardEnd;
+        return true;
+      },
+      settled: async () => undefined,
+      send,
+      claiming,
+      out: () => true,
+      held: () => false,
+    };
+
+    await drainMessageOutbox(outbox, undefined, delivery, () => now);
+    expect(queued.status).toBe("queued");
+    expect(claiming).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+
+    await drainMessageOutbox(outbox, undefined, delivery, () => now);
+    expect(queued).toMatchObject({ status: "expired", expiryReason: "timeout" });
+    expect(claiming).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("stops and goes on with the time that was left", () => {
     const value = item(30 * minute);
     expect(holdExpiry(value, false, 0)).toBe(false);
