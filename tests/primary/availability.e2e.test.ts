@@ -1,8 +1,14 @@
 // SWARM_KERNEL_BIN=/absolute/path/to/swarm-kernel npx vitest run tests/primary/availability.e2e.test.ts
 import { randomUUID } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { DriverAttachment } from "../../server/primary/attachment";
+import type { KernelV03Params } from "../../server/kernel-client";
 import { openOutages, recordTurn } from "../../server/member-outage";
+import { exclusive } from "../../server/research-team";
+import { outboxLock } from "../../server/provider-queue";
+import { registerConcurrencyHooks } from "../../server/team-messenger";
+import { hold } from "../fixtures/async";
 import { workspaceId } from "../shadow/passphrase-fixture";
 import { plugin, skip } from "./plugin-fixture";
 
@@ -27,6 +33,9 @@ async function switched() {
   let operator = await open();
   explain = async () => [...x.lines, JSON.stringify(await openOutages(scope)), JSON.stringify(await operator.request("swarm.status", { swarm_id: x.row()!.swarmId }))].join("\n");
   return { ...x, capable: operator.session.capabilities.includes("availability"),
+    scope,
+    status: () => operator.request("swarm.status", { swarm_id: x.row()!.swarmId }),
+    release: (memberId: string) => operator.request("member.release", { swarm_id: x.row()!.swarmId, member_id: memberId, operation_id: randomUUID() }),
     reopen: async () => { operator = await open(); },
     fail: (memberId: string, message: string) => end(memberId, { kind: "failed", error: { message } }),
     // A send that is not confirmed can still reach the kernel, so the deliveries alone do not show the error.
@@ -100,6 +109,79 @@ describe.skipIf(!!skip)(`members that cannot work, under the real kernel${skip ?
     await x.reopen();
     await until(async () => expect(await x.availability("coder-a")).toMatchObject({ state: "unavailable", reason: "usage_limit", held: 1 }));
     expect(x.got()).toEqual([]);
+  }, 180_000);
+
+  it("keeps a manual probe through reattach and waits for the failed-turn hook before the next delivery", async context => {
+    const x = await switched();
+    if (!x.capable) return context.skip("this kernel does not know SPEC 14.15");
+    await x.fail("coder-a", "Not logged in · Please run /login");
+    await until(async () => expect(await x.availability("coder-a")).toMatchObject({ state: "unavailable" }));
+    expect(await x.release("coder-a")).toEqual({ released: true });
+    await x.kernel.stop("SIGKILL");
+    await x.kernel.start();
+    await x.reopen();
+    expect(await x.availability("coder-a")).toMatchObject({ state: "probing" });
+    await x.send("One");
+    await x.send("Two");
+    await until(() => expect(x.got()).toEqual(["coder-a:One"]));
+    await until(async () => expect((await openOutages(x.scope)).find("coder-a")?.probe?.idleSince).toEqual(expect.any(Number)));
+
+    const hooks = new Map<string, (event: never, context: never) => Promise<void>>();
+    const wake = vi.fn();
+    onTestFinished(registerConcurrencyHooks({
+      addHook: (name: string, handler: never) => { hooks.set(name, handler); }, notifications: {},
+    } as never, undefined, wake));
+    const lock = hold();
+    const held = exclusive(outboxLock(x.scope), async () => { lock.markReached(); await lock.wait; });
+    const finish = (outcome: object) => hooks.get("agent.turn.after")!({
+      agent: { id: x.agent("coder-a").id, workspaceId }, turnId: randomUUID(), outcome,
+    } as never, { paseo: x.paseo } as never);
+    await lock.reached;
+    try {
+      await finish({ kind: "failed", error: { message: "Not logged in · Please run /login" } });
+      await x.send("Peer", "lead", "coder-b");
+      await until(() => expect(x.got()).toEqual(["coder-a:One", "other:Peer"]));
+      expect(wake).not.toHaveBeenCalled();
+      expect(await x.availability("coder-a")).toMatchObject({ state: "probing", held: 1 });
+    } finally {
+      lock.release();
+      await held;
+    }
+    await until(() => expect(wake).toHaveBeenCalledOnce());
+    await until(async () => expect(await x.availability("coder-a")).toMatchObject({ state: "unavailable", held: 1 }));
+    expect(x.got()).toEqual(["coder-a:One", "other:Peer"]);
+    await finish({ kind: "completed" });
+    await until(() => expect(x.got()).toEqual(["coder-a:One", "other:Peer", "coder-a:Two"]));
+  }, 180_000);
+
+  it("reports a pending failure during hand-back and the kernel refuses it once native authority returns", async context => {
+    const x = await switched();
+    if (!x.capable) return context.skip("this kernel does not know SPEC 14.15");
+    await until(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"));
+
+    const request = DriverAttachment.prototype.request;
+    let accepted: KernelV03Params<"driver.availability"> | undefined;
+    let recorded = false;
+    const spy = vi.spyOn(DriverAttachment.prototype, "request").mockImplementation(async function (this: DriverAttachment, method, params) {
+      if (!recorded && method === "swarm.status" && (await x.status()).record.transition?.phase === "draining_out") {
+        recorded = true;
+        await x.fail("coder-a", "Not logged in · Please run /login");
+      }
+      const result = await request.call(this, method, params);
+      if (method === "driver.availability") accepted = params as KernelV03Params<"driver.availability">;
+      return result;
+    });
+    onTestFinished(() => spy.mockRestore());
+    const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+    await Promise.race([x.approveRun(), back]);
+    await expect(back).resolves.toMatchObject({ state: "returned" });
+    expect(accepted).toMatchObject({ state: "unavailable", reason: "signed_out" });
+
+    const token = (await readFile(x.values.driverTokenPath, "utf8")).trim();
+    const client = x.kernel.client("driver", token, { versions: ["0.3"], capabilities: ["availability"] });
+    onTestFinished(() => client.close());
+    const driver = await client.openV03();
+    await expect(driver.request("driver.availability", accepted!)).rejects.toMatchObject({ code: "conflict", reason: "not_kernel_primary" });
   }, 180_000);
 
   it("delivers as before over a kernel without this capability", async context => {

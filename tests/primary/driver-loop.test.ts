@@ -308,6 +308,20 @@ it.each(["read", "write"] as const)("delivers to the other members while the plu
   expect(x.log).toEqual([expect.stringContaining("connecting"), expect.stringContaining(`could not ${action} its record`), expect.stringContaining("running")]);
 });
 
+it("never calls driver.availability on a 0.3 kernel without the capability, over delivery and the next event", slow, async () => {
+  const x = await fixture({ count: 1 });
+  const availability = vi.fn<NonNullable<DrainHost["availability"]>>(async (_attachment, _rows, sessions) => sessions);
+  x.host.availability = availability;
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  await x.reached("running");
+  x.queue(2);
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off"]));
+  expect(availability).not.toHaveBeenCalled();
+  expect(x.requests.map(frame => frame.method)).not.toContain("driver.availability");
+});
+
 it("reads no session for messages that nobody can deliver now, but goes on reporting", slow, async () => {
   const x = await fixture({ availability: true });
   x.host.availability = vi.fn(async () => []);

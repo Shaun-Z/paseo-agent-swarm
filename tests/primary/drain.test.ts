@@ -13,6 +13,7 @@ import { initializeWorkerGenerations, WorkerGeneration } from "../../server/prim
 import { JournalRetention } from "../../server/primary/journal-retention";
 import { ManagedPrimary } from "../../server/primary/managed";
 import { MessageExecutor, type NativeMessageOutcome } from "../../server/primary/message-executor";
+import { PaseoAdapter } from "../../server/primary/paseo-adapter";
 import { settlementManifestDigest } from "../../server/primary/settlement";
 import { deferred, flush } from "../fixtures/async";
 import { fakeKernel, nodeId, principal, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
@@ -36,7 +37,7 @@ const handedOff = async (): Promise<NativeMessageOutcome> => ({ kind: "handed_of
 
 /** A kernel that is draining `count` queued messages, with real lease and attachment rules. */
 async function fixture(options: { count?: number; workspaceIntent?: "new" | "unknown"; cleanupIntent?: boolean; createIntent?: boolean;
-  unknownMessage?: boolean } = {}) {
+  unknownMessage?: boolean; refuseAvailability?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "primary-drain-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const deadline = Date.now() + 60_000;
@@ -148,6 +149,8 @@ async function fixture(options: { count?: number; workspaceIntent?: "new" | "unk
           });
           return reply({ driver_epoch: record.driver_epoch, mode_revision: 1 });
         }
+        case "driver.availability": return options.refuseAvailability
+          ? refuse("conflict", "not_kernel_primary") : reply({ state: "unavailable", duplicate: false });
         case "driver.occupancy": return reply({});
         case "driver.lease": {
           const next = [...messages].find(([, row]) => row.state === "queued" && row.leasable);
@@ -305,6 +308,29 @@ it.each([true, false])("reports members that cannot work before each occupancy r
   await expect(x.managed.drain(x.operator, x.driver(known ? ["lifecycle", "availability"] : ["lifecycle"]), x.worker, 3, x.host)).resolves.toMatchObject({ state: "drained" });
   expect(occupancy()).toBeGreaterThan(0);
   expect(seen).toEqual(known ? Array.from({ length: occupancy() }, (_, index) => index) : []);
+});
+
+it.each([false, true])("drains through the real Paseo adapter after reporting an outage (refused: %s)", slow, async refused => {
+  const x = await fixture({ count: 1, refuseAvailability: refused });
+  const agentId = "agent-lead";
+  const adapter = new PaseoAdapter({ agents: { ref: () => ({
+    queue: { list: async () => ({ items: [] }) },
+    refresh: async () => ({ agent: { id: agentId, status: "idle" } }),
+  }) } } as never, "team", {
+    view: async () => ({ policyRevision: 3, placementRevision: 1, projectRef: "project",
+      members: [{ memberId: "lead", session, binding: { agentId, provider: "claude" } }] }),
+    created: async () => new Map(),
+    turns: { testing: async () => {}, idle: async () => {},
+      read: async () => [{ memberId: "lead", agentId, report: { id: "turn", state: "unavailable", reason: "signed_out" } }] },
+  });
+  await expect(x.managed.drain(x.operator, x.driver(["lifecycle", "availability"]), x.worker, 3, {
+    ...x.host, occupancy: adapter.occupancy, availability: adapter.availability,
+  })).resolves.toMatchObject({ state: "drained" });
+  const passes = x.requests.filter(frame => ["driver.availability", "driver.occupancy", "driver.lease"].includes(frame.method));
+  expect(passes.slice(0, 3).map(frame => frame.method)).toEqual(["driver.availability", "driver.occupancy", "driver.lease"]);
+  expect(passes[0]!.params).toEqual({ swarm_id: swarmId, session, report_id: "turn", state: "unavailable", reason: "signed_out" });
+  expect(passes.filter(frame => frame.method === "driver.availability")).toHaveLength(1);
+  expect(x.states()).toEqual(["handed_off"]);
 });
 
 it("keeps the doubt about an unknown send with the kernel, never repeats it, and delivers the rest", slow, async () => {

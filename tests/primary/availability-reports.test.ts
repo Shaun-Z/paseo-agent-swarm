@@ -547,3 +547,52 @@ it("asks a second time for the usage under the kernel too, without a new turn", 
   await vi.waitFor(async () => expect(await t.record("coder-a")).not.toHaveProperty("usageCheckAt"));
   expect(usage).toHaveBeenCalledTimes(2);
 });
+
+it.each(["lose", "drop"] as const)("after a lost answer to A, a newer failure B is the only report sent after reconnect (%s)", async how => {
+  const t = await setup();
+  await t.fail("coder-a", "odd error", "turn-A");
+  t.kernel.next = how;
+  await expect(t.pass()).rejects.toMatchObject({ code: "kernel_unavailable" });
+  const beforeReconnect = t.kernel.calls.length;
+  // The newer failure is recorded before the reconnect; A's answer never arrived.
+  await t.fail("coder-a", "Not logged in · Please run /login", "turn-B");
+  t.reconnect();
+  expect(await t.pass()).toEqual(everyone);
+  expect(t.kernel.calls.length - beforeReconnect).toBe(1);
+  expect(t.kernel.calls.at(-1)).toMatchObject({ member: "coder-a", state: "unavailable", answer: "done" });
+  expect(t.kernel.records.get("coder-a")).toMatchObject({ reason: "signed_out" });
+  if (how === "lose") expect(t.kernel.calls[0]!.id).not.toBe(t.kernel.calls.at(-1)!.id);
+});
+
+it("reports available at once while an outage report is still waiting for its busy time", async () => {
+  const t = await setup();
+  await t.fail("coder-a", "odd error");
+  await t.pass();
+  await t.fail("coder-a", "another error");
+  t.kernel.next = new KernelClientError("busy", "Fixture", { retryAfterMs: 5 * minute });
+  expect(await t.pass()).toEqual(["lead", "coder-b"]);
+  expect(t.kernel.calls).toHaveLength(1);
+  await t.good("coder-a");
+  // No clock advance: available is never held back by busy.
+  expect(await t.pass()).toEqual(everyone);
+  expect(t.reported().at(-1)).toBe("coder-a available done");
+  expect(t.kernel.records.size).toBe(0);
+});
+
+it("keeps the saved idle start of the 30 s limit across a restart of the plugin", async () => {
+  const t = await setup();
+  await t.fail("coder-a", "odd error");
+  await t.pass();
+  await t.test("coder-a");
+  t.idle["coder-a"] = "running";
+  await t.pass();
+  t.idle["coder-a"] = "idle";
+  expect(await t.pass()).toEqual(["lead", "coder-b"]);
+  const since = Date.now();
+  expect(await t.record("coder-a")).toMatchObject({ probe: { idleSince: since } });
+  t.restartPlugin();
+  t.later(29_999);
+  expect(await t.pass()).toEqual(["lead", "coder-b"]);
+  t.later(1);
+  expect(await t.pass()).toEqual(everyone);
+});

@@ -88,6 +88,28 @@ describe("protocol 0.3 wire client", () => {
     } else await expect(answer).rejects.toMatchObject({ code: "protocol_error" });
   });
 
+  it.each(["0.1", "0.2"] as const)("rejects the availability capability in a hello result for a driver on %s", async version => {
+    const peer = await fakeKernel({ discovery: { versions: [version] },
+      hello: (request, connection) => connection.reply({ id: request.id, result: signedHello(request.params as Parameters<typeof signedHello>[0],
+        { version, capabilities: ["availability"] }) }) });
+    await expect(peer.client({ role: "driver", versions: [version], capabilities: ["availability"] }).connect()).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it.each(["0.1", "0.2"] as const)("rejects the availability capability in a hello result for an operator on %s", async version => {
+    const peer = await fakeKernel({ discovery: { versions: [version] },
+      hello: (request, connection) => connection.reply({ id: request.id, result: signedHello(request.params as Parameters<typeof signedHello>[0],
+        { version, capabilities: ["availability"] }) }) });
+    await expect(peer.client({ role: "operator", versions: [version], capabilities: ["availability"] }).connect()).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it.each(["0.1", "0.2"] as const)("rejects recipient_availability in a send result on %s", async version => {
+    const result = { ...wireFixtures["message.send"][1] as object, recipient_availability: { state: "probing" } };
+    const peer = await fakeKernel({ discovery: { versions: [version] },
+      hello: (request, connection) => connection.reply({ id: request.id, result: signedHello(request.params as Parameters<typeof signedHello>[0], { version }) }),
+      request: (request, connection) => connection.reply({ id: request.id, result }) });
+    await expect(peer.client({ versions: [version] }).request("message.send", wireFixtures["message.send"][0] as never)).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
   it.each(["0.1", "0.2"])("falls back to %s and blocks 0.3 requests locally", async version => {
     const peer = await versionedPeer(versions.slice(0, versions.indexOf(version) + 1));
     const client = peer.client();
