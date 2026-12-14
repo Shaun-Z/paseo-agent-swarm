@@ -5,6 +5,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { parse } from "yaml";
 import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import type { SwitchedSwarms } from "../../server/primary/switched";
@@ -211,6 +212,28 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await expect(again).resolves.toMatchObject({ state: "switched" });
   }, 300_000);
 
+  it("switches after one baseline with a hand-written definition, and sees a later edit", async () => {
+    let file!: string, written!: string;
+    const x = await plugin(async ({ fixture }) => {
+      const folder = join(fixture.root, ".agents/swarms");
+      file = join(folder, (await readdir(folder)).find(name => name.endsWith(".yaml"))!);
+      // Apply fills in the goal that this file leaves out.
+      const { goal: _goal, ...team } = parse(await readFile(file, "utf8"));
+      written = `# Our team\n${JSON.stringify(team, null, 4)}\n`;
+      await writeFile(file, written);
+    });
+    const check = async () => (await x.runtime["runCheck"](workspaceId, x.paseo)).reasons;
+    const applied = await readFile(file, "utf8");
+    expect(applied).not.toBe(written);
+    expect(await check()).toEqual([]);
+    await writeFile(file, `${applied}# note\n`);
+    expect(await check()).toContainEqual({ reason: "definition_changed" });
+    await writeFile(file, applied);
+    const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), there]);
+    await expect(there).resolves.toMatchObject({ state: "switched" });
+  }, 300_000);
+
   it.each([["online", false], ["online", true], ["offline", false], ["offline", true]] as const)(
     "gives a Swarm back %s that went to the kernel with a generated member and its Role (Stop All before: %s)", async (way, stopAll) => {
     let helper!: Awaited<ReturnType<typeof addGeneratedMember>>;
@@ -226,6 +249,9 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     if (stopAll) {
       await stopGenerated({ workspaceId }, x.context, x.switched);
       await vi.waitFor(() => expect(session().archivedAt).toBeTruthy(), { timeout: 20_000, interval: 50 });
+      // Paseo has archived it, but its record stays until the kernel knows. A kernel that ends before that leaves a decision to the user.
+      const records = async () => (await readdir(shadowPaths(x.home)!.control, { recursive: true })).filter(name => name.endsWith("pending-effect.json"));
+      await vi.waitFor(async () => expect(await records()).toEqual([]), { timeout: 20_000, interval: 50 });
     }
 
     if (way === "online") {
@@ -268,13 +294,8 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       await x.confirmReport();
       return (await x.runtime["runCheck"](workspaceId, x.paseo)).reasons;
     };
-    let reasons = await baseline();
-    if (stopAll) {
-      // The hand-back added one spawn setting. This Apply wrote the others too, after the kernel's digest was taken.
-      expect(reasons).toEqual([{ reason: "definition_changed" }]);
-      reasons = await baseline();
-    }
-    expect(reasons).toEqual([]);
+    // After Stop All, the hand-back added one spawn setting, and this Apply writes the others too.
+    expect(await baseline()).toEqual([]);
     const again = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
     await Promise.race([x.approveRun(), again]);
     await expect(again).resolves.toMatchObject({ state: "switched" });

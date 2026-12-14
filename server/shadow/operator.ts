@@ -430,9 +430,11 @@ class OperatorActions {
       });
     };
     if (Date.now() >= expiresAt) { await recordExpiry(index.revision); return; }
+    // Apply can rewrite the file in its own format. The switch compares the kernel's digest with the file, so the kernel gets that of the new text.
+    const sourceDigest = appliedSourceDigest ?? saved.sourceDigest;
     const pending = await this.runtime.control.update(paseo, index.revision, { id: operationId, action: "apply_pending", actor: credentials.operator }, next => {
       const row = next.enrolments.find(row => row.key === item.key)!;
-      row.pendingBaseline = { operationId, policyDigest: saved.policyDigest, sourceDigest: saved.sourceDigest, observedFrom, appliedSourceDigest };
+      row.pendingBaseline = { operationId, policyDigest: saved.policyDigest, sourceDigest, observedFrom, appliedSourceDigest };
       row.baselineTrusted = false;
       row.baselineIssue = undefined;
     });
@@ -440,7 +442,7 @@ class OperatorActions {
       await this.#scope(client, item);
       if (Date.now() >= expiresAt) { await recordExpiry(pending.revision); return; }
       const params = { swarm_id: item.swarmId, expected_revision: item.baselineRevision,
-        digest: saved.sourceDigest, policy: saved.policy, operation_id: operationId };
+        digest: sourceDigest, policy: saved.policy, operation_id: operationId };
       let revision = pending.revision, approved = false;
       const commit = () => this.#approved(client, "policy.commit", params, { index: pending, credentials, workspaceId: item.workspaceId,
         check: async () => {

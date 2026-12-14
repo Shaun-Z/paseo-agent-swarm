@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readdir, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse, stringify } from "yaml";
 import { KernelClientError } from "../../server/kernel-client";
 import { applyResearch } from "../../server/research-team";
 import type { ControlIndex } from "../../server/shadow/control-store";
 import { consumeShadow, prepareShadow } from "../../server/shadow/operator";
+import { digest } from "../../server/shadow/policy";
 import { shadowRuntime } from "../../server/shadow/runtime";
 import { teamFixture } from "../fixtures/research";
 import { gatedKernel, gateMethods, shadowFixture, workspaceId } from "./passphrase-fixture";
@@ -194,6 +196,61 @@ describe.skipIf(process.platform !== "linux")("Shadow actions of an Operator wit
     // The kernel has no first baseline, and nothing proves here that it will not get one.
     await expect(x.recover()).rejects.toMatchObject({ code: "not_found" });
     expect(x.row()!.pendingBaseline).toBeDefined();
+  });
+
+  describe("the digest of a baseline", () => {
+    // Apply fills in settings that the file leaves out. A file that already has every one keeps its bytes.
+    const layouts = {
+      "leaves out a setting": ({ goal: _goal, ...team }: Record<string, unknown>) => `# Our team\n${JSON.stringify(team, null, 4)}\n`,
+      "has no spawn policy": ({ spawnPolicy: _policy, ...team }: Record<string, unknown>) => `${stringify(team)}\n\n`,
+      "has only one spawn setting": (team: object) => stringify({ ...team, spawnPolicy: { autoApprove: false } }),
+    };
+    async function rewritten(layout: keyof typeof layouts) {
+      const x = await fixture();
+      await x.enrolled();
+      const file = join(x.fixture.root, x.row()!.definition), text = () => readFile(file, "utf8");
+      const before = layouts[layout](parse(await text()) as Record<string, unknown>);
+      await writeFile(file, before);
+      await x.act({ action: "apply", workspaceId });
+      expect(await text() === before).toBe(layout === "has no spawn policy");
+      const commit = () => x.kernel.requests.find(({ method, refused }) => method === "policy.commit" && !refused)?.params;
+      return { ...x, file, text, commit };
+    }
+
+    it.each(Object.keys(layouts) as (keyof typeof layouts)[])("is that of the file after Apply if the file %s", async layout => {
+      const x = await rewritten(layout);
+      await x.approveNext("policy.commit");
+      await x.approveNext("shadow.window.open");
+      await x.settled({ baseline: true, window: true });
+      expect(x.commit()!.digest).toBe(digest(await x.text()));
+      expect(x.row()!.appliedSourceDigest).toBe(digest(await x.text()));
+    });
+
+    it("does not include an edit made while the approval was open", async () => {
+      const x = await rewritten("leaves out a setting");
+      const applied = await x.text();
+      await writeFile(x.file, `${applied}# note\n`);
+      await x.approveNext("policy.commit");
+      await vi.waitFor(() => expect(x.commit()).toBeDefined(), { timeout: 10_000 });
+      expect(x.commit()!.digest).toBe(digest(applied));
+    });
+
+    it("is compared with what the kernel was sent in a recovery", async () => {
+      const x = await rewritten("leaves out a setting");
+      const { command } = await x.waiting("policy.commit"), interrupted = x.row()!;
+      await x.kernel.approve(command);
+      await x.approveNext("shadow.window.open");
+      await x.settled({ baseline: true, window: true });
+      expect(interrupted.pendingBaseline!.sourceDigest).toBe(x.commit()!.digest);
+      // The plugin stopped after the kernel's commit, before it saved the receipt.
+      x.kernel.control.passphrase = false;
+      const { control } = shadowRuntime(x.paseo)!, snapshot = control.snapshot();
+      if (snapshot.state !== "ready") throw new Error("Fixture control unavailable.");
+      await control.update(x.paseo, snapshot.index.revision, { id: randomUUID(), action: "test" }, next => { next.enrolments[0] = { ...interrupted }; });
+      await x.recover();
+      expect(x.row()).toMatchObject({ baselineTrusted: true, baselineRevision: 1, appliedSourceDigest: digest(await x.text()) });
+      expect(x.row()!.pendingBaseline).toBeUndefined();
+    });
   });
 
   describe("recovery without a passphrase", () => {
