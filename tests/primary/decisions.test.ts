@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -17,7 +17,7 @@ import type { MarkerApproval } from "../../server/primary/settlement";
 import { ApprovalStore } from "../../server/shadow/approvals";
 import type { ControlSnapshot } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
-import type { DecisionChoice, DecisionItem } from "../../shared/kernel-rpc";
+import { kernelWithdrawRpc, type DecisionChoice, type DecisionInput, type DecisionItem } from "../../shared/kernel-rpc";
 import { nodeId, suffix, swarmId } from "../kernel-client/fake-kernel";
 import { enrolmentRow, operatorId } from "./enrolment-fixture";
 
@@ -133,7 +133,7 @@ async function fixture() {
   const withdraw = ({ id, state }: Pick<DecisionItem, "id" | "state">, choice: DecisionChoice, continuation = window("a"), by = maker, at: DecisionPlace = place) =>
     by.withdraw(at.fence, { workspaceId: "wks", id, state, choice, continuation });
   const restarted = () => new DecisionMaker(new ApprovalStore<MarkerApproval>(paths));
-  return { ...fake, withdraw, restarted, snapshot, place, fence, gate, worker, live, settled, marker, journal, pending, write, items, item, decide, approve, ask, control, paths,
+  return { ...fake, maker, withdraw, restarted, snapshot, place, fence, gate, worker, live, settled, marker, journal, pending, write, items, item, decide, approve, ask, control, paths,
     uncertain: (...seqs: number[]) => { for (const seq of seqs) fake.messages.set(seq, { state: "uncertain", outcome_unknown: true }); },
     intent: (index: number, kind: string, more: object = {}) => { fake.intents.set(intentOf(index), { intent_id: intentOf(index), swarm_id: swarmId, kind, member_id: "helper",
       generation: 1, replay_key: `replay-${index}`, state: "uncertain", lease_epoch: 1, outcome_unknown: true, issued_at_ms: 50, expires_at_ms: 900, ...more }); },
@@ -171,6 +171,223 @@ describe("what may be said about an uncertain message", () => {
       { kind: "message", id: `message:2:${deliveryOf(2)}`, seq: 2, from: "lead", memberId: "worker", agentId: "agent-worker", summary: "Message 2", at: 102,
         known: "unknown", choices: ["settled", "send_again"], state: expect.any(String) },
     ]);
+  });
+});
+
+describe("withdrawing only the remembered request for one decision card", () => {
+  const requestFile = (command: string) => /--request '([^']+)'/.exec(command)![1]!;
+  const card = (item: DecisionItem, choice: DecisionChoice = "settled", continuation = window("a")): DecisionInput => ({
+    workspaceId: "wks", id: item.id, state: item.state, choice, continuation,
+  });
+  const foreignFence = (x: Awaited<ReturnType<typeof fixture>>) =>
+    new FenceStore(x.fence.root, { ...x.fence.scope, swarmId: `swarm_${"1".repeat(26)}` }, x.snapshot);
+
+  it("rejects a path in the withdrawal RPC input", () => {
+    const input = { workspaceId: "wks", id: `message:1:${deliveryOf(1)}`, state: hash("state"),
+      choice: "settled", continuation: window("a") };
+    expect(kernelWithdrawRpc.input.safeParse(input).success).toBe(true);
+    expect(kernelWithdrawRpc.input.safeParse({ ...input, path: "some/request.json" }).success).toBe(false);
+  });
+
+  it.each(["live", "restarted"] as const)("keeps another Swarm's message and intent approvals with a %s maker", async kind => {
+    const x = await fixture();
+    x.uncertain(1);
+    x.intent(1, "archive");
+    const message = await x.item("message:1"), intent = await x.item("action:");
+    const other = foreignFence(x);
+    const maker = kind === "live" ? x.maker : x.restarted();
+    for (const [item, choice] of [[message, "settled"], [intent, "try_again"]] as const) {
+      const asked = await x.ask(item, choice);
+      await x.approve(asked.command);
+      const path = requestFile(asked.command);
+      const request = await readFile(path, "utf8"), { receipt } = JSON.parse(request);
+      const granted = await readFile(receipt, "utf8");
+      const input = card(item, choice);
+      const kernelCalls = x.request.mock.calls.length;
+
+      expect(await maker.withdraw(other, { ...input, workspaceId: "another-workspace" })).toBe(false);
+      await expect(readFile(path, "utf8")).resolves.toBe(request);
+      await expect(readFile(receipt, "utf8")).resolves.toBe(granted);
+      if (kind === "restarted") {
+        expect(await maker.withdraw(x.fence, input)).toBe(false);
+        await expect(readFile(path, "utf8")).resolves.toBe(request);
+        await expect(readFile(receipt, "utf8")).resolves.toBe(granted);
+      }
+      expect(x.request.mock.calls).toHaveLength(kernelCalls);
+      expect(x.resolved).toEqual([]);
+    }
+  });
+
+  it("keeps a newer card's request when an older continuation, state or choice is withdrawn", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const item = await x.item("message:1");
+    const old = card(item), current = card(item, "settled", window("b"));
+    await x.ask(item, "settled");
+    const asked = await x.ask(item, "settled", current.continuation);
+    const files = await x.files();
+
+    for (const input of [old, { ...current, state: hash("old state") }, { ...current, choice: "send_again" as const }]) {
+      expect(await x.maker.withdraw(x.fence, input)).toBe(false);
+      expect(await x.files()).toEqual(files);
+    }
+    expect(await x.maker.withdraw(x.fence, current)).toBe(true);
+    expect(await x.maker.withdraw(x.fence, current)).toBe(false);
+    await expect(lstat(requestFile(asked.command))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(x.resolved).toEqual([]);
+  });
+
+  it("withdraws before a concurrent re-check and ignores a receipt written after withdrawal", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const item = await x.item("message:1");
+    const old = await x.ask(item, "settled");
+    const path = requestFile(old.command), { receipt } = JSON.parse(await readFile(path, "utf8"));
+    await x.approve(old.command);
+    const stale = await readFile(receipt);
+    const cancelling = x.maker.withdraw(x.fence, card(item));
+    const confirming = x.decide(item, "settled");
+    expect(await cancelling).toBe(true);
+    const first = await confirming;
+    expect(first.state).toBe("approval");
+    await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(receipt)).rejects.toMatchObject({ code: "ENOENT" });
+
+    // The terminal can finish a write that began before the request file went away.
+    await writeFile(receipt, stale, { mode: 0o600 });
+    const next = await x.ask(item, "settled", window("b"));
+    expect(next.command).not.toBe(old.command);
+    expect(await x.decide(item, "settled", window("b"))).toEqual(next);
+    expect(x.messages.get(1)!.state).toBe("uncertain");
+    expect(x.resolved).toEqual([]);
+  });
+
+  it.each(["request", "receipt"] as const)("unlinks the remembered %s link without touching its target", async which => {
+    const x = await fixture();
+    x.uncertain(1);
+    const item = await x.item("message:1");
+    const asked = await x.ask(item, "settled");
+    const request = requestFile(asked.command), { receipt } = JSON.parse(await readFile(request, "utf8"));
+    const target = join(x.fence.root, "unrelated");
+    await writeFile(target, "preserve these bytes", { mode: 0o600 });
+    const link = which === "request" ? request : receipt;
+    if (which === "request") await rm(link);
+    await symlink(target, link);
+
+    expect(await x.maker.withdraw(x.fence, card(item))).toBe(true);
+    expect(await readFile(target, "utf8")).toBe("preserve these bytes");
+    await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(x.resolved).toEqual([]);
+  });
+
+  it.each(["request", "receipt"] as const)("reports a %s that cannot be removed and forgets the given approval", async which => {
+    const x = await fixture();
+    x.uncertain(1);
+    const item = await x.item("message:1");
+    const asked = await x.ask(item, "settled");
+    await x.approve(asked.command);
+    const request = requestFile(asked.command), { receipt } = JSON.parse(await readFile(request, "utf8"));
+    const blocked = which === "request" ? request : receipt;
+    await rm(blocked);
+    await mkdir(blocked);
+
+    expect(await x.maker.withdraw(x.fence, card(item))).toBe(false);
+    expect((await lstat(blocked)).isDirectory()).toBe(true);
+    expect(await x.maker.withdraw(x.fence, card(item))).toBe(false);
+    const later = await x.ask(item, "settled", window("b"));
+    expect(later.command).not.toBe(asked.command);
+    expect(await x.decide(item, "settled", window("b"))).toEqual(later);
+    expect(x.messages.get(1)!.state).toBe("uncertain");
+    expect(x.resolved).toEqual([]);
+  });
+
+  it("keeps the same operation after a lost answer when re-checking the original continuation", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const item = await x.item("message:1");
+    const asked = await x.ask(item, "settled");
+    await x.approve(asked.command);
+    const send = x.request.getMockImplementation()!;
+    let lose = true;
+    x.request.mockImplementation((method, params) => {
+      if (method === "delivery.resolve" && lose) {
+        lose = false;
+        throw new KernelClientError("kernel_unavailable", "Fixture lost the submission.");
+      }
+      return send(method, params);
+    });
+
+    expect(await x.decide(item, "settled")).toEqual({ state: "unanswered" });
+    expect(await x.maker.withdraw(x.fence, card(item))).toBe(false);
+    expect(x.resolved).toEqual([]);
+    expect(await x.decide(item, "settled")).toEqual({ state: "decided" });
+    const resolutionRequests = x.request.mock.calls.filter(([method]) => method === "delivery.resolve");
+    expect(resolutionRequests).toHaveLength(3);
+    expect(resolutionRequests[1]).toEqual(resolutionRequests[0]);
+    expect(resolutionRequests[2]).toEqual(resolutionRequests[0]);
+    expect(x.resolved).toHaveLength(1);
+  });
+
+  it.each([false, true])("uses a new continuation safely after a lost answer (first request committed: %s)", async committed => {
+    const x = await fixture();
+    x.uncertain(1);
+    const item = await x.item("message:1");
+    const old = await x.ask(item, "send_again");
+    const { params } = JSON.parse(await readFile(requestFile(old.command), "utf8"));
+    await x.approve(old.command);
+    if (committed) {
+      x.kernel.lose = true;
+    } else {
+      const request = x.request.getMockImplementation()!;
+      let lose = true;
+      x.request.mockImplementation(async (method, input) => {
+        if (method === "delivery.resolve" && lose) {
+          lose = false;
+          throw new KernelClientError("kernel_unavailable", "Fixture lost the submission.");
+        }
+        return request(method, input);
+      });
+    }
+    expect(await x.decide(item, "send_again")).toEqual({ state: "unanswered" });
+    expect(await x.maker.withdraw(x.fence, card(item, "send_again"))).toBe(false);
+    const calls = () => x.request.mock.calls.filter(([method]) => method === "delivery.resolve");
+    const sent = calls().length;
+
+    if (committed) {
+      expect(await x.decide(item, "send_again", window("b"))).toEqual({ state: "changed" });
+      expect(calls()).toHaveLength(sent);
+      expect(x.resolved).toMatchObject([{ operation_id: params.operation_id, action: "requeue" }]);
+    } else {
+      const fresh = await x.ask(item, "send_again", window("b"));
+      const next = JSON.parse(await readFile(requestFile(fresh.command), "utf8")).params;
+      expect(next.operation_id).not.toBe(params.operation_id);
+      expect(await x.decide(item, "send_again", window("b"))).toEqual(fresh);
+      expect(x.messages.get(1)!.state).toBe("uncertain");
+      expect(x.resolved).toEqual([]);
+      await x.approve(fresh.command);
+      expect(await x.decide(item, "send_again", window("b"))).toEqual({ state: "decided" });
+      expect(x.resolved).toMatchObject([{ operation_id: next.operation_id, action: "requeue" }]);
+    }
+    expect(x.messages.get(1)!.state).toBe("queued");
+  });
+
+  it("leaves the earlier action pending if its host-only receipt arrives after withdrawal", async () => {
+    const x = await fixture();
+    x.intent(1, "create", { state: "failed" });
+    const marker = await x.pending({ kind: "intent", claimId: intentOf(1) });
+    const item = await x.item("earlier:");
+    const asked = await x.ask(item, "record_unknown");
+    const input = card(item, "record_unknown");
+    await x.approve(asked.command);
+    expect((await x.files()).length).toBeGreaterThan(0);
+
+    expect(await x.maker.withdraw(x.fence, input)).toBe(true);
+    expect(await x.maker.withdraw(x.fence, input)).toBe(false);
+    expect(await x.files()).toEqual([]);
+    await x.approve(asked.command);
+    expect(await x.ask(item, "record_unknown", window("b"))).not.toEqual(asked);
+    expect(await x.gate.pending(x.fence)).toEqual(marker);
+    expect(x.request.mock.calls.filter(([method]) => method.endsWith(".resolve"))).toEqual([]);
   });
 });
 

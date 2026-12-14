@@ -109,8 +109,14 @@ describe.skipIf(!!skip)(`Decisions of the user over the kernel 0.3 socket${skip 
     const state = async () => (await x.operator.request("message.list", x.swarm)).messages.map(({ delivery }) => delivery.state);
 
     const first = await p.command(item, "settled");
+    const request = /--request '([^']+)'/.exec(first.command)![1]!;
+    const { params } = JSON.parse(await readFile(request, "utf8"));
     expect(await p.withdraw(item, "settled")).toBe(true);
+    expect(await p.withdraw(item, "settled")).toBe(false);
+    await expect(readFile(request, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     await expect(inTerminal(x, first.command)).rejects.toThrow();
+    await expect(x.operator.request("delivery.resolve", params)).rejects.toMatchObject({ reason: "approval_required" });
+    expect(await state()).toEqual(["uncertain"]);
     expect(await readdir(p.paths.approvals)).toEqual([]);
 
     const second = await p.command(item, "settled");
