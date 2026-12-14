@@ -20,7 +20,6 @@ describe("D2-6f KernelPanel hand-back messages", () => {
       rpcCalls.push(name);
       if (name === "kernel.state") {
         return {
-          available: true,
           charge: "paseo",
           enrolled: true,
           missing: [],
@@ -37,10 +36,10 @@ describe("D2-6f KernelPanel hand-back messages", () => {
               { seq: 4, from: "dev", to: "lead", outcome: "uncertain" },
             ],
           },
-        } satisfies KernelState & { available: true };
+        } satisfies KernelState;
       }
       if (name === "kernel.check") {
-        return { available: true, digest: "sha256:shown", reasons: [], waiting: [], sessions: [] } satisfies SwitchCheck;
+        return { digest: "sha256:shown", reasons: [], waiting: [], sessions: [] } satisfies SwitchCheck;
       }
       throw new Error(`Unexpected RPC: ${name}`);
     });

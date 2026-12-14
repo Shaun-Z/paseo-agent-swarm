@@ -3,19 +3,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { initializeWorkerGenerations } from "../../server/primary/generation";
-import { PrimaryRuntime } from "../../server/primary/runtime";
 import { readConfirmation, saveConfirmation } from "../../server/shadow/confirmation";
 import type { Enrolment } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
+import { gatedKernel, shadowFixture, workspaceId } from "../shadow/passphrase-fixture";
 
-it("gates primary.confirmComparison behind primaryActivationEnabled = false", async () => {
-  const home = await realpath(await mkdtemp(join(tmpdir(), "vd26c-act-")));
-  onTestFinished(() => rm(home, { recursive: true, force: true }));
-  const paths = shadowPaths(home)!;
-  const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: {} }) }, paths, async () => true);
-  const inner = vi.fn(async () => ({ state: "saved" as const, differences: [], missing: [] }));
-  await expect(runtime.confirmComparison(inner)).resolves.toEqual({ state: "unavailable" });
-  expect(inner).not.toHaveBeenCalled();
+it("refuses to confirm a missing or non-current Shadow view, and saves nothing", async () => {
+  const x = await shadowFixture();
+  const kernel = await gatedKernel(x, false);
+  await x.act({ action: "enrol", workspaceId });
+  await x.act({ action: "mode", workspaceId, mode: "shadow", host: "mixed", membersSandboxed: false });
+  await x.act({ action: "apply", workspaceId });
+  await x.settled({ baseline: true, window: true });
+  const { continuation } = await x.act({ action: "diagnostics", workspaceId });
+  // The server reads the current Shadow view itself: an old continuation saves nothing.
+  await expect(x.confirm("0".repeat(64))).rejects.toThrow("A current host approval is required for this view.");
+  // A report that is no evidence answers unusable and saves nothing either.
+  kernel.control.report = { window: { ...kernel.window(), captures: [] } };
+  await expect(x.confirm(continuation)).resolves.toEqual({ state: "unusable" });
+  expect(await readConfirmation(x.paths, x.row()!)).toBeUndefined();
 });
 
 it("invalidates saved comparison confirmation when window or baselineDigest changes", async () => {

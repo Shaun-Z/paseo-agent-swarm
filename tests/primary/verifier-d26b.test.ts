@@ -68,10 +68,17 @@ async function setupCheckFixture() {
   return { x, home, paseo, paths, row, values, portsSpy, runtime, fence, indexRevision: updated.revision };
 }
 
-it("returns { available: false } before activation without building enrolment ports", async () => {
+it("runs the real server check and still refuses a wrong binary digest and a missing Shadow report", async () => {
   const f = await setupCheckFixture();
-  await expect(f.runtime.check("wks", f.paseo)).resolves.toEqual({ available: false });
-  expect(f.portsSpy).not.toHaveBeenCalled();
+  const open = vi.spyOn(KernelClient.prototype, "openV03").mockRejectedValue(new Error("A connection must not open for a wrong digest."));
+  f.values.binarySha256 = "0".repeat(64);
+  const result = await f.runtime.check("wks", f.paseo);
+  expect(f.portsSpy).toHaveBeenCalledOnce();
+  expect(open).not.toHaveBeenCalled();
+  expect(result.reasons).toEqual(expect.arrayContaining([
+    { reason: "kernel_configuration_invalid" }, { reason: "comparison_unconfirmed" },
+  ]));
+  expect(result.digest).toMatch(/^sha256:[a-f0-9]{64}$/);
 });
 
 it("runs read-only, leaves damaged stop-click untouched, reports baseline_missing and dual credential_rejected", async () => {
@@ -89,8 +96,6 @@ it("runs read-only, leaves damaged stop-click untouched, reports baseline_missin
     throw new KernelClientError("unauthenticated", "rejected");
   });
   const res1 = await f.runtime["runCheck"]("wks", f.paseo);
-  expect(res1.available).toBe(true);
-  if (!res1.available) throw new Error("unreachable");
   expect(res1.reasons.filter(r => r.reason === "credential_rejected")).toEqual([
     { reason: "credential_rejected", role: "operator" },
     { reason: "credential_rejected", role: "driver" },
@@ -107,7 +112,6 @@ it("runs read-only, leaves damaged stop-click untouched, reports baseline_missin
     },
   }) as unknown as KernelV03Connection);
   const res2 = await f.runtime["runCheck"]("wks", f.paseo);
-  if (!res2.available) throw new Error("unreachable");
   expect(res2.reasons.some(r => r.reason === "baseline_missing")).toBe(true);
   expect(res2.reasons.some(r => r.reason === "kernel_unavailable")).toBe(false);
   expect(await readFile(stopClickPath, "utf8")).toBe("{damaged-json");

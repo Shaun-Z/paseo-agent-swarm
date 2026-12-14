@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import contribute from "../../index.server";
+import { readPrimaryToken } from "../../server/primary/settings-check";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
 import { DriverAttachment, EffectsBlocked } from "../../server/primary/attachment";
 import { DriverLoop } from "../../server/primary/driver-loop";
@@ -18,11 +20,17 @@ import { ControlStore } from "../../server/shadow/control-store";
 import { HAND_BACK_FIRST } from "../../server/shadow/native-guard";
 import { shadowPaths } from "../../server/shadow/paths";
 import { MEMBER_LABEL, TEAM_LABEL } from "../../shared/research-team";
+import { primarySettingNames } from "../../shared/kernel-rpc";
 import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 import { nodeId, suffix, swarmId } from "../kernel-client/fake-kernel";
 import { offlineFixtures } from "../kernel-client/wire-v03-fixtures";
 import { enrolmentFixture, operatorId } from "./enrolment-fixture";
+
+vi.mock("../../server/primary/settings-check", async original => {
+  const actual = await original<typeof import("../../server/primary/settings-check")>();
+  return { ...actual, readPrimaryToken: vi.fn(async (...args: Parameters<typeof actual.readPrimaryToken>) => actual.readPrimaryToken(...args)) };
+});
 
 const installation = "88be64d9-e186-452b-a00f-983638e3c88e";
 const driverA = "drv_" + suffix;
@@ -429,33 +437,220 @@ describe("D2-2 Rules A–E boundary guards in MessageExecutor", { timeout: 40_00
 });
 
 describe("D2-2b / D2-4 activation off & HAND_BACK_FIRST hint", () => {
-  it("makes zero settings/loop calls on PrimaryRuntime.wake while primaryActivationEnabled is false", async () => {
+  async function hostFiles(home: string) {
+    const kernelHome = join(home, "kernel");
+    await mkdir(kernelHome, { mode: 0o700 });
+    const binaryPath = join(home, "kernel-bin"), executable = "fixture executable";
+    await writeFile(binaryPath, executable, { mode: 0o700 });
+    const operatorTokenPath = join(home, "operator.token"), driverTokenPath = join(home, "driver.token");
+    for (const path of [operatorTokenPath, driverTokenPath]) {
+      await writeFile(path, `${Buffer.alloc(32, 7).toString("base64url")}\n`, { mode: 0o600 });
+    }
+    return { kernelHome, binaryPath, binarySha256: createHash("sha256").update(executable).digest("hex"), operatorTokenPath, driverTokenPath };
+  }
+  async function homeTree(home: string) {
+    const entries = await readdir(home, { recursive: true, withFileTypes: true });
+    return Promise.all(entries.filter(entry => entry.isFile()).map(async entry => {
+      const path = join(entry.parentPath, entry.name);
+      return `${relative(home, path)} ${createHash("sha256").update(await readFile(path)).digest("hex")}`;
+    }).sort());
+  }
+  const shadowRow = () => ({ key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: "team", definition: ".agents/swarms/research.yaml",
+    placementRevision: 1, mode: "shadow" as const, modeRevision: 1, nodeId, kernelProjectId: "proj_" + suffix, swarmId,
+    baselineRevision: 1, baselineTrusted: true });
+
+  it.each(["no kernel settings", "settings without an enrolled Swarm", "a Swarm in Shadow"] as const)(
+    "leaves %s on Paseo: no loop, retry timer, connection or new file on start, wake and RPC", async host => {
+      const f = await createServerFixture();
+      const home = await realpath(await mkdtemp(join(tmpdir(), "vd29c-host-")));
+      onTestFinished(async () => { vi.restoreAllMocks(); await f.cleanup(); await rm(home, { recursive: true, force: true }); });
+      const paths = shadowPaths(home)!;
+      let values: Record<string, string> = {};
+      if (host !== "no kernel settings") values = await hostFiles(home);
+      if (host !== "no kernel settings") {
+        const store = new ControlStore(paths);
+        await store.initialize(f.ctx.paseo);
+        if (host === "a Swarm in Shadow") {
+          const snap = await store.refresh(f.ctx.paseo);
+          if (snap.state !== "ready") throw new Error("unexpected");
+          await store.update(f.ctx.paseo, snap.index.revision, { id: randomUUID(), action: "test" }, draft => { draft.enrolments.push(shadowRow()); });
+        }
+      }
+      const before = await homeTree(home), timers: number[] = [];
+      const settingsRead = vi.fn(async () => ({ status: "ready" as const, revision: "1", values }));
+      const runtime = new PrimaryRuntime({ read: settingsRead }, paths, async () => true);
+      let now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      const realSetTimeout = globalThis.setTimeout;
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+        if (delay === 30_000) timers.push(delay);
+        return realSetTimeout(work, delay, ...args);
+      }) as typeof setTimeout);
+      const start = vi.spyOn(DriverLoop.prototype, "start").mockImplementation(() => {});
+      const open = vi.spyOn(KernelClient.prototype, "openV03").mockRejectedValue(new Error("A connection was opened."));
+      const connect = vi.spyOn(KernelClient.prototype, "connect").mockRejectedValue(new Error("A connection was opened."));
+      const settle = async () => { await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setTimeout(resolve, 30)); };
+      vi.mocked(readPrimaryToken).mockClear();
+
+      runtime.called(f.ctx.paseo);
+      await settle();
+      now += 6_000; runtime.wake(f.ctx.paseo);
+      await settle();
+      now += 6_000;
+      const state = await runtime.state("wks", f.ctx.paseo);
+      if (host === "no kernel settings") {
+        expect(state).toMatchObject({ charge: "paseo", enrolled: false, missing: [...primarySettingNames], supported: true });
+      }
+      now += 6_000; await runtime.checkSettings({ values: {} }, f.ctx.paseo);
+      now += 6_000; await runtime.heldMessages("wks", f.ctx.paseo);
+      await settle();
+
+      expect(start).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      expect(timers).toEqual([]);
+      expect(vi.mocked(readPrimaryToken)).not.toHaveBeenCalled();
+      expect(await homeTree(home)).toEqual(before);
+      await runtime.stop();
+    });
+
+  it.each(["no kernel settings", "settings without an enrolled Swarm", "a Swarm in Shadow"] as const)(
+    "keeps %s on Paseo through the plugin entry for an RPC, Apply, a tool, turn end and session open", async host => {
+      const f = await createServerFixture();
+      const home = await realpath(await mkdtemp(join(tmpdir(), "vd29c-entry-")));
+      onTestFinished(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await f.cleanup(); await rm(home, { recursive: true, force: true }); });
+      vi.stubEnv("PASEO_HOME", home);
+      const paths = shadowPaths(home)!;
+      let values: Record<string, string> = {};
+      if (host !== "no kernel settings") values = await hostFiles(home);
+      if (host !== "no kernel settings") {
+        const store = new ControlStore(paths);
+        await store.initialize(f.ctx.paseo);
+        if (host === "a Swarm in Shadow") {
+          const snap = await store.refresh(f.ctx.paseo);
+          if (snap.state !== "ready") throw new Error("unexpected");
+          await store.update(f.ctx.paseo, snap.index.revision, { id: randomUUID(), action: "test" }, draft => { draft.enrolments.push(shadowRow()); });
+        }
+      }
+      const before = await homeTree(home), timers: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+        if (delay === 30_000) timers.push(delay);
+        return realSetTimeout(work, delay, ...args);
+      }) as typeof setTimeout);
+      const start = vi.spyOn(DriverLoop.prototype, "start").mockImplementation(() => {});
+      const open = vi.spyOn(KernelClient.prototype, "openV03").mockRejectedValue(new Error("A connection was opened."));
+      const connect = vi.spyOn(KernelClient.prototype, "connect").mockRejectedValue(new Error("A connection was opened."));
+      const called = vi.spyOn(PrimaryRuntime.prototype, "called");
+      const wake = vi.spyOn(PrimaryRuntime.prototype, "wake");
+      let now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      vi.mocked(readPrimaryToken).mockClear();
+      const settingsRead = vi.fn(async () => ({ status: "ready" as const, revision: "1", values }));
+      const rpcs = new Map<string, { rpc: { input: { parse(value: unknown): unknown } }; handler: (input: never, context: never) => unknown }>();
+      const hooks = new Map<string, (input: never, context: never) => unknown>();
+      const stop = contribute({
+        handle: (rpc: { name: string; input: { parse(value: unknown): unknown } }, handler: (input: never, context: never) => unknown) => { rpcs.set(rpc.name, { rpc, handler }); },
+        addHook: (name: string, handler: (input: never, context: never) => unknown) => { hooks.set(name, handler); },
+        registerSettings: () => ({ read: settingsRead }),
+        notifications: { send: async () => ({ status: "sent" }) },
+      } as never);
+      called.mockClear();
+      wake.mockClear();
+      const settle = async () => { await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setTimeout(resolve, 100)); };
+      const callRpc = async <T,>(name: string, input: unknown): Promise<T> => {
+        const entry = rpcs.get(name)!;
+        const result = await entry.handler(entry.rpc.input.parse(input) as never, f.ctx as never) as T;
+        await settle();
+        return result;
+      };
+      const stateResult = await callRpc<Record<string, unknown>>("kernel.state", { workspaceId: "wks" });
+      expect(called.mock.calls.length).toBeGreaterThanOrEqual(1);
+      const calledAfterRpc = called.mock.calls.length;
+      now += 6_000;
+      const applied = await callRpc<Record<string, unknown>>("research.apply", { workspaceId: "wks", team: teamFixture(), bindings: {} });
+      expect(applied).toMatchObject({ workspaceId: "wks", file: expect.any(String) });
+      expect(called.mock.calls.length).toBeGreaterThan(calledAfterRpc);
+      const lead = f.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead");
+      expect(lead).toBeDefined();
+      const request = { agentId: lead!.id, workspaceId: "wks", cwd: f.root, provider: lead!.provider, purpose: "interactive", reason: "resume",
+        title: lead!.id, background: false, labels: lead!.labels, metadata: {}, tools: [], mcpServers: {}, env: {} };
+      now += 6_000;
+      const wakeBeforeOpen = wake.mock.calls.length, calledBeforeOpen = called.mock.calls.length;
+      const opened = await hooks.get("agent.open.before")!({ request } as never, f.ctx as never) as
+        { tools?: { name: string; execute(input: unknown, context: unknown): unknown }[] } | undefined;
+      expect(opened?.tools?.map(item => item.name)).toEqual(expect.arrayContaining(["swarm_model_guide", "team_send_message"]));
+      expect(wake.mock.calls.length).toBeGreaterThan(wakeBeforeOpen);
+      expect(called.mock.calls.length).toBeGreaterThan(calledBeforeOpen);
+      const tool = opened!.tools!.find(item => item.name === "swarm_model_guide")!;
+      const calledBeforeTool = called.mock.calls.length;
+      const toolResult = await tool.execute({}, { agent: { id: lead!.id, workspaceId: "wks" }, cwd: f.root }) as Record<string, unknown>;
+      expect(toolResult).not.toMatchObject({ isError: true });
+      expect(toolResult).toHaveProperty("text");
+      expect(called.mock.calls.length).toBeGreaterThan(calledBeforeTool);
+      await settle();
+      now += 6_000;
+      const wakeBeforeTurn = wake.mock.calls.length, calledBeforeTurn = called.mock.calls.length;
+      await hooks.get("agent.turn.after")!({ agent: { id: lead!.id, workspaceId: "wks" }, outcome: { kind: "completed" },
+        turnId: randomUUID() } as never, f.ctx as never);
+      await settle();
+      await vi.waitFor(() => expect(wake.mock.calls.length).toBeGreaterThan(wakeBeforeTurn), { timeout: 2_000, interval: 20 });
+      expect(called.mock.calls.length).toBeGreaterThan(calledBeforeTurn);
+      now += 6_000;
+      const wakeBeforeSecondOpen = wake.mock.calls.length;
+      const reopened = await hooks.get("agent.open.before")!({ request } as never, f.ctx as never) as
+        { tools?: { name: string }[] } | undefined;
+      expect(reopened?.tools?.map(item => item.name)).toEqual(opened!.tools!.map(item => item.name));
+      expect(wake.mock.calls.length).toBeGreaterThan(wakeBeforeSecondOpen);
+      await settle();
+
+      expect(stateResult).toMatchObject({ charge: "paseo" });
+      expect(start).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      expect(timers).toEqual([]);
+      expect(vi.mocked(readPrimaryToken)).not.toHaveBeenCalled();
+      expect(await homeTree(home)).toEqual(before);
+      await stop();
+    });
+
+  it("starts the Driver loop for a switched Swarm on wake", async () => {
     const f = await createServerFixture();
-    const home = await mkdtemp(join(tmpdir(), "verifier-d2-wake-"));
-    vi.stubEnv("PASEO_HOME", home);
-    onTestFinished(async () => { vi.unstubAllEnvs(); await f.cleanup(); await rm(home, { recursive: true, force: true }); });
-    const paths = shadowPaths(home)!;
+    const home = await realpath(await mkdtemp(join(tmpdir(), "vd29c-loop-")));
+    onTestFinished(async () => { vi.restoreAllMocks(); await f.cleanup(); await rm(home, { recursive: true, force: true }); });
+    const paths = shadowPaths(home)!, values = await hostFiles(home);
     const store = new ControlStore(paths);
     await store.initialize(f.ctx.paseo);
+    const first = await store.refresh(f.ctx.paseo);
+    if (first.state !== "ready") throw new Error("unexpected");
+    await store.update(f.ctx.paseo, first.index.revision, { id: randomUUID(), action: "test" }, draft => {
+      draft.enrolments.push({ ...shadowRow(), primaryFence: true });
+    });
     const snap = await store.refresh(f.ctx.paseo);
     if (snap.state !== "ready") throw new Error("unexpected");
-    await store.update(f.ctx.paseo, snap.index.revision, { id: randomUUID(), action: "test" }, draft => {
-      draft.enrolments.push({
-        key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: "team", definition: ".agents/swarms/research.yaml",
-        placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId, kernelProjectId: "proj_" + suffix, swarmId,
-        baselineRevision: 1, baselineTrusted: true, primaryFence: true,
-      });
-    });
-    const read = vi.fn(async () => ({ status: "ready" as const, revision: "1", values: {} }));
-    const start = vi.spyOn(DriverLoop.prototype, "start");
-    const open = vi.spyOn(KernelClient.prototype, "openV03");
-    const runtime = new PrimaryRuntime({ read }, paths);
+    const index = snap.index;
+    const fence = new FenceStore(paths.control, { installation: index.installation, projectRef: "prj_1", swarmId, nodeId, kernelHome: values.kernelHome! },
+      () => ({ state: "ready", index }), Date.now, async () => {});
+    await fence.initialize("kernel_primary", { control: index.revision, mode: 1, driver: 0, worker: 0, placement: 1, policy: 1, lineage: 1 });
+    await initializeWorkerGenerations(paths.control, index.installation);
+    const connection = {
+      kernelHome: values.kernelHome!, signal: new AbortController().signal,
+      session: { nodeId, version: "0.3", instanceId: "inst_" + suffix, maxFrame: 65536, capabilities: ["availability"], scopes: [swarmId],
+        principal: { kind: "operator", id: operatorId }, peer: { transport: "unix" } },
+      request: async (method: string) => {
+        if (method === "swarm.mode.get") return { record: { authority: "kernel", mode_revision: 1, placement_revision: 1, driver_epoch: 0,
+          worker_generation: 0, placement: { project_ref: "prj_1", workspace_ref: "wks" } }, policy_revision: 1, lineage_revision: 1 };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    vi.spyOn(KernelClient.prototype, "openV03").mockResolvedValue(connection as never);
+    vi.spyOn(KernelClient.prototype, "close").mockImplementation(() => {});
+    const start = vi.spyOn(DriverLoop.prototype, "start").mockImplementation(() => {});
+    const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready" as const, revision: "1", values }) }, paths, async () => true);
     runtime.wake(f.ctx.paseo);
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(read).not.toHaveBeenCalled();
-    expect(start).not.toHaveBeenCalled();
-    expect(open).not.toHaveBeenCalled();
-  });
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce(), { timeout: 10_000, interval: 20 });
+    await runtime.stop();
+  }, 20_000);
 
   it("includes HAND_BACK_FIRST on native RPC refusal when a Swarm is primary-fenced", async () => {
     const home = await mkdtemp(join(tmpdir(), "verifier-d2-hint-"));
@@ -471,7 +666,7 @@ describe("D2-2b / D2-4 activation off & HAND_BACK_FIRST hint", () => {
     await store.update(f.ctx.paseo, snap.index.revision, { id: randomUUID(), action: "test" }, draft => {
       draft.enrolments.push({
         key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: team.id, definition: relative(f.root, applied.file),
-        placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId, kernelProjectId: "proj_" + suffix, swarmId,
+        placementRevision: 1, mode: "shadow" as const, modeRevision: 1, nodeId, kernelProjectId: "proj_" + suffix, swarmId,
         baselineRevision: 1, baselineTrusted: true, primaryFence: true,
       });
     });

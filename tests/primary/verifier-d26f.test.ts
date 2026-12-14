@@ -140,7 +140,7 @@ describe("D2-6f verifier gap coverage", () => {
     expect(planner.finish).toHaveBeenCalledOnce();
   });
 
-  it("never leaks token contents in checkSettings or readSettings results or console logs (6f_settings_leak_token)", async () => {
+  it("never leaks token contents in checkSettings results or console logs (6f_settings_leak_token)", async () => {
     const dir = await makeTempDir("v26f-token-");
     const f = await createServerFixture();
     cleanups.push(() => f.cleanup());
@@ -182,7 +182,7 @@ describe("D2-6f verifier gap coverage", () => {
     // Accepted path: valid 43-character tokens.
     const directAccepted = await checkSettings(values, paths, f.ctx.paseo, async () => true);
     expect(directAccepted).toEqual([]);
-    const rpcAccepted = await runtime["readSettings"](values, f.ctx.paseo);
+    const rpcAccepted = await runtime.checkSettings({ values }, f.ctx.paseo);
     expect(rpcAccepted.problems).toEqual([]);
     for (const secret of [opCanary, drvCanary]) {
       expect(JSON.stringify(directAccepted)).not.toContain(secret);
@@ -193,13 +193,13 @@ describe("D2-6f verifier gap coverage", () => {
     // Refused path: unreadable/invalid token content.
     await writeFile(opToken, badCanary, { mode: 0o600 });
     const directRefused = await checkSettings(values, paths, f.ctx.paseo, async () => true);
-    const rpcRefused = await runtime["readSettings"](values, f.ctx.paseo);
+    const rpcRefused = await runtime.checkSettings({ values }, f.ctx.paseo);
     expect(JSON.stringify(directRefused)).not.toContain(badCanary);
     expect(JSON.stringify(rpcRefused)).not.toContain(badCanary);
     expect(logs.join("\n")).not.toContain(badCanary);
 
     await chmod(opToken, 0o644);
-    const badPerm = await runtime["readSettings"](values, f.ctx.paseo);
+    const badPerm = await runtime.checkSettings({ values }, f.ctx.paseo);
     expect(JSON.stringify(badPerm)).not.toContain(badCanary);
     expect(logs.join("\n")).not.toContain(badCanary);
   });
@@ -254,7 +254,6 @@ describe("D2-6f verifier gap coverage", () => {
     );
     cleanups.push(() => runtime.stop());
     const checkSpy = vi.spyOn(runtime as unknown as { runCheck(): Promise<unknown> }, "runCheck").mockResolvedValue({
-      available: true,
       reasons: [],
       waiting: [],
       sessions: [],
@@ -267,14 +266,14 @@ describe("D2-6f verifier gap coverage", () => {
       });
     });
     const found = await checkSpy();
-    const started = await runtime["startRun"](
+    const started = await runtime.start(
       { to: "kernel", workspaceId: "wks", digest: checkDigest(found as never), confirmed: [...behaviourDifferences], endBackgroundWork: true },
       f.ctx.paseo,
     );
     expect(started).toEqual({ state: "started" });
     await switchStarted;
 
-    const settingsResult = await runtime["readSettings"]({ ...values, kernelHome: otherHome }, f.ctx.paseo);
+    const settingsResult = await runtime.checkSettings({ values: { ...values, kernelHome: otherHome } }, f.ctx.paseo);
     expect(settingsResult.home).toEqual({ path: paths.kernel, teams: ["team"] });
     expect(settingsResult.problems).toContainEqual({ setting: "kernelHome", problem: "home_in_use" });
   });

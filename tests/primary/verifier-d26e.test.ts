@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,25 +7,38 @@ import { DecisionMaker, listDecisions, type DecisionPlace } from "../../server/p
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { saveMirrorRecord } from "../../server/primary/mirror-record";
+import { KernelClient } from "../../server/kernel-client";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { ControlStore } from "../../server/shadow/control-store";
 import { privateDirectory } from "../../server/shadow/private-files";
 import { shadowPaths } from "../../server/shadow/paths";
+import { createServerFixture } from "../fixtures/team-server";
+import { nodeId, suffix, swarmId } from "../kernel-client/fake-kernel";
 import { enrolmentFixture } from "./enrolment-fixture";
 
-it("gates PrimaryRuntime.decide behind primaryActivationEnabled = false", async () => {
+it("runs decide on a never-switched Swarm and still refuses a configured Swarm without kernel settings", async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "vd26e-act-")));
-  onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const f = await createServerFixture();
+  onTestFinished(async () => { vi.restoreAllMocks(); await f.cleanup(); await rm(home, { recursive: true, force: true }); });
   const paths = shadowPaths(home)!;
-  const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: {} }) }, paths, async () => true);
+  const open = vi.spyOn(KernelClient.prototype, "openV03").mockRejectedValue(new Error("A connection was opened."));
+  const input = { workspaceId: "wks", id: "message:1:deliv-1", state: "sha256:" + "a".repeat(64), choice: "settled" as const, continuation: "k1" };
+  const empty = new PrimaryRuntime({ read: async () => ({ status: "ready" as const, revision: "1", values: {} }) }, paths, async () => true);
+  await expect(empty.decide(input, f.ctx.paseo)).resolves.toEqual({ state: "changed" });
+  expect(open).not.toHaveBeenCalled();
 
-  await expect(runtime.decide({
-    workspaceId: "ws-1",
-    id: "message:1:deliv-1",
-    state: "sha256:" + "a".repeat(64),
-    choice: "settled",
-    continuation: "k1",
-  }, {} as never)).resolves.toEqual({ state: "unavailable" });
+  const store = new ControlStore(paths);
+  await store.initialize(f.ctx.paseo);
+  const snap = await store.refresh(f.ctx.paseo);
+  if (snap.state !== "ready") throw new Error("unexpected");
+  await store.update(f.ctx.paseo, snap.index.revision, { id: randomUUID(), action: "test" }, draft => {
+    draft.enrolments.push({ key: randomUUID(), projectId: "prj_1", workspaceId: "wks", teamId: "team", definition: ".agents/swarms/research.yaml",
+      placementRevision: 1, mode: "shadow", modeRevision: 1, nodeId, kernelProjectId: "proj_" + suffix, swarmId,
+      baselineRevision: 1, baselineTrusted: true });
+  });
+  const configured = new PrimaryRuntime({ read: async () => ({ status: "ready" as const, revision: "1", values: {} }) }, paths, async () => true);
+  await expect(configured.decide(input, f.ctx.paseo)).resolves.toEqual({ state: "refused", reason: "kernel_home_not_configured" });
+  expect(open).not.toHaveBeenCalled();
 });
 
 it("listDecisions is strictly read-only across all four item kinds and refuses non-reading kernel calls", async () => {
@@ -286,12 +299,12 @@ it("PrimaryRuntime.decide does not fall back to offline on non-unavailable error
   // Case 1: invalid settings -> kernel_home_not_configured (must NOT fall back to offline).
   const rtInvalid = new PrimaryRuntime({ read: async () => ({ status: "invalid", revision: "1", issues: ["bad"] }) } as never, paths, async () => true);
   await rtInvalid["runCheck"]("wks", paseo).catch(() => {});
-  await expect(rtInvalid["runDecision"]({
+  await expect(rtInvalid.decide({
     workspaceId: "wks", id: `earlier:${jId}`, state: listedOff.items[0]!.state, choice: "record_unknown", continuation: "c1",
   }, paseo)).resolves.toEqual({ state: "refused", reason: "kernel_home_not_configured" });
 
   // Case 2: kernel_unavailable -> offline path refuses when record.mode_revision (2) <= marker.modeRevision (2).
-  await expect(rtOffline["runDecision"]({
+  await expect(rtOffline.decide({
     workspaceId: "wks", id: `earlier:${jId}`, state: listedOff.items[0]!.state, choice: "record_unknown", continuation: "c1",
   }, paseo)).resolves.toEqual({ state: "refused", reason: "revision_mismatch" });
 });

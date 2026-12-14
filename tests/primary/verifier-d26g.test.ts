@@ -324,8 +324,7 @@ describe("D2-6g verifier gap coverage", () => {
     const openedBefore = openSpy.mock.calls.length;
 
     const check = await runtime["runCheck"]("wks", f.ctx.paseo);
-    expect(check.available).toBe(true);
-    if (check.available) expect(check.reasons).toContainEqual({ reason: "kernel_home_changed", home: oldKernel });
+    expect(check.reasons).toContainEqual({ reason: "kernel_home_changed", home: oldKernel });
     expect(openSpy).toHaveBeenCalledTimes(openedBefore);
     expect(await snapshotTree(oldKernel)).toEqual(oldBefore);
     expect(await snapshotTree(newKernel)).toEqual(newBefore);

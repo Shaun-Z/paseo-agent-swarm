@@ -20,7 +20,7 @@ const gated = /^(swarm\.register|policy\.commit|shadow\.window\.(open|close))$/;
 export const gateMethods = ["swarm.register", "policy.commit", "shadow.window.open", "shadow.window.close"];
 
 /** One saved Swarm with the plugin's Operator actions. The kernel and its credentials come from the caller. */
-export async function shadowFixture(root = tmpdir()) {
+export async function shadowFixture(root = tmpdir(), timeLimitMs = 10_000) {
   // Short, because the kernel accepts a socket path of at most 103 bytes.
   const home = await realpath(await mkdtemp(join(root, "s-")));
   onTestFinished(() => rm(home, { recursive: true, force: true }));
@@ -47,13 +47,30 @@ export async function shadowFixture(root = tmpdir()) {
     await writeFile(join(paths.credentials, "observer.staged"), `${observerToken}\n`, { mode: 0o600 });
     await act({ action: "credentials" });
   }
+  const seconds = Math.round(timeLimitMs / 1000);
+  const lane = (approval: Awaited<ReturnType<typeof state>>["approval"]) =>
+    approval ? ` Operator lane: ${approval.state}${"method" in approval ? ` (${approval.method})` : ""}.` : "";
   /** The approval that the panel shows now. */
-  const waiting = (method: string) => vi.waitFor(async () => {
-    const { approval } = await state();
-    if (approval?.state !== "waiting" || approval.method !== method) throw new Error(`No approval waits for ${method}: ${JSON.stringify(approval)}`);
-    return approval;
-  }, { timeout: 10_000, interval: 50 });
-  const settled = (expected: object) => vi.waitFor(async () => expect(await state()).toMatchObject(expected), { timeout: 10_000, interval: 50 });
+  const waiting = async (method: string) => {
+    try {
+      return await vi.waitFor(async () => {
+        const { approval } = await state();
+        if (approval?.state !== "waiting" || approval.method !== method) throw new Error(`No approval waits for ${method}: ${JSON.stringify(approval)}`);
+        return approval;
+      }, { timeout: timeLimitMs, interval: 50 });
+    } catch (error) {
+      const current = await state().catch(() => undefined), approval = current?.approval;
+      throw new Error(`No approval waits for ${method} after ${seconds} s: ${JSON.stringify(approval)}.${lane(approval)}`, { cause: error });
+    }
+  };
+  const settled = async (expected: object) => {
+    try {
+      await vi.waitFor(async () => expect(await state()).toMatchObject(expected), { timeout: timeLimitMs, interval: 50 });
+    } catch (error) {
+      const current = await state().catch(() => undefined);
+      throw new Error(`The Shadow state did not reach ${JSON.stringify(expected)} within ${seconds} s: ${JSON.stringify(current)}.${lane(current?.approval)}`, { cause: error });
+    }
+  };
   return { fixture, context, paseo, paths, home, act, credentials, state, waiting, settled,
     row: () => {
       const snapshot = shadowRuntime(paseo)!.control.snapshot();

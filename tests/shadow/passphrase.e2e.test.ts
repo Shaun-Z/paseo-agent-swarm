@@ -13,8 +13,8 @@ const shadow = { action: "mode", workspaceId, mode: "shadow", host: "mixed", mem
 
 describe.skipIf(!!skip)(`Shadow over a real kernel${skip ? ` (skipped: ${skip})` : ""}`, () => {
   async function fixture(withPassphrase: boolean) {
-    const x = await shadowFixture(process.env.SWARM_KERNEL_TEST_ROOT ?? "/tmp");
-    const kernel = new KernelHarness(binary!, x.paths.kernel);
+    const x = await shadowFixture(process.env.SWARM_KERNEL_TEST_ROOT ?? "/tmp", 45_000);
+    const kernel = new KernelHarness(binary!, x.paths.kernel, 45_000);
     onTestFinished(() => kernel.dispose(), 15_000);
     await kernel.prepare();
     const operator = await kernel.createOperator(), observer = await kernel.createObserver(operator);

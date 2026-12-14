@@ -91,7 +91,7 @@ it.skipIf(!!skip)("rejects a definition edit made between Apply and the kernel c
   await x.settled({ baseline: false, window: true });
   const changed = await check();
   expect(changed.reasons).toEqual(expect.arrayContaining([{ reason: "definition_changed" }, { reason: "baseline_missing" }]));
-  const start = (shown: Awaited<ReturnType<typeof check>>) => x.runtime["startRun"]({
+  const start = (shown: Awaited<ReturnType<typeof check>>) => x.runtime.start({
     workspaceId, to: "kernel", digest: checkDigest(shown), confirmed: [...behaviourDifferences], endBackgroundWork: false,
   }, x.paseo);
 

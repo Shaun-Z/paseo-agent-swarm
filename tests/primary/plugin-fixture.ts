@@ -21,7 +21,7 @@ export const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : op
 export async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixture>>) => Promise<unknown> = async () => {},
   { operatorPassphrase = true } = {}) {
   // On disk, because the plugin refuses its own files on tmpfs.
-  const x = await shadowFixture("/tmp");
+  const x = await shadowFixture("/tmp", 45_000);
   await prepare(x);
   const { paseo, context, fixture } = x;
   const ref = paseo.agents.ref.bind(paseo.agents);
