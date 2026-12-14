@@ -2,8 +2,9 @@ import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as outages from "../server/member-outage";
 import { openOutages, recordTurn, registerOutages, releaseMember, resumeOutages } from "../server/member-outage";
-import { holdExpiry, openMessageOutbox, type QueueItem } from "../server/provider-queue";
+import { drainMessageOutbox, holdExpiry, openMessageOutbox, type QueueItem } from "../server/provider-queue";
 import { applyResearch } from "../server/research-team";
 import { ensureTeamStorage } from "../server/team-environment";
 import { createTeamSendMessageTool, drainTeamQueue, registerConcurrencyHooks, setTeamConcurrency } from "../server/team-messenger";
@@ -138,6 +139,121 @@ describe("messages for a member that cannot work", () => {
     expect(t.got()).toEqual(["coder-b:two"]);
   });
 
+  it("preserves the held expiry while provider capacity prevents even the first probe", async () => {
+    const t = await setup({ limits: { claude: 1 } });
+    await t.fail("coder-a");
+    await t.send("lead", "coder-a", "one");
+    await t.send("lead", "coder-a", "two");
+    expect((await t.items()).map(item => item.hold?.remainingMs)).toEqual([30 * minute, 30 * minute]);
+
+    t.agent("coder-b").status = "running";
+    vi.setSystemTime(open);
+    await t.drain();
+    expect(t.got()).toEqual([]);
+    t.later(31 * minute);
+    await t.drain();
+    expect(t.got()).toEqual([]);
+    expect((await t.items()).map(({ status, hold }) => [status, hold?.remainingMs]))
+      .toEqual([["queued", 30 * minute], ["queued", 30 * minute]]);
+  });
+
+  it("starts a message held when it is submitted during probing", async () => {
+    const t = await setup({ limits: { claude: 1 } });
+    t.agent("coder-b").status = "running";
+    await t.fail("coder-a", "Not logged in · Please run /login");
+    await expect(releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx)).resolves.toEqual({ released: true });
+
+    const result = await t.send("lead", "coder-a", "submitted during probing");
+    expect(result.structuredContent).toMatchObject({ deliveryStatus: "queued", recipientAvailability: { state: "probing" } });
+    expect(await t.items()).toMatchObject([{
+      status: "queued", expiresAt: start + 24 * hour,
+      hold: { hardEnd: start + 24 * hour, remainingMs: 30 * minute },
+    }]);
+    expect(t.got()).toEqual([]);
+  });
+
+  it("persists a message submitted during probing as held before the first drain", async () => {
+    const t = await setup({ limits: { claude: 1 } });
+    t.agent("coder-b").status = "running";
+    await t.fail("coder-a", "Not logged in · Please run /login");
+    await expect(releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx)).resolves.toEqual({ released: true });
+
+    let atFirstDrain: QueueItem[] | undefined;
+    const original = outages.outageGate;
+    const gate = vi.spyOn(outages, "outageGate").mockImplementationOnce(async (...args) => {
+      atFirstDrain = await t.items();
+      return original(...args);
+    });
+    onTestFinished(() => { gate.mockRestore(); });
+    await t.send("lead", "coder-a", "during probing");
+
+    expect(atFirstDrain).toMatchObject([{
+      status: "queued", expiresAt: start + 24 * hour,
+      hold: { hardEnd: start + 24 * hour, remainingMs: 30 * minute },
+    }]);
+  });
+
+  it("resumes each waiting message with its saved lifetime after a good turn", async () => {
+    const t = await setup({ limits: { claude: 1 } });
+    t.agent("coder-b").status = "running";
+    expect((await t.send("lead", "coder-a", "before the outage")).structuredContent)
+      .toMatchObject({ deliveryStatus: "queued" });
+    t.later(7 * minute);
+    await t.fail("coder-a", "Not logged in · Please run /login");
+    await t.drain();
+    expect((await t.send("lead", "coder-a", "during the outage")).structuredContent)
+      .toMatchObject({ deliveryStatus: "queued" });
+    expect((await t.items()).map(item => item.hold?.remainingMs)).toEqual([23 * minute, 30 * minute]);
+
+    t.later(2 * hour);
+    await t.good("coder-a");
+    const resumedAt = Date.now();
+    await t.drain();
+    expect(await t.outage("coder-a")).toBeUndefined();
+    expect((await t.items()).map(({ status, expiresAt, hold }) => [status, expiresAt, hold?.remainingMs])).toEqual([
+      ["queued", resumedAt + 23 * minute, undefined],
+      ["queued", resumedAt + 30 * minute, undefined],
+    ]);
+    expect(t.got()).toEqual([]);
+  });
+
+  it("holds a waiting message if the outage was recorded before its deadline and draining runs later", async () => {
+    const t = await setup({ limits: { claude: 1 } });
+    t.agent("coder-b").status = "running";
+    expect((await t.send("lead", "coder-a", "already queued")).structuredContent).toMatchObject({ deliveryStatus: "queued" });
+    t.stopQueue();
+    t.later(30 * minute - 1);
+    await t.fail("coder-a", "Not logged in · Please run /login");
+    expect(await t.outage("coder-a")).toMatchObject({ state: "unavailable" });
+
+    t.later(2);
+    t.startQueue();
+    await t.drain();
+    expect(await t.items()).toMatchObject([{
+      status: "queued", expiresAt: start + 24 * hour,
+      hold: { hardEnd: start + 24 * hour, remainingMs: 1 },
+    }]);
+    expect(t.got()).toEqual([]);
+  });
+
+  it("counts time after the good turn if the outbox is drained later", async () => {
+    const t = await setup({ limits: { claude: 1 } });
+    t.agent("coder-b").status = "running";
+    await t.fail("coder-a", "Not logged in · Please run /login");
+    await t.send("lead", "coder-a", "held");
+    expect(await t.items()).toMatchObject([{ status: "queued", hold: { remainingMs: 30 * minute } }]);
+    t.stopQueue();
+    t.later(hour);
+    await t.good("coder-a");
+    expect(await t.outage("coder-a")).toBeUndefined();
+
+    t.later(31 * minute);
+    t.startQueue();
+    await t.drain();
+    expect(await t.items()).toMatchObject([{ status: "expired", expiryReason: "timeout" }]);
+    expect(t.got()).toEqual([]);
+  });
+
   it("keeps the order when a member works again while older messages still wait", async () => {
     const t = await setup();
     await t.fail("coder-a");
@@ -166,6 +282,36 @@ describe("messages for a member that cannot work", () => {
     t.later(30_000);
     await t.drain();
     expect(t.got()).toEqual(["lead:lead", "coder-a:a", "coder-b:b"]);
+  });
+
+  it.each(["still running", "failed"] as const)("spaces same-provider probes when the first is %s at 30 seconds", async outcome => {
+    const t = await setup();
+    for (const member of ["coder-a", "coder-b"]) await t.fail(member);
+    await t.send("lead", "coder-a", "first probe");
+    await t.send("lead", "coder-a", "must wait for the first probe");
+    await t.send("lead", "coder-b", "peer probe");
+    vi.setSystemTime(open);
+    await t.drain();
+    expect(t.got()).toEqual(["coder-a:first probe"]);
+
+    t.agent("coder-a").status = "running";
+    t.later(29_999);
+    await t.drain();
+    expect(t.got()).toEqual(["coder-a:first probe"]);
+    if (outcome === "failed") {
+      t.agent("coder-a").status = "error";
+      await t.fail("coder-a", limit.replace("11:10pm", "4:10am"));
+    }
+
+    t.later(1);
+    await t.drain();
+    if (outcome === "failed") {
+      expect(t.got()).toEqual(["coder-a:first probe"]);
+      expect(await t.outage("coder-b")).toMatchObject({ state: "unavailable", nextTryAt: open + 5 * hour });
+    } else {
+      expect(t.got()).toEqual(["coder-a:first probe", "coder-b:peer probe"]);
+      expect((await t.items()).find(item => item.message.body === "must wait for the first probe")?.status).toBe("queued");
+    }
   });
 
   it("moves the others when the first try shows that the limit still holds", async () => {
@@ -390,6 +536,21 @@ describe("messages for a member that cannot work", () => {
     expect(await t.drain()).toBe(true);
   });
 
+  it("refuses an uncapped send if the recipient is out and its existing outbox is damaged", async () => {
+    const t = await setup();
+    await t.fail("coder-a");
+    await t.send("lead", "coder-a", "already held");
+    t.stopQueue();
+    const name = (await readdir(t.home, { recursive: true })).find(path => /\/outbox\/.*json$/.test(path))!;
+    const file = join(t.home, name);
+    await writeFile(file, "{");
+    t.startQueue();
+
+    expect(await t.send("lead", "coder-a", "must not bypass")).toMatchObject({ isError: true });
+    expect(t.got()).toEqual([]);
+    expect(await readFile(file, "utf8")).toBe("{");
+  });
+
   it("sends at once when the outbox or the record of a Swarm without a limit is damaged", async () => {
     const t = await setup();
     await t.fail("coder-a");
@@ -456,6 +617,27 @@ describe("Shadow beside held messages", () => {
 describe("the expiry of a held message", () => {
   const item = (expiresAt: number): QueueItem => ({ provider: "claude", status: "queued", expiresAt, message: { seq: 1, deliveryId: "d", threadId: "t",
     fromMemberId: "a", fromAgentId: "a", toMemberId: "b", toAgentId: "b", summary: "s", body: "b", timestamp: 0 } });
+  it("continues to a healthy recipient when Shadow observes a held delivery", async () => {
+    const held = item(minute);
+    const healthy = item(minute);
+    healthy.message = { ...healthy.message, seq: 2, deliveryId: "healthy", toMemberId: "c", toAgentId: "c" };
+    const session = { provider: "claude", running: false, occupied: false, state: "idle" as const };
+    const send = vi.fn(async (_queued: QueueItem) => {});
+
+    await drainMessageOutbox({ items: [held, healthy], save: async () => {} }, undefined, {
+      sessions: new Map([["b", { ...session, memberId: "b" }], ["c", { ...session, memberId: "c" }]]),
+      authorized: async () => true,
+      settled: async () => undefined,
+      send,
+      held: queued => queued === held,
+      capture: () => vi.fn(),
+    }, () => 0);
+
+    expect(send.mock.calls).toEqual([[healthy]]);
+    expect(held.status).toBe("queued");
+    expect(healthy.status).toBe("delivered");
+  });
+
   it("stops and goes on with the time that was left", () => {
     const value = item(30 * minute);
     expect(holdExpiry(value, false, 0)).toBe(false);
