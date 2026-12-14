@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { parse } from "yaml";
 import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
+import { FenceStore } from "../../server/primary/fence-store";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import type { SwitchedSwarms } from "../../server/primary/switched";
 import { shadowPaths } from "../../server/shadow/paths";
@@ -97,11 +98,14 @@ async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixture>>) =>
     return runtime;
   };
   const runtime = start();
+  let live = runtime;
+  /** The member tools use this runtime from now on, as after a plugin restart. */
+  const use = (next: PrimaryRuntime) => { live = next; };
   /** What the runtime answers once the constant is true. */
   const switched: SwitchedSwarms = {
-    switched: async (api, target) => await nativeFence(api, target) ? runtime["findSwitched"](api, target) : undefined,
-    stopWhileSwitching: (...args) => runtime["stopOpenSwitch"](...args), stopPending: (...args) => runtime["savedStop"](...args),
-    opened: (...args) => runtime["recordOpened"](...args), unsavedMessages: (...args) => runtime["stillInKernel"](...args),
+    switched: async (api, target) => await nativeFence(api, target) ? live["findSwitched"](api, target) : undefined,
+    stopWhileSwitching: (...args) => live["stopOpenSwitch"](...args), stopPending: (...args) => live["savedStop"](...args),
+    opened: (...args) => live["recordOpened"](...args), unsavedMessages: (...args) => live["stillInKernel"](...args),
   };
   const { key, teamId, definition } = x.row()!;
   const agent = (memberId: string) => fixture.agents.find(item => item.labels[MEMBER_LABEL] === memberId)!;
@@ -127,7 +131,7 @@ async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixture>>) =>
     await writeFile(script, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
     await runKernelPty(script, x.paths.kernel, [], asks ? ["Passphrase: "] : [], passphrase);
   };
-  return { ...x, switched, terminal, values, confirmReport, approveNext, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
+  return { ...x, switched, use, terminal, values, confirmReport, approveNext, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
 }
 
 describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped: ${skip})` : ""}`, () => {
@@ -308,6 +312,72 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await expect(last).resolves.toMatchObject({ state: "returned" });
     expect(await copied(3)).toMatchObject([told, { seq: 3 }]);
   }, 300_000);
+
+  it("delivers after a plugin restart by its own timer, when the kernel was away during the only call", async () => {
+    const x = await plugin();
+    const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), there]);
+    await expect(there).resolves.toMatchObject({ state: "switched" });
+    // The message reaches the kernel, and the plugin ends before it has delivered it.
+    const agent = x.agent("coder-a"), status = agent.status;
+    agent.status = "running";
+    await x.send("Waits over the restart");
+    await x.runtime.stop();
+    await x.kernel.stop();
+    agent.status = status;
+    expect(x.sends).toEqual([]);
+
+    const next = x.start(), from = x.lines.length;
+    next["startMissing"](x.paseo);
+    await vi.waitFor(() => expect(x.lines.slice(from)).toEqual([expect.stringContaining("kernel delivery not started (kernel_unavailable)")]), { timeout: 10_000, interval: 50 });
+    await x.kernel.start();
+    const back = Date.now();
+    await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 45_000, interval: 100 });
+    expect(Date.now() - back).toBeLessThan(35_000);
+    expect(x.sends[0]).toMatchObject({ agentId: agent.id, text: expect.stringContaining("Waits over the restart") });
+    expect(x.lines.filter(line => line.includes("not started"))).toHaveLength(1);
+  }, 180_000);
+
+  it.each(["switch", "hand-back"] as const)("finishes a committed %s by its own timer, when the plugin ended before the receipt and the kernel was away", async way => {
+    const x = await plugin();
+    const there = async () => {
+      const run = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+      await Promise.race([x.approveRun(), run]);
+      return run;
+    };
+    if (way === "hand-back") {
+      await expect(there()).resolves.toMatchObject({ state: "switched" });
+      await vi.waitFor(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"), { timeout: 20_000, interval: 100 });
+    }
+    // The kernel commits, but the plugin ends before it reads the answer.
+    const recover = FenceStore.prototype.recover;
+    const commit = vi.spyOn(FenceStore.prototype, "recover").mockImplementation(async function (this: FenceStore, connection) {
+      if ((await this.inspect()).phase !== "awaiting_receipt") return recover.call(this, connection);
+      void x.runtime.stop();
+      throw new Error("The plugin ended.");
+    });
+    const run = way === "switch" ? there() : x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+    if (way === "hand-back") await Promise.race([x.approveRun(), run.catch(() => {})]);
+    await expect(run).rejects.toThrow();
+    expect(commit).toHaveBeenCalled();
+    commit.mockRestore();
+    await x.runtime.stop();
+    await x.kernel.stop();
+
+    const next = x.start(), from = x.lines.length;
+    const panel = () => next["readState"](workspaceId, x.paseo);
+    next["startMissing"](x.paseo);
+    await vi.waitFor(() => expect(x.lines.slice(from)).toEqual([expect.stringContaining("It waits for the user.")]), { timeout: 10_000, interval: 50 });
+    expect(await panel()).toMatchObject({ charge: "closed", run: { running: false, committed: true } });
+    await x.kernel.start();
+    const back = Date.now();
+    await vi.waitFor(() => expect(x.lines.slice(from)).toContainEqual(expect.stringMatching(/an interrupted .* was finished/)), { timeout: 45_000, interval: 100 });
+    expect(Date.now() - back).toBeLessThan(35_000);
+    expect(await panel()).toMatchObject({ charge: way === "switch" ? "kernel" : "paseo", last: { to: way === "switch" ? "kernel" : "native", state: way === "switch" ? "switched" : "returned" } });
+    x.use(next);
+    await expect(x.send("After it was finished")).resolves.toMatchObject({ structuredContent: { seq: 1 } });
+    await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 20_000, interval: 100 });
+  }, 240_000);
 
   it("lets the user decide about unclear messages with the kernel and after the hand-back", async () => {
     const x = await plugin();

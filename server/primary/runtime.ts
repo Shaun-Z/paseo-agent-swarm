@@ -70,6 +70,8 @@ const primaryActivationEnabled: boolean = false;
 
 /** Between two looks for Swarms whose loop does not run. Every turn and every opened session asks for one. */
 const startIntervalMs = 5_000;
+/** How often a switched Swarm without a loop is tried again while nothing else asks for it. */
+const retryIntervalMs = 30_000;
 /** Between two attempts to copy the kernel's messages into the Project. */
 const copyIntervalMs = 60_000;
 /** How long the plugin's cleanup, a hand-back or a Reset waits for a native call that still runs. */
@@ -86,6 +88,10 @@ export { PrimaryUnavailable, primarySettings };
 /** Whether an open run gives the Swarm back to Paseo. The last step of every other run also leaves it there. */
 const handsBack = (record: FenceRecord) => "plan" in record ? record.plan.target !== "kernel_primary"
   : record.mode !== "kernel_primary" && !!record.release && record.revisions.mode > 0;
+
+/** The kernel may have committed this switch or hand-back. Or it has, and only this host's row is still closed. */
+const mayBeDecided = (record: FenceRecord) => record.phase === "awaiting_receipt" || record.phase === "reconciling" ||
+  (record.phase === "stable" && record.mode !== "kernel_primary" && !!record.release);
 
 /** With one of these, the loop has tried to settle an earlier action and could not. */
 const settlesNothing = new Set(["pending_effect", "release_pending", "release_owner_unknown"]);
@@ -114,6 +120,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
   readonly #held = new Set<string>();
   #starting?: Promise<void>;
   #nextStart = 0;
+  #nextMissing = 0;
+  /** The rows of the last time that the host's records could be read. Undefined: nobody knows yet which Swarms are switched. */
+  #known?: readonly Enrolment[];
+  #retry?: ReturnType<typeof setTimeout>;
+  /** Enrolment keys with a switch or a hand-back that the kernel cannot have committed. Only the user, or an event of the Swarm, goes on with these. */
+  readonly #open = new Set<string>();
   #stopped = false;
   readonly #switched = new Map<FenceStore, SwitchedSwarm>();
   /** Agent IDs with a reload that has not ended. It outlives the loop that started the reload. */
@@ -425,7 +437,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return located;
   }
 
-  #launch(key: string, paseo: Api, work: () => Promise<SwitchResult | HandbackResult>): { state: "started" } | { state: "refused"; reason: string } {
+  #launch(key: string, paseo: Api, work: () => Promise<SwitchResult | HandbackResult | undefined>): { state: "started" } | { state: "refused"; reason: string } {
     if (this.#runs.has(key) || this.#launching.has(key)) return { state: "refused", reason: "transition_in_progress" };
     this.#launching.add(key);
     this.#failed.delete(key);
@@ -435,7 +447,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       this.#logOnce(key, `the run did not finish (${code === "failed" ? String(error).replace(/\s+/g, " ").slice(0, 300)
         // The code alone does not say which settings the user has to look at.
         : error instanceof DefinitionRefused && error.fields.length ? `${code}: ${error.fields.join(", ").slice(0, 300)}` : code})`);
-    }).finally(() => this.#launching.delete(key));
+    }).finally(() => { this.#launching.delete(key); this.#retryLater(); });
     return { state: "started" };
   }
 
@@ -585,9 +597,40 @@ export class PrimaryRuntime implements SwitchedSwarms {
     void this.serveSwitched(paseo);
   }
 
+  /**
+   * Any RPC, hook or tool of this plugin was called. The first call after a plugin start looks for switched Swarms. After that,
+   * this only compares what is in memory, and starts the loops that are missing.
+   */
+  called(paseo: Api) {
+    if (primaryActivationEnabled) this.startMissing(paseo);
+  }
+
+  private startMissing(paseo: Api) {
+    if (!this.#known) this.#start(paseo, "first");
+    else if (this.#missing().length) this.#start(paseo, "missing");
+  }
+
+  /** Switched Swarms that should have a loop and have none. They stay known while the host's records cannot be read. */
+  #missing() {
+    return (this.#known ?? []).filter(({ key, swarmId, primaryFence, retired }) => primaryFence && !retired && !this.#open.has(key)
+      && !this.#runs.has(key) && !this.#launching.has(key) && !this.#held.has(swarmId) && !this.#serving(swarmId).length);
+  }
+
+  /** Paseo may not call the plugin again for a long time, so a Swarm without a loop needs a timer. It never outlives its reason. */
+  #retryLater() {
+    if (this.#stopped || !this.#missing().length) {
+      clearTimeout(this.#retry);
+      this.#retry = undefined;
+    } else this.#retry ??= setTimeout(() => {
+      this.#retry = undefined;
+      if (!this.#paseo || !this.#start(this.#paseo, "missing")) this.#retryLater();
+    }, retryIntervalMs);
+  }
+
   /** For the plugin's cleanup. A native call that still runs at the limit keeps its record for the next worker. */
   async stop() {
     this.#stopped = true;
+    this.#retryLater();
     // A switch leaves its saved record, and the next start continues there.
     this.#stopping.abort();
     await Promise.race([Promise.all([...this.#runs.values()].map(run => run.ended)), sleep(stopLimitMs, undefined, { ref: false })]);
@@ -894,27 +937,40 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   private async serveSwitched(paseo: Api) {
     for (const operations of this.#managed.values()) operations.wake();
-    if (this.#stopped || this.#starting || Date.now() < this.#nextStart) return this.#starting;
-    this.#nextStart = Date.now() + startIntervalMs;
-    this.#starting = this.#startLoops(paseo).catch(() => {}).finally(() => { this.#starting = undefined; });
+    return this.#start(paseo, "wake");
+  }
+
+  /**
+   * One attempt at a time. Undefined: it is too early. A wake does everything. The first call after a plugin start also goes on
+   * with open runs, but reads nothing about a Swarm that Paseo runs. `missing` only starts loops and finishes what the kernel has committed.
+   */
+  #start(paseo: Api, by: "wake" | "first" | "missing") {
+    const now = Date.now();
+    if (this.#stopped || this.#starting || now < this.#nextStart || (by !== "wake" && now < this.#nextMissing)) return this.#starting;
+    // A wake does more than the others, so it never waits for their limit.
+    if (by === "wake") this.#nextStart = now + startIntervalMs; else this.#nextMissing = now + startIntervalMs;
+    this.#starting = this.#startLoops(paseo, by).catch(() => {}).finally(() => {
+      this.#starting = undefined;
+      this.#retryLater();
+    });
     return this.#starting;
   }
 
-  async #startLoops(paseo: Api) {
+  async #startLoops(paseo: Api, by: "wake" | "first" | "missing") {
     this.#paseo = paseo;
     const snapshot = await this.#witness();
     if (snapshot.state !== "ready") return;
-    for (const { key, swarmId, primaryFence, retired } of snapshot.index.enrolments) {
+    for (const { key, swarmId, primaryFence, retired } of by === "missing" ? this.#missing() : snapshot.index.enrolments) {
       if (retired || this.#held.has(swarmId)) continue;
       // A delivery loop does not wait for this.
-      if (!this.#resuming.has(key)) {
+      if ((by === "wake" || (by === "first" && primaryFence)) && !this.#resuming.has(key)) {
         this.#resuming.add(key);
         void this.#resumeClick(key, paseo).finally(() => this.#resuming.delete(key));
       }
       if (!primaryFence) continue;
       if (this.#serving(swarmId).length) continue;
       try {
-        if (await this.#resumeSwitch(key, paseo).catch(() => false)) continue;
+        if (await this.#resumeSwitch(key, paseo, by === "missing").catch(() => false)) continue;
         await this.#withFence({ key }, paseo, "serve", async trusted => this.#serve(trusted, key, paseo));
         this.#refused.delete(key);
       } catch (error) {
@@ -990,6 +1046,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     } finally {
       this.#held.delete(swarmId);
       this.#nextStart = 0;
+      this.#retryLater();
     }
   }
 
@@ -1036,17 +1093,20 @@ export class PrimaryRuntime implements SwitchedSwarms {
    * Go on with a switch or a hand-back that a restart left open, or end it. Nothing that may have begun does that by itself.
    * This also accepts what another Operator, or a downgrade in the terminal, has changed.
    */
-  async continueSwitch(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult | HandbackResult> {
+  async continueSwitch(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult | HandbackResult | undefined> {
     if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
     return this.resumeRun(key, paseo, action);
   }
 
-  private async resumeRun(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult | HandbackResult> {
-    const located = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
+  /** Undefined: the run had ended by itself before the user's click arrived, so nothing was left to do. */
+  private async resumeRun(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult | HandbackResult | undefined> {
+    const located = await this.#located(paseo, rows => rows.find(row => row.key === key && !row.retired));
     if (!located) throw new PrimaryUnavailable("fence_missing");
+    if (!located.row.primaryFence) return;
     const cancelled = action === "cancel";
     return this.#keptRun(key, paseo, cancelled, async run => {
       let connected = false;
+      const before = await located.fence.inspect().catch(() => undefined);
       const open = await this.runTransition("handback", { key }, paseo, (planner, connection, _drain, { fence }) => {
         connected = true;
         return settleAuthority({ fence, planner, connection }, this.cutoverHost(paseo));
@@ -1058,6 +1118,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       if (open === "offline") return this.#finishOffline(run, key, paseo);
       if (!open) throw new PrimaryUnavailable("fence_missing");
       const still = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
+      if (still && before?.phase === "stable" && before.revision === open.revision && before.mode === "kernel_primary" && !before.release) return;
       // The switch of another Operator never committed, so it has ended already.
       if (!still || (open.phase === "stable" && open.mode === "kernel_primary" && !open.release)) {
         run.to = still ? "native" : "kernel";
@@ -1107,11 +1168,11 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   /** A run that the panel shows, with its result or why it did not finish. */
-  #keptRun<T extends SwitchResult | HandbackResult>(key: string, paseo: Api, cancelled: boolean, work: (run: ActiveSwitch) => Promise<T>) {
+  #keptRun<T extends SwitchResult | HandbackResult | undefined>(key: string, paseo: Api, cancelled: boolean, work: (run: ActiveSwitch) => Promise<T>) {
     return this.#oneRun(key, paseo, cancelled, async run => {
       const result = await work(run);
       this.#failed.delete(key);
-      await this.#keepResult(key, run.to ?? (result.state === "switched" ? "kernel" : "native"), result);
+      if (result) await this.#keepResult(key, run.to ?? (result.state === "switched" ? "kernel" : "native"), result);
       return result;
     });
   }
@@ -1139,6 +1200,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       end();
       // Delivery starts at once after a switch. One that is still open waits for its turn, like after any failure.
       if (!this.#stopped) void this.serveSwitched(paseo);
+      this.#retryLater();
     }
   }
 
@@ -1207,17 +1269,23 @@ export class PrimaryRuntime implements SwitchedSwarms {
   /**
    * Continue a switch or a hand-back that a lost connection left open. After a restart, this only continues one that certainly
    * never began, for the rest of its time limit, and one that the kernel has committed. Every other one waits for the user.
+   * True: something is open. With `decided`, this continues only what the kernel has committed, and otherwise changes nothing.
    */
-  async #resumeSwitch(key: string, paseo: Api) {
+  async #resumeSwitch(key: string, paseo: Api, decided = false) {
     const located = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
     if (!located || this.#runs.has(key)) return false;
     const { fence, row } = located;
     const record = await fence.inspect();
     const back = handsBack(record);
+    this.#open.delete(key);
     if (record.phase === "stable" && record.mode === "kernel_primary") return false;
+    const maybe = mayBeDecided(record);
+    if (!maybe) this.#open.add(key);
+    const committed = async () => maybe && await this.#committed(key, paseo);
+    if (decided && (!await committed() || this.#runs.has(key) || this.#launching.has(key))) return true;
     const name = `switch:${key}`, what = back ? "hand-back to Paseo" : "switch to the kernel";
-    if (!this.#started.has(key) && "plan" in record && record.phase !== "requested" &&
-        (record.phase !== "blocking" || await fence.beginSent(record.plan.operationId)) && !await this.#committed(key, paseo)) {
+    if (!decided && !this.#started.has(key) && "plan" in record && record.phase !== "requested" &&
+        (record.phase !== "blocking" || await fence.beginSent(record.plan.operationId)) && !await committed()) {
       if (this.#refused.get(name) !== "waiting") this.log(`Swarm ${fence.scope.swarmId}: a restart interrupted the ${what}. It waits for the user.`);
       this.#refused.set(name, "waiting");
       return true;
@@ -1236,10 +1304,23 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return true;
   }
 
-  /** Whether the kernel says now that exactly the open operation has committed. Then nothing is left for the user to choose. */
+  /**
+   * Whether the kernel says now that exactly the open operation has committed. Then nothing is left for the user to choose.
+   * This only reads, here and in the kernel: without that proof, nothing may be written, not even a worker number.
+   */
   async #committed(key: string, paseo: Api) {
-    return this.#withFence({ key }, paseo, "stop", async ({ connection, fence }) =>
-      switchOutcome(await modeOf(connection, fence.scope.swarmId), await fence.inspect())?.kind === "committed").catch(() => false);
+    try {
+      const trusted = await this.#trustedFence({ key }, paseo, "stop");
+      if (!trusted) return false;
+      const { fence } = trusted, client = await this.#client("operator", trusted, paseo);
+      try {
+        const connection = await openAs("operator", client);
+        if (connection.session.version !== "0.3" || connection.session.nodeId !== fence.scope.nodeId) return false;
+        const authority = await modeOf(connection, fence.scope.swarmId), record = await fence.inspect();
+        // This host has settled a stable record already, so the kernel only has to agree with it.
+        return switchOutcome(authority, record)?.kind === (record.phase === "stable" ? "unchanged" : "committed");
+      } finally { client.close(); }
+    } catch { return false; }
   }
 
   /** Address the enrolment by key because its Workspace may no longer exist. Nothing calls this before activation. */
@@ -1303,8 +1384,11 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   async #witness() {
+    if (!this.#control) this.#known = [];
     if (!this.#paseo || !this.#control) return this.#snapshot;
-    return this.#snapshot = await this.#control.refresh(this.#paseo, { readOnly: true });
+    this.#snapshot = await this.#control.refresh(this.#paseo, { readOnly: true });
+    if (this.#snapshot.state !== "unavailable") this.#known = this.#snapshot.state === "ready" ? this.#snapshot.index.enrolments : [];
+    return this.#snapshot;
   }
 
   /** Find the protected row, or the unprotected row that a cutover may protect. */

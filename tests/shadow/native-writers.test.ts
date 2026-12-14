@@ -9,6 +9,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import contribute from "../../index.server";
 import { projectMigrationStore } from "../../server/generated-layer";
 import { fetchGitSnapshot, readGitSnapshot } from "../../server/git-source";
+import { PrimaryRuntime } from "../../server/primary/runtime";
 import { ControlStore, type Enrolment } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
 import { serializeTeamConfig } from "../../server/team-config";
@@ -87,6 +88,8 @@ const hooksReviewed: Record<string, string> = {
   "agent.turn.after": "runs the guarded delayed reload and outbox (native-guard.test.ts)",
   "agent.archive.after": "runs the guarded outbox (native-guard.test.ts)",
 };
+
+const unusable = new Proxy({}, { get() { throw new Error("This call must not reach Paseo."); } });
 
 async function tree(root: string) {
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
@@ -266,6 +269,24 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     const sources = (await readdir(server, { recursive: true })).filter(name => name.endsWith(".ts"));
     const defined = await Promise.all(sources.map(async name => (await readFile(join(server, name), "utf8")).split("defineAgentTool(").length - 1));
     expect(defined.reduce((sum, count) => sum + count, 0)).toBe(classified.length);
+  });
+
+  it("reports every call of an RPC, hook or agent tool, so that the delivery of switched Swarms can start", async () => {
+    const x = await setup();
+    const { agentId } = await x.call("research.steward.start", { workspaceId: "wks", launch: { provider: "test", model: "m" } });
+    const entries: [string, (input: unknown) => unknown][] = [...[...x.leadTools, ...await x.tools(agentId)],
+      ...[...x.rpcs].map(([name, { handler }]) => [name, (input: unknown) => handler(input as never, { paseo: unusable } as never)] as [string, (input: unknown) => unknown]),
+      ...[...x.hooks].map(([name, handler]) => [name, (input: unknown) => handler(input as never, { paseo: unusable } as never)] as [string, (input: unknown) => unknown])];
+    expect(entries.length).toBeGreaterThan(60);
+    const called = vi.spyOn(PrimaryRuntime.prototype, "called"), silent: string[] = [];
+    onTestFinished(() => called.mockRestore());
+    for (const [name, call] of entries) {
+      called.mockClear();
+      // None of these calls can do its work. Only that it was made counts.
+      await Promise.resolve().then(() => call({ request: { tools: [] }, agent: {} })).catch(() => {});
+      if (!called.mock.calls.length) silent.push(name);
+    }
+    expect(silent).toEqual([]);
   });
 
   it.each(guardedReads)("%s answers again after the swarm is no longer protected", async name => {

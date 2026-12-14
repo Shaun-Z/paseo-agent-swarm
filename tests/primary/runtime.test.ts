@@ -15,6 +15,7 @@ import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { approveHandback, finishOffline, handBack, settleAuthority } from "../../server/primary/handback-run";
 import type { RunCommand } from "../../server/primary/offline-kernel";
+import { ManagedPrimary } from "../../server/primary/managed";
 import { checkDigest } from "../../server/primary/panel";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { SessionReloads } from "../../server/primary/session-reload";
@@ -28,6 +29,7 @@ import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 import { fakeKernel, signedHello } from "../kernel-client/fake-kernel";
 import type { Hello } from "../../server/kernel-client/handshake";
+import { panelView } from "../../client/kernel-texts";
 import { behaviourDifferences, kernelStateRpc, primarySettingNames } from "../../shared/kernel-rpc";
 import { fixtureDefinition } from "./enrolment-fixture";
 
@@ -137,6 +139,36 @@ async function fixture(mode: "off" | "shadow" | "primary", options: { fence?: bo
   }
   return { f, paths, home, values, storage, runtime, open, request, session, authority, fence, store, key };
 }
+
+/** The timer that waits for a missing loop. Every other timer is real. */
+function retryTimer() {
+  const real = globalThis.setTimeout, waiting: { run(): void; cleared: boolean }[] = [];
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms !== 30_000) return real(work, ms, ...rest as []);
+    const timer = { run: work, cleared: false };
+    waiting.push(timer);
+    return timer;
+  }) as never);
+  const clear = globalThis.clearTimeout;
+  vi.spyOn(globalThis, "clearTimeout").mockImplementation((timer => {
+    const own = waiting.find(item => item === timer as unknown);
+    if (own) own.cleared = true; else clear(timer);
+  }) as typeof clearTimeout);
+  return waiting;
+}
+/** Moves this process's clock forward. Every running wait keeps its real time. */
+function clock() {
+  const now = Date.now;
+  let ahead = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+  return (ms: number) => { ahead += ms; };
+}
+/** Everything that the plugin keeps on this host, to show that nothing was written. */
+async function kept(directory: string) {
+  const names = (await readdir(directory, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
+  return Object.fromEntries(await Promise.all(names.sort().map(async name => [name, hash(await readFile(name, "utf8"))])));
+}
+const settled = () => new Promise(resolve => setImmediate(resolve)).then(() => new Promise(resolve => setTimeout(resolve, 50)));
 
 describe("Reset authority preflight", { timeout: 15_000 }, () => {
   it("keeps a healthy protected route closed before it resolves a native target or reads Driver credentials", async () => {
@@ -1045,6 +1077,125 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       expect(x.request.mock.calls.slice(before).filter(([method]) => method !== "swarm.mode.get")).toEqual([]);
     });
 
+    it("finishes a committed switch with the first call after a restart, also if the app only reads the panel", async () => {
+      const x = await committing();
+      x.commit();
+      run.mockResolvedValue({ state: "switched", messages: [] });
+      x.route()["startMissing"](x.paseo);
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+    });
+
+    it("offers to finish a committed switch while the kernel is away, and finishes it once when it answers", async () => {
+      const x = await committing(), timers = retryTimer();
+      x.commit();
+      const away = new KernelClientError("kernel_unavailable", "fixture outage");
+      const answer = x.open.getMockImplementation()!;
+      x.open.mockRejectedValue(away);
+      const route = x.route(), advance = clock();
+      route["startMissing"](x.paseo);
+      await until(() => expect(x.lines).toContain(x.waiting));
+      await until(() => expect(timers).toHaveLength(1));
+      const files = await kept(x.paths.control);
+      advance(30_000);
+      timers[0]!.run();
+      await until(() => expect(timers).toHaveLength(2));
+      expect(run).not.toHaveBeenCalled();
+      expect(await kept(x.paths.control)).toEqual(files);
+      const state = await route["readState"]("wks", x.paseo);
+      expect(state).toMatchObject({ charge: "closed", run: { to: "kernel", running: false, committed: true } });
+      expect(state).not.toHaveProperty("failed");
+      expect(panelView(state)).toMatchObject({ state: "committed", primary: "finishSwitch" });
+
+      x.open.mockImplementation(answer);
+      let finish = () => {};
+      run.mockImplementation(() => new Promise(resolve => { finish = () => resolve({ state: "switched", messages: [] }); }));
+      advance(30_000);
+      timers[1]!.run();
+      await until(() => expect(run).toHaveBeenCalledOnce());
+      expect(run.mock.calls[0]![0]).toMatchObject({ resume: true });
+      // Neither a click nor a call starts a second one.
+      expect(await route["runAction"]({ workspaceId: "wks", action: "continue" }, x.paseo)).toEqual({ state: "refused", reason: "transition_in_progress" });
+      advance(6_000);
+      route["startMissing"](x.paseo);
+      await settled();
+      expect(run).toHaveBeenCalledOnce();
+      finish();
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted switch to the kernel was finished`));
+    });
+
+    it.each<[string, (x: Awaited<ReturnType<typeof committing>>) => void]>([
+      ["nothing has committed", () => {}],
+      ["another operation has committed", x => x.commit({ operation_id: "switch:other" })],
+      ["another transition has committed", x => x.commit({ transition_id: `trn_${"1".repeat(26)}` })],
+      ["a transition is open", x => { x.commit(); Object.assign(x.authority.record, { transition: {} }); }],
+      ["a downgrade came after it", x => {
+        x.commit();
+        Object.assign(x.authority.record, { authority: "native", mode_revision: 2 });
+        Object.assign(x.authority, { last_handback: { handback_id: `hbk_${suffix}`, handback_digest: `sha256:${hash("h")}` } });
+      }],
+    ])("changes nothing by calls and its timer if %s", async (_label, change) => {
+      const x = await committing(), timers = retryTimer();
+      change(x);
+      const route = x.route(), advance = clock();
+      route["startMissing"](x.paseo);
+      await until(() => expect(x.lines).toContain(x.waiting));
+      const lines = x.lines.length, shown = await route["readState"]("wks", x.paseo), before = x.request.mock.calls.length, files = await kept(x.paths.control);
+      for (let index = 0; index < 3; index++) {
+        advance(30_000);
+        if (index % 2) route["startMissing"](x.paseo); else timers.at(-1)!.run();
+        await settled();
+      }
+      const asked = x.request.mock.calls.slice(before).map(([method]) => method);
+      expect(asked.length).toBeGreaterThanOrEqual(3);
+      expect(new Set(asked)).toEqual(new Set(["swarm.mode.get"]));
+      expect(run).not.toHaveBeenCalled();
+      expect(await kept(x.paths.control)).toEqual(files);
+      expect(x.lines).toHaveLength(lines);
+      expect(await route["readState"]("wks", x.paseo)).toEqual(shown);
+    });
+
+    it.each([true, false])("never goes on by a call or its timer with a switch that this host did not ask to commit (begin sent: %s)", async begun => {
+      const x = await transitionFixture("shadow"), timers = retryTimer();
+      const route = x.route();
+      // The first call may go on with one that certainly never began, so it comes before that.
+      route["startMissing"](x.paseo);
+      await settled();
+      await planned(x, begun);
+      // The kernel's record alone must not be enough.
+      Object.assign(x.authority.record, { authority: "kernel", mode_revision: 1, placement: { project_ref: "prj_1", workspace_ref: "wks" } });
+      Object.assign(x.authority, { last_transition: { transition_id: `trn_${"0".repeat(26)}`, operation_id: "switch:fixture", phase: "committed" } });
+      expect(await route["readState"]("wks", x.paseo)).toMatchObject({ charge: "closed", run: { committed: false } });
+      const advance = clock(), files = await kept(x.paths.control);
+      x.open.mockClear();
+      // The one that planned it was another process.
+      timers.length = 0;
+      for (let index = 0; index < 3; index++) {
+        advance(30_000);
+        route["startMissing"](x.paseo);
+        await settled();
+      }
+      expect(run).not.toHaveBeenCalled();
+      expect(x.open).not.toHaveBeenCalled();
+      expect(await kept(x.paths.control)).toEqual(files);
+      expect(timers).toEqual([]);
+    });
+
+    it("does nothing for a click that arrives after the switch has finished by itself", async () => {
+      const x = await transitionFixture("primary");
+      vi.mocked(settleAuthority).mockImplementation(({ fence }) => fence.read());
+      const route = x.route();
+      const before = await route["readState"]("wks", x.paseo);
+      expect(await route["runAction"]({ workspaceId: "wks", action: "continue" }, x.paseo)).toEqual({ state: "started" });
+      await until(async () => {
+        expect(settleAuthority).toHaveBeenCalledOnce();
+        const state = await route["readState"]("wks", x.paseo);
+        expect(state).not.toHaveProperty("run");
+        expect(state).not.toHaveProperty("failed");
+        expect(state.last).toEqual(before.last);
+      });
+      expect(run).not.toHaveBeenCalled();
+    });
+
     it("says once why an interrupted switch is still open", async () => {
       const x = await transitionFixture("shadow");
       await x.route()["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, async () => {});
@@ -1187,6 +1338,46 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await x.route()["serveSwitched"](x.paseo);
       await until(() => expect(x.lines).toContain(ours ? `Swarm ${swarmId}: an interrupted hand-back to Paseo was finished` : waiting));
       if (!ours) expect(run).not.toHaveBeenCalled();
+    });
+
+    it.each(["committed", "settled on this host"])("is finished by the timer if it has %s and the kernel was away at the first call", async state => {
+      const x = await planned(true), timers = retryTimer();
+      const digest = `sha256:${hash("plan")}`, transitionId = `trn_${"0".repeat(26)}`;
+      await x.route()["runTransition"]("handback", { key: x.key }, x.paseo, async (_planner, _connection, _drain, { fence }) => {
+        const { revision } = await fence.read();
+        await fence.advance(revision, { phase: "settling", settlement: { manifestDigest: digest, quiescenceProof: digest, dispositions: [] } });
+        await fence.advance(revision + 1, { phase: "awaiting_receipt", commitRequest: { transitionId, paramsDigest: digest } });
+      });
+      Object.assign(x.authority.record, { authority: "native", mode_revision: 2 });
+      Object.assign(x.authority, { last_transition: { transition_id: transitionId, operation_id: "handback:fixture", phase: "committed" } });
+      run.mockResolvedValue({ state: "returned" });
+      const answer = x.open.getMockImplementation()!;
+      x.open.mockRejectedValue(new KernelClientError("kernel_unavailable", "fixture outage"));
+      const route = x.route(), advance = clock();
+      if (state === "committed") {
+        route["startMissing"](x.paseo);
+        await until(() => expect(x.lines).toContain(waiting));
+      } else {
+        const { scope, revision, revisions } = await x.fence!.read();
+        vi.spyOn(FenceStore.prototype, "inspect").mockResolvedValue({ scope, revision, phase: "stable", mode: "shadow",
+          revisions: { ...revisions, mode: 2 }, release: { operationId: "release" } } as never);
+        // A wake would go on with it at once, and so does the first call.
+        route["startMissing"](x.paseo);
+      }
+      await until(() => expect(timers.length).toBeGreaterThan(0));
+      await settled();
+      expect(run).not.toHaveBeenCalled();
+      x.open.mockImplementation(answer);
+      advance(30_000);
+      timers.at(-1)!.run();
+      await until(() => expect(x.lines).toContain(`Swarm ${swarmId}: an interrupted hand-back to Paseo was finished`));
+      expect(approve).not.toHaveBeenCalled();
+    });
+
+    it("does nothing for a click that arrives after the hand-back has finished by itself", async () => {
+      const x = await transitionFixture("shadow");
+      await expect(x.route()["resumeRun"](x.key, x.paseo, "continue")).resolves.toBeUndefined();
+      expect(x.open).not.toHaveBeenCalled();
     });
 
     it("gives the commands for the terminal without asking the kernel", async () => {
@@ -1375,7 +1566,7 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     it("runs neither direction when nothing is open any more", async () => {
       const x = await transitionFixture("primary");
       settle.mockImplementation(({ fence }) => fence.read());
-      await expect(x.route()["resumeRun"](x.key, x.paseo, "continue")).resolves.toEqual({ state: "cancelled", reason: "not_committed" });
+      await expect(x.route()["resumeRun"](x.key, x.paseo, "continue")).resolves.toBeUndefined();
       expect(run).not.toHaveBeenCalled();
     });
   });
@@ -1535,7 +1726,8 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     const pass = () => route["serveSwitched"](paseo);
     /** Past the limit that keeps frequent turns from reading the host records each time. */
     const later = () => { ahead += 6_000; return pass(); };
-    return { ...x, paseo, route, lines, start, stop, pass, later };
+    const advance = (ms: number) => { ahead += ms; };
+    return { ...x, paseo, route, lines, start, stop, pass, later, advance };
   }
 
   it("starts one loop for a switched Swarm, and none after the plugin stops", async () => {
@@ -1552,6 +1744,152 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     await x.later();
     expect(x.start).toHaveBeenCalledOnce();
     expect(x.f.sends).toEqual([]);
+  });
+
+  it("starts missing loops with any call, once for many calls at the same time, and leaves a running loop alone", async () => {
+    const x = await loopFixture(), timers = retryTimer(), refresh = vi.spyOn(ControlStore.prototype, "refresh"), wake = vi.spyOn(ManagedPrimary.prototype, "wake");
+    for (let index = 0; index < 20; index++) x.route["startMissing"](x.paseo);
+    await until(() => expect(x.start).toHaveBeenCalledOnce());
+    await settled();
+    const reads = refresh.mock.calls.length;
+    for (let index = 0; index < 20; index++) {
+      x.advance(6_000);
+      x.route["startMissing"](x.paseo);
+    }
+    await settled();
+    expect(x.start).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledTimes(reads);
+    expect(wake).not.toHaveBeenCalled();
+    expect(timers).toEqual([]);
+  });
+
+  it("tries again by its own timer until the kernel answers, without another call", async () => {
+    const x = await loopFixture(), timers = retryTimer();
+    const refuse = () => x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+    refuse();
+    x.route["startMissing"](x.paseo);
+    await until(() => expect(timers).toHaveLength(1));
+    // Further calls try too, and do not postpone it.
+    refuse();
+    x.advance(6_000);
+    x.route["startMissing"](x.paseo);
+    await settled();
+    expect(x.open).toHaveBeenCalledTimes(2);
+    expect(timers).toHaveLength(1);
+    refuse();
+    x.advance(30_000);
+    timers[0]!.run();
+    await until(() => expect(timers).toHaveLength(2));
+    expect(x.start).not.toHaveBeenCalled();
+    x.advance(30_000);
+    timers[1]!.run();
+    await until(() => expect(x.start).toHaveBeenCalledOnce());
+    await settled();
+    expect(timers).toHaveLength(2);
+    expect(x.lines.filter(line => line.includes("not started"))).toEqual([`Swarm ${swarmId}: kernel delivery not started (kernel_unavailable)`]);
+  });
+
+  it("does not hold up a wake by an attempt of a call", async () => {
+    const x = await loopFixture();
+    retryTimer();
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+      x.route["startMissing"](x.paseo);
+      await settled();
+      x.route["startMissing"](x.paseo);
+      await settled();
+      expect(x.open).toHaveBeenCalledTimes(attempt);
+      if (attempt === 1) x.advance(6_000);
+    }
+    await x.pass();
+    expect(x.start).toHaveBeenCalledOnce();
+  });
+
+  it("gives up its timer when another call starts the loop, and when the plugin stops", async () => {
+    for (const end of ["call", "stop"] as const) {
+      const x = await loopFixture(), timers = retryTimer();
+      x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+      x.route["startMissing"](x.paseo);
+      await until(() => expect(timers).toHaveLength(1));
+      if (end === "stop") await x.route.stop();
+      else {
+        x.advance(6_000);
+        x.route["startMissing"](x.paseo);
+        await until(() => expect(x.start).toHaveBeenCalledOnce());
+      }
+      await until(() => expect(timers[0]!.cleared).toBe(true));
+      expect(timers).toHaveLength(1);
+      x.start.mockClear();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(["shadow", "off"] as const)("reads the host's records once and does nothing else for a host without a switched Swarm (%s)", async mode => {
+    const x = await fixture(mode, { configured: true }), timers = retryTimer();
+    const settings = vi.fn(async () => ({ status: "ready" as const, revision: "1", values: x.values }));
+    const route = new PrimaryRuntime({ read: settings }, x.paths, x.storage);
+    cleanups.push(() => route.stop());
+    let ahead = 0;
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+    let used = 0;
+    const paseo = new Proxy(x.f.ctx.paseo, { get: (target, name) => { used++; return Reflect.get(target, name); } });
+    const refresh = vi.spyOn(ControlStore.prototype, "refresh");
+    const counts = () => [refresh.mock.calls.length, settings.mock.calls.length, used, timers.length];
+    route["startMissing"](paseo);
+    await settled();
+    const first = counts();
+    expect(first[0]).toBe(1);
+    expect(first[3]).toBe(0);
+    for (let index = 0; index < 50; index++) {
+      ahead += 6_000;
+      route["startMissing"](paseo);
+    }
+    await settled();
+    expect(counts()).toEqual(first);
+    expect(x.open).not.toHaveBeenCalled();
+  });
+
+  it.each(["before the first call", "while a timer runs"])("neither continues an open switch nor waits for it, if it opened %s", async when => {
+    const x = await loopFixture(), timers = retryTimer(), early = when === "while a timer runs";
+    if (early) {
+      x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+      x.route["startMissing"](x.paseo);
+      await until(() => expect(timers).toHaveLength(1));
+    }
+    const record = await x.fence!.read(), digest = `sha256:${hash("plan")}`;
+    await x.fence!.advance(record.revision, { phase: "requested", operatorId: `op_${suffix}`, plan: { operationId: randomUUID(), paramsDigest: digest,
+      target: "shadow", expected: record.revisions, approvalExpiresAt: Date.now() + 60_000, policyDigest: digest, lineageDigest: digest, differencesDigest: digest } });
+    const run = vi.spyOn(x.route as unknown as { runHandback(): Promise<unknown> }, "runHandback").mockResolvedValue({ state: "returned" });
+    // The first pass after a plugin start may continue what certainly never began, as any wake does. Everything after it only starts loops.
+    if (early) {
+      x.advance(30_000);
+      timers[0]!.run();
+      await settled();
+    } else await x.pass();
+    const before = early ? 0 : run.mock.calls.length;
+    for (let index = 0; index < 5; index++) {
+      x.advance(30_000);
+      x.route["startMissing"](x.paseo);
+      await settled();
+    }
+    expect(run).toHaveBeenCalledTimes(before);
+    expect(x.start).not.toHaveBeenCalled();
+    expect(timers).toHaveLength(early ? 1 : 0);
+  });
+
+  it("does nothing before activation, and does not even read the host's records once", async () => {
+    const x = await loopFixture(), timers = retryTimer(), refresh = vi.spyOn(ControlStore.prototype, "refresh");
+    const paseo = new Proxy({}, { get() { throw new Error("Nothing may use Paseo before activation."); } }) as typeof x.paseo;
+    for (let index = 0; index < 5; index++) {
+      x.advance(30_000);
+      x.route.called(paseo);
+    }
+    await settled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(x.open).not.toHaveBeenCalled();
+    expect(timers).toEqual([]);
+    expect(x.start).not.toHaveBeenCalled();
   });
 
   it("takes a session off the reload list when it opens, and reads nothing before activation", async () => {
