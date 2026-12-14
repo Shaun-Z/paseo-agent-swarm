@@ -679,16 +679,19 @@ describe("frozen settlement lane", { timeout: 15_000 }, () => {
     await expect(first).rejects.toThrow("not been fenced");
     expect(native.execute).toHaveBeenCalledTimes(1);
     // The new worker does not keep givenUp: b-out waits for its recipient until the cutoff and is listed as abandoned.
-    native.lookup.mockResolvedValue({ state: "waiting", evidence: "outbox_not_sent" });
+    native.lookup.mockResolvedValue({ state: "accepted", evidence: "native" });
     native.execute.mockImplementation(async ({ item_ref }) => item_ref === "b-out"
       ? { state: "waiting", evidence: "recipient_unavailable", held: true }
       : { state: "accepted", evidence: "native" });
-    const ticking = setInterval(() => x.clock.set({ monotonicMs: x.clock.clock.sample().monotonicMs + 1_000 }), 5);
-    try {
-      const resumed = lane.drain(x.connection, native, fenced);
-      await vi.waitFor(async () => expect((await lane.list(x.connection, "abandoned")).unresolved).toBe(1));
-      await expect(resumed).resolves.toEqual({ complete: true, count: 2 });
-    } finally { clearInterval(ticking); }
+    const wait = vi.spyOn(x.clock.clock, "wait");
+    const resumed = lane.drain(x.connection, native, fenced);
+    // The clock stays still until the restarted worker has tried b-out and is waiting to retry it.
+    await vi.waitFor(() => expect(wait).toHaveBeenCalledWith(1_000, expect.any(AbortSignal)));
+    expect(native.execute).toHaveBeenCalledTimes(2);
+    expect(native.execute.mock.calls[1]?.[0].item_ref).toBe("b-out");
+    expect((await lane.list(x.connection, "abandoned")).unresolved).toBe(1);
+    x.clock.set({ monotonicMs: 60_100 });
+    await expect(resumed).resolves.toEqual({ complete: true, count: 2 });
     expect((await lane.list(x.connection, "abandoned")).rows).toMatchObject([
       { item_ref: "b-out", reason: "deadline", evidence: "recipient_unavailable" }]);
   });
