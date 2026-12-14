@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { parse } from "yaml";
+import { KernelClient, KernelClientError } from "../../server/kernel-client";
 import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
 import { FenceStore } from "../../server/primary/fence-store";
 import { PrimaryRuntime } from "../../server/primary/runtime";
@@ -378,6 +379,139 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await expect(x.send("After it was finished")).resolves.toMatchObject({ structuredContent: { seq: 1 } });
     await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 20_000, interval: 100 });
   }, 240_000);
+
+  it.each(["kernel", "native"] as const)("finishes a committed move to %s after a restart and one call while the kernel is away", async target => {
+    const x = await plugin();
+    const workspace = { workspaceId };
+    const switchThere = () => x.runtime["runSwitch"](workspace, x.paseo, {});
+    if (target === "native") {
+      const there = switchThere();
+      await Promise.race([x.approveRun(), there]);
+      await expect(there).resolves.toMatchObject({ state: "switched" });
+      await vi.waitFor(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"),
+        { timeout: 20_000, interval: 100 });
+    }
+
+    let stopping: Promise<void> | undefined;
+    let committed = 0;
+    const open = KernelClient.prototype.openV03;
+    const lostReply = vi.spyOn(KernelClient.prototype, "openV03").mockImplementation(async function (this: KernelClient) {
+      const connection = await open.call(this);
+      const { request } = connection;
+      connection.request = async (method, params) => {
+        const reply = await request(method, params);
+        if (method !== "swarm.mode.commit") return reply;
+        committed++;
+        stopping = x.runtime.stop();
+        throw new KernelClientError("kernel_unavailable", "The fixture lost the commit reply.");
+      };
+      return connection;
+    });
+    try {
+      const move = target === "kernel" ? switchThere() : x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+      const failed = expect(move).rejects.toMatchObject({ reason: "kernel_unavailable" });
+      await Promise.race([x.approveRun(), failed]);
+      await failed;
+      expect(committed).toBe(1);
+      expect(stopping).toBeDefined();
+      await stopping;
+    } finally {
+      lostReply.mockRestore();
+    }
+
+    const directory = (await readdir(x.paths.control)).find(name => name.startsWith("fence-"));
+    expect(directory).toBeDefined();
+    const checkpoint = join(x.paths.control, directory!, "current.json");
+    const record = async () => JSON.parse(await readFile(checkpoint, "utf8")).record;
+    const waiting = await record();
+    expect(waiting.phase).toBe("awaiting_receipt");
+    await x.kernel.stop();
+
+    const restarted = x.start(), logStart = x.lines.length;
+    restarted["startMissing"](x.paseo);
+    await vi.waitFor(() => expect(x.lines.slice(logStart)).toContainEqual(expect.stringContaining("It waits for the user.")),
+      { timeout: 10_000, interval: 50 });
+    await expect(record()).resolves.toEqual(waiting);
+    await x.kernel.start();
+
+    // Read only the checkpoint and diagnostic log while the timer finishes.
+    const back = Date.now();
+    const mode = target === "kernel" ? "kernel_primary" : "shadow";
+    await vi.waitFor(async () => {
+      expect(await record()).toMatchObject({ phase: "stable", mode });
+      expect(x.lines.slice(logStart)).toContainEqual(expect.stringMatching(/an interrupted .* was finished/));
+    }, { timeout: 36_000, interval: 100 });
+    expect(Date.now() - back).toBeLessThan(35_000);
+    x.use(restarted);
+    await expect(x.send("After the recovered commit")).resolves.toMatchObject({ structuredContent: { seq: 1 } });
+    await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 20_000, interval: 100 });
+  }, 180_000);
+
+  it("waits for the same Operator approval on the first call and does not begin after the original limit", async () => {
+    const x = await plugin();
+    const wait = { timeout: 60_000, interval: 50 };
+    const approving = async (runtime: PrimaryRuntime) => vi.waitFor(() => {
+      const step = runtime.switchStep(x.key);
+      if (step?.step !== "approving") throw new Error("No switch approval waits.");
+      return step;
+    }, wait);
+
+    const outcomes: string[] = [];
+    const open = KernelClient.prototype.openV03;
+    const spy = vi.spyOn(KernelClient.prototype, "openV03").mockImplementation(async function (this: KernelClient) {
+      const connection = await open.call(this);
+      const { request } = connection;
+      connection.request = async (method, params) => {
+        if (method !== "swarm.mode.begin") return request(method, params);
+        try {
+          const answer = await request(method, params);
+          outcomes.push("accepted");
+          return answer;
+        } catch (error) {
+          outcomes.push(error instanceof KernelClientError ? error.reason ?? error.code : "failed");
+          throw error;
+        }
+      };
+      return connection;
+    });
+    try {
+      const first = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+      const stopped = expect(first).rejects.toThrow();
+      const initial = await approving(x.runtime);
+      expect(outcomes).toEqual(["approval_required"]);
+      await x.runtime.stop();
+      await stopped;
+
+      const directory = (await readdir(x.paths.control)).find(name => name.startsWith("fence-"));
+      expect(directory).toBeDefined();
+      const fence = join(x.paths.control, directory!);
+      const savedPlan = () => readFile(join(fence, "switch-run.json"), "utf8").then(JSON.parse);
+      const original = await savedPlan();
+      const next = x.start();
+      for (let index = 0; index < 20; index++) next["startMissing"](x.paseo);
+      const resumed = await approving(next);
+      expect(resumed.expiresAt).toBeLessThanOrEqual(initial.expiresAt);
+      expect(await savedPlan()).toEqual(original);
+      expect(outcomes).toEqual(["approval_required", "approval_required"]);
+      await next.stop();
+
+      const realNow = Date.now, elapsedAt = original.approveBefore + 1;
+      const time = vi.spyOn(Date, "now").mockImplementation(() => Math.max(realNow(), elapsedAt));
+      try {
+        const expired = x.start();
+        expired["startMissing"](x.paseo);
+        await vi.waitFor(() => expect(x.lines).toContainEqual(expect.stringContaining("was cancelled (expired)")), wait);
+        expect(await expired["readState"](workspaceId, x.paseo)).toMatchObject({
+          charge: "paseo", last: { to: "kernel", state: "cancelled", reason: "expired" },
+        });
+        expect(outcomes).toEqual(["approval_required", "approval_required"]);
+      } finally {
+        time.mockRestore();
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  }, 180_000);
 
   it("lets the user decide about unclear messages with the kernel and after the hand-back", async () => {
     const x = await plugin();

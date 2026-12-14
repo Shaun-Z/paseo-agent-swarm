@@ -935,6 +935,182 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     });
   });
 
+  describe("automatic checks for an interrupted commit", () => {
+    const digest = `sha256:${hash("verifier-receipt")}`;
+    const transitionId = `trn_${suffix}`;
+    const localPhases = ["requested", "blocking", "settling", "awaiting_receipt"] as const;
+    type Direction = "cutover" | "handback";
+    type Phase = typeof localPhases[number];
+    const outcomes = ["unchanged", "wrong-operation", "wrong-transition", "offline-downgrade", "unavailable"] as const;
+
+    async function saved(direction: Direction, phase: Phase, beginSent = false) {
+      const toKernel = direction === "cutover";
+      const command = vi.fn<RunCommand>(async () => { throw new Error("The automatic probe ran an offline command."); });
+      const x = await transitionFixture(toKernel ? "shadow" : "primary", command);
+      Object.assign(x.authority, { digest });
+      const operationId = `verifier:${direction}`;
+      const fence = await x.route()["runTransition"](direction, toKernel ? { workspaceId: "wks" } : { key: x.key }, x.paseo,
+        async (planner, connection, _drain, { fence: savedFence }) => {
+          const { revisions, revision, mode } = await savedFence.read();
+          const now = Date.now();
+          const plan = { operationId, target: toKernel ? "kernel_primary" as const : "shadow" as const,
+            expected: { ...revisions, control: savedFence.controlRevision() }, approvalExpiresAt: now + 60_000,
+            paramsDigest: digest, policyDigest: digest, lineageDigest: digest, differencesDigest: digest,
+            ...(toKernel && { lastNativeSeq: 0 }) };
+          if (phase === "requested") {
+            await savedFence.advance(revision, { phase: "requested", operatorId: connection.session.principal.id, plan });
+            return savedFence;
+          }
+          await planner.plan(connection, revision, plan, { closedAt: now, deadline: now + 60_000 });
+          expect((await savedFence.read()).mode).toBe(mode);
+          if (beginSent || phase !== "blocking") await savedFence.recordBegin(operationId, "prior-process");
+          if (phase !== "blocking") {
+            const blocked = await savedFence.read();
+            await savedFence.advance(blocked.revision, { phase: "settling", settlement: {
+              manifestDigest: digest, quiescenceProof: digest, dispositions: [],
+            } });
+          }
+          if (phase === "awaiting_receipt") {
+            const settling = await savedFence.read();
+            await savedFence.advance(settling.revision, { phase: "awaiting_receipt", commitRequest: { transitionId, paramsDigest: digest } });
+          }
+          return savedFence;
+        });
+      if (!fence) throw new Error("The fixture did not create a fence.");
+      expect((await fence.read()).phase).toBe(phase);
+      const setAnswer = (outcome: typeof outcomes[number] | "ours") => {
+        if (outcome === "unavailable") {
+          x.open.mockRejectedValue(new KernelClientError("kernel_unavailable", "Fixture outage"));
+          return;
+        }
+        if (outcome === "unchanged") return;
+        const offline = outcome === "offline-downgrade";
+        const authority = !offline && toKernel ? "kernel" : "native";
+        Object.assign(x.authority.record, { authority, mode_revision: x.authority.record.mode_revision + (offline && toKernel ? 2 : 1),
+          placement: { project_ref: "prj_1", workspace_ref: "wks" } });
+        if (offline) Object.assign(x.authority, { last_handback: { handback_id: `hbk_${suffix}`, handback_digest: digest } });
+        if (!offline || toKernel) Object.assign(x.authority, { last_transition: {
+          phase: "committed", operation_id: outcome === "wrong-operation" ? "verifier:other" : operationId,
+          transition_id: outcome === "wrong-transition" ? `trn_${"1".repeat(26)}` : transitionId,
+        } });
+      };
+      return { ...x, fence, setAnswer, command };
+    }
+
+    const snapshot = async (control: string) => {
+      const entries = await readdir(control, { withFileTypes: true, recursive: true });
+      return Promise.all(entries.filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)).sort()
+        .map(async path => [path, createHash("sha256").update(await readFile(path)).digest("hex")] as const));
+    };
+
+    // The first call creates a pass synchronously. Join that pass before examining durable effects.
+    const firstPass = (route: PrimaryRuntime, paseo: Parameters<PrimaryRuntime["called"]>[0]) => {
+      route["startMissing"](paseo);
+      return route["serveSwitched"](paseo);
+    };
+
+    function resumeCalls(route: PrimaryRuntime) {
+      const entry = route as unknown as { runSwitch(): Promise<unknown>; runHandback(): Promise<unknown> };
+      const refused = new EffectsBlocked("verifier_unexpected_resume");
+      return [
+        vi.spyOn(entry, "runSwitch").mockRejectedValue(refused),
+        vi.spyOn(entry, "runHandback").mockRejectedValue(refused),
+      ];
+    }
+
+    describe.each(["cutover", "handback"] as const)("%s", direction => {
+      it.each(["requested", "blocking"] as const)("resumes a never-begun %s run once across simultaneous first calls", async phase => {
+        const x = await saved(direction, phase), route = x.route();
+        const timers = retryTimer(), advance = clock();
+        const [switchRun, handbackRun] = resumeCalls(route);
+        for (let index = 0; index < 20; index++) route["startMissing"](x.paseo);
+        await route["serveSwitched"](x.paseo);
+
+        expect(switchRun).toHaveBeenCalledTimes(direction === "cutover" ? 1 : 0);
+        expect(handbackRun).toHaveBeenCalledTimes(direction === "handback" ? 1 : 0);
+        const chosen = direction === "cutover" ? switchRun : handbackRun;
+        expect(chosen.mock.calls[0]!.at(-1)).toMatchObject({ resume: true });
+
+        advance(30_000);
+        for (let index = 0; index < 20; index++) route["startMissing"](x.paseo);
+        expect(timers).toEqual([]);
+        expect(chosen).toHaveBeenCalledOnce();
+      });
+
+      it.each(["blocking", "settling"] as const)("leaves a run waiting for the user once begin may have been sent (%s)", async phase => {
+        const x = await saved(direction, phase, true), route = x.route();
+        const timers = retryTimer(), advance = clock();
+        const resumes = resumeCalls(route);
+        const before = await snapshot(x.paths.control);
+        x.request.mockClear();
+        await firstPass(route, x.paseo);
+        advance(30_000);
+        route["startMissing"](x.paseo);
+
+        for (const resume of resumes) expect(resume).not.toHaveBeenCalled();
+        expect(vi.mocked(approveHandback)).not.toHaveBeenCalled();
+        expect(vi.mocked(handBack)).not.toHaveBeenCalled();
+        expect(x.command).not.toHaveBeenCalled();
+        expect(x.request.mock.calls.filter(([method]) => method.startsWith("swarm.mode."))).toEqual([]);
+        expect(await snapshot(x.paths.control)).toEqual(before);
+        expect(timers).toEqual([]);
+      });
+
+      it("finishes an exact commit once when a user clicks during the timer's finish", async () => {
+        const x = await saved(direction, "awaiting_receipt"), route = x.route();
+        const timers: (() => void)[] = [], set = globalThis.setTimeout;
+        vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+          if (delay !== 30_000) return set(callback, delay, ...args as []);
+          timers.push(callback);
+          return { unref() {} };
+        }) as never);
+        const now = Date.now;
+        let advance = 0;
+        vi.spyOn(Date, "now").mockImplementation(() => now() + advance);
+        x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "Fixture outage"));
+        const finish = vi.fn();
+        let letFinish!: () => void;
+        const finishing = new Promise<void>(resolve => { letFinish = resolve; });
+        const result = async () => { finish(); await finishing; };
+        const cutover = vi.mocked(switchToKernel), handback = vi.mocked(handBack);
+        cutover.mockImplementation(async () => { await result(); return { state: "switched", messages: [] }; });
+        handback.mockImplementation(async () => { await result(); return { state: "returned" }; });
+        try {
+          route["startMissing"](x.paseo);
+          await until(() => expect(timers).toHaveLength(1), { timeout: 2_000, interval: 10 });
+          x.setAnswer("ours");
+          advance += 30_000;
+          timers[0]!();
+          await until(() => expect(finish).toHaveBeenCalledOnce(), { timeout: 2_000, interval: 10 });
+          await route["runAction"]({ workspaceId: "wks", action: "continue" }, x.paseo);
+          expect(finish).toHaveBeenCalledOnce();
+          expect(vi.mocked(approveHandback)).not.toHaveBeenCalled();
+        } finally {
+          letFinish();
+        }
+      });
+
+      it.each(outcomes)("does not run or write with no exact commitment (%s)", async outcome => {
+        const x = await saved(direction, "awaiting_receipt"), route = x.route();
+        const resumes = resumeCalls(route);
+        x.setAnswer(outcome);
+        const before = await snapshot(x.paths.control);
+        x.request.mockClear();
+        await firstPass(route, x.paseo);
+
+        for (const resume of resumes) expect(resume).not.toHaveBeenCalled();
+        expect(vi.mocked(approveHandback)).not.toHaveBeenCalled();
+        expect(vi.mocked(handBack)).not.toHaveBeenCalled();
+        expect(vi.mocked(finishOffline)).not.toHaveBeenCalled();
+        expect(x.command).not.toHaveBeenCalled();
+        const methods = x.request.mock.calls.map(([method]) => method);
+        expect(methods.filter(method => !["swarm.mode.get", "operation.lookup"].includes(method))).toEqual([]);
+        if (outcome !== "unavailable") expect(methods).toContain("swarm.mode.get");
+        expect(await snapshot(x.paths.control)).toEqual(before);
+      });
+    });
+  });
+
   describe("a switch that runs in this process", () => {
     const all = { scope: "stop_all" } as const;
     const place = { projectId: "prj_1", workspaceId: "wks", teamId: "team", definition: ".agents/swarms/research.yaml" };
@@ -1876,6 +2052,41 @@ describe("kernel delivery loops", { timeout: 20_000 }, () => {
     expect(run).toHaveBeenCalledTimes(before);
     expect(x.start).not.toHaveBeenCalled();
     expect(timers).toHaveLength(early ? 1 : 0);
+  });
+
+  it("keeps retrying a known missing loop after a transient unreadable control snapshot", async () => {
+    const x = await loopFixture(), timers = retryTimer();
+    x.open.mockRejectedValueOnce(new KernelClientError("kernel_unavailable", "fixture outage"));
+    x.route["startMissing"](x.paseo);
+    await x.pass();
+    expect(timers).toHaveLength(1);
+
+    const refresh = vi.spyOn(ControlStore.prototype, "refresh").mockResolvedValueOnce({ state: "unavailable" });
+    x.advance(30_000);
+    timers[0]!.run();
+    await x.pass();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(x.start).not.toHaveBeenCalled();
+    expect(timers).toHaveLength(2);
+
+    x.advance(30_000);
+    timers[1]!.run();
+    await x.pass();
+    expect(x.start).toHaveBeenCalledOnce();
+  });
+
+  it("reads the host records only once on the first ordinary call with no switched Swarm", async () => {
+    const x = await fixture("shadow", { configured: true });
+    const route = x.runtime();
+    cleanups.push(() => route.stop());
+    const { paseo } = x.f.ctx;
+    const refresh = vi.spyOn(ControlStore.prototype, "refresh");
+
+    route["startMissing"](paseo);
+    // Joining the existing pass does not request another read.
+    await route["serveSwitched"](paseo);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(x.open).not.toHaveBeenCalled();
   });
 
   it("does nothing before activation, and does not even read the host's records once", async () => {
