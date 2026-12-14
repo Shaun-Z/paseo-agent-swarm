@@ -340,3 +340,44 @@ it("records turns in their order through the hook, and counts a turn without an 
   await vi.waitFor(async () => expect(await t.record("coder-a")).toMatchObject({ reason: "unknown", failures: 1 }));
   expect(await t.feed()).toHaveLength(3);
 });
+
+it("ignores a repeated failed turn after a newer failure in the same session", async () => {
+  const t = await setup();
+  const failure = { provider: "opencode", turnId: "turn-first" };
+  await t.fail("coder-a", "The operation timed out.", failure);
+  t.later(minute);
+  await t.fail("coder-a", "The operation timed out.", { ...failure, turnId: "turn-second" });
+  const current = await t.record("coder-a");
+  expect(current).toMatchObject({ failures: 2, nextTryAt: start + 6 * minute });
+
+  await t.fail("coder-a", "The operation timed out.", failure);
+  expect(await t.record("coder-a")).toEqual(current);
+});
+
+it("ignores a repeated failed turn after a good turn ended the outage", async () => {
+  const t = await setup();
+  const failure = { provider: "opencode", turnId: "turn-before-recovery" };
+  await t.fail("coder-a", "The operation timed out.", failure);
+  t.later(5_000);
+  await t.check();
+  await t.good("coder-a");
+  expect(await t.record("coder-a")).toBeUndefined();
+
+  t.reload();
+  await t.fail("coder-a", "The operation timed out.", failure);
+  expect(await t.record("coder-a")).toBeUndefined();
+  expect(await t.feed()).toEqual(["coder-a member-unavailable", "coder-a member-available"]);
+  expect(t.sent).toHaveLength(1);
+});
+
+it("ignores a repeated successful turn from before a later outage", async () => {
+  const t = await setup();
+  const success = { turnId: "turn-before-failure" };
+  await t.end("coder-a", { kind: "completed" }, success);
+  await t.fail("coder-a", "The operation timed out.", { provider: "opencode" });
+  const persisted = await t.record("coder-a");
+  expect(persisted).toMatchObject({ state: "unavailable", reason: "network" });
+
+  await t.end("coder-a", { kind: "completed" }, success);
+  expect(await t.record("coder-a")).toEqual(persisted);
+});
