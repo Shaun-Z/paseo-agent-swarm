@@ -36,13 +36,18 @@ async function plugin(x: Cutover, worker: WorkerGeneration, session: Parameters<
     messages: async () => (await x.operator.request("message.list", x.swarm)).messages.filter(item => item.delivery.state === "uncertain").map(message => ({ message })),
     live: async () => false, approvals: { directory: paths.approvals, kernelHome: x.home, binary: x.binary } };
   const items = () => listDecisions(place);
+  /** The loop settles the record of an unclear send shortly after the kernel shows its message. Until then it is an item of its own. */
+  const settledItems = async () => {
+    await until(async () => expect(await gate.pending(fence)).toBeUndefined());
+    return items();
+  };
   const decide = ({ id, state }: DecisionItem, choice: DecisionChoice) => maker.decide(place, { workspaceId: "wks", id, state, choice, continuation });
   const command = async (item: DecisionItem, choice: DecisionChoice) => {
     const asked = await decide(item, choice);
     if (asked.state !== "approval") throw new Error(`No approval was asked: ${JSON.stringify(asked)}`);
     return asked;
   };
-  return { managed, gate, fence, paths, items, decide, command };
+  return { managed, gate, fence, paths, items, settledItems, decide, command };
 }
 
 /** Run the command as the panel shows it. */
@@ -63,7 +68,7 @@ describe.skipIf(!!skip)(`Decisions of the user over the kernel 0.3 socket${skip 
     const p = await plugin(x, worker, sessions.get("worker")!, send);
     await until(async () => expect((await p.items()).map(item => item.kind)).toEqual(["message", "message"]));
     lost = false;
-    const found = await p.items();
+    const found = await p.settledItems();
     expect(found).toMatchObject([{ known: "unknown", choices: ["settled", "send_again"] }, { known: "unknown" }]);
     const [first, second] = found.sort((left, right) => left.id.localeCompare(right.id)) as [DecisionItem, DecisionItem];
 
@@ -78,7 +83,7 @@ describe.skipIf(!!skip)(`Decisions of the user over the kernel 0.3 socket${skip 
     expect(await p.decide(second, "send_again")).toEqual(again);
     expect(await p.decide(first, "settled")).toEqual({ state: "decided" });
     expect(await p.decide(first, "settled")).toEqual({ state: "changed" });
-    expect((await p.items()).map(item => item.id)).toEqual([second.id]);
+    expect((await p.settledItems()).map(item => item.id)).toEqual([second.id]);
     expect(send).toHaveBeenCalledTimes(2);
 
     await inTerminal(x, again.command);
