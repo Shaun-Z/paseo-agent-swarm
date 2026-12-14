@@ -136,10 +136,11 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     if (stopAll) {
       await stopGenerated({ workspaceId }, x.context, x.switched);
       await vi.waitFor(() => expect(session().archivedAt).toBeTruthy(), { timeout: 20_000, interval: 50 });
-      // Paseo has archived it, but its record stays until the kernel knows. A kernel that ends before that leaves a decision to the user.
-      const records = async () => (await readdir(shadowPaths(x.home)!.control, { recursive: true })).filter(name => name.endsWith("pending-effect.json"));
-      await vi.waitFor(async () => expect(await records()).toEqual([]), { timeout: 20_000, interval: 50 });
     }
+    // Paseo has sent the message or archived the member, but the record of that stays until the kernel knows. A kernel that ends
+    // before that leaves a decision to the user.
+    const records = async () => (await readdir(shadowPaths(x.home)!.control, { recursive: true })).filter(name => name.endsWith("pending-effect.json"));
+    await vi.waitFor(async () => expect(await records()).toEqual([]), { timeout: 20_000, interval: 50 });
 
     if (way === "online") {
       const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
