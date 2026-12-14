@@ -232,6 +232,29 @@ export const en = {
       "settings": "Check the required swarm settings."
     }
   },
+  outage: {
+    cannotWork: "{{member}} cannot work: {{reason}}",
+    stopped: "{{member}} stopped: {{reason}}",
+    worksAgain: "{{member}} works again",
+    since: "For {{duration}}",
+    retry: "Can probably work again in about {{duration}}",
+    noTime: "It is not known when this ends",
+    signIn: "Sign in to the provider again, then try again",
+    probing: "The next message is the test. After a good turn this notice goes away.",
+    tryAgain: "Try again",
+    hours: "{{hours}} h",
+    minutes: "{{minutes}} min",
+    unreadable: "The file that records which members cannot work is damaged. All members are shown as able to work. The next failure replaces the file: {{path}}",
+    reason: {
+      usage_limit: "usage limit reached",
+      content_refused: "the provider refused the content",
+      overloaded: "the provider is overloaded",
+      network: "network error",
+      signed_out: "the provider needs a new sign-in",
+      runtime_lost: "the provider’s program is not running",
+      unknown: "unknown error",
+    },
+  },
   concurrency: {
     title: "Provider concurrency",
     hint: "Leave a provider blank for unlimited plugin-delivered turns.",
@@ -936,7 +959,8 @@ export const en = {
         "error": "Error",
         "attention": "Needs attention",
         "question": "Waiting for you",
-        "unread": "New reply"
+        "unread": "New reply",
+        "unavailable": "Cannot work"
     }
 },
   density: { label: "Density", brief: "Brief", normal: "Normal", detailed: "Detailed" },
@@ -1309,6 +1333,29 @@ export const ko: Shape<typeof en> = {
       "availableThinking": "멤버 {{name}}의 사용 가능한 사고 옵션을 선택하세요.",
       "settings": "필수 스웜 설정을 확인하세요."
     }
+  },
+  outage: {
+    cannotWork: "{{member}} 작업 불가: {{reason}}",
+    stopped: "{{member}} 중단됨: {{reason}}",
+    worksAgain: "{{member}} 작업 재개",
+    since: "{{duration}} 경과",
+    retry: "약 {{duration}} 후 다시 작업할 수 있을 것으로 예상됩니다",
+    noTime: "언제 풀릴지 알 수 없습니다",
+    signIn: "제공자에 다시 로그인한 다음 다시 시도하세요",
+    probing: "다음 메시지로 확인합니다. 턴이 정상적으로 끝나면 이 알림이 사라집니다.",
+    tryAgain: "다시 시도",
+    hours: "{{hours}}시간",
+    minutes: "{{minutes}}분",
+    unreadable: "작업할 수 없는 멤버를 기록하는 파일이 손상되었습니다. 모든 멤버가 작업 가능한 것으로 표시됩니다. 다음 실패 때 파일이 새로 기록됩니다: {{path}}",
+    reason: {
+      usage_limit: "사용량 한도 도달",
+      content_refused: "제공자가 내용을 거부함",
+      overloaded: "제공자 과부하",
+      network: "네트워크 오류",
+      signed_out: "제공자에 다시 로그인해야 함",
+      runtime_lost: "제공자 프로그램이 실행 중이 아님",
+      unknown: "알 수 없는 오류",
+    },
   },
   concurrency: {
     title: "제공자별 동시 실행",
@@ -2011,7 +2058,8 @@ export const ko: Shape<typeof en> = {
         "error": "오류",
         "attention": "확인 필요",
         "question": "사용자 확인 대기 중",
-        "unread": "새 답변"
+        "unread": "새 답변",
+        "unavailable": "작업 불가"
     }
 },
   density: { label: "밀도", brief: "간략", normal: "보통", detailed: "자세히" },
@@ -2381,6 +2429,29 @@ export const ja: Shape<typeof en> = {
       "availableThinking": "メンバー {{name}} に利用可能な思考オプションを選択してください。",
       "settings": "スウォームの必須設定を確認してください。"
     }
+  },
+  outage: {
+    cannotWork: "{{member}} は作業できません: {{reason}}",
+    stopped: "{{member}} は停止しました: {{reason}}",
+    worksAgain: "{{member}} は作業を再開しました",
+    since: "{{duration}}経過",
+    retry: "約{{duration}}後に作業できる見込みです",
+    noTime: "いつ再開できるかは不明です",
+    signIn: "プロバイダーに再度サインインしてから、もう一度お試しください",
+    probing: "次のメッセージで確認します。ターンが正常に終わると、この表示は消えます。",
+    tryAgain: "再試行",
+    hours: "{{hours}}時間",
+    minutes: "{{minutes}}分",
+    unreadable: "作業できないメンバーを記録するファイルが壊れています。すべてのメンバーが作業可能として表示されます。次に失敗したときにファイルは置き換えられます: {{path}}",
+    reason: {
+      usage_limit: "使用量の上限に達しました",
+      content_refused: "プロバイダーが内容を拒否しました",
+      overloaded: "プロバイダーが過負荷です",
+      network: "ネットワークエラー",
+      signed_out: "プロバイダーへの再サインインが必要です",
+      runtime_lost: "プロバイダーのプログラムが動作していません",
+      unknown: "不明なエラー",
+    },
   },
   concurrency: {
     title: "プロバイダー別の同時実行",
@@ -3083,7 +3154,8 @@ export const ja: Shape<typeof en> = {
         "error": "エラー",
         "attention": "対応が必要",
         "question": "あなたの対応待ち",
-        "unread": "新しい返信"
+        "unread": "新しい返信",
+        "unavailable": "作業不可"
     }
 },
   density: { label: "表示密度", brief: "簡略", normal: "標準", detailed: "詳細" },
@@ -3453,6 +3525,29 @@ export const zh: Shape<typeof en> = {
       "availableThinking": "请为成员 {{name}} 选择可用思考选项。",
       "settings": "请检查 swarm 的必填设置。"
     }
+  },
+  outage: {
+    cannotWork: "{{member}} 无法工作：{{reason}}",
+    stopped: "{{member}} 已停止：{{reason}}",
+    worksAgain: "{{member}} 已恢复工作",
+    since: "已持续 {{duration}}",
+    retry: "预计约 {{duration}} 后可以恢复工作",
+    noTime: "不知道何时能恢复",
+    signIn: "请重新登录提供方，然后重试",
+    probing: "下一条消息将用来测试。回合正常结束后，此提示会消失。",
+    tryAgain: "重试",
+    hours: "{{hours}} 小时",
+    minutes: "{{minutes}} 分钟",
+    unreadable: "记录哪些成员无法工作的文件已损坏。所有成员都显示为可以工作。下次出错时会替换此文件：{{path}}",
+    reason: {
+      usage_limit: "已达到用量上限",
+      content_refused: "提供方拒绝了内容",
+      overloaded: "提供方负载过高",
+      network: "网络错误",
+      signed_out: "需要重新登录提供方",
+      runtime_lost: "提供方的程序没有运行",
+      unknown: "未知错误",
+    },
   },
   concurrency: {
     title: "提供方并发",
@@ -4155,7 +4250,8 @@ export const zh: Shape<typeof en> = {
         "error": "错误",
         "attention": "需要处理",
         "question": "等待您处理",
-        "unread": "新回复"
+        "unread": "新回复",
+        "unavailable": "无法工作"
     }
 },
   density: { label: "密度", brief: "简略", normal: "标准", detailed: "详细" },

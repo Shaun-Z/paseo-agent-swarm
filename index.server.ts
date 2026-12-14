@@ -8,7 +8,8 @@ import { runSavedStop, setSpawnPolicy, stopGenerated } from "./server/swarm-spaw
 import { researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
-import { researchLiveSyncRpc } from "./shared/research-rpc";
+import { researchLiveSyncRpc, researchReleaseRpc } from "./shared/research-rpc";
+import { registerOutages, releaseMember, resumeOutages } from "./server/member-outage";
 import { approveStewardChange, discardStewardChange, editStewardChange, readSteward, startSteward, stopSteward } from "./server/steward";
 import { researchStewardApproveRpc, researchStewardDiscardRpc, researchStewardEditRpc, researchStewardReadRpc, researchStewardStartRpc, researchStewardStopRpc } from "./shared/steward";
 import { deleteTeam, previewTeamDelete, projectTeamsList, reconnectTeam, restoreTeam } from "./server/team-directory";
@@ -34,7 +35,10 @@ import { shadowCancelRpc, shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareR
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
 
 export default function contribute(plugin: PluginServerContext) {
-  const server = reportCalls(plugin, paseo => primary.called(paseo));
+  const server = reportCalls(plugin, paseo => {
+    resumeOutages(paseo);
+    primary.called(paseo);
+  });
   const stopShadow = startShadowRuntime(recoverShadow);
   server.handle(shadowStateRpc, shadowState);
   // These RPCs enforce host approval themselves. Agent tools receive only the observation sink.
@@ -64,6 +68,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
+  const stopOutages = registerOutages(server);
   const stopConcurrency = registerConcurrencyHooks(server, (agent, paseo) => {
     primary.wake(paseo);
     return reloadAfterTurn(agent, paseo);
@@ -95,6 +100,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, (input, context) => resetResearchMember(input, context, primary));
   server.handle(researchLiveSyncRpc, confirmLiveSync);
+  server.handle(researchReleaseRpc, releaseMember);
   server.handle(researchStewardReadRpc, readSteward);
   server.handle(researchStewardStartRpc, startSteward);
   server.handle(researchStewardStopRpc, stopSteward);
@@ -113,5 +119,5 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(teamDeleteRpc, deleteTeam);
   server.handle(teamReconnectRpc, reconnectTeam);
   server.handle(teamRestoreRpc, restoreTeam);
-  return async () => { stopConcurrency(); await primary.stop(); await stopShadow(); await cleanupGitImports(); };
+  return async () => { stopConcurrency(); stopOutages(); await primary.stop(); await stopShadow(); await cleanupGitImports(); };
 }

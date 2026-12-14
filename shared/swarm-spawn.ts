@@ -1,3 +1,4 @@
+import { OutageReasonSchema } from "./member-outage";
 import { SpawnPolicyReasonSchema } from "./spawn-policy";
 import { TEAM_SEND_MESSAGE_TOOL } from "./team-feed";
 import { z } from "zod";
@@ -32,6 +33,9 @@ export const GeneratedFeedEventSchema = z.object({
   z.object({ kind: z.literal("generated-member-ended") }),
   // A spawn outside the policy limits: no member exists; agentId is the requesting session.
   z.object({ kind: z.literal("generated-member-refused"), reasons: z.array(SpawnPolicyReasonSchema).min(1) }),
+  // Any member: one entry when it stops being able to work, one after its next good turn. No text of the provider.
+  z.object({ kind: z.literal("member-unavailable"), reason: OutageReasonSchema }),
+  z.object({ kind: z.literal("member-available") }),
 ]));
 export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;
 

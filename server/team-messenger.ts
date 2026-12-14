@@ -19,10 +19,11 @@ import { projectFileInfo, projectImportText, writeProjectFile } from "./project-
 import { exclusive, readResearchRuntime, researchContext, withProjectWriteLock } from "./research-team";
 import { projectOf, projectTeamWorkspaces, resolveProjectTeam, teamFileErrors } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
+import { recordTurn } from "./member-outage";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "./generated-layer";
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
-import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
+import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, outboxLock, providerCounts, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { keepSavedSessions, readKernelFeed } from "./kernel-feed";
 import { kernelSide, sendThroughKernel } from "./kernel-messages";
 import { assertNoPendingMigration } from "./migration-guard";
@@ -549,9 +550,6 @@ const timers = new Map<string, { timer?: ReturnType<typeof setTimeout>; wake: bo
 let hooksAvailable = false;
 let notify: PluginServerContext["notifications"] | undefined;
 
-const queueKey = (scope: QueueScope) => JSON.stringify([scope.root, scope.projectId, scope.workspaceId, scope.teamId]);
-const outboxLock = (scope: QueueScope) => `provider-outbox:${queueKey(scope)}`;
-
 /** Run `work` after every send and drain in progress has ended. Callers that need the Project lock take it first. */
 export function withMessagingStopped<T>(scope: QueueScope, work: () => Promise<T>) {
   return exclusive(outboxLock(scope), () => exclusive(`${scope.root}:${scope.teamId}:feed`, work));
@@ -869,7 +867,7 @@ function wakeTeamQueue(scope: QueueScope, paseo: Api) {
 export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addHook" | "notifications">,
   afterTurn?: (agent: { id: string; workspaceId: string | null }, paseo: Api) => Promise<void>) {
   const wake = async (agent: { id: string; workspaceId: string | null }, paseo: Api, source: "turn" | "archive",
-    turn?: { event: "finished" | "failed"; id: string | null }) => {
+    turn?: { event: "finished" | "failed"; id: string | null; outcome?: Parameters<typeof recordTurn>[2]["outcome"] }) => {
     const workspaceId = agent.workspaceId;
     if (!workspaceId) return;
     const current = (await paseo.agents.ref(agent.id).refresh())?.agent;
@@ -878,8 +876,13 @@ export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addH
     const project = await projectOf(paseo, { workspaceId }).catch(() => null);
     if (project) {
       const scope = { root: await realpath(project.root), projectId: project.id, workspaceId, teamId };
-      wakeTeamQueue(scope, paseo);
       const member = current?.workspaceId === workspaceId ? current.labels[MEMBER_LABEL] : undefined;
+      // Before the queue looks for the next message, it has to know whether this member can work.
+      if (member && turn?.outcome && !current?.archivedAt) {
+        await recordTurn(scope, paseo, { agentId: agent.id, memberId: member, provider: current!.provider, turnId: turn.id, outcome: turn.outcome })
+          .catch(error => console.warn(`The end of a Swarm member's turn was not recorded: ${String(error)}`));
+      }
+      wakeTeamQueue(scope, paseo);
       if (member) shadowRuntime(paseo)?.observer.fact(scope, source, { agent_ref: agent.id, member_id: member,
         event: turn?.event, event_id: turn?.id ?? undefined });
       nativeOutcome(paseo, scope, source === "turn" ? "agent_turn" : "agent_archive", turn?.event === "failed" ? "error" : "allow", {
@@ -889,7 +892,8 @@ export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addH
   };
   try {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
-      void wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId }).catch(logQueueError);
+      // One after the other for each session, so that an older turn never overwrites a newer one.
+      void exclusive(`turn-ended:${agent.id}`, () => wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId, outcome })).catch(logQueueError);
       void afterTurn?.(agent, paseo).catch(error => console.warn(`Could not reload updated swarm member ${agent.id}: ${String(error)}`));
     });
     server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void wake(agent, paseo, "archive").catch(logQueueError); });

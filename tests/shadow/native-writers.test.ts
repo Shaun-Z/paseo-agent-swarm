@@ -57,6 +57,7 @@ const unguardedRpcs: Record<string, string> = {
   "research.steward.change.edit": STEWARD,
   "research.steward.change.discard": STEWARD,
   "research.live-sync": "records a setting that the session already has; it creates nothing",
+  "research.member.release": "changes only the plugin's own record of a stopped member, never a definition or a session; a protected swarm is refused",
   "research.hint.dismiss": "changes only display preferences",
   "research.model-guide.review": "changes the Project model guide, not a swarm",
   "research.export": "copies the saved definition to another file and refuses active swarm paths",

@@ -31,6 +31,7 @@ import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, swarmPackageDi
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
+import { outageViews } from "./member-outage";
 import { kernelConcurrency, kernelSide } from "./kernel-messages";
 import type { SwitchedSwarms } from "./primary/switched";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
@@ -232,6 +233,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   let dismissedHints: HintId[] | undefined;
   let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
   let rateStatus: RpcOutput<typeof researchReadRpc>["spawnRateStatus"];
+  let unreadableOutages: string | undefined;
   let kernelState: RpcOutput<typeof researchReadRpc>["kernel"];
   if (team && workspace && own) {
     try {
@@ -277,6 +279,9 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     // An open client pushes every update listed here, so a swarm under kernel control lists none.
     const listUpdates = !runtime?.members.some(entry => entry.pendingFingerprint) ||
       !await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
+    const outages = await outageViews({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id },
+      memberId => runtime?.members.find(entry => entry.id === memberId)?.agentId).catch(() => undefined);
+    unreadableOutages = outages?.unreadable;
     for (const member of effective.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
       const bound = runtime?.members.find(entry => entry.id === member.id)?.agentId;
@@ -295,7 +300,12 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const entry = agent && runtime?.members.find(candidate => candidate.id === member.id && candidate.agentId === agent.id);
       const liveUpdate = listUpdates && entry && entry.pendingFingerprint && entry.pendingSettings && Object.keys(entry.pendingSettings).length
         ? { memberId: member.id, agentId: entry.agentId, fingerprint: entry.pendingFingerprint, settings: entry.pendingSettings } : undefined;
-      members.push({ id: member.id, agentId: agent?.id ?? null, status: memberSessionStatus(agent), pending,
+      const outage = agent && outages?.views.get(member.id);
+      const status = memberSessionStatus(agent);
+      members.push({ id: member.id, agentId: agent?.id ?? null, pending,
+        // A member that runs or asks something is shown as such. Its record stays until the turn ends.
+        status: outage?.state === "unavailable" && status !== "running" && status !== "question" ? "unavailable" : status,
+        ...(outage ? { outage } : {}),
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(member.launchSnapshot, agent),
         error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}),
         ...(liveUpdate ? { liveUpdate } : {}),
@@ -303,6 +313,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     }
   }
   return { project, titleConflicts: resolution.titleConflicts, bindingWarnings: resolution.bindingWarnings, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
+    ...(unreadableOutages ? { unreadableOutages } : {}),
     ...(dismissedHints?.length ? { dismissedHints } : {}),
     ...(rateStatus ? { spawnRateStatus: rateStatus } : {}),
     ...(concurrencyStatus ? { concurrencyStatus } : {}), ...(kernelState ? { kernel: kernelState } : {}) };

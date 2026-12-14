@@ -1,0 +1,176 @@
+import { z } from "zod";
+import { ResearchIdSchema } from "./research-team";
+
+/** The names of SPEC §14.15, so that a Driver can report the same facts to the kernel later. */
+export const OUTAGE_REASONS = ["usage_limit", "content_refused", "overloaded", "network", "signed_out", "runtime_lost", "unknown"] as const;
+export const OutageReasonSchema = z.enum(OUTAGE_REASONS);
+export type OutageReason = z.infer<typeof OutageReasonSchema>;
+
+const minute = 60_000;
+/** The provider's clock and ours differ, so wait a little longer than it says. */
+export const RESET_MARGIN_MS = minute;
+/** Paseo keeps usage data for five minutes. After this time a full window is visible. */
+export const USAGE_RECHECK_MS = 6 * minute;
+export const UNKNOWN_RESET_MS = 30 * minute;
+
+/** What one member's failure left behind. Times are of this host. It holds no text of the provider. */
+export const OutageSchema = z.object({
+  memberId: ResearchIdSchema,
+  agentId: z.string().min(1),
+  provider: z.string().min(1),
+  /** `probing` means that the next message is the test. Only a good turn ends an outage. */
+  state: z.enum(["unavailable", "probing"]),
+  reason: OutageReasonSchema,
+  since: z.number(),
+  /** Absent means that no time is known. */
+  nextTryAt: z.number().optional(),
+  /** Ask once more for the usage at this time. */
+  usageCheckAt: z.number().optional(),
+  failures: z.number().int().positive(),
+  /** Names the outage: the ID of its first failure. */
+  outageId: z.string(),
+  /** The last failed turn. A repeated report changes nothing. */
+  reportId: z.string(),
+  stoppedNotice: z.boolean().optional(),
+  /** The waiting time is over. Say so if no message waits for the member. */
+  askReady: z.boolean().optional(),
+  /** "Can probably work again" goes out at most once per outage. */
+  readyNotice: z.boolean().optional(),
+});
+export type Outage = z.infer<typeof OutageSchema>;
+
+type TurnError = { message: string; code?: string };
+type Rule = [RegExp, OutageReason];
+
+/**
+ * Only whole fixed texts from the start of the message, because a message can also quote other text. Each entry says where
+ * its text is from. A provider that is missing here, or another text, is `unknown`.
+ */
+const texts: Record<string, readonly Rule[]> = {
+  claude: [
+    // Seen: "You've hit your 5-hour limit · resets 11:10pm (America/Phoenix) · …". The other names are in the program.
+    [/^You['’]ve hit your (?:[\w-]+ ){0,2}limit\b/, "usage_limit"],
+    // In the program, not seen.
+    [/^(?:Not logged in|Login expired|Session expired|Your session has expired)\b.*\/login\b/, "signed_out"],
+    [/^(?:API Error: )?Unable to connect to API\b/, "network"],
+  ],
+  codex: [
+    // Seen: "This content was flagged for possible cybersecurity risk. …". The other wordings are in the program.
+    [/^This (?:content was|request has been) flagged for possible (?:cybersecurity|biological) risk\b/, "content_refused"],
+    // In the program, not seen.
+    [/^You['’]ve hit your usage limit\b/, "usage_limit"],
+    [/^Selected model is at capacity\b/, "overloaded"],
+    [/^We['’]re currently experiencing high demand\b/, "overloaded"],
+    [/^stream disconnected before completion: /, "network"],
+    [/^Your access token could not be refreshed\b/, "signed_out"],
+  ],
+  opencode: [
+    // Seen.
+    [/^The operation timed out\.?$/, "network"],
+    [/^(?:connect )?ECONNREFUSED\b/, "runtime_lost"],
+  ],
+};
+const codes: Record<string, Readonly<Record<string, OutageReason>>> = {
+  agy: { unavailable: "overloaded", credits_exhausted: "usage_limit", agy_exit: "runtime_lost", agy_launch_failed: "runtime_lost" },
+  opencode: { ECONNREFUSED: "runtime_lost" },
+};
+
+/** The provider plugin for agy registers under these names. */
+const aliases: Record<string, string> = { antigravity: "agy", "antigravity-cli": "agy" };
+
+/** Why a failed turn ended. `error` must be the error of the turn itself, never text that the member wrote. */
+export function outageReason(provider: string, error: TurnError): OutageReason {
+  const family = Object.hasOwn(aliases, provider) ? aliases[provider]! : provider;
+  const byCode = Object.hasOwn(codes, family) && error.code !== undefined && Object.hasOwn(codes[family]!, error.code)
+    ? codes[family]![error.code] : undefined;
+  if (byCode) return byCode;
+  const message = error.message.trim();
+  return (Object.hasOwn(texts, family) ? texts[family]! : []).find(([pattern]) => pattern.test(message))?.[1] ?? "unknown";
+}
+
+const ladder = [1, 5, 15, 30].map(minutes => minutes * minute);
+
+/** How long to wait when the provider names no time. Undefined: no automatic try. */
+export function waitAfterFailure(reason: OutageReason, failures: number): number | undefined {
+  if (reason === "signed_out") return;
+  if (reason === "usage_limit") return UNKNOWN_RESET_MS;
+  const step = reason === "content_refused" || reason === "unknown" ? failures - 2 : failures - 1;
+  return step < 0 ? 0 : ladder[Math.min(step, ladder.length - 1)]!;
+}
+
+export type UsageList = { providers: readonly { providerId: string; status: string; windows?: readonly {
+  usedPct?: number | null; remainingPct?: number | null; resetsAt?: string | null; durationSeconds?: number | null }[] | null }[] };
+
+/** When the first full window of this provider resets. A wrong early try costs one message, but a later window can belong to
+ * another model and would cost days. Undefined if that is not clear, for example with two accounts. */
+export function usageResetAt(usage: UsageList, provider: string, now: number): number | undefined {
+  const accounts = usage.providers.filter(entry => entry.providerId === provider);
+  if (accounts.length !== 1 || accounts[0]!.status !== "available") return;
+  const resets = (accounts[0]!.windows ?? []).flatMap(window => {
+    if (!((window.usedPct ?? 0) >= 100 || (window.remainingPct ?? 100) <= 0) || !window.resetsAt) return [];
+    const at = Date.parse(window.resetsAt);
+    // An old reading can name a reset that is over. No window resets later than its own length.
+    return at > now && (!window.durationSeconds || at <= now + window.durationSeconds * 1000 + RESET_MARGIN_MS) ? [at] : [];
+  });
+  return resets.length ? Math.min(...resets) : undefined;
+}
+
+/** The reset time in Claude's own text. It has no date, so it counts only within the length of the window that the text names. */
+export function textResetAt(provider: string, message: string, now: number): number | undefined {
+  if (provider !== "claude") return;
+  const found = /^You['’]ve hit your (\d{1,2})-hour limit\b.*?\bresets (\d{1,2})(?::(\d{2}))?(am|pm) \(([\w+\-/]+)\)/.exec(message.trim());
+  if (!found) return;
+  const [, length, hourText, minuteText = "0", half, timeZone] = found;
+  const hour = Number(hourText), minutes = Number(minuteText);
+  if (hour < 1 || hour > 12 || minutes > 59) return;
+  const wanted = (hour % 12 + (half === "pm" ? 12 : 0)) * 60 + minutes;
+  let clock: Intl.DateTimeFormat;
+  try { clock = new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "numeric", hourCycle: "h23" }); }
+  catch { return; }
+  const start = Math.floor(now / minute) * minute;
+  // Look at every minute instead of calculating with offsets, so that a change to or from summer time cannot give a wrong time.
+  for (let at = start; at <= now + Number(length) * 60 * minute; at += minute) {
+    const parts = Object.fromEntries(clock.formatToParts(at).map(part => [part.type, part.value]));
+    if (Number(parts.hour) * 60 + Number(parts.minute) === wanted) return at;
+  }
+}
+
+/** The record after a failed turn. `resetAt` is the provider's own time, if one is known. */
+export function outageAfterFailure(previous: Outage | undefined, failure: { memberId: string; agentId: string; provider: string;
+  reason: OutageReason; reportId: string; resetAt?: number }, now: number): Outage {
+  if (previous?.reportId === failure.reportId) return previous;
+  const { resetAt, ...facts } = failure;
+  const failures = (previous?.failures ?? 0) + 1;
+  const wait = waitAfterFailure(facts.reason, failures);
+  return {
+    ...facts, state: "unavailable", failures,
+    since: previous?.since ?? now, outageId: previous?.outageId ?? facts.reportId,
+    ...(resetAt !== undefined ? { nextTryAt: Math.max(resetAt, now) + RESET_MARGIN_MS }
+      : wait === undefined ? {} : { nextTryAt: now + wait }),
+    ...(facts.reason === "usage_limit" && resetAt === undefined && { usageCheckAt: now + USAGE_RECHECK_MS }),
+    ...(previous?.stoppedNotice && { stoppedNotice: true }), ...(previous?.readyNotice && { readyNotice: true }),
+  };
+}
+
+/** A click, a new session or the end of the waiting time. One message may go now. */
+export function probing(outage: Outage, agentId = outage.agentId): Outage {
+  const { nextTryAt: _next, usageCheckAt: _check, askReady: _ask, ...rest } = outage;
+  return { ...rest, agentId, state: "probing" };
+}
+
+/** What other processes and devices get: durations, because their clocks differ. */
+export const OutageViewSchema = z.object({
+  state: OutageSchema.shape.state, reason: OutageReasonSchema,
+  forMs: z.number().min(0), retryAfterMs: z.number().min(0).optional(),
+});
+export type OutageView = z.infer<typeof OutageViewSchema>;
+export function outageView(outage: Outage, now: number): OutageView {
+  return { state: outage.state, reason: outage.reason, forMs: Math.max(0, now - outage.since),
+    ...(outage.state === "unavailable" && outage.nextTryAt !== undefined && { retryAfterMs: Math.max(0, outage.nextTryAt - now) }) };
+}
+
+/** Rounded up, so that nobody looks too early. */
+export function durationParts(ms: number): { hours: number; minutes: number } {
+  const total = Math.max(1, Math.ceil(ms / minute));
+  return { hours: Math.floor(total / 60), minutes: total % 60 };
+}

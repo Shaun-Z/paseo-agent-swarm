@@ -11,6 +11,10 @@ type QueueObservation = (operation: "drain" | "expiry") => ((stage: Stage, outco
 const EXPIRY_CAPTURE_BATCH = 128;
 
 export type QueueScope = { root: string; projectId: string; teamId: string; workspaceId: string };
+export const queueKey = (scope: QueueScope) => JSON.stringify([scope.root, scope.projectId, scope.workspaceId, scope.teamId]);
+/** For `exclusive`: the outbox and the availability records of one Swarm. */
+export const outboxLock = (scope: QueueScope) => `provider-outbox:${queueKey(scope)}`;
+
 const ItemSchema = z.object({
   message: StructuredFeedMessageSchema.extend({ threadId: z.string().min(1) }),
   provider: z.string().min(1),

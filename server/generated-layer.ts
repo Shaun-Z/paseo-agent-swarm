@@ -114,6 +114,27 @@ export async function messageOutboxStore(root: string, projectId: string, teamId
   return store && { home: store.home, file: `${projectPluginDirectory(projectId)}/outbox/${generatedHash([teamId, workspaceId])}.json` };
 }
 
+/** Which members cannot work now. A separate file, because an older plugin version drops fields that it does not know. */
+export async function availabilityStore(root: string, projectId: string, teamId: string, workspaceId: string) {
+  const store = await hostStore(root, projectId, teamId);
+  return store && { home: store.home, file: `${projectPluginDirectory(projectId)}/availability/${generatedHash([teamId, workspaceId])}.json` };
+}
+
+/** Every availability file of this host, for the first look after a plugin start. */
+export async function availabilityFiles() {
+  const supplied = process.env.PASEO_HOME;
+  if (!supplied || !isAbsolute(supplied)) return [];
+  const home = await realpath(supplied), base = "plugin-data/paseo-agent-swarm";
+  const files: { home: string; file: string }[] = [];
+  for (const project of await filesIn(home, base)) {
+    if (!/^[0-9a-f]{64}$/.test(project)) continue;
+    for (const name of await filesIn(home, `${base}/${project}/availability`)) {
+      if (name.endsWith(".json")) files.push({ home, file: `${base}/${project}/availability/${name}` });
+    }
+  }
+  return files;
+}
+
 async function hostStore(root: string, projectId: string, teamId: string, required = false): Promise<HostStore | null> {
   const suppliedHome = process.env.PASEO_HOME;
   if (!suppliedHome || !isAbsolute(suppliedHome)) {

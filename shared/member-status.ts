@@ -11,7 +11,7 @@ export function memberSessionStatus(agent?: { status: string; requiresAttention?
 
 export function memberStatusTone(status: string): "statusDanger" | "statusWarning" | "foregroundMuted" | undefined {
   if (status === "error") return "statusDanger";
-  if (status === "attention" || status === "question") return "statusWarning";
+  if (status === "attention" || status === "unavailable" || status === "question") return "statusWarning";
   if (status === "unread") return "foregroundMuted";
 }
 
@@ -19,6 +19,7 @@ const statusKeys = {
   missing: "research.status.missing", initializing: "research.status.initializing", idle: "research.status.idle",
   running: "research.status.running", closed: "research.status.closed", error: "research.status.error",
   attention: "research.status.attention", question: "research.status.question", unread: "research.status.unread",
+  unavailable: "research.status.unavailable",
 } as const;
 
 export function memberStatusLabel(status: string) {

@@ -27,6 +27,7 @@ import { rolesWithSpawnGrant, SwarmGrantsSchema } from "../shared/swarm-grants";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { KernelNotice } from "./KernelNotice";
+import { MemberOutages } from "./MemberOutages";
 import { OverviewRangeSchema, overviewWindow, summarizeOverview, type OverviewRange } from "../shared/team-overview";
 import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvatar";
 import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel, useTeamFeedMessages, type OverviewFeedFilter } from "./TeamFeedPanel";
@@ -309,6 +310,7 @@ export function ResearchGraph({
     <ScrollView onScroll={dismissTipOnScroll} testID="constellation-overview-scroll" scrollEnabled={!expanded && !scrollLocked} contentContainerStyle={{ padding: 16, gap: 12 }}>
     {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
+    <MemberOutages workspaceId={workspaceId} members={data.members} nameOf={memberName} unreadable={data.unreadableOutages} colors={c} />
     {!expanded && rangeControls}
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
     <View style={{ flex: wide ? 1 : undefined, width: wide ? undefined : "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", gap: 8 }}>
