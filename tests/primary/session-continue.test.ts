@@ -84,7 +84,7 @@ async function setup({ on = true } = {}) {
     shown(agentId, turnId);
     await recordTurn(scope, f.ctx.paseo, { agentId, memberId, provider: "claude", turnId, outcome: outcome as never });
   };
-  const t = { f, scope, kernel, record, gate, fence, reloading, bound, agent, sends, paseo, release, wake, checkAuthority, attachment, told, shown,
+  const t = { f, scope, kernel, record, gate, fence, reloading, bound, agent, sends, paseo, release, wake, checkAuthority, attachment, told, shown, turns,
     fail: (memberId: string, message = limit) => end(memberId, { kind: "failed", error: { message } }),
     good: (memberId: string) => end(memberId, { kind: "completed" }),
     cancel: (memberId: string) => end(memberId, { kind: "canceled" }),
@@ -304,4 +304,77 @@ it("does not tell the user to write to a member that gets continue", async () =>
   await noticeOutages(t.scope, t.f.ctx.paseo, new Map([["coder-a", { state: "probing", held: 0 }]]));
   expect(t.told).toEqual([expect.stringMatching(/The plugin sends "continue" to it now\.$/)]);
   expect(await t.outage("coder-a")).toMatchObject({ state: "unavailable" });
+});
+
+it("changes the report ID for every wait of memberTurns, and keeps it while the wait is unchanged", async () => {
+  const t = await setup({ on: false });
+  const read = async (memberId = "coder-a") => {
+    const turn = (await t.turns.read(Date.now())).find(item => item.memberId === memberId);
+    expect(turn?.report).toBeDefined();
+    return turn!.report!;
+  };
+  const seen = new Map<string, string>();
+  const keep = <T extends { id: string }>(report: T) => {
+    const content = JSON.stringify(report);
+    if (seen.has(report.id)) expect(seen.get(report.id)).toBe(content); else seen.set(report.id, content);
+    return report;
+  };
+  const unchanged = async (expected: object, memberId = "coder-a") => {
+    const first = keep(await read(memberId)), second = keep(await read(memberId));
+    expect(first).toEqual(second);
+    expect(first).toMatchObject(expected);
+    return first;
+  };
+
+  await t.fail("coder-a", "Unable to connect to API");
+  const plain = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: minute });
+  expect(plain.id).not.toMatch(/-[cs]\d+$/);
+  await t.set(true);
+  const planned0 = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: minute + 5 * minute });
+  expect(planned0.id).toBe(`${plain.id}-c0`);
+
+  t.later(minute);
+  await t.pass();
+  const sent1 = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: 30 * minute });
+  expect(sent1.id).toBe(`${plain.id}-s1`);
+
+  await t.fail("coder-a", "Unable to connect to API");
+  const planned1 = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: 5 * minute + 5 * minute });
+  const base2 = planned1.id.replace(/-c\d+$/, "");
+  expect(base2).not.toBe(plain.id);
+  expect(planned1.id).toBe(`${base2}-c1`);
+
+  t.later(5 * minute);
+  await t.pass();
+  const sent2 = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: 30 * minute });
+  expect(sent2.id).toBe(`${base2}-s2`);
+
+  await t.fail("coder-a", "Unable to connect to API");
+  const planned2 = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: 15 * minute + 5 * minute });
+  const base3 = planned2.id.replace(/-c\d+$/, "");
+  expect(new Set([plain.id, base2, base3]).size).toBe(3);
+  expect(planned2.id).toBe(`${base3}-c2`);
+
+  t.later(15 * minute);
+  await t.pass();
+  const sent3 = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: 30 * minute });
+  expect(sent3.id).toBe(`${base3}-s3`);
+
+  await t.fail("coder-a", "Unable to connect to API");
+  const exhausted = await unchanged({ state: "unavailable", reason: "network", retryAfterMs: 30 * minute });
+  expect(exhausted.id).not.toMatch(/-[cs]\d+$/);
+  expect(exhausted.id).not.toBe(plain.id);
+  expect(new Set([plain.id, base2, base3, exhausted.id]).size).toBe(4);
+
+  await t.fail("coder-b", "Not logged in · Please run /login");
+  const signedOut = await unchanged({ state: "unavailable", reason: "signed_out" }, "coder-b");
+  expect(signedOut).not.toHaveProperty("retryAfterMs");
+  expect(signedOut.id).not.toMatch(/-[cs]\d+$/);
+  t.kernel.rows = new Map([["coder-b", { state: "unavailable", reason: "signed_out", for_ms: 0, held: 0 }]]);
+  expect(await t.click("coder-b")).toEqual({ released: true });
+  const clicked = await unchanged({ state: "unavailable", reason: "signed_out", retryAfterMs: 5 * minute }, "coder-b");
+  expect(clicked.id).toBe(`${signedOut.id}-c0`);
+
+  // No earlier report ID came back with another state or time (keep checked every revisit).
+  expect(seen.size).toBeGreaterThanOrEqual(10);
 });

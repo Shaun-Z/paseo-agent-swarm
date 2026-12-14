@@ -570,3 +570,25 @@ describe("the switch", () => {
     expect(t.told).toHaveLength(1);
   });
 });
+
+it("sends only once after denied ownership, a lost answer, and a restart", async () => {
+  const t = await setup();
+  await t.fail("coder-a");
+  t.later(reset);
+  const fencedAtSend: boolean[] = [];
+  t.paseo.during = async () => { fencedAtSend.push(fence.on); };
+  t.paseo.reading = () => { fence.on = true; };
+  await t.check();
+
+  fence.on = false;
+  t.paseo.reading = () => {};
+  t.paseo.error = new Error("agent_request_outcome_unknown");
+  await t.check();
+  t.restart();
+  t.later(10 * minute);
+  await t.check();
+
+  expect(t.continued()).toEqual(["coder-a"]);
+  expect(fencedAtSend).toEqual([false]);
+  expect(await t.record("coder-a")).toMatchObject({ continues: 1 });
+});
