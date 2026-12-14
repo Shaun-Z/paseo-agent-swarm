@@ -332,6 +332,16 @@ it("forgets a member that is not in the Swarm any more", async () => {
   expect(t.sent).toEqual([]);
 });
 
+it("wakes the kernel's delivery only after the failed turn was recorded", async () => {
+  const t = await setup();
+  const hooks = new Map<string, (event: never, context: never) => Promise<void>>();
+  const seen = vi.fn(async () => t.record("coder-a"));
+  onTestFinished(registerConcurrencyHooks({ addHook: (name: string, handler: never) => { hooks.set(name, handler); }, notifications: {} } as never, undefined, seen));
+  await hooks.get("agent.turn.after")!({ agent: { id: t.agent("coder-a").id, workspaceId: "wks" }, turnId: "turn", outcome: { kind: "failed", error: { message: "odd error" } } } as never, t.f.ctx as never);
+  await vi.waitFor(() => expect(seen).toHaveBeenCalledOnce());
+  await expect(seen.mock.results[0]!.value).resolves.toMatchObject({ reason: "unknown" });
+});
+
 it("records turns in their order through the hook, and counts a turn without an ID", async () => {
   const t = await setup();
   const hooks = new Map<string, (event: never, context: never) => Promise<void>>();

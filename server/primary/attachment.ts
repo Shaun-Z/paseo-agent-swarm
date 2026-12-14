@@ -46,6 +46,8 @@ export class DriverAttachment {
   readonly kernelHome: string;
   readonly principalId: string;
   readonly idempotentLifecycle: boolean;
+  /** The kernel holds messages for members that cannot work (SPEC §14.15). Without this, its methods must not be called. */
+  readonly availability: boolean;
 
   constructor(private readonly connection: KernelV03Connection, readonly worker: WorkerGeneration,
     readonly swarmId: string, readonly driverEpoch: number, readonly modeRevision: number,
@@ -54,6 +56,7 @@ export class DriverAttachment {
     this.kernelHome = connection.kernelHome;
     this.principalId = connection.session.principal.id;
     this.idempotentLifecycle = connection.session.capabilities.includes("idempotent_lifecycle");
+    this.availability = connection.session.capabilities.includes("availability");
     this.signal = AbortSignal.any([connection.signal, this.#lifetime.signal]);
   }
 

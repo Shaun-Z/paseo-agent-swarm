@@ -76,6 +76,40 @@ it("hands a message to Paseo's queue under its delivery ID, right after a last l
   expect(x.calls).toEqual(["queue", "refresh", "queue", "refresh", "send"]);
 });
 
+it("marks a message as the test of a member that cannot work before anything is sent, and sends it also when that fails", async () => {
+  const x = setup();
+  const testing = vi.fn(async (..._args: unknown[]) => { x.calls.push("mark"); throw new Error("The disk is full."); });
+  const adapter = new PaseoAdapter({ agents: { ref: (id: string) => ({ id, refresh: () => x.api.refresh(id), queue: { list: () => x.api.queue(id) },
+    send: (text: string, options: object) => x.api.send(id, text, options) }) } } as never, "team",
+  { view: async () => x.view, created: async () => x.created, turns: { testing, read: async () => [], idle: async () => {} } });
+  expect(await adapter.messages.verify(message())).toBe(true);
+  await expect(adapter.messages.send(message(), async () => { x.calls.push("confirm"); })).resolves.toMatchObject({ kind: "handed_off" });
+  expect(testing).toHaveBeenCalledWith("coder", "agent-coder", deliveryId, expect.any(Number));
+  expect(x.calls.slice(-3)).toEqual(["mark", "confirm", "send"]);
+});
+
+it("looks at the sessions again before it reports without an occupancy look", async () => {
+  const x = setup();
+  const report = { id: "turn", state: "unavailable" as const, reason: "signed_out" as const };
+  const adapter = new PaseoAdapter({ agents: {} } as never, "team", { view: async () => x.view, created: async () => x.created,
+    turns: { testing: async () => {}, idle: async () => {}, read: async () => [{ memberId: "coder", agentId: "agent-new", report }] } });
+  const request = vi.fn(async (..._args: unknown[]) => ({}));
+  const rows = () => [{ member_id: "coder", session: x.view.members[1]!.session }] as never;
+  await adapter.availability!({ swarmId, request } as never, rows(), [], 0);
+  expect(request).not.toHaveBeenCalled();
+  x.change({ members: [x.view.members[0]!, { memberId: "coder", session: ref(3), binding: { agentId: "agent-new", provider: "codex" } }] });
+  await adapter.availability!({ swarmId, request } as never, rows(), [], 0);
+  expect(request).toHaveBeenCalledWith("driver.availability", { swarm_id: swarmId, session: ref(3), report_id: "turn", state: "unavailable", reason: "signed_out" });
+});
+
+it("logs why it could not read which members cannot work", async () => {
+  const x = setup(), log = vi.fn();
+  const adapter = new PaseoAdapter({ agents: {} } as never, "team", { view: async () => x.view, created: async () => x.created, log,
+    turns: { testing: async () => {}, idle: async () => {}, read: async () => { throw new Error("disk full"); } } });
+  await expect(adapter.availability!({ swarmId } as never, [], [], 0)).resolves.toEqual([]);
+  expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("disk full"));
+});
+
 it("asks whether it is still in charge after its last look, and sends nothing if it is not", async () => {
   const x = setup();
   expect(await x.adapter.messages.verify(message())).toBe(true);

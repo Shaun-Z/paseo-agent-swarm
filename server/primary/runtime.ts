@@ -8,6 +8,8 @@ import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Conn
 import { ControlStore, type ControlIndex, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
 import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/native-guard";
+import { memberTurns } from "../member-outage";
+import { researchContext } from "../research-team";
 import { projectOf } from "../team-directory";
 import { readResearchRuntime } from "../team-runtime";
 import { shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
@@ -1043,10 +1045,16 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   #adapter(fence: FenceStore, row: () => Enrolment, paseo: Api, operator: () => Promise<KernelV03Connection>) {
     const bindings = this.bindings(paseo);
+    // An idle loop asks for the records on every pass, and a Project keeps its folder.
+    let root: string | undefined;
     return new PaseoAdapter(paseo, row().teamId, {
       view: () => readSwarmView(fence.scope.swarmId, async params => (await operator()).request("swarm.status", params),
         members => bindings(fence, row(), members)),
-      created: () => unboundSessions(fence), reloading: this.#reloading,
+      created: () => unboundSessions(fence), reloading: this.#reloading, log: this.log,
+      turns: memberTurns(async () => {
+        const { projectId, workspaceId, teamId } = row();
+        return { root: root ??= await realpath((await projectOf(paseo, { projectId })).root), projectId, workspaceId, teamId };
+      }, async () => (await researchContext({ workspaceId: row().workspaceId }, paseo)).own?.team.orchestratorMemberId),
     });
   }
 
@@ -1396,7 +1404,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const token = await this.#credentials({ ...paths, kernel: kernelHome }, paseo, values.binaryPath, values.binarySha256,
       role === "driver" ? values.driverTokenPath : values.operatorTokenPath);
     return new KernelClient({ kernelHome, role, token, versions: ["0.3"], expectedNodeId: nodeId,
-      ...(role === "driver" && { capabilities: ["lifecycle"] }), ...(onEvent && { onEvent }) });
+      capabilities: role === "driver" ? ["lifecycle", "availability"] : ["availability"], ...(onEvent && { onEvent }) });
   }
 
   #gateFor(worker: WorkerGeneration) {

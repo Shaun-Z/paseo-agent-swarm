@@ -69,10 +69,8 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
   const stopOutages = registerOutages(server);
-  const stopConcurrency = registerConcurrencyHooks(server, (agent, paseo) => {
-    primary.wake(paseo);
-    return reloadAfterTurn(agent, paseo);
-  });
+  // The kernel has to hear of a failed turn before it hears that the session is free, so its Driver looks only after the record.
+  const stopConcurrency = registerConcurrencyHooks(server, reloadAfterTurn, paseo => primary.wake(paseo));
   server.addHook("agent.open.before", (input, context) => {
     shadowRuntime(context.paseo);
     primary.wake(context.paseo);

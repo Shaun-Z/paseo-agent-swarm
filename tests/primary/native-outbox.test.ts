@@ -4,6 +4,7 @@ import { closeSettledMessages, nativeSettlementAdapter, nativeSettlementItems } 
 import type { SettlementItem } from "../../server/primary/settlement";
 import { openMessageOutbox, type QueueItem } from "../../server/provider-queue";
 import type { Enrolment } from "../../server/shadow/control-store";
+import { recordTurn } from "../../server/member-outage";
 import { drainTeamQueue, registerConcurrencyHooks, setTeamConcurrency } from "../../server/team-messenger";
 import { nativeMessaging } from "./native-fixture";
 
@@ -131,6 +132,40 @@ it("finds a message that arrived although Paseo answered with an error, and call
   x.inbox.set(x.agent("coder-a").id, [id]);
   await expect(x.adapter.execute(item(items, id), x.signal.signal)).resolves.toEqual({ state: "accepted", evidence: "paseo_queue" });
   await expect(x.adapter.lookup(item(items, interrupted), x.signal.signal)).resolves.toEqual({ state: "unknown" });
+});
+
+it("settles the same way when a member fails and works again in the middle of a switch", async () => {
+  const run = async (outage: boolean) => {
+    const x = await waiting();
+    const turn = async (outcome: object) => {
+      if (outage) await recordTurn(x.scope, x.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude", turnId: JSON.stringify(outcome), outcome: outcome as never });
+    };
+    const saved = async () => (await openMessageOutbox(x.scope, true)).items;
+    const ids = [await x.put(2, "coder-a", "queued"), await x.put(3, "coder-a", "queued"), await x.put(4, "coder-a", "sending", { reserved: true }),
+      await x.put(5, "coder-a", "expired", { settled: true }), await x.put(6, "coder-a", "delivered", { settled: true })];
+    const items = await x.items(), finished = (await saved()).slice(2);
+    await turn({ kind: "failed", error: { message: "odd error" } });
+    // It reached the waiting rows. That is the case this test is about.
+    expect((await saved()).map(({ hold }) => !!hold)).toEqual([outage, outage, false, false, false]);
+    expect((await saved()).slice(2)).toEqual(finished);
+    // The same list would be frozen again, apart from the time.
+    expect((await x.items()).map(({ deadlineMs: _time, ...rest }) => rest)).toEqual(items.map(({ deadlineMs: _time, ...rest }) => rest));
+    const first = await x.adapter.execute(item(items, ids[0]!), x.signal.signal);
+    x.signal.abort();
+    const answers = [first, await x.adapter.execute(item(items, ids[1]!), x.signal.signal), await x.adapter.lookup(item(items, ids[2]!), x.signal.signal)];
+    const settled = ids.slice(0, 3).map((id, index) => ({ item: item(items, id), outcome: { disposition: (["delivered", "abandoned", "uncertain"] as const)[index]! } })) as never;
+    const lost = await closeSettledMessages(x.paseo, x.row, settled);
+    const closed = await saved();
+    await turn({ kind: "failed", error: { message: "another error" } });
+    await turn({ kind: "completed" });
+    expect(await saved()).toEqual(closed);
+    expect(await x.items()).toEqual([]);
+    return { answers, lost, rows: await x.outbox(), sent: x.sent().length };
+  };
+  const result = await run(true);
+  expect(result).toEqual(await run(false));
+  expect(result).toMatchObject({ answers: [{ state: "accepted" }, { state: "waiting" }, { state: "unknown" }], sent: 1,
+    rows: { 2: ["delivered", true], 3: ["expired", true], 4: ["uncertain", true], 5: ["expired", true], 6: ["delivered", true] } });
 });
 
 it("closes the settled messages, so that a later hand-back sends none of them", async () => {

@@ -2,7 +2,7 @@ import type { KernelClient, KernelV03Connection, KernelV03Params, KernelV03Resul
 import { KernelClientError } from "../kernel-client";
 import { AttachmentManager, CredentialRejected, EffectsBlocked, openAs, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
-import type { DrainHost } from "./drain";
+import { memberRows, type DrainHost } from "./drain";
 import type { EffectGate } from "./effect-gate";
 import { recoverEffect, runEffect } from "./effect-step";
 import type { FenceStore } from "./fence-store";
@@ -267,18 +267,22 @@ export class DriverLoop {
     while (!this.#stopping) {
       attachment.assertLive();
       this.#woken = false;
-      const { record, providers, intents } = await attachment.request("swarm.status", { swarm_id: attachment.swarmId });
+      const status = await attachment.request("swarm.status", { swarm_id: attachment.swarmId });
+      const { record, providers, intents } = status;
       // Anyone may read the status, so an idle loop would not notice otherwise that another worker has replaced it.
       if (record.driver_epoch !== attachment.driverEpoch) throw new EffectsBlocked("epoch_advanced");
-      const work = { intent: intents.pending > 0, message: providers.some(provider => provider.queued > 0) };
+      const members = attachment.availability ? await memberRows(attachment, status) : [];
+      // Nothing can be done for a member that cannot work. While the kernel tests one, its messages are work.
+      const held = members.reduce((sum, { availability }) => sum + (availability?.state === "unavailable" ? availability.held : 0), 0);
+      const work = { intent: intents.pending > 0, message: providers.reduce((sum, { queued }) => sum + queued, 0) > held };
       for (const kind of ["intent", "message"] as const) if (!work[kind]) delete reasons[kind], kinds[kind].reset();
       const due = (["intent", "message"] as const).filter(kind => work[kind] && this.#now() >= kinds[kind].until);
       let progressed = false;
-      if (due.length) {
-        // The kernel decides about a free provider slot from this report.
-        const sessions = await host.occupancy();
-        if (sessions.length) await attachment.request("driver.occupancy", { sessions });
-      }
+      // The kernel decides about a free provider slot from this report.
+      let sessions = due.length ? await host.occupancy() : [];
+      // It has to know of a failed turn before it hears that the session is idle, also when nothing is due.
+      if (host.availability && attachment.availability) sessions = await host.availability(attachment, members, sessions, this.#now());
+      if (sessions.length) await attachment.request("driver.occupancy", { sessions });
       for (const kind of due) {
         if (this.#stopping) return;
         const step = await runEffect(executors[kind], { fence, gate, attachment, recover });

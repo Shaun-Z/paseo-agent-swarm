@@ -281,6 +281,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       !await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
     const outages = await outageViews({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id },
       memberId => runtime?.members.find(entry => entry.id === memberId)?.agentId).catch(() => undefined);
+    // Under the kernel this record is only what its Driver reports. The kernel has the state.
+    if (outages?.views.size && await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file })) outages.views.clear();
     unreadableOutages = outages?.unreadable;
     for (const member of effective.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);

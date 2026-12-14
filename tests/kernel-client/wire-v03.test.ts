@@ -54,6 +54,40 @@ describe("protocol 0.3 wire client", () => {
     expect(peer.received.flatMap(entry => entry.frames.map(frame => frame.method))).toEqual(["hello", "auth", ...methods]);
   });
 
+  it.each([["driver", ["lifecycle", "availability"]], ["operator", ["availability"]]] as const)("accepts the availability capability as %s, and nothing that nobody asked for", async (role, capabilities) => {
+    const echoing = (extra: string[]) => fakeKernel({ discovery: { versions: ["0.3"] }, hello: (request, connection) => connection.reply({ id: request.id,
+      result: signedHello(request.params as Parameters<typeof signedHello>[0], { version: "0.3", capabilities: [...request.params.capabilities as string[], ...extra].sort() }) }) });
+    const peer = await echoing([]);
+    await expect(peer.client({ role, capabilities: [...capabilities] }).connect()).resolves.toMatchObject({ capabilities: [...capabilities].sort() });
+    await expect(peer.client({ role }).connect()).resolves.toMatchObject({ capabilities: [] });
+    const other = await echoing(["availability"]);
+    await expect(other.client({ role }).connect()).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it.each([["operator", "0.3", "lifecycle"], ["observer", "0.3", "availability"], ["session", "0.3", "availability"]] as const)(
+    "refuses a kernel that grants the role %s in %s the capability %s", async (role, version, name) => {
+      const peer = await fakeKernel({ discovery: { versions: [version] }, hello: (request, connection) => connection.reply({ id: request.id,
+        result: signedHello(request.params as Parameters<typeof signedHello>[0], { version, capabilities: [name] }) }) });
+      await expect(peer.client({ role, versions: [version], capabilities: [name] }).connect()).rejects.toMatchObject({ code: "protocol_error" });
+      // The sign-in that follows can fail with the same code.
+      expect(peer.received.flatMap(entry => entry.frames.map(frame => frame.method))).toEqual(["hello"]);
+    });
+
+  it.each([["0.3", true], ["0.2", false]] as const)("reads the availability of the recipient in an answer of version %s: %s", async (version, accepted) => {
+    const result = { ...wireFixtures["message.send"][1] as object, recipient_availability: { state: "unavailable", retry_after_ms: 1000 } };
+    const peer = await fakeKernel({ discovery: { versions: [version] },
+      hello: (request, connection) => connection.reply({ id: request.id, result: signedHello(request.params as Parameters<typeof signedHello>[0], { version, capabilities: [] }) }),
+      request: (request, connection) => connection.reply({ id: request.id, result }) });
+    const client = peer.client({ versions: [version] });
+    const answer = client.request("message.send", wireFixtures["message.send"][0] as never);
+    if (accepted) {
+      await expect(answer).resolves.toEqual(result);
+      // The connection lives on.
+      await expect(client.request("message.send", wireFixtures["message.send"][0] as never)).resolves.toEqual(result);
+      expect(peer.received).toHaveLength(1);
+    } else await expect(answer).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
   it.each(["0.1", "0.2"])("falls back to %s and blocks 0.3 requests locally", async version => {
     const peer = await versionedPeer(versions.slice(0, versions.indexOf(version) + 1));
     const client = peer.client();

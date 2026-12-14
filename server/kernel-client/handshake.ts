@@ -43,6 +43,12 @@ export function canonicalBytes(value: unknown): Buffer | undefined {
 const capability = (value: unknown): value is string =>
   typeof value === "string" && value.trim() === value && /^[a-z][a-z0-9_.-]{0,63}$/.test(value);
 const driverCapabilities = new Set(["ack", "occupancy", "lifecycle", "idempotent_deliver"]);
+/** New in 0.3 (SPEC §14.1). */
+const driverCapabilities03 = new Set(["idempotent_lifecycle", "availability"]);
+/** The kernel grants the other roles nothing, except `availability` to an operator in 0.3. */
+const granted = (role: KernelRole, version: string, name: string) => role === "driver"
+  ? driverCapabilities.has(name) || (version === "0.3" && driverCapabilities03.has(name))
+  : role === "operator" && version === "0.3" && name === "availability";
 
 export function newHello(role: KernelRole, versions: readonly string[], capabilities: readonly string[]): Hello {
   if (!(["driver", "operator", "session", "observer"] as const).includes(role) ||
@@ -91,8 +97,7 @@ export function verifyHello(hello: Hello, result: Record<string, unknown>, insta
       !uint53(result.max_frame) || result.max_frame < PRE_AUTH_MAX || result.max_frame > FRAME_MAX ||
       !uniqueStrings(result.capabilities, 32, capability) ||
       result.capabilities.some((entry, index, all) => !hello.capabilities.includes(entry) ||
-        (index > 0 && all[index - 1] >= entry) || (hello.role === "driver" && !driverCapabilities.has(entry) &&
-          !(result.version === "0.3" && entry === "idempotent_lifecycle")))) {
+        (index > 0 && all[index - 1] >= entry) || !granted(hello.role, result.version as string, entry))) {
     throw protocolError("The kernel returned an invalid hello result.");
   }
   const proof = canonicalBytes(result.proof);

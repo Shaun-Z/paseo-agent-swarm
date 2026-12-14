@@ -8,8 +8,10 @@ import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
 import { wireV03 } from "../../server/kernel-client/wire-v03";
 import { contentDigest } from "../../server/primary/content-bundles";
 import { EffectsBlocked, type DriverAttachment } from "../../server/primary/attachment";
+import { AvailabilityReports, type MemberTurns } from "../../server/primary/availability-reports";
 import type { DrainHost } from "../../server/primary/drain";
 import type { LoopStatus } from "../../server/primary/driver-loop";
+import type { SwarmView } from "../../server/primary/paseo-adapter";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
@@ -38,7 +40,7 @@ const storage = (() => {
 })();
 
 /** A kernel that is in charge of one Swarm, with real lease and attachment rules. */
-async function fixture(options: { count?: number; cleanup?: boolean; lateEvidence?: boolean } = {}) {
+async function fixture(options: { count?: number; cleanup?: boolean; lateEvidence?: boolean; availability?: boolean } = {}) {
   const root = await mkdtemp(join(storage, "primary-loop-"));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const expiry = Date.now() + 600_000;
@@ -58,6 +60,8 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
   let lost: string | undefined;
   let lostAnswer: string | undefined;
   const admitted = new Map<unknown, number>();
+  /** What the kernel says about the recipient, in a session with the capability. */
+  let unable: { state: "unavailable" | "probing"; held: number } | undefined;
   let refusal: readonly [code: string, reason?: string] | undefined;
   let stopped: { params_digest: string; result: KernelV03Result<"member.terminate"> } | undefined;
   let stopRefusal: string | undefined;
@@ -114,7 +118,8 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
           stopRefusal = laterStopRefusal;
           return reply(stopped.result);
         }
-        case "swarm.status": return reply({ record, policy_revision: 3, lineage_revision: 2, members: [],
+        case "swarm.status": return reply({ record, policy_revision: 3, lineage_revision: 2, members: unable ? [{ member_id: "lead", origin: "configured", state: "configured", session, queued_in: unable.held, queued_out: 0,
+          availability: { ...unable, reason: "usage_limit", for_ms: 1 } }] : [],
           providers: [{ provider: "claude", occupied: 0, dispatching: count("dispatching"), queued: count("queued"), uncertain: count("uncertain") }],
           intents: { pending: [...intents.values()].filter(row => row.state === "pending").length, dispatching: 0, uncertain: 0 },
           attached: attached !== undefined, as_of: asOf() });
@@ -206,7 +211,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
     const managed = new ManagedPrimary(fence, new EffectGate(Date.now, worker), enrolment.ports);
     const log: string[] = [];
     const connect = vi.fn(async (wake: () => void) => ({ operator: peer.client({ versions: ["0.3"], role: "operator" }),
-      driver: peer.client({ versions: ["0.3"], capabilities: ["lifecycle"], onEvent: wake }) }));
+      driver: peer.client({ versions: ["0.3"], capabilities: options.availability ? ["lifecycle", "availability"] : ["lifecycle"], onEvent: wake }) }));
     const serve = (maintain?: (attachment: DriverAttachment) => Promise<unknown>) => managed.serve({ worker, host, connect, maintain, now: () => clock.stopped ?? Date.now(), log: line => log.push(line) });
     onTestFinished(() => managed.stopServing(1_000).then(() => {}));
     const clock: { stopped?: number } = {};
@@ -224,6 +229,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
     /** Refuse at once, or only after a first stop has committed. */
     refuseStops(code: string, when: "now" | "later") { if (when === "now") stopRefusal = code; else laterStopRefusal = code; },
     states: () => [...messages.values()].map(row => row.state),
+    unable(value?: typeof unable) { unable = value; },
     /** What `delivery.resolve` with `requeue` does. */
     requeue: (index: number) => Object.assign(messages.get(id("dlv", index))!, { state: "queued", closed: true }),
     event: () => attached!.event("delivery.available"),
@@ -251,6 +257,83 @@ it("delivers what is queued, then rests without reading any session until the ke
   x.event();
   await until(() => expect(x.states()[2]).toBe("handed_off"));
   expect(x.log).toEqual([expect.stringContaining("connecting"), expect.stringContaining("running")]);
+});
+
+it("tells the kernel who cannot work before every occupancy report, and names only the sessions that may be named", slow, async () => {
+  const x = await fixture({ count: 1, availability: true });
+  const order: string[] = [];
+  x.occupancy.mockImplementation(async () => { order.push("look"); return [{ session, state: "idle" }]; });
+  let named = false;
+  const availability = vi.fn<NonNullable<DrainHost["availability"]>>(async (_attachment, _rows, sessions) => {
+    order.push(`report:${sessions.length}`);
+    expect(x.requests.filter(frame => frame.method === "driver.occupancy")).toHaveLength(0);
+    return named ? sessions : [];
+  });
+  x.host.availability = availability;
+  x.unable({ state: "probing", held: 1 });
+  x.queue(2);
+  x.serve();
+  await until(() => expect(x.states()[0]).toBe("handed_off"));
+  expect(order.slice(0, 2)).toEqual(["look", "report:1"]);
+  expect(availability.mock.calls[0]![1]).toMatchObject([{ member_id: "lead", availability: { state: "probing" } }]);
+  expect(x.requests.map(frame => frame.method)).not.toContain("driver.occupancy");
+  availability.mockImplementation(async (_attachment, _rows, sessions) => { named = true; return sessions; });
+  x.queue(3);
+  x.event();
+  await until(() => expect(x.requests.map(frame => frame.method)).toContain("driver.occupancy"));
+  expect(named).toBe(true);
+});
+
+it.each(["read", "write"] as const)("delivers to the other members while the plugin cannot %s its record of one that cannot work", slow, async action => {
+  const x = await fixture({ count: 1, availability: true });
+  const other = { session_id: session.session_id.slice(0, -1) + "Z", epoch: 1 };
+  x.occupancy.mockImplementation(async () => [{ session, state: "idle" }, { session: other, state: "idle" }]);
+  const fail = async () => { throw new Error("ENOSPC: no space left on device"); };
+  const turns = { testing: fail, idle: vi.fn(fail),
+    read: vi.fn(action === "read" ? fail : async () => [{ memberId: "worker", agentId: "agent-worker", probe: { deliveryId: "dlv", at: 1 } }]) } as unknown as MemberTurns;
+  const view = async () => ({ members: [{ memberId: "lead", session, binding: { agentId: "agent-lead", provider: "claude" } },
+    { memberId: "worker", session: other, binding: { agentId: "agent-worker", provider: "claude" } }] }) as unknown as SwarmView;
+  x.host.availability = new AvailabilityReports(turns, view, line => { x.log.push(line); }).beforeOccupancy;
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  x.queue(2);
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off"]));
+  await x.reached("running");
+  expect(action === "read" ? turns.read : turns.idle).toHaveBeenCalled();
+  const named = x.requests.filter(frame => frame.method === "driver.occupancy").map(frame => (frame.params as KernelV03Params<"driver.occupancy">).sessions.length);
+  expect(new Set(named)).toEqual(new Set([action === "read" ? 2 : 1]));
+  // The connection was never given up, and the cause is in the log once.
+  expect(x.connect).toHaveBeenCalledTimes(1);
+  expect(x.log).toEqual([expect.stringContaining("connecting"), expect.stringContaining(`could not ${action} its record`), expect.stringContaining("running")]);
+});
+
+it("reads no session for messages that nobody can deliver now, but goes on reporting", slow, async () => {
+  const x = await fixture({ availability: true });
+  x.host.availability = vi.fn(async () => []);
+  x.unable({ state: "unavailable", held: 2 });
+  // The fixture's kernel would lease them, so a lease shows that the loop took them for work.
+  for (const index of [1, 2]) x.queue(index);
+  x.serve();
+  await x.reached("running");
+  const calls = vi.mocked(x.host.availability).mock.calls.length;
+  await until(() => expect(vi.mocked(x.host.availability!).mock.calls.length).toBeGreaterThan(calls));
+  expect(x.occupancy).not.toHaveBeenCalled();
+  expect(x.states()).toEqual(["queued", "queued"]);
+  // The messages of a member that the kernel tests are work.
+  x.unable({ state: "probing", held: 2 });
+  x.event();
+  await until(() => expect(x.states()).toEqual(["handed_off", "handed_off"]));
+});
+
+it("asks for nothing that a kernel without the capability does not know", slow, async () => {
+  const x = await fixture({ count: 1 });
+  x.host.availability = vi.fn(async () => []);
+  x.serve();
+  await until(() => expect(x.states()).toEqual(["handed_off"]));
+  await x.reached("running");
+  expect(x.host.availability).not.toHaveBeenCalled();
+  expect(x.requests.map(frame => frame.method)).toContain("driver.occupancy");
 });
 
 it("does other work only when nothing is due, and goes on when that fails", slow, async () => {

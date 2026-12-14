@@ -884,7 +884,7 @@ export function wakeTeamQueue(scope: QueueScope, paseo: Api) {
 }
 
 export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addHook" | "notifications">,
-  afterTurn?: (agent: { id: string; workspaceId: string | null }, paseo: Api) => Promise<void>) {
+  afterTurn?: (agent: { id: string; workspaceId: string | null }, paseo: Api) => Promise<void>, turnRecorded?: (paseo: Api) => void) {
   const wake = async (agent: { id: string; workspaceId: string | null }, paseo: Api, source: "turn" | "archive",
     turn?: { event: "finished" | "failed"; id: string | null; outcome?: Parameters<typeof recordTurn>[2]["outcome"] }) => {
     const workspaceId = agent.workspaceId;
@@ -912,7 +912,8 @@ export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addH
   try {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       // One after the other for each session, so that an older turn never overwrites a newer one.
-      void exclusive(`turn-ended:${agent.id}`, () => wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId, outcome })).catch(logQueueError);
+      void exclusive(`turn-ended:${agent.id}`, () => wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId, outcome }))
+        .catch(logQueueError).finally(() => turnRecorded?.(paseo));
       void afterTurn?.(agent, paseo).catch(error => console.warn(`Could not reload updated swarm member ${agent.id}: ${String(error)}`));
     });
     server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void wake(agent, paseo, "archive").catch(logQueueError); });

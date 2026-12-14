@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { KernelClientError, type KernelClient, type KernelV03Connection, type KernelV03Params } from "../kernel-client";
+import { KernelClientError, type KernelClient, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
 import { AttachmentManager, EffectsBlocked, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
 import { DrainPermit } from "./drain-permit";
@@ -10,12 +10,16 @@ import type { WorkerGeneration } from "./generation";
 import { IntentExecutor, type Intent, type IntentTarget, type NativeIntentAdapter } from "./intent-executor";
 import { MessageExecutor, type NativeMessageAdapter } from "./message-executor";
 
+type Sessions = KernelV03Params<"driver.occupancy">["sessions"];
+export type Members = KernelV03Result<"swarm.status">["members"];
 export type DrainHost = {
   messages: NativeMessageAdapter;
   intents: NativeIntentAdapter;
   target: (intent: Readonly<Intent>) => IntentTarget | undefined;
   /** Observe the sessions now. An observation from before the last send would free its provider slot too early. */
-  occupancy: () => Promise<KernelV03Params<"driver.occupancy">["sessions"]>;
+  occupancy: () => Promise<Sessions>;
+  /** Tells the kernel first which members cannot work. Returns the sessions that the next occupancy report may name. */
+  availability?: (attachment: DriverAttachment, members: Members, sessions: Sessions, now: number) => Promise<Sessions>;
 };
 type Item = Omit<Awaited<ReturnType<DrainPermit["items"]>>[number], "reason"> & { reason?: string };
 type Outcome = { state: "drained" | "deadline" } | { state: "stalled" | "blocked"; reason: string };
@@ -95,7 +99,9 @@ async function run({ fence, gate, operator, host, signal, now = Date.now, wait =
   let reason = "";
   while (now() < permit.deadline) {
     if (signal?.aborted) return { state: "stalled", reason: "stopped" };
-    const sessions = await host.occupancy();
+    const observed = await host.occupancy();
+    const sessions = host.availability && attachment.availability
+      ? await host.availability(attachment, await memberRows(attachment), observed, now()) : observed;
     if (sessions.length) await attachment.request("driver.occupancy", { sessions });
     let progressed = false;
     for (const kind of ["intent", "message"] as const) {
@@ -125,6 +131,19 @@ async function run({ fence, gate, operator, host, signal, now = Date.now, wait =
     await wait(Math.max(0, Math.min(pollMs, permit.deadline - now())));
   }
   return { state: "deadline" };
+}
+
+/** Every member row. `first` is a page that was read already. */
+export async function memberRows(attachment: DriverAttachment, first?: KernelV03Result<"swarm.status">) {
+  const seen = new Set<string>();
+  let page = first ?? await attachment.request("swarm.status", { swarm_id: attachment.swarmId });
+  const rows = [...page.members];
+  for (let cursor = page.members_next_cursor; cursor && !seen.has(cursor); cursor = page.members_next_cursor) {
+    seen.add(cursor);
+    page = await attachment.request("swarm.status", { swarm_id: attachment.swarmId, member_cursor: cursor });
+    rows.push(...page.members);
+  }
+  return rows;
 }
 
 /** Closing the socket is not proof. The kernel must report that no Driver is attached. */

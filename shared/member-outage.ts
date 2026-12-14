@@ -35,17 +35,25 @@ export const OutageSchema = z.object({
   /** The provider's own reset time. It also tells which members wait for the same limit. */
   resetAt: z.number().optional(),
   /** The message that tests whether the member works again. The others wait for the end of its turn. */
-  probe: z.object({ deliveryId: z.string(), at: z.number() }).optional(),
+  probe: z.object({ deliveryId: z.string(), at: z.number(),
+    /** Under the kernel: when its session was first seen idle without a report of the turn. */
+    idleSince: z.number().optional() }).optional(),
   failures: z.number().int().positive(),
   /** Names the outage: the ID of its first failure. */
   outageId: z.string(),
   /** The last failed turn. A repeated report changes nothing. */
   reportId: z.string(),
+  /** How often the waiting time changed without a new turn. The kernel takes another time only under another report ID. */
+  revision: z.number().int().positive().optional(),
+  /** Under the kernel: added to the waiting time, so that members of one provider are tried one after the other. */
+  spacingMs: z.number().min(0).optional(),
   stoppedNotice: z.boolean().optional(),
   /** The waiting time is over. Say so if no message waits for the member. */
   askReady: z.boolean().optional(),
   /** "Can probably work again" goes out at most once per outage. */
   readyNotice: z.boolean().optional(),
+  /** It has no Feed entry, because the kernel that served the Swarm does not know about outages. */
+  unlisted: z.boolean().optional(),
 });
 export type Outage = z.infer<typeof OutageSchema>;
 
@@ -164,8 +172,39 @@ export function outageAfterFailure(previous: Outage | undefined, failure: { memb
 
 /** A click, a new session or the end of the waiting time. One message may go now. */
 export function probing(outage: Outage, agentId = outage.agentId): Outage {
-  const { nextTryAt: _next, usageCheckAt: _check, askReady: _ask, probe: _probe, ...rest } = outage;
+  const { nextTryAt: _next, usageCheckAt: _check, askReady: _ask, probe: _probe, spacingMs: _spacing, ...rest } = outage;
   return { ...rest, agentId, state: "probing" };
+}
+
+/** Another waiting time without a new turn. */
+export function newWait(outage: Outage, wait: Pick<Outage, "nextTryAt" | "resetAt" | "usageCheckAt">): Outage {
+  const { nextTryAt: _next, usageCheckAt: _check, resetAt: _reset, spacingMs: _spacing, ...rest } = outage;
+  return { ...rest, ...wait, revision: (outage.revision ?? 0) + 1 };
+}
+
+/** The kernel knows no providers, so members that wait for the same time get a distance to each other, `first` the shortest. Returns what changed. */
+export function spaceTries(members: readonly Outage[], first: string | undefined): Outage[] {
+  const groups = new Map<string, Outage[]>();
+  for (const outage of members) {
+    if (outage.state !== "unavailable" || outage.nextTryAt === undefined || outage.probe) continue;
+    const key = JSON.stringify([outage.provider, outage.nextTryAt]);
+    groups.set(key, [...groups.get(key) ?? [], outage]);
+  }
+  return [...groups.values()].flatMap(group => {
+    if (group.length < 2) return [];
+    const rank = (outage: Outage) => outage.memberId === first ? -1 : outage.spacingMs ?? Number.MAX_SAFE_INTEGER;
+    const taken = new Set<number>();
+    return [...group].sort((a, b) => rank(a) - rank(b) || a.since - b.since).flatMap(outage => {
+      let wanted = outage.memberId === first ? 0 : outage.spacingMs;
+      if (wanted === undefined || taken.has(wanted)) {
+        for (wanted = 0; taken.has(wanted) || group.some(other => other !== outage && other.spacingMs === wanted);) wanted += PROBE_GAP_MS;
+      }
+      taken.add(wanted);
+      if (wanted === outage.spacingMs) return [];
+      // Without a distance so far, the kernel may know this wait already.
+      return [{ ...outage, spacingMs: wanted, ...(wanted !== (outage.spacingMs ?? 0) && { revision: (outage.revision ?? 0) + 1 }) }];
+    });
+  });
 }
 
 /** May a message test this member now? */
@@ -181,9 +220,9 @@ export function sameLimit(other: Outage, before: Outage, failed: Outage): Outage
   const same = other.resetAt === undefined || before.resetAt === undefined ? other.resetAt === before.resetAt
     : Math.abs(other.resetAt - before.resetAt) <= SAME_RESET_MS;
   if (!same || (other.nextTryAt ?? 0) >= failed.nextTryAt!) return;
-  const { askReady: _ask, usageCheckAt: _check, resetAt: _reset, ...rest } = other;
-  return { ...rest, state: "unavailable", nextTryAt: failed.nextTryAt,
-    ...(failed.resetAt !== undefined && { resetAt: failed.resetAt }), ...(failed.usageCheckAt !== undefined && { usageCheckAt: failed.usageCheckAt }) };
+  const { askReady: _ask, ...rest } = other;
+  return newWait({ ...rest, state: "unavailable" }, { nextTryAt: failed.nextTryAt,
+    ...(failed.resetAt !== undefined && { resetAt: failed.resetAt }), ...(failed.usageCheckAt !== undefined && { usageCheckAt: failed.usageCheckAt }) });
 }
 
 /** What other processes and devices get: durations, because their clocks differ. */

@@ -297,6 +297,16 @@ it("delivers every queued message once, detaches the Driver, and only then lets 
 const lostConnection = new Error("The daemon connection closed.");
 const unclear = { item_ref: id("dlv", 1), reason: "outcome_unknown" };
 
+it.each([true, false])("reports members that cannot work before each occupancy report of a drain (the kernel knows this: %s)", slow, async known => {
+  const x = await fixture();
+  const seen: number[] = [];
+  const occupancy = () => x.requests.filter(frame => frame.method === "driver.occupancy").length;
+  x.host.availability = vi.fn(async (_attachment, _rows, sessions) => { seen.push(occupancy()); return sessions; });
+  await expect(x.managed.drain(x.operator, x.driver(known ? ["lifecycle", "availability"] : ["lifecycle"]), x.worker, 3, x.host)).resolves.toMatchObject({ state: "drained" });
+  expect(occupancy()).toBeGreaterThan(0);
+  expect(seen).toEqual(known ? Array.from({ length: occupancy() }, (_, index) => index) : []);
+});
+
 it("keeps the doubt about an unknown send with the kernel, never repeats it, and delivers the rest", slow, async () => {
   const x = await fixture();
   x.send.mockRejectedValueOnce(lostConnection);

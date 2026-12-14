@@ -111,8 +111,10 @@ function validateMessage(params: RpcParams) {
       (Object.hasOwn(params, "thread_title") && !textFits(params.thread_title, 240, controls))) throw invalidParams();
 }
 
-function readSendResult(result: Record<string, unknown>): MessageSendResult {
-  if (!fields(result, ["message_id", "delivery_id", "state", "duplicate"]) ||
+function readSendResult(result: Record<string, unknown>, version: string): MessageSendResult {
+  // SPEC §14.15. The 0.3 schema has already checked its contents.
+  const optional = version === "0.3" ? ["recipient_availability"] : [];
+  if (!fields(result, ["message_id", "delivery_id", "state", "duplicate"], optional) ||
       !isMessageId(result.message_id) || !identifier(result.delivery_id, "dlv") ||
       result.state !== "admitted" || typeof result.duplicate !== "boolean") {
     throw protocolError("The kernel returned an invalid message admission result.");
@@ -240,7 +242,7 @@ export class KernelClient {
       if (validate && !validate.result.safeParse(result).success) {
         throw protocolError("The kernel returned an invalid protocol 0.3 result.");
       }
-      if (method === "message.send") readSendResult(result);
+      if (method === "message.send") readSendResult(result, session.version);
     });
   }
 

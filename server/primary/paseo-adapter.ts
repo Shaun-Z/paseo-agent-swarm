@@ -3,6 +3,7 @@ import { MEMBER_LABEL, TEAM_LABEL } from "../../shared/research-team";
 import type { KernelV03Params, KernelV03Result } from "../kernel-client";
 import { formatDeliveredEnvelope, occupancyState } from "../team-messenger";
 import { EffectsBlocked, sessionBindingKey } from "./attachment";
+import { AvailabilityReports, type MemberTurns } from "./availability-reports";
 import type { DrainHost } from "./drain";
 import type { Intent, IntentTarget, NativeIntentAdapter, NativeIntentCommand, NativeIntentOutcome } from "./intent-executor";
 import type { NativeMessageAdapter, NativeMessageCommand } from "./message-executor";
@@ -106,7 +107,14 @@ export class PaseoAdapter implements DrainHost {
       created(): Promise<ReadonlyMap<string, string>>;
       /** Agent IDs with a reload that has not ended. Paseo can show such a session as idle, or not at all. */
       reloading?: ReadonlySet<string>;
-    }) {}
+      /** What the plugin knows about members that cannot work. */
+      turns?: MemberTurns;
+      log?: (line: string) => void;
+    }) {
+    if (sources.turns) this.availability = new AvailabilityReports(sources.turns, async fresh => (!fresh && this.#view) || this.#refresh(), sources.log).beforeOccupancy;
+  }
+
+  readonly availability?: DrainHost["availability"];
 
   readonly messages: NativeMessageAdapter = {
     verify: async command => {
@@ -126,6 +134,8 @@ export class PaseoAdapter implements DrainHost {
       if (reason) return { kind: "refused", reason, retryable: retryable || reason === "recipient_queue_full", evidence: "nothing_sent" };
       const { delivery_id: deliveryId, message, recipient } = command;
       const agentId = recipient.binding.agent_id;
+      // Without this mark, the kernel can only hear earlier that the session is idle again, which costs one more message.
+      await this.sources.turns?.testing(recipient.member_id, agentId, deliveryId, Date.now()).catch(() => {});
       await confirm();
       try {
         await this.paseo.agents.ref(agentId).send(formatDeliveredEnvelope({
