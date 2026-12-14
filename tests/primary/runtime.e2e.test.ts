@@ -17,6 +17,18 @@ import { addGeneratedMember } from "../fixtures/generated-member";
 import { workspaceId } from "../shadow/passphrase-fixture";
 import { plugin, skip } from "./plugin-fixture";
 
+/** Counts how often the runtime's own timer for a Swarm without a loop fires. */
+function timerPasses() {
+  let passes = 0;
+  const { setTimeout } = globalThis;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    const own = delay === 30_000 && new Error().stack?.includes("#retryLater");
+    return setTimeout(own ? (...given: unknown[]) => { passes++; work(...given); } : work, delay, ...args);
+  }) as typeof setTimeout);
+  onTestFinished(() => { spy.mockRestore(); });
+  return () => passes;
+}
+
 describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped: ${skip})` : ""}`, () => {
   it("numbers every message once, and keeps the kernel's messages in the Feed", async () => {
     const x = await plugin();
@@ -211,13 +223,15 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     agent.status = status;
     expect(x.sends).toEqual([]);
 
+    const passes = timerPasses();
     const next = x.start(), from = x.lines.length;
     next["startMissing"](x.paseo);
     await vi.waitFor(() => expect(x.lines.slice(from)).toEqual([expect.stringContaining("kernel delivery not started (kernel_unavailable)")]), { timeout: 10_000, interval: 50 });
     await x.kernel.start();
-    const back = Date.now();
-    await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 45_000, interval: 100 });
-    expect(Date.now() - back).toBeLessThan(35_000);
+    const before = passes();
+    await vi.waitFor(() => expect(x.sends).toHaveLength(1), { timeout: 120_000, interval: 100 });
+    // The first pass after the kernel is back does it; with none, something else woke the plugin. The seconds depend on the disk.
+    expect(passes() - before).toBe(1);
     expect(x.sends[0]).toMatchObject({ agentId: agent.id, text: expect.stringContaining("Waits over the restart") });
     expect(x.lines.filter(line => line.includes("not started"))).toHaveLength(1);
   }, 180_000);
@@ -248,15 +262,17 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await x.runtime.stop();
     await x.kernel.stop();
 
+    const passes = timerPasses();
     const next = x.start(), from = x.lines.length;
     const panel = () => next["readState"](workspaceId, x.paseo);
     next["startMissing"](x.paseo);
     await vi.waitFor(() => expect(x.lines.slice(from)).toEqual([expect.stringContaining("It waits for the user.")]), { timeout: 10_000, interval: 50 });
     expect(await panel()).toMatchObject({ charge: "closed", run: { running: false, committed: true } });
     await x.kernel.start();
-    const back = Date.now();
-    await vi.waitFor(() => expect(x.lines.slice(from)).toContainEqual(expect.stringMatching(/an interrupted .* was finished/)), { timeout: 45_000, interval: 100 });
-    expect(Date.now() - back).toBeLessThan(35_000);
+    const before = passes();
+    await vi.waitFor(() => expect(x.lines.slice(from)).toContainEqual(expect.stringMatching(/an interrupted .* was finished/)), { timeout: 120_000, interval: 100 });
+    // The first pass after the kernel is back does it; with none, something else woke the plugin. The seconds depend on the disk.
+    expect(passes() - before).toBe(1);
     expect(await panel()).toMatchObject({ charge: way === "switch" ? "kernel" : "paseo", last: { to: way === "switch" ? "kernel" : "native", state: way === "switch" ? "switched" : "returned" } });
     x.use(next);
     await expect(x.send("After it was finished")).resolves.toMatchObject({ structuredContent: { seq: 1 } });
