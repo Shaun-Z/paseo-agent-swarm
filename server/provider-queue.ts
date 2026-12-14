@@ -10,6 +10,16 @@ import type { ObservationData, Outcome, Stage } from "./shadow/observer";
 type QueueObservation = (operation: "drain" | "expiry") => ((stage: Stage, outcome: Outcome, data: ObservationData) => void) | undefined;
 const EXPIRY_CAPTURE_BATCH = 128;
 
+/** An observation must never stop the queue. */
+const harmless = <A extends unknown[], R>(observe: (...args: A) => R) => (...args: A): R | undefined => {
+  try { return observe(...args); }
+  catch (error) { console.warn(`Shadow could not observe the message queue: ${error instanceof Error ? error.message : String(error)}`); }
+};
+function startObservation(capture: QueueObservation | undefined, operation: "drain" | "expiry") {
+  const observe = capture && harmless(capture)(operation);
+  return observe && harmless(observe);
+}
+
 export type QueueScope = { root: string; projectId: string; teamId: string; workspaceId: string };
 export const queueKey = (scope: QueueScope) => JSON.stringify([scope.root, scope.projectId, scope.workspaceId, scope.teamId]);
 /** For `exclusive`: the outbox and the availability records of one Swarm. */
@@ -25,6 +35,9 @@ const ItemSchema = z.object({
   notified: z.boolean().optional(),
   expiryReported: z.boolean().optional(),
   expiryReason: z.enum(["timeout", "inactive"]).optional(),
+  // While the recipient has an outage, `expiresAt` is the hard end and `remainingMs` the time that the message has left after
+  // it. An older plugin version drops this field and sends at once.
+  hold: z.object({ hardEnd: z.number(), remainingMs: z.number().optional() }).optional(),
   // A switch to the kernel settled this item. Older plugin versions ignore the field.
   settled: z.boolean().optional(),
   timelineStatus: z.enum(["queued", "delivered", "expired", "uncertain"]).optional(),
@@ -46,6 +59,34 @@ export async function openMessageOutbox(scope: QueueScope, required = false) {
       await writeProjectFile(store.home, store.file, JSON.stringify(items) + "\n");
     },
   };
+}
+
+const HELD_AT_MOST_MS = 24 * 60 * 60_000;
+
+/** Stop the expiry of a message while its recipient has an outage, or let it go on. Returns whether the item changed. */
+export function holdExpiry(item: QueueItem, out: boolean, now: number) {
+  const paused = item.hold?.remainingMs;
+  if (out === (paused !== undefined) || now >= item.expiresAt) return false;
+  const hardEnd = item.hold?.hardEnd ?? Math.max(item.message.timestamp + HELD_AT_MOST_MS, item.expiresAt);
+  if (paused === undefined) {
+    item.hold = { hardEnd, remainingMs: item.expiresAt - now };
+    item.expiresAt = hardEnd;
+  } else {
+    item.hold = { hardEnd };
+    item.expiresAt = Math.min(now + paused, hardEnd);
+  }
+  return true;
+}
+
+/** A claimed message keeps its stopped expiry until the outage ends, but one that Paseo may have never gets a stopped one. */
+const setHold = (item: QueueItem, out: boolean, now: number) =>
+  (item.status === "queued" || (item.status === "sending" && item.hold?.remainingMs !== undefined)) && holdExpiry(item, out, now);
+
+/** An outage of this member began or ended at `now`. The caller holds the outbox lock. The next pass over the queue repairs what fails here. */
+export async function holdMessages(scope: QueueScope, memberId: string, out: boolean, now: number) {
+  const outbox = await openMessageOutbox(scope);
+  const changed = outbox.items.filter(item => item.message.toMemberId === memberId && setHold(item, out, now));
+  if (changed.length) await outbox.save();
 }
 
 export type MessageOutbox = Awaited<ReturnType<typeof openMessageOutbox>>;
@@ -71,7 +112,7 @@ export async function expireOverdueMessages(outbox: MessageOutbox, now: number, 
 }
 
 export function expiryObservation(item: QueueItem, now: number, trigger: "deadline" | "authorization", capture?: QueueObservation) {
-  const observe = capture?.("expiry");
+  const observe = startObservation(capture, "expiry");
   if (!observe) return;
   const outcome = item.status === "sending" ? "uncertain" : "expired";
   const lineage = { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
@@ -103,6 +144,12 @@ type Delivery = {
   send(item: QueueItem): Promise<void>;
   // Ask the daemon about its inbox before taking a fresh session snapshot.
   settled(item: QueueItem): Promise<QueueSession | undefined>;
+  /** The recipient has an outage. The expiry of its messages stands still until that ends, also while one may go out as a test. */
+  out?(item: QueueItem): boolean;
+  /** The message may not go out now: the recipient cannot work, or another message tests whether it can. */
+  held?(item: QueueItem, recipient: QueueSession): boolean;
+  /** Runs before the message is claimed and sent. */
+  claiming?(item: QueueItem): Promise<void>;
 };
 
 export async function drainMessageOutbox(outbox: MessageOutbox, policy: ConcurrencyPolicy | undefined, delivery: Delivery, now = Date.now) {
@@ -140,10 +187,14 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
     const target = sessions.get(id);
     const priorState = item.status === "sending" ? "sending" : "queued";
     const checkedAt = now();
+    // Only a message that Paseo never got can wait. A missing recipient is handled below, as always.
+    const held = item.status === "queued" && target?.provider === item.provider && !!delivery.held?.(item, target);
+    if (setHold(item, !!delivery.out?.(item), checkedAt)) await save();
     const timedOut = checkedAt >= item.expiresAt;
-    const observe = delivery.capture?.("drain");
+    const observe = startObservation(delivery.capture, "drain");
+    let authorized: boolean | undefined;
     const lineage = observe && { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
-    const decision = observe && ((outcome: Outcome, claimed: boolean, block: string, unavailable: string[] = []) => {
+    const decision = observe && harmless((outcome: Outcome, claimed: boolean, block: string, unavailable: string[] = []) => {
       const occupied = reserved.get(item.provider);
       let running = 0;
       for (const agentId of occupied ?? []) if (sessions.get(agentId)?.occupied && sessions.get(agentId)?.provider === item.provider) running++;
@@ -166,9 +217,15 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
         reserved: (occupied?.size ?? 0) - running, prior_state: priorState, claimed, block,
         position: blocked.get(item.provider) ?? 0,
         ...(authorized && { sender_binding: "matched", recipient_binding: "matched" }),
+        ...(unavailable.includes("availability") && { sender_binding: "unchecked", recipient_binding: "unchecked" }),
         ...(unavailable.length && { unavailable }) });
     });
-    const authorized = !timedOut && target?.provider === item.provider
+    if (held && !timedOut) {
+      decision?.("queued", false, "unknown", ["availability"]);
+      // Other members of this provider do not wait for this one. The permission is checked when the message can go out.
+      continue;
+    }
+    authorized = !timedOut && target?.provider === item.provider
       ? await delivery.authorized(item).catch(() => undefined) : false;
     if (authorized === undefined) {
       decision?.("queued", false, "unknown", ["authorization"]);
@@ -193,6 +250,7 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
       blockProvider(item.provider);
       continue;
     }
+    await delivery.claiming?.(item);
     item.status = "sending";
     item.reserved = true;
     try { await save(); }

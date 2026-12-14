@@ -13,6 +13,12 @@ export const RESET_MARGIN_MS = minute;
 export const USAGE_RECHECK_MS = 6 * minute;
 export const UNKNOWN_RESET_MS = 30 * minute;
 
+/** Members of one provider are tried one after the other, so that a limit that still holds uses up only one message. A session
+ * that still runs after this time does not block the next member: such errors end a turn within seconds, but a turn can take an hour. */
+export const PROBE_GAP_MS = 30_000;
+/** Reset times this close together belong to the same limit. */
+const SAME_RESET_MS = 10 * minute;
+
 /** What one member's failure left behind. Times are of this host. It holds no text of the provider. */
 export const OutageSchema = z.object({
   memberId: ResearchIdSchema,
@@ -26,6 +32,10 @@ export const OutageSchema = z.object({
   nextTryAt: z.number().optional(),
   /** Ask once more for the usage at this time. */
   usageCheckAt: z.number().optional(),
+  /** The provider's own reset time. It also tells which members wait for the same limit. */
+  resetAt: z.number().optional(),
+  /** The message that tests whether the member works again. The others wait for the end of its turn. */
+  probe: z.object({ deliveryId: z.string(), at: z.number() }).optional(),
   failures: z.number().int().positive(),
   /** Names the outage: the ID of its first failure. */
   outageId: z.string(),
@@ -145,7 +155,7 @@ export function outageAfterFailure(previous: Outage | undefined, failure: { memb
   return {
     ...facts, state: "unavailable", failures,
     since: previous?.since ?? now, outageId: previous?.outageId ?? facts.reportId,
-    ...(resetAt !== undefined ? { nextTryAt: Math.max(resetAt, now) + RESET_MARGIN_MS }
+    ...(resetAt !== undefined ? { resetAt, nextTryAt: Math.max(resetAt, now) + RESET_MARGIN_MS }
       : wait === undefined ? {} : { nextTryAt: now + wait }),
     ...(facts.reason === "usage_limit" && resetAt === undefined && { usageCheckAt: now + USAGE_RECHECK_MS }),
     ...(previous?.stoppedNotice && { stoppedNotice: true }), ...(previous?.readyNotice && { readyNotice: true }),
@@ -154,8 +164,26 @@ export function outageAfterFailure(previous: Outage | undefined, failure: { memb
 
 /** A click, a new session or the end of the waiting time. One message may go now. */
 export function probing(outage: Outage, agentId = outage.agentId): Outage {
-  const { nextTryAt: _next, usageCheckAt: _check, askReady: _ask, ...rest } = outage;
+  const { nextTryAt: _next, usageCheckAt: _check, askReady: _ask, probe: _probe, ...rest } = outage;
   return { ...rest, agentId, state: "probing" };
+}
+
+/** May a message test this member now? */
+export const canProbe = (outage: Outage, now: number) => outage.state === "probing" || (outage.nextTryAt ?? Infinity) <= now;
+
+/**
+ * `failed` is the new record of a member that reached the limit again, `before` its old one. Another member that still waits
+ * for the same limit would only use up a message, so it takes the new time. Undefined: it waits for something else.
+ */
+export function sameLimit(other: Outage, before: Outage, failed: Outage): Outage | undefined {
+  if (other.memberId === failed.memberId || other.provider !== failed.provider || other.probe) return;
+  if ([other, before, failed].some(outage => outage.reason !== "usage_limit")) return;
+  const same = other.resetAt === undefined || before.resetAt === undefined ? other.resetAt === before.resetAt
+    : Math.abs(other.resetAt - before.resetAt) <= SAME_RESET_MS;
+  if (!same || (other.nextTryAt ?? 0) >= failed.nextTryAt!) return;
+  const { askReady: _ask, usageCheckAt: _check, resetAt: _reset, ...rest } = other;
+  return { ...rest, state: "unavailable", nextTryAt: failed.nextTryAt,
+    ...(failed.resetAt !== undefined && { resetAt: failed.resetAt }), ...(failed.usageCheckAt !== undefined && { usageCheckAt: failed.usageCheckAt }) };
 }
 
 /** What other processes and devices get: durations, because their clocks differ. */

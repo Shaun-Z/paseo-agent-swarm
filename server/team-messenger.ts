@@ -19,11 +19,12 @@ import { projectFileInfo, projectImportText, writeProjectFile } from "./project-
 import { exclusive, readResearchRuntime, researchContext, withProjectWriteLock } from "./research-team";
 import { projectOf, projectTeamWorkspaces, resolveProjectTeam, teamFileErrors } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
-import { recordTurn } from "./member-outage";
+import { outageView } from "../shared/member-outage";
+import { allHeld, openOutages, outageGate, recordTurn, waitingText } from "./member-outage";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "./generated-layer";
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
-import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, outboxLock, providerCounts, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
+import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, holdExpiry, isWaiting, openMessageOutbox, outboxLock, providerCounts, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { keepSavedSessions, readKernelFeed } from "./kernel-feed";
 import { kernelSide, sendThroughKernel } from "./kernel-messages";
 import { assertNoPendingMigration } from "./migration-guard";
@@ -367,9 +368,12 @@ export function createTeamSendMessageTool(params: MessengerScope) {
 
         const provider = targetAgent.provider;
         const capped = hooksAvailable && Object.hasOwn(own.team.concurrency?.perProvider ?? {}, provider);
-        if (capped && !outboxLocked) return acquireOutboxLock;
+        // Without a limit, the outbox is used only while the recipient cannot work or older messages still wait for it.
+        const held = hooksAvailable && !capped && (!!(await openOutages(scope)).find(input.toMemberId) ||
+          (await openMessageOutbox(scope).catch(() => ({ items: [] as QueueItem[] }))).items.some(item => isWaiting(item) && item.message.toMemberId === input.toMemberId));
+        if ((capped || held) && !outboxLocked) return acquireOutboxLock;
         attributed = true;
-        const observe = observer?.attempt(params, capped ? "capped_send" : "direct_send");
+        const observe = observer?.attempt(params, capped || held ? "capped_send" : "direct_send");
         const reference = replyToSeq === undefined ? undefined : ledger.references.get(replyToSeq);
         const submitData = observe && {
           from_member_id: params.senderMemberId, to_member_id: input.toMemberId, thread_id: input.threadId, target_count: "one",
@@ -381,6 +385,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           sender_binding: "unchecked", recipient_binding: "unchecked", label_routing: false,
         };
         let bindingNotice = "";
+        let queued = capped;
         if (!capped) {
           const runtime = await readResearchRuntime(root, params.teamId).catch(() => null);
           const senderBound = runtimeMemberMatch(runtime, params.workspaceId, params.senderMemberId, params.senderAgentId);
@@ -394,6 +399,8 @@ export function createTeamSendMessageTool(params: MessengerScope) {
             observe?.("submit", "deny", submitData);
             return { isError: true, text: "A Swarm session does not match its runtime binding. Ask the user to Apply to repair the bindings." };
           }
+          // The outbox sends only between bound sessions, so a message between others goes out directly, as always.
+          queued = held && senderBound === true && recipientBound === true;
           if (senderBound === undefined || recipientBound === undefined) {
             bindingNotice = "\nThe Swarm runtime bindings need repair. Ask the user to Apply.";
           }
@@ -426,11 +433,13 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const lineage = observe && { delivery_ref: deliveryId, native_alias: seq };
 
         const append = (entry: object, leadingNewline = false) => appendLedger(root, rel, entry, leadingNewline);
-        if (capped) {
+        if (queued) {
           try {
             const outbox = await openMessageOutbox(scope, true);
             const item: QueueItem = { message: record, provider, status: "queued", generatedKey: params.generatedKey,
               expiresAt: record.timestamp + (own.team.concurrency?.expiryMinutes ?? DEFAULT_EXPIRY_MINUTES) * 60_000 };
+            // Its expiry stands still from the start while the recipient has an outage.
+            holdExpiry(item, !!(await openOutages(scope)).find(input.toMemberId), record.timestamp);
             await params.ensureStorage(root, params.teamId);
             await projectFileInfo(root, rel);
             // Reserve the sequence in the legacy feed before making the outbox item durable.
@@ -443,6 +452,8 @@ export function createTeamSendMessageTool(params: MessengerScope) {
               if (outbox.items.some(needsOutboxWork)) wakeTeamQueue(scope, params.paseo);
               const state = deliveryStatusOf(item);
               const deliveryStatus = state === "delivered" ? "accepted" : state;
+              const outage = deliveryStatus === "queued" ? (await openOutages(scope)).find(input.toMemberId) : undefined;
+              const { reason: _reason, forMs: _since, ...availability } = outage ? outageView(outage, Date.now()) : {};
               const notice = await exclusive(`${root}:${params.teamId}:feed`,
                 () => takeExpiryNotices(root, rel, params.senderAgentId, item.message.seq)).catch(() => "");
               observe?.("outcome", state === "delivered" ? "handed_off" : state,
@@ -451,10 +462,12 @@ export function createTeamSendMessageTool(params: MessengerScope) {
                 text: (deliveryStatus === "accepted" ? acceptedText
                   : deliveryStatus === "expired" ? expiryNotice(item)
                   : deliveryStatus === "uncertain" ? `Delivery of #${seq} could not be confirmed.`
+                  : outage ? waitingText(seq, input.toMemberId, outageView(outage, Date.now()))
                   : `Message #${seq} queued until a ${provider} slot frees.`) + notice
                   + (deliveryStatus === "accepted" ? busyHint : ""),
                 structuredContent: { seq, messageId: `#${seq}`, threadId: input.threadId, toMemberId: input.toMemberId,
                   toAgentId: targetAgent.id, ...(replyToSeq !== undefined ? { replyTo: `#${replyToSeq}` } : {}), deliveryStatus,
+                  ...(outage ? { recipientAvailability: availability } : {}),
                   ...(deliveryStatus === "accepted" && recipientBusy ? { recipientBusy: true } : {}) },
               };
             } };
@@ -690,8 +703,10 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
 ) {
   const observer = shadowRuntime(paseo)?.observer;
   const capture = observer?.active(scope) ?? false;
+  const gate = await outageGate(scope, own.team.orchestratorMemberId, outbox.items);
   await drainMessageOutbox(outbox, own.team.concurrency, {
     ...nativeDelivery(scope, paseo, effective, () => assertNativeOwned(paseo, scope), capture),
+    out: gate?.out, held: gate?.held, claiming: gate?.claiming,
     sessions: countableSessions(scope, effective, agents, capture),
     capture: capture && observer ? operation => observer.attempt(scope, operation) : undefined,
     occupancy: capture && observer ? data => observer.fact(scope, "occupancy", data) : undefined,
@@ -751,8 +766,10 @@ export function sendWaitingMessage(scope: QueueScope, paseo: Api, deliveryId: st
       const session = status === "sending" && sessions.get(message.toAgentId);
       if (session) sessions.set(message.toAgentId, { ...session, occupied: true });
     }
+    // A cancelled switch leaves the message here, so its expiry must go on standing still during an outage.
+    const gate = await outageGate(scope, own.team.orchestratorMemberId, outbox.items);
     await drainMessageOutbox({ items: outbox.items.filter(entry => entry === item || (entry.reserved && !isWaiting(entry))), save: outbox.save },
-      own.team.concurrency, { ...nativeDelivery(scope, paseo, effective, owned), sessions });
+      own.team.concurrency, { ...nativeDelivery(scope, paseo, effective, owned), out: gate?.out, sessions });
     return item;
   });
 }
@@ -836,11 +853,13 @@ export async function drainTeamQueue(scope: QueueScope, paseo: Api) {
     const effective = effectiveGenerated(own.team, await activeGenerated(scope.root, scope.projectId, own.team, scope.workspaceId));
     const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
     await drainForSwarm(scope, paseo, own, effective, outbox, agents.map(entry => entry.agent));
-    return outbox.items.some(needsOutboxWork);
+    const work = outbox.items.filter(needsOutboxWork);
+    return !work.length ? false : await allHeld(scope, work) ? "held" : true;
   });
 }
 
-function wakeTeamQueue(scope: QueueScope, paseo: Api) {
+/** Look at the queue of this Swarm now, and again while something waits. */
+export function wakeTeamQueue(scope: QueueScope, paseo: Api) {
   if (!hooksAvailable) return;
   const key = queueKey(scope);
   const existing = timers.get(key);
@@ -853,7 +872,7 @@ function wakeTeamQueue(scope: QueueScope, paseo: Api) {
       const pending = await drainTeamQueue(scope, paseo).catch(() => { logQueueError(); return true; });
       if (timers.get(key) !== state) return;
       if (!pending && !state.wake) { timers.delete(key); return; }
-      const next = state.wake ? 0 : pending === "fenced" ? 60_000 : 5_000;
+      const next = state.wake ? 0 : pending === "fenced" || pending === "held" ? 60_000 : 5_000;
       state.wake = false;
       schedule(next);
     }, delay);

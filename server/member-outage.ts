@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
 import { z } from "zod";
-import { durationParts, OutageSchema, outageAfterFailure, outageReason, outageView, probing, RESET_MARGIN_MS, textResetAt,
+import { canProbe, durationParts, OutageSchema, PROBE_GAP_MS, sameLimit, outageAfterFailure, outageReason, outageView, probing, RESET_MARGIN_MS, textResetAt,
   usageResetAt, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
 import type { researchReleaseRpc } from "../shared/research-rpc";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
@@ -13,10 +13,11 @@ import { activeGenerated, availabilityFiles, availabilityStore, effectiveGenerat
 import { readFile, realpath } from "./guarded-files";
 import { allPages } from "./pagination";
 import { projectFileInfo, writeProjectFile } from "./project-files";
-import { isWaiting, openMessageOutbox, outboxLock, queueKey, type QueueScope } from "./provider-queue";
+import { holdMessages, isWaiting, openMessageOutbox, outboxLock, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { exclusive, readResearchRuntime, researchContext } from "./research-team";
 import { nativeFence } from "./shadow/native-guard";
 import { projectTeamWorkspaces, resolveProjectTeam } from "./team-directory";
+import { wakeTeamQueue } from "./team-messenger";
 
 type Api = PluginHandlerContext["paseo"];
 type Turn = { agentId: string; memberId: string; provider: string; turnId: string | null;
@@ -36,6 +37,8 @@ const BookSchema = z.object({
   members: z.array(OutageSchema),
   /** Per member, the last turns of its session that were handled during an outage. They stay after its end. */
   turns: z.record(z.string(), z.object({ agentId: z.string(), ids: z.array(z.string()) })).optional(),
+  /** When a message last tested a member of each provider. */
+  probes: z.record(z.string(), z.number()).optional(),
 });
 
 let notifications: PluginServerContext["notifications"] | undefined;
@@ -49,6 +52,8 @@ const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const handled = new Map<string, readonly string[]>();
 const REMEMBERED_TURNS = 16;
 const remembered = (ids: readonly string[] = [], id: string) => [...ids.filter(entry => entry !== id), id].slice(-REMEMBERED_TURNS);
+/** When the session of a test message was first seen idle without a report of its turn. */
+const idleSince = new Map<string, number>();
 
 const warn = (what: string) => (error: unknown) => console.warn(`${what}: ${error instanceof Error ? error.message : String(error)}`);
 
@@ -57,6 +62,7 @@ export async function openOutages(scope: QueueScope) {
   const store = await availabilityStore(scope.root, scope.projectId, scope.teamId, scope.workspaceId);
   let members: Outage[] = [];
   let turns: Record<string, { agentId: string; ids: string[] }> = {};
+  let probes: Record<string, number> = {};
   let unreadable: string | undefined;
   if (store) {
     try {
@@ -64,11 +70,12 @@ export async function openOutages(scope: QueueScope) {
         const saved = BookSchema.parse(JSON.parse(await readFile(join(store.home, store.file), "utf8")));
         members = saved.members;
         turns = saved.turns ?? {};
+        probes = saved.probes ?? {};
       }
     } catch { unreadable = join(store.home, store.file); }
   }
   return {
-    members, unreadable,
+    members, probes, unreadable,
     find: (memberId: string) => members.find(entry => entry.memberId === memberId),
     put(memberId: string, next: Outage | undefined) {
       const index = members.findIndex(entry => entry.memberId === memberId);
@@ -79,11 +86,12 @@ export async function openOutages(scope: QueueScope) {
     remember({ memberId, agentId }: Turn, reportId: string) {
       turns[memberId] = { agentId, ids: remembered(turns[memberId]?.agentId === agentId ? turns[memberId]!.ids : [], reportId) };
     },
-    forget(memberId: string) { delete turns[memberId]; },
+    /** Drop the turns of members that are not in the Swarm any more. */
+    keepTurnsOf(memberIds: readonly string[]) { turns = Object.fromEntries(Object.entries(turns).filter(([memberId]) => memberIds.includes(memberId))); },
     async save() {
       if (!store) throw new Error("The daemon home is unavailable.");
       const { root, projectId, workspaceId, teamId } = scope;
-      await writeProjectFile(store.home, store.file, JSON.stringify({ scope: { root, projectId, workspaceId, teamId }, members, turns }) + "\n");
+      await writeProjectFile(store.home, store.file, JSON.stringify({ scope: { root, projectId, workspaceId, teamId }, members, turns, probes }) + "\n");
     },
   };
 }
@@ -117,16 +125,33 @@ const feedEvent = (scope: QueueScope, outage: Outage, event: { kind: "member-una
 export async function recordTurn(scope: QueueScope, paseo: Api, turn: Turn) {
   const { agentId, memberId, turnId, outcome } = turn;
   const reportId = generatedHash([agentId, turnId ?? randomUUID()]);
-  const known = await openOutages(scope);
+  const known = await openOutages(scope), before = known.find(memberId);
   if (handled.get(agentId)?.includes(reportId) || known.knows(turn, reportId)) return;
   // Most turns need nothing: nobody is out.
-  if (outcome.kind === "failed" || (outcome.kind === "completed" && known.find(memberId))) {
+  if (outcome.kind === "failed" || before) {
+    if (before?.probe) idleSince.delete(before.probe.deliveryId);
     if (await nativeFence(paseo, scope) || await replaced(scope, memberId, agentId)) return;
     if (outcome.kind === "failed") await recordFailure(scope, paseo, turn, outcome.error, reportId);
-    else await recordGoodTurn(scope, turn, reportId);
+    else if (outcome.kind === "completed") await recordGoodTurn(scope, turn, reportId);
+    else await recordCanceledTurn(scope, turn, reportId);
   }
   if (turnId !== null) handled.set(agentId, remembered(handled.get(agentId), reportId));
 }
+
+/** It says nothing about the member. If it was the test, the next message is the test. */
+function recordCanceledTurn(scope: QueueScope, turn: Turn, reportId: string) {
+  return exclusive(outboxLock(scope), async () => {
+    const book = await openOutages(scope), outage = book.find(turn.memberId);
+    if (!outage) return;
+    if (outage.probe) book.put(turn.memberId, probing(outage));
+    book.remember(turn, reportId);
+    await book.save();
+  });
+}
+
+/** The record is saved first, because the messages follow from it. A damaged outbox must not undo it. */
+const setClock = (scope: QueueScope, memberId: string, out: boolean, now: number) =>
+  holdMessages(scope, memberId, out, now).catch(warn("The expiry of the messages for a Swarm member was not changed"));
 
 async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: Parameters<typeof outageReason>[1], reportId: string) {
   const { memberId, agentId, provider } = turn;
@@ -139,7 +164,11 @@ async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: P
     const next = outageAfterFailure(previous, { memberId, agentId, provider, reason, reportId, resetAt }, now);
     book.put(memberId, next);
     book.remember(turn, reportId);
+    if (previous && next.nextTryAt !== undefined) {
+      for (const other of [...book.members]) book.put(other.memberId, sameLimit(other, previous, next) ?? other);
+    }
     await book.save();
+    await setClock(scope, memberId, true, now);
     if (!previous) await feedEvent(scope, next, { kind: "member-unavailable", reason });
     arm(scope, paseo, book);
   });
@@ -149,12 +178,15 @@ async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: P
 
 async function recordGoodTurn(scope: QueueScope, turn: Turn, reportId: string) {
   const ended = await exclusive(outboxLock(scope), async () => {
+    // A send can hold the lock for a while, and the messages must not lose that time.
+    const now = Date.now();
     const book = await openOutages(scope);
     const outage = book.find(turn.memberId);
     if (!outage) return;
     book.put(turn.memberId, undefined);
     book.remember(turn, reportId);
     await book.save();
+    await setClock(scope, turn.memberId, false, now);
     await feedEvent(scope, outage, { kind: "member-available" });
     return outage;
   });
@@ -173,7 +205,7 @@ async function applyUsage(scope: QueueScope, paseo: Api, provider: string) {
       const { usageCheckAt, ...rest } = outage;
       const checked = usageCheckAt !== undefined && usageCheckAt <= Date.now();
       if (resetAt === undefined && !checked) continue;
-      book.put(outage.memberId, { ...rest, ...(resetAt !== undefined && { nextTryAt: resetAt + RESET_MARGIN_MS }) });
+      book.put(outage.memberId, { ...rest, ...(resetAt !== undefined && { resetAt, nextTryAt: resetAt + RESET_MARGIN_MS }) });
       changed = true;
     }
     if (!changed) return;
@@ -288,6 +320,70 @@ function arm(scope: QueueScope, paseo: Api, book: Pick<Outages, "members">, earl
   timers.set(key, timer);
 }
 
+/**
+ * Which messages have to wait, for one pass over the outbox. The caller holds the outbox lock. A member that cannot work gets
+ * nothing until its waiting time is over. Then one message tests it, and the rest waits for a good turn.
+ */
+export async function outageGate(scope: QueueScope, orchestratorMemberId: string, items: readonly QueueItem[]) {
+  const book = await openOutages(scope);
+  if (!book.members.length) return;
+  const recent = (at: number | undefined) => at !== undefined && Math.abs(Date.now() - at) < PROBE_GAP_MS;
+  /**
+   * The test ended without a report, for example because the plugin was reloaded. A session is idle a moment before its turn
+   * is reported, so this needs an idle session for some time.
+   */
+  const lost = ({ probe }: Outage, recipient: QueueSession) => {
+    const { deliveryId } = probe!;
+    if (recipient.occupied || items.some(item => item.message.deliveryId === deliveryId && item.reserved)) {
+      idleSince.delete(deliveryId);
+      return false;
+    }
+    const since = idleSince.get(deliveryId) ?? Date.now();
+    idleSince.set(deliveryId, since);
+    return !recent(since);
+  };
+  /** The record as it is for this session. A new session can be tried at once. */
+  const current = ({ message }: QueueItem) => {
+    const outage = book.find(message.toMemberId);
+    return outage && outage.agentId !== message.toAgentId ? probing(outage, message.toAgentId) : outage;
+  };
+  return {
+    out: ({ message }: QueueItem) => !!book.find(message.toMemberId),
+    held(item: QueueItem, recipient: QueueSession) {
+      const outage = current(item), now = Date.now();
+      if (!outage) return false;
+      if (!canProbe(outage, now) || (outage.probe && !lost(outage, recipient)) || recent(book.probes[item.provider])) return true;
+      if (outage.memberId === orchestratorMemberId) return false;
+      // The Orchestrator is tried first.
+      const lead = book.find(orchestratorMemberId);
+      return !!lead && lead.provider === item.provider && !lead.probe && canProbe(lead, now) &&
+        items.some(other => other.status === "queued" && other.message.toMemberId === orchestratorMemberId && other.expiresAt > now);
+    },
+    async claiming(item: QueueItem) {
+      const outage = current(item);
+      if (!outage) return;
+      const at = Date.now();
+      if (outage.probe) idleSince.delete(outage.probe.deliveryId);
+      book.put(outage.memberId, { ...probing(outage), probe: { deliveryId: item.message.deliveryId, at } });
+      book.probes[item.provider] = at;
+      await book.save();
+    },
+  };
+}
+
+/** True while no waiting message can go out soon, so that the queue does not have to look every few seconds. */
+export async function allHeld(scope: QueueScope, items: readonly QueueItem[]) {
+  const { members } = await openOutages(scope), soon = Date.now() + PROBE_GAP_MS;
+  return items.every(item => item.status === "queued" && !item.reserved && members.some(outage => outage.memberId === item.message.toMemberId && !canProbe(outage, soon)));
+}
+
+/** What the sender of a waiting message may know: that the recipient cannot work and for how long, never why. */
+export function waitingText(seq: number, memberId: string, { state, retryAfterMs }: OutageView) {
+  return state === "probing" ? `Message #${seq} waits until ${memberId} has shown that it can work again.`
+    : `Message #${seq} waits because ${memberId} cannot work now.` +
+      (retryAfterMs === undefined ? " It is not known how long this takes." : ` It can probably work again in about ${spoken(retryAfterMs)}.`);
+}
+
 /** Do what is due: the notices, the second look at the usage, and the end of a waiting time. */
 export async function checkOutages(scope: QueueScope, paseo: Api) {
   const before = await openOutages(scope);
@@ -307,11 +403,7 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
   await exclusive(outboxLock(scope), async () => {
     const book = await openOutages(scope), now = Date.now();
     for (const outage of [...book.members]) {
-      if (!members.some(member => member.id === outage.memberId)) {
-        book.put(outage.memberId, undefined);
-        book.forget(outage.memberId);
-        continue;
-      }
+      if (!members.some(member => member.id === outage.memberId)) { book.put(outage.memberId, undefined); continue; }
       const sessions = open.filter(agent => agent.labels[MEMBER_LABEL] === outage.memberId);
       if (sessions.length === 1 && sessions[0]!.id !== outage.agentId) book.put(outage.memberId, probing(outage, sessions[0]!.id));
       else if (outage.state === "unavailable" && (outage.nextTryAt ?? Infinity) <= now) {
@@ -320,6 +412,7 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
           ...(!outage.readyNotice && sessions[0]?.status !== "running" && { askReady: true }) });
       }
     }
+    book.keepTurnsOf(members.map(member => member.id));
     await book.save();
     const outbox = await openMessageOutbox(scope);
     const names = new Map(members.map(member => [member.id, member.name ?? member.id]));
@@ -327,6 +420,7 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
       memberId => names.get(memberId) ?? memberId);
     arm(scope, paseo, book, refused ? now + NOTICE_RETRY_MS : 0);
   });
+  wakeTeamQueue(scope, paseo);
 }
 
 /** For the dashboard. `sessionOf` gives the member's current session. */
@@ -346,7 +440,7 @@ export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof r
   if (!own) throw new Error("The Workspace has no valid Swarm definition.");
   const scope = { root: await realpath(project.root), projectId: project.id, workspaceId, teamId: own.team.id };
   if (await nativeFence(paseo, { ...scope, definition: own.file })) return { released: false };
-  return exclusive(outboxLock(scope), async () => {
+  const answer = await exclusive(outboxLock(scope), async () => {
     const book = await openOutages(scope), outage = book.find(memberId);
     if (outage?.state !== "unavailable") return { released: false };
     book.put(memberId, probing(outage));
@@ -354,6 +448,8 @@ export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof r
     arm(scope, paseo, book);
     return { released: true };
   });
+  if (answer.released) wakeTeamQueue(scope, paseo);
+  return answer;
 }
 
 /** Timers end with the plugin. The first call after a start finds the saved records again. */
@@ -364,7 +460,9 @@ export function resumeOutages(paseo: Api) {
     for (const { home, file } of await availabilityFiles()) {
       const saved = BookSchema.safeParse(await readFile(join(home, file), "utf8").then(JSON.parse).catch(() => undefined));
       // A damaged file is named in the dashboard of its Swarm.
-      if (saved.success && saved.data.members.length) arm(saved.data.scope, paseo, saved.data);
+      if (!saved.success) continue;
+      arm(saved.data.scope, paseo, saved.data);
+      wakeTeamQueue(saved.data.scope, paseo);
     }
   })().catch(warn("The saved outages of Swarm members were not read"));
 }
@@ -379,5 +477,6 @@ export function registerOutages(server: Pick<PluginServerContext, "notifications
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     handled.clear();
+    idleSince.clear();
   };
 }

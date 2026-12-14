@@ -322,6 +322,9 @@ it("counts each report of a turn without an ID", async () => {
 it("forgets a member that is not in the Swarm any more", async () => {
   const t = await setup();
   await t.fail("gone", limit, { agentId: "gone-agent" });
+  await t.fail("gone-after-recovery", limit, { agentId: "other-agent" });
+  await t.end("gone-after-recovery", { kind: "completed" }, { agentId: "other-agent" });
+  t.sent.length = 0;
   t.later(5_000);
   await t.check();
   expect(await t.record("gone")).toBeUndefined();

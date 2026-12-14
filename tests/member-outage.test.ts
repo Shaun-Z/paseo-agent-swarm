@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { durationParts, outageAfterFailure, outageReason, outageView, probing, textResetAt, usageResetAt, waitAfterFailure, type Outage } from "../shared/member-outage";
+import { durationParts, outageAfterFailure, outageReason, outageView, probing, sameLimit, textResetAt, usageResetAt, waitAfterFailure, type Outage } from "../shared/member-outage";
 import { GeneratedFeedEventSchema } from "../shared/swarm-spawn";
 
 const minute = 60_000, hour = 60 * minute;
@@ -92,6 +92,8 @@ describe("the record", () => {
     const first = outageAfterFailure(undefined, failure("r1"), 1000);
     expect(first).toMatchObject({ state: "unavailable", since: 1000, nextTryAt: 1000, failures: 1, outageId: "r1" });
     expect(outageAfterFailure(first, failure("r1"), 2000)).toBe(first);
+    expect(probing({ ...first, probe: { deliveryId: "d", at: 1 }, askReady: true }, "new")).toEqual(
+      { memberId: "coder", agentId: "new", provider: "codex", reason: "unknown", reportId: "r1", outageId: "r1", state: "probing", since: 1000, failures: 1 });
     const second = outageAfterFailure({ ...probing(first), stoppedNotice: true, readyNotice: true }, failure("r2"), 5000);
     expect(second).toMatchObject({ state: "unavailable", since: 1000, nextTryAt: 5000 + minute, failures: 2, outageId: "r1", reportId: "r2",
       stoppedNotice: true, readyNotice: true });
@@ -100,8 +102,26 @@ describe("the record", () => {
     const known = outageAfterFailure(undefined, failure("r1", { reason: "usage_limit", resetAt: 2 * hour }), 1000);
     expect(known).toMatchObject({ nextTryAt: 2 * hour + minute });
     expect(known).not.toHaveProperty("usageCheckAt");
-    expect(known).not.toHaveProperty("resetAt");
+    expect(known).toHaveProperty("resetAt", 2 * hour);
     expect(outageAfterFailure(undefined, failure("r1", { reason: "usage_limit" }), 0)).toMatchObject({ nextTryAt: 30 * minute, usageCheckAt: 6 * minute });
+  });
+  it("moves others that wait for the same limit, and nobody else", () => {
+    const out = (memberId: string, more: object = {}): Outage => ({ memberId, agentId: memberId, provider: "claude", state: "unavailable", reason: "usage_limit",
+      since: 0, failures: 1, outageId: memberId, reportId: memberId, resetAt: hour, nextTryAt: hour + minute, ...more });
+    const before = probing(out("a")), failed = out("a", { resetAt: 3 * hour, nextTryAt: 3 * hour + minute });
+    const moved = { state: "unavailable", resetAt: 3 * hour, nextTryAt: 3 * hour + minute };
+    expect(sameLimit(out("b", { resetAt: hour + 9 * minute }), before, failed)).toMatchObject(moved);
+    const ready = sameLimit({ ...probing(out("b")), askReady: true }, before, failed);
+    expect(ready).toMatchObject(moved);
+    expect(ready).not.toHaveProperty("askReady");
+    for (const other of [out("a"), out("b", { provider: "codex" }), out("b", { reason: "network" }), out("b", { resetAt: 2 * hour }),
+      out("b", { resetAt: undefined }), out("b", { probe: { deliveryId: "d", at: 1 } }), out("b", { nextTryAt: 4 * hour })]) {
+      expect(sameLimit(other, before, failed), JSON.stringify(other)).toBeUndefined();
+    }
+    const unknown = { resetAt: undefined };
+    expect(sameLimit(out("b", unknown), { ...before, ...unknown }, out("a", { ...unknown, nextTryAt: 9 * hour, usageCheckAt: 5 })))
+      .toMatchObject({ nextTryAt: 9 * hour, usageCheckAt: 5 });
+    expect(sameLimit(out("b"), { ...before, reason: "network" }, failed)).toBeUndefined();
   });
   it("shows durations, and none once the waiting time is over", () => {
     const outage: Outage = outageAfterFailure(undefined, failure("r1", { reason: "network" }), 1000);
