@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { AutomaticContinue } from "../client/AutomaticContinue";
 import { MemberOutages } from "../client/MemberOutages";
 import { useTeamFeedMessages } from "../client/TeamFeedPanel";
 import { en, ja, ko, zh } from "../shared/messages";
@@ -67,4 +68,36 @@ it("puts the start and the end of an outage into the Feed, from the member itsel
     ["coder-a", translate("outage.cannotWork", { member: "coder-a", reason: en.outage.reason.usage_limit })],
     ["coder-a", translate("outage.worksAgain", { member: "coder-a" })],
   ]));
+});
+
+it("says when the plugin sends continue, that it did, and what Paseo answered to it", () => {
+  show([member("a", { state: "unavailable", reason: "usage_limit", forMs: 0, retryAfterMs: 60_000, continues: "planned" }),
+    member("b", { state: "unavailable", reason: "network", forMs: 0, retryAfterMs: 0, continues: "planned" }),
+    member("c", { state: "probing", reason: "network", forMs: 0, continues: "sent" }),
+    member("d", { state: "unavailable", reason: "unknown", forMs: 0, refusal: "Pi process exited." })]);
+  expect(text()).toContain(translate("outage.continuePlanned", { duration: "1 min" }));
+  expect(text()).toContain(en.outage.continueNow);
+  expect(text()).toContain(en.outage.continueSent);
+  expect(text()).toContain(translate("outage.refused", { error: "Pi process exited." }));
+  expect(text()).toContain("Reload the session in Paseo, then try again");
+  expect(screen.getAllByText(en.outage.tryAgain)).toHaveLength(3);
+});
+
+it("turns the automatic continue on at once and names its cost", async () => {
+  mockRpc.mockResolvedValue({ on: true });
+  renderClient(<AutomaticContinue workspaceId="wks" saved={false} colors={colors} />);
+  for (const line of [en.automaticContinue.cost, en.automaticContinue.host, en.automaticContinue.usageMonitor]) expect(screen.getByText(line)).toBeTruthy();
+  fireEvent.click(screen.getByLabelText(en.automaticContinue.switch));
+  await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.continue.set", { workspaceId: "wks", on: true }));
+});
+
+it("puts each continue into the Feed with the member, the reason and the number of the try", async () => {
+  const entry = (attempt: number, more = {}) => ({ eventId: `c${attempt}`, kind: "member-continued", at: `2026-12-14T02:0${attempt}:00.000Z`, memberId: "coder-a", agentId: "a1", reason: "network", attempt, ...more });
+  mockPaseo.mockReturnValue({ agents: { subscribe: () => () => {} } });
+  mockRpc.mockResolvedValue({ teamId: "research", messages: [], events: [entry(1), entry(2, { unconfirmed: true })] });
+  const Feed = () => <>{JSON.stringify(useTeamFeedMessages("wks", teamFixture(), [], []).merged?.orderedMessages.map(({ from, summary }) => [from, summary]) ?? [])}</>;
+  const view = renderClient(<Feed />);
+  const values = (attempt: number) => ({ member: "coder-a", attempt, reason: en.outage.reason.network });
+  await waitFor(() => expect(JSON.parse((view.container as unknown as { textContent: string }).textContent)).toEqual([
+    ["coder-a", translate("outage.continued", values(1))], ["coder-a", translate("outage.continuedUnconfirmed", values(2))]]));
 });

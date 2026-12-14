@@ -11,13 +11,14 @@ import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/na
 import { checkOutages, memberTurns, noticeOutages } from "../member-outage";
 import type { QueueScope } from "../provider-queue";
 import { noteKernelExpiry } from "../team-messenger";
+import { continueNextSession } from "./session-continue";
 import { ExpiryWatch } from "./expiry-watch";
 import { researchContext } from "../research-team";
 import { projectOf } from "../team-directory";
 import { readResearchRuntime } from "../team-runtime";
 import { shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
-import { CredentialRejected, EffectsBlocked, openAs } from "./attachment";
+import { CredentialRejected, EffectsBlocked, openAs, type DriverAttachment } from "./attachment";
 import { DecisionMaker, listDecisions, type DecisionPlace } from "./decisions";
 import { DefinitionRefused } from "./definition-mirror";
 import { downgradeCommands, type DowngradeChoice } from "./downgrade-commands";
@@ -895,6 +896,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
         },
         send: async (params, limitMs) => (await served()).send(params, limitMs),
         terminate: async (params, limitMs) => (await served()).terminate(params, limitMs),
+        wake: async () => { await served(); },
         fence,
       });
       this.#switched.set(fence, swarm);
@@ -997,6 +999,18 @@ export class PrimaryRuntime implements SwitchedSwarms {
       return !found || !!(found.pendingFingerprint || found.pendingSettings || found.reloadPending);
     };
     const scope = this.#scopeOf(row, paseo);
+    let continueFailed: string | undefined;
+    const sendContinue = async (attachment: DriverAttachment) => {
+      try {
+        await continueNextSession({ fence, gate: this.#gateFor(worker), paseo, scope, reloading: this.#reloading,
+          bindings: members => bindings(fence, row(), members), orchestrator: () => this.#orchestrator(row, paseo) }, attachment);
+        continueFailed = undefined;
+      } catch (error) {
+        const cause = String(error).replace(/\s+/g, " ").slice(0, 300);
+        if (!attachment.signal.aborted && continueFailed !== cause) this.log(`Swarm ${swarmId}: "continue" was not sent to a member (${cause})`);
+        continueFailed = cause;
+      }
+    };
     const expired = new ExpiryWatch(() => this.#swarmOf(fence, row(), paseo).expired(), async messages => noteKernelExpiry(await scope(), messages));
     this.#operations(fence, worker).serve({ worker, host: adapter, log: this.log,
       notice: async ({ members, queued }) => {
@@ -1004,9 +1018,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
         const results = await Promise.allSettled([outages.size ? scope().then(place => noticeOutages(place, paseo, outages)) : undefined, expired.look(queued, Date.now())]);
         for (const result of results) if (result.status === "rejected") throw result.reason;
       },
-      maintain: attachment => reloadNextSession({ teamId: row().teamId, fence, gate: this.#gateFor(worker), paseo, log: this.log, updatePending,
-        reloading: this.#reloading, seen: this.#reloadCauses(key), unclear: () => this.#swarmOf(fence, row(), paseo).unclear(),
-        bindings: members => bindings(fence, row(), members) }, attachment), connect: async wake => {
+      maintain: async attachment => {
+        await sendContinue(attachment);
+        await reloadNextSession({ teamId: row().teamId, fence, gate: this.#gateFor(worker), paseo, log: this.log, updatePending,
+          reloading: this.#reloading, seen: this.#reloadCauses(key), unclear: () => this.#swarmOf(fence, row(), paseo).unclear(),
+          bindings: members => bindings(fence, row(), members) }, attachment);
+      }, connect: async wake => {
       // Every connection reads the settings again, so a new token needs no restart.
       const settings = await this.settings.read();
       if (settings.status !== "ready") throw new PrimaryUnavailable("kernel_configuration_invalid");
@@ -1031,8 +1048,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
       view: () => readSwarmView(fence.scope.swarmId, async params => (await operator()).request("swarm.status", params),
         members => bindings(fence, row(), members)),
       created: () => unboundSessions(fence), reloading: this.#reloading, log: this.log,
-      turns: memberTurns(this.#scopeOf(row, paseo), async () => (await researchContext({ workspaceId: row().workspaceId }, paseo)).own?.team.orchestratorMemberId),
+      turns: memberTurns(this.#scopeOf(row, paseo), () => this.#orchestrator(row, paseo)),
     });
+  }
+
+  async #orchestrator(row: () => Enrolment, paseo: Api) {
+    return (await researchContext({ workspaceId: row().workspaceId }, paseo)).own?.team.orchestratorMemberId;
   }
 
   /** By Swarm and not by fence, because the settings can name another kernel home while a loop still runs on the old one. */

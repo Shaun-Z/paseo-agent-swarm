@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
 import { z } from "zod";
-import { canProbe, durationParts, newWait, OutageSchema, PROBE_GAP_MS, sameLimit, outageAfterFailure, outageReason, outageView, probing, RESET_MARGIN_MS, spaceTries, textResetAt,
+import { canProbe, continueAt, durationParts, isContinue, newWait, OutageSchema, PROBE_GAP_MS, sameLimit, outageAfterFailure, outageReason, outageView, probing, RESET_MARGIN_MS, spaceTries, textResetAt,
   usageResetAt, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
 import type { researchReleaseRpc } from "../shared/research-rpc";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
@@ -14,6 +14,7 @@ import { readFile, realpath } from "./guarded-files";
 import { allPages } from "./pagination";
 import { projectFileInfo, writeProjectFile } from "./project-files";
 import { holdMessages, isWaiting, openMessageOutbox, outboxLock, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
+import { automaticContinue, continueUnderPaseo, sessionUse } from "./member-continue";
 import { exclusive, readResearchRuntime, researchContext } from "./research-team";
 import { kernelSide } from "./kernel-messages";
 import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
@@ -32,6 +33,12 @@ const FAILED_CHECK_MS = 60_000;
 /** A sleeping computer stops timers, so look at the clock again from time to time. */
 const LONGEST_TIMER_MS = 10 * 60_000;
 const USAGE_TIMEOUT_MS = 5_000;
+/** How soon to look again at a "continue" that has to wait, for example for a free provider slot. */
+const CONTINUE_RETRY_MS = 5_000;
+/** Under the kernel: the Driver sends "continue" when the wait is over. The kernel hears of a longer wait, so that its own test does not come first. */
+const KERNEL_GRACE_MS = 5 * 60_000;
+/** Under the kernel: how long a turn that "continue" started may run before the kernel tests the member with a message. */
+const CONTINUE_TURN_MS = 30 * 60_000;
 
 const BookSchema = z.object({
   // The file name is a hash, and after a plugin start nothing else says which Swarm it is for.
@@ -60,6 +67,10 @@ const idleSince = new Map<string, number>();
 const reported = new Set<string>();
 /** How the last completed or failed turn of each member ended since the plugin start. */
 const lastTurns = new Map<string, { agentId: string; reportId: string; worked: boolean }>();
+/** Paseo's own text when it refused "continue", by the failed turn. It is only for the dashboard, so no file keeps it. */
+export const refusals = new Map<string, string>();
+/** Why "continue" could not be sent the last time, by Swarm, so that the log names each cause once. */
+const continueFailures = new Map<string, string>();
 const memberKey = (scope: QueueScope, memberId: string) => JSON.stringify([queueKey(scope), memberId]);
 
 const warn = (what: string) => (error: unknown) => console.warn(`${what}: ${error instanceof Error ? error.message : String(error)}`);
@@ -107,6 +118,16 @@ export async function openOutages(scope: QueueScope) {
 }
 type Outages = Awaited<ReturnType<typeof openOutages>>;
 
+/** From when "continue" may go to this member. Any other turn of its session that the plugin has seen since the failure cancels it, also a stopped one. */
+export function plannedAt(book: Pick<Outages, "turnOf">, outage: Outage, automatic: boolean) {
+  const last = book.turnOf(outage.memberId);
+  return last?.agentId === outage.agentId && last.ids.at(-1) === outage.reportId ? continueAt(outage, automatic) : undefined;
+}
+
+/** Sessions that got "continue" a moment ago. Paseo may not show the turn yet. */
+export const justContinued = (book: Pick<Outages, "members">) =>
+  book.members.filter(({ probe }) => isContinue(probe) && Math.abs(Date.now() - probe!.at) < PROBE_GAP_MS);
+
 /** Another session of this member is the bound one, so this one says nothing about the member. */
 async function replaced(scope: QueueScope, memberId: string, agentId: string) {
   const runtime = await readResearchRuntime(scope.root, scope.teamId).catch(() => null);
@@ -124,8 +145,9 @@ async function usageReset(paseo: Api, provider: string) {
   finally { clearTimeout(timer); }
 }
 
-const feedEvent = (scope: QueueScope, outage: Outage, event: { kind: "member-unavailable"; reason: OutageReason } | { kind: "member-available" }) =>
-  recordGeneratedEvent(scope.root, scope.teamId, { eventId: generatedHash([outage.outageId, event.kind]), at: new Date().toISOString(),
+export const feedEvent = (scope: QueueScope, outage: Outage, event: { kind: "member-unavailable"; reason: OutageReason } | { kind: "member-available" }
+  | { kind: "member-continued"; reason: OutageReason; attempt: number; unconfirmed?: true }) =>
+  recordGeneratedEvent(scope.root, scope.teamId, { eventId: generatedHash([outage.outageId, event.kind, ...("attempt" in event ? [event.attempt] : [])]), at: new Date().toISOString(),
     memberId: outage.memberId, agentId: outage.agentId, ...event }).catch(warn("The Feed entry of a Swarm member's outage was not written"));
 
 /**
@@ -272,7 +294,7 @@ function notice(outages: readonly Outage[], next: string, names = outages.map(ou
 
 /** Members whose notice is due, together with those that stopped for the same reason at the same provider since then. */
 async function sendNotices(book: Outages, waits: (outage: Outage) => boolean, name: (memberId: string) => string,
-  shown: (outage: Outage) => boolean = () => true) {
+  shown: (outage: Outage) => boolean = () => true, planned: (outage: Outage) => boolean = () => false) {
   const now = Date.now();
   let refused = false;
   const groups = (entries: readonly Outage[]) => {
@@ -305,6 +327,7 @@ async function sendNotices(book: Outages, waits: (outage: Outage) => boolean, na
     await deliver(group, idle ? { stoppedNotice: true, readyNotice: true, askReady: undefined } : { stoppedNotice: true }, () => notice(group,
       idle ? `No message waits for ${it}. Write to ${it} to go on.`
         : group[0]!.reason === "signed_out" ? "Sign in again, then select Try again in the dashboard."
+        : group.every(planned) ? (wait > 0 ? `The plugin sends "continue" to ${it} in about ${spoken(wait)}.` : `The plugin sends "continue" to ${it} now.`)
         : wait > 0 ? `${they} can probably work again in about ${spoken(wait)}.` : `${they} will be tried again with the next message.`,
       group.map(outage => name(outage.memberId))));
   }
@@ -324,9 +347,11 @@ function nextCheck(members: readonly Outage[]) {
   ]));
 }
 
-function arm(scope: QueueScope, paseo: Api, book: Pick<Outages, "members">, earliest = 0) {
+function arm(scope: QueueScope, paseo: Api, book: Pick<Outages, "members">, earliest = 0,
+  // Whoever does not know when "continue" is due lets the next look find out.
+  latest = book.members.some(outage => outage.wish || (outage.state === "probing" && !outage.probe)) ? Date.now() + CONTINUE_RETRY_MS : Infinity) {
   if (!active) return;
-  const key = queueKey(scope), at = Math.max(nextCheck(book.members), earliest);
+  const key = queueKey(scope), at = Math.max(Math.min(nextCheck(book.members), latest), earliest);
   clearTimeout(timers.get(key));
   timers.delete(key);
   if (at === Infinity) return;
@@ -348,6 +373,7 @@ function arm(scope: QueueScope, paseo: Api, book: Pick<Outages, "members">, earl
 export async function outageGate(scope: QueueScope, orchestratorMemberId: string, items: readonly QueueItem[]) {
   const book = await openOutages(scope);
   if (!book.members.length) return;
+  const automatic = await automaticContinue(scope);
   const recent = (at: number | undefined) => at !== undefined && Math.abs(Date.now() - at) < PROBE_GAP_MS;
   /**
    * The test ended without a report, for example because the plugin was reloaded. A session is idle a moment before its turn
@@ -370,9 +396,12 @@ export async function outageGate(scope: QueueScope, orchestratorMemberId: string
   };
   return {
     out: ({ message }: QueueItem) => !!book.find(message.toMemberId),
+    continued: justContinued(book).map(outage => outage.agentId),
     held(item: QueueItem, recipient: QueueSession) {
       const outage = current(item), now = Date.now();
       if (!outage) return false;
+      // "Continue" is the test then. A message would start new work before the member has looked at the old.
+      if (plannedAt(book, outage, automatic) !== undefined) return true;
       if (!canProbe(outage, now) || (outage.probe && !lost(outage, recipient)) || recent(book.probes[item.provider])) return true;
       if (outage.memberId === orchestratorMemberId) return false;
       // The Orchestrator is tried first.
@@ -394,8 +423,10 @@ export async function outageGate(scope: QueueScope, orchestratorMemberId: string
 
 /** True while no waiting message can go out soon, so that the queue does not have to look every few seconds. */
 export async function allHeld(scope: QueueScope, items: readonly QueueItem[]) {
-  const { members } = await openOutages(scope), soon = Date.now() + PROBE_GAP_MS;
-  return items.every(item => item.status === "queued" && !item.reserved && members.some(outage => outage.memberId === item.message.toMemberId && !canProbe(outage, soon)));
+  const book = await openOutages(scope), soon = Date.now() + PROBE_GAP_MS;
+  const automatic = !!book.members.length && await automaticContinue(scope);
+  return items.every(item => item.status === "queued" && !item.reserved && book.members.some(outage => outage.memberId === item.message.toMemberId &&
+    (!canProbe(outage, soon) || plannedAt(book, outage, automatic) !== undefined)));
 }
 
 /** What the sender of a waiting message may know: that the recipient cannot work and for how long, never why. */
@@ -418,10 +449,12 @@ function nameIn(members: Awaited<ReturnType<typeof teamMembers>>) {
   return (memberId: string) => names.get(memberId) ?? memberId;
 }
 
-/** Do what is due: the notices, the second look at the usage, and the end of a waiting time. */
+/** Do what is due: the notices, the second look at the usage, "continue", and the end of a waiting time. */
 export async function checkOutages(scope: QueueScope, paseo: Api) {
   const before = await openOutages(scope);
-  if (nextCheck(before.members) > Date.now()) return arm(scope, paseo, before);
+  const nextContinue = (book: Outages, automatic: boolean) => Math.min(...book.members.map(outage => plannedAt(book, outage, automatic) ?? Infinity));
+  const planned = before.members.length ? nextContinue(before, await automaticContinue(scope)) : Infinity;
+  if (Math.min(nextCheck(before.members), planned) > Date.now()) return arm(scope, paseo, before, 0, planned);
   const fenced = await nativeFence(paseo, scope);
   for (const provider of new Set(before.members.filter(entry => (entry.usageCheckAt ?? Infinity) <= Date.now()).map(entry => entry.provider))) {
     await applyUsage(scope, paseo, provider);
@@ -433,15 +466,28 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
   }
   const members = await teamMembers(scope, paseo);
   const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
+  // A failure here only delays "continue". The notices go on.
+  if (planned <= Date.now()) {
+    try {
+      while (await continueUnderPaseo(scope, paseo));
+      continueFailures.delete(queueKey(scope));
+    } catch (error) {
+      // It is tried again every few seconds.
+      const cause = String(error);
+      if (continueFailures.get(queueKey(scope)) !== cause) warn('"Continue" was not sent to a Swarm member')(error);
+      continueFailures.set(queueKey(scope), cause);
+    }
+  }
   const open = agents.flatMap(({ agent }) => !agent.archivedAt && agent.workspaceId === scope.workspaceId && agent.labels[TEAM_LABEL] === scope.teamId ? [agent] : []);
 
   await exclusive(outboxLock(scope), async () => {
-    const book = await openOutages(scope), now = Date.now();
+    const book = await openOutages(scope), now = Date.now(), automatic = await automaticContinue(scope);
+    const waitsForContinue = (outage: Outage) => plannedAt(book, outage, automatic) !== undefined;
     for (const outage of [...book.members]) {
       if (!members.some(member => member.id === outage.memberId)) { book.put(outage.memberId, undefined); continue; }
       const sessions = open.filter(agent => agent.labels[MEMBER_LABEL] === outage.memberId);
       if (sessions.length === 1 && sessions[0]!.id !== outage.agentId) book.put(outage.memberId, probing(outage, sessions[0]!.id));
-      else if (outage.state === "unavailable" && (outage.nextTryAt ?? Infinity) <= now) {
+      else if (outage.state === "unavailable" && (outage.nextTryAt ?? Infinity) <= now && !waitsForContinue(outage)) {
         book.put(outage.memberId, { ...probing(outage),
           // A member that works right now was already written to.
           ...(!outage.readyNotice && sessions[0]?.status !== "running" && { askReady: true }) });
@@ -450,8 +496,9 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
     book.keepTurnsOf(members.map(member => member.id));
     await book.save();
     const outbox = await openMessageOutbox(scope);
-    const refused = await sendNotices(book, outage => outbox.items.some(item => isWaiting(item) && item.message.toMemberId === outage.memberId), nameIn(members));
-    arm(scope, paseo, book, refused ? now + NOTICE_RETRY_MS : 0);
+    const refused = await sendNotices(book, outage => outbox.items.some(item => isWaiting(item) && item.message.toMemberId === outage.memberId), nameIn(members), undefined, waitsForContinue);
+    const next = nextContinue(book, automatic);
+    arm(scope, paseo, book, refused ? now + NOTICE_RETRY_MS : next <= now ? now + CONTINUE_RETRY_MS : 0, next);
   });
   wakeTeamQueue(scope, paseo);
 }
@@ -464,20 +511,23 @@ export async function noticeOutages(scope: QueueScope, paseo: Api, rows: Readonl
   if (!rows.size) return;
   // The status can be older than the last turn, so the time in the record has to be over too. A message that is the test right now is no
   // reason to write to the member.
-  const ready = (outage: Outage) => outage.state === "unavailable" && !outage.probe && rows.get(outage.memberId)?.state === "probing" &&
+  const automatic = await automaticContinue(scope);
+  const ready = (book: Outages) => (outage: Outage) => plannedAt(book, outage, automatic) === undefined && outage.state === "unavailable" && !outage.probe && rows.get(outage.memberId)?.state === "probing" &&
     (outage.nextTryAt ?? Infinity) + (outage.spacingMs ?? 0) <= Date.now();
-  const due = (outage: Outage) => rows.has(outage.memberId) &&
-    (ready(outage) || ((!outage.stoppedNotice || outage.askReady) && Date.now() >= outage.since + NOTICE_DELAY_MS));
-  if (!(await openOutages(scope)).members.some(due)) return;
+  const due = (book: Outages) => (outage: Outage) => rows.has(outage.memberId) &&
+    (ready(book)(outage) || ((!outage.stoppedNotice || outage.askReady) && Date.now() >= outage.since + NOTICE_DELAY_MS));
+  const seen = await openOutages(scope);
+  if (!seen.members.some(due(seen))) return;
   const members = await teamMembers(scope, paseo);
   await exclusive(outboxLock(scope), async () => {
     const book = await openOutages(scope);
-    for (const outage of book.members.filter(ready)) {
+    for (const outage of book.members.filter(ready(book))) {
       const running = !outage.readyNotice && (await paseo.agents.ref(outage.agentId).refresh())?.agent.status === "running";
       book.put(outage.memberId, { ...probing(outage), ...(!outage.readyNotice && !running && { askReady: true }) });
       await book.save();
     }
-    await sendNotices(book, outage => !!rows.get(outage.memberId)?.held, nameIn(members), outage => rows.has(outage.memberId));
+    await sendNotices(book, outage => !!rows.get(outage.memberId)?.held, nameIn(members), outage => rows.has(outage.memberId),
+      outage => plannedAt(book, outage, automatic) !== undefined);
   });
 }
 
@@ -518,11 +568,19 @@ export function memberTurns(scope: () => Promise<QueueScope>, first: () => Promi
           return current;
         });
       }
+      const automatic = !!book.members.length && await automaticContinue(place);
+      /** The kernel takes another time only under another report ID, and it forgets an ID as soon as it gets the next one. */
+      const wait = (outage: Outage): { id: string; retryAfterMs?: number } => {
+        const { probe, state, nextTryAt, spacingMs = 0, continues } = outage, id = kernelReportId(outage);
+        if (isContinue(probe)) return { id: `${id}-s${continues}`, retryAfterMs: Math.max(0, probe!.at + CONTINUE_TURN_MS - now) };
+        const planned = plannedAt(book, outage, automatic);
+        if (planned !== undefined) return { id: `${id}-c${continues ?? 0}`, retryAfterMs: Math.max(0, planned - now) + spacingMs + KERNEL_GRACE_MS };
+        return { id, ...(state === "probing" ? { retryAfterMs: 0 } : nextTryAt !== undefined && { retryAfterMs: Math.max(0, nextTryAt - now) + spacingMs }) };
+      };
       const found = book.members.map((outage): MemberTurn => {
-        const { memberId, agentId, probe, state, reason, nextTryAt, spacingMs = 0 } = outage;
+        const { memberId, agentId, probe, reason } = outage;
         return { memberId, agentId, ...(probe && { probe }), ...(book.turnOf(memberId)?.agentId === agentId && { report: {
-          id: kernelReportId(outage), state: "unavailable", reason,
-          ...(state === "probing" ? { retryAfterMs: 0 } : nextTryAt !== undefined && { retryAfterMs: Math.max(0, nextTryAt - now) + spacingMs }),
+          state: "unavailable", reason, ...wait(outage),
         } }) };
       });
       // Only members whose last turn worked. After a damaged file, only what was seen since the plugin start counts.
@@ -553,8 +611,14 @@ export function memberTurns(scope: () => Promise<QueueScope>, first: () => Promi
 export async function kernelOutageViews(swarm: SwitchedSwarm | undefined, fromFile: () => ReturnType<typeof outageViews>): ReturnType<typeof outageViews> {
   const rows = await swarm?.outages().catch(() => null);
   if (rows) {
-    return { unreadable: undefined, views: new Map([...rows].map(([memberId, { state, reason, for_ms, held, ...rest }]) => [memberId, { state, reason, forMs: for_ms, waiting: held,
-      ...("retry_after_ms" in rest && rest.retry_after_ms !== undefined && { retryAfterMs: rest.retry_after_ms }) }])) };
+    // The plugin sends "continue" by its own time, and the kernel knows only a longer one.
+    const own = rows.size ? (await fromFile().catch(() => undefined))?.views ?? new Map<string, OutageView>() : new Map<string, OutageView>();
+    return { unreadable: undefined, views: new Map([...rows].map(([memberId, { state, reason, for_ms, held, ...rest }]) => {
+      const mine = own.get(memberId);
+      if (mine?.continues) return [memberId, { ...mine, waiting: held }];
+      return [memberId, { state, reason, forMs: for_ms, waiting: held, ...(mine?.refusal !== undefined && { refusal: mine.refusal }),
+        ...("retry_after_ms" in rest && rest.retry_after_ms !== undefined && { retryAfterMs: rest.retry_after_ms }) }];
+    })) };
   }
   if (swarm && !swarm.holdsMessages) return { unreadable: undefined, views: new Map() };
   const { views, unreadable } = await fromFile();
@@ -563,15 +627,23 @@ export async function kernelOutageViews(swarm: SwitchedSwarm | undefined, fromFi
 
 /** For the dashboard. `sessionOf` gives the member's current session. */
 export async function outageViews(scope: QueueScope, sessionOf: (memberId: string) => string | null | undefined) {
-  const { members, unreadable } = await openOutages(scope), now = Date.now();
-  const views = new Map<string, OutageView>(members.map(outage => {
+  const book = await openOutages(scope), now = Date.now();
+  const automatic = !!book.members.length && await automaticContinue(scope);
+  const views = new Map<string, OutageView>(book.members.map(outage => {
     const session = sessionOf(outage.memberId);
-    return [outage.memberId, outageView(session && session !== outage.agentId ? probing(outage, session) : outage, now)];
+    if (session && session !== outage.agentId) return [outage.memberId, outageView(probing(outage, session), now)];
+    const view = outageView(outage, now), planned = plannedAt(book, outage, automatic), refusal = outage.refused ? refusals.get(outage.reportId) : undefined;
+    return [outage.memberId, planned !== undefined ? { ...view, state: "unavailable", retryAfterMs: Math.max(0, planned - now), continues: "planned" }
+      : { ...view, ...(isContinue(outage.probe) && { continues: "sent" as const }), ...(refusal !== undefined && { refusal }) }];
   }));
-  return { views, unreadable };
+  return { views, unreadable: book.unreadable };
 }
 
-/** The user wants the member to be tried again now. Only a good turn ends the outage. */
+/**
+ * The user wants the member to be tried again now. It gets "continue", whatever the switch and the limit of tries say. Only if that
+ * does not fit, for example because the provider refused the content or the user has used the session since, is its next message the
+ * test. Only a good turn ends the outage.
+ */
 export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof researchReleaseRpc>,
   { paseo }: PluginHandlerContext, kernel?: SwitchedSwarms): Promise<RpcOutput<typeof researchReleaseRpc>> {
   const { project, own } = await researchContext({ workspaceId }, paseo);
@@ -579,13 +651,30 @@ export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof r
   const scope = { root: await realpath(project.root), projectId: project.id, workspaceId, teamId: own.team.id };
   const target = { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file };
   const fenced = !!await nativeFence(paseo, target);
-  const clicked = (await openOutages(scope)).find(memberId);
-  if (fenced) {
-    const { swarm } = await kernelSide(kernel, paseo, target);
-    if (!swarm) throw new Error("This Swarm is switching between the kernel and Paseo, or the kernel cannot be reached. Try again later.");
-    const released = await swarm.release(memberId).catch(error => {
-      throw new Error(`The swarm kernel did not confirm this. Try again later. (${error instanceof Error ? error.message : String(error)})`);
+  const seen = await openOutages(scope), clicked = seen.find(memberId);
+  const swarm = fenced ? (await kernelSide(kernel, paseo, target)).swarm : undefined;
+  if (fenced && !swarm) throw new Error("This Swarm is switching between the kernel and Paseo, or the kernel cannot be reached. Try again later.");
+  const unconfirmed = (error: unknown) => {
+    throw new Error(`The swarm kernel did not confirm this. Try again later. (${error instanceof Error ? error.message : String(error)})`);
+  };
+  const continues = clicked && (clicked.state === "unavailable" || plannedAt(seen, clicked, await automaticContinue(scope)) !== undefined) && clicked.reason !== "content_refused" &&
+    plannedAt(seen, { ...clicked, wish: true }, false) !== undefined && ["free", "busy"].includes(await sessionUse(paseo, scope, clicked));
+  // A kernel that does not know about outages delivers as before, so there is nothing to continue.
+  if (continues && (!swarm || await swarm.outages().catch(unconfirmed))) {
+    const book = await exclusive(outboxLock(scope), async () => {
+      const current = await openOutages(scope), outage = current.find(memberId);
+      if (!outage || kernelReportId(outage) !== kernelReportId(clicked) || outage.probe) return;
+      current.put(memberId, { ...outage, wish: true });
+      await current.save();
+      return current;
     });
+    if (!book) return { released: true };
+    if (swarm) await swarm.wake().catch(() => {});
+    else await checkOutages(scope, paseo).catch(() => arm(scope, paseo, book));
+    return { released: true };
+  }
+  if (swarm) {
+    const released = await swarm.release(memberId).catch(unconfirmed);
     if (!released) return { released };
   }
   const answer = await exclusive(outboxLock(scope), async () => {
@@ -629,6 +718,8 @@ export function registerOutages(server: Pick<PluginServerContext, "notifications
     handled.clear();
     idleSince.clear();
     lastTurns.clear();
+    refusals.clear();
+    continueFailures.clear();
     reported.clear();
   };
 }

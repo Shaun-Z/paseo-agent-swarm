@@ -102,6 +102,8 @@ export class SwitchedSwarm {
     bindings: Parameters<typeof readSwarmView>[2];
     send(params: SendParams, limitMs: number): Promise<KernelV03Result<"message.send">>;
     terminate(params: KernelV03Params<"member.terminate"> & { scope: "one" }, limitMs: number): Promise<KernelV03Result<"member.terminate">>;
+    /** Let the delivery loop look now. */
+    wake?(): Promise<void>;
     fence: FenceStore;
   }) {}
 
@@ -216,6 +218,9 @@ export class SwitchedSwarm {
       throw error;
     });
   }
+
+  /** The delivery loop sends what a click has saved. Without one it does so as soon as it runs again. */
+  async wake() { await this.ports.wake?.(); }
 
   /** One read at a time, shared by everyone who asks meanwhile. */
   #read() { return this.#reading ??= this.#refresh().finally(() => { this.#reading = undefined; }); }

@@ -6,6 +6,7 @@ import { Text, View } from "react-native";
 import { durationParts } from "../shared/member-outage";
 import { researchReleaseRpc, type researchReadRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
+import { InfoTip } from "./InfoTip";
 import { invalidateTeamQueries } from "./team-cache";
 import { TeamAction } from "./TeamControls";
 
@@ -28,7 +29,9 @@ export function MemberOutages({ workspaceId, members, nameOf, unreadable, colors
     const { hours, minutes } = durationParts(ms);
     return [...(hours ? [t("outage.hours", { hours })] : []), ...(minutes ? [t("outage.minutes", { minutes })] : [])].join(" ");
   };
-  const next = ({ state, reason, retryAfterMs }: Outage) => state === "probing" ? t("outage.probing")
+  const next = ({ state, reason, retryAfterMs, continues }: Outage) => continues === "sent" ? t("outage.continueSent")
+    : continues === "planned" ? (retryAfterMs ? t("outage.continuePlanned", { duration: duration(retryAfterMs) }) : t("outage.continueNow"))
+    : state === "probing" ? t("outage.probing")
     : retryAfterMs !== undefined ? t("outage.retry", { duration: duration(retryAfterMs) })
     : t(reason === "signed_out" ? "outage.signIn" : "outage.noTime");
   return <View testID="member-outages" style={{ gap: 8, borderWidth: 1, borderColor: colors.statusWarning, borderRadius: 8, padding: 12 }}>
@@ -40,10 +43,13 @@ export function MemberOutages({ workspaceId, members, nameOf, unreadable, colors
         </Text>
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{[t("outage.since", { duration: duration(outage.forMs) }), next(outage),
           ...(outage.waiting ? [t("outage.waiting", { count: outage.waiting })] : [])].join(" · ")}</Text>
+        {outage.refusal !== undefined && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{t("outage.refused", { error: outage.refusal })}</Text>}
         {outage.lastKnown && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("outage.lastKnown")}</Text>}
       </View>
-      {outage.state === "unavailable" && !outage.lastKnown && <TeamAction label={t("outage.tryAgain")} icon="RotateCw" colors={colors}
-        disabled={again.isPending} onPress={() => again.mutate(id)} />}
+      {outage.state === "unavailable" && !outage.lastKnown && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <TeamAction label={t("outage.tryAgain")} icon="RotateCw" colors={colors} disabled={again.isPending} onPress={() => again.mutate(id)} />
+        <InfoTip label={t("outage.tryAgain")} text={t(outage.reason === "content_refused" ? "outage.tryAgainMessage" : "outage.tryAgainHint")} colors={colors} />
+      </View>}
     </View>)}
     {again.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{String(again.error)}</Text>}
   </View>;

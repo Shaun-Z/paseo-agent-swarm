@@ -120,6 +120,12 @@ export async function availabilityStore(root: string, projectId: string, teamId:
   return store && { home: store.home, file: `${projectPluginDirectory(projectId)}/availability/${generatedHash([teamId, workspaceId])}.json` };
 }
 
+/** Where this host keeps the switch for "continue", one file for each Workspace of the Swarm. */
+export async function continueStore(root: string, projectId: string, teamId: string) {
+  const store = await hostStore(root, projectId, teamId);
+  return store && { home: store.home, directory: `${projectPluginDirectory(projectId)}/automatic-continue/${teamId}` };
+}
+
 /** Every availability file of this host, for the first look after a plugin start. */
 export async function availabilityFiles() {
   const supplied = process.env.PASEO_HOME;

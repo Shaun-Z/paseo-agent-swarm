@@ -31,6 +31,7 @@ import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, swarmPackageDi
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
+import { automaticContinue } from "./member-continue";
 import { kernelOutageViews, outageViews } from "./member-outage";
 import { kernelConcurrency, kernelSide } from "./kernel-messages";
 import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
@@ -234,6 +235,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   let concurrencyStatus: RpcOutput<typeof researchReadRpc>["concurrencyStatus"];
   let rateStatus: RpcOutput<typeof researchReadRpc>["spawnRateStatus"];
   let unreadableOutages: string | undefined;
+  let continues: boolean | undefined;
   let kernelState: RpcOutput<typeof researchReadRpc>["kernel"];
   let switched: SwitchedSwarm | undefined;
   if (team && workspace && own) {
@@ -286,6 +288,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     const outages = await (kernelState || await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file })
       ? kernelOutageViews(switched, fromFile) : fromFile()).catch(() => undefined);
     unreadableOutages = outages?.unreadable;
+    continues = await automaticContinue({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id });
     for (const member of effective.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
       const bound = runtime?.members.find(entry => entry.id === member.id)?.agentId;
@@ -318,6 +321,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   }
   return { project, titleConflicts: resolution.titleConflicts, bindingWarnings: resolution.bindingWarnings, workspace: workspace ? workspaceLabel(workspace) : null, file: own?.file ?? null, team, generatedMembers, teamIdEditable, profiles, bindings, identities, members, errors,
     ...(unreadableOutages ? { unreadableOutages } : {}),
+    ...(continues !== undefined && { automaticContinue: continues }),
     ...(dismissedHints?.length ? { dismissedHints } : {}),
     ...(rateStatus ? { spawnRateStatus: rateStatus } : {}),
     ...(concurrencyStatus ? { concurrencyStatus } : {}), ...(kernelState ? { kernel: kernelState } : {}) };

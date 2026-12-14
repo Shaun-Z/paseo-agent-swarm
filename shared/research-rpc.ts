@@ -121,6 +121,8 @@ export const researchReadRpc = defineRpc({ name: "research.read", input: target,
   spawnRateStatus: SpawnRateStatusSchema.optional(),
   /** The path of a damaged outage file. Its members are shown as able to work. */
   unreadableOutages: z.string().optional(),
+  /** Whether the plugin sends "continue" by itself after an outage. Saved on this host only. */
+  automaticContinue: z.boolean().optional(),
   dismissedHints: DismissedHintsSchema.optional(),
   teamIdEditable: z.boolean().optional(),
   profiles: z.array(AgentProfileSchema), bindings: z.record(z.string(), z.string()),
@@ -147,6 +149,9 @@ export const researchApplyRpc = defineRpc({ name: "research.apply", input: targe
 /** Try a member again that could not work. False: it was not waiting. */
 export const researchReleaseRpc = defineRpc({ name: "research.member.release", input: z.object({ workspaceId: z.string(), memberId: ResearchIdSchema }),
   output: z.object({ released: z.boolean() }) });
+/** Let the plugin send "continue" by itself after an outage, or stop it. */
+export const researchContinueSetRpc = defineRpc({ name: "research.continue.set", input: z.object({ workspaceId: z.string(), on: z.boolean() }),
+  output: z.object({ on: z.boolean() }) });
 export const researchLiveSyncRpc = defineRpc({ name: "research.live-sync", input: z.object({ workspaceId: z.string(), memberId: z.string(), agentId: z.string(), fingerprint: z.string() }),
   output: z.object({ synced: z.boolean() }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });

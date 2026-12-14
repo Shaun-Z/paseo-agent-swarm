@@ -6,6 +6,7 @@ import type { LiveUpdate } from "../shared/research-rpc";
 import { researchDraftCancelRpc, researchDraftStatusRpc } from "../shared/swarm-draft";
 import { MemberMigration } from "./MemberMigration";
 import { MemberPromotion } from "./MemberPromotion";
+import { AutomaticContinue } from "./AutomaticContinue";
 import { ConcurrencyControls } from "./ConcurrencyControls";
 import { SpawnControls } from "./SpawnControls";
 import { KernelStopNotice } from "./KernelStopNotice";
@@ -679,6 +680,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       hasMembers={!!data.generatedMembers?.length} colors={c} />}
     {visibleSection === "team" && proposalWorkspace && data.team && <ConcurrencyControls key={`concurrency:${proposalWorkspace}`}
       workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} colors={c} />}
+    {visibleSection === "team" && proposalWorkspace && data.team && data.automaticContinue !== undefined &&
+      <AutomaticContinue key={`continue:${proposalWorkspace}`} workspaceId={proposalWorkspace} saved={data.automaticContinue} colors={c} />}
     {visibleSection === "roles" && <>
     {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
     {draft.roles.map((role, index) => {

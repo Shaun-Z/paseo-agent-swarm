@@ -232,6 +232,14 @@ export const en = {
       "settings": "Check the required swarm settings."
     }
   },
+  automaticContinue: {
+    title: "Automatic “continue”",
+    switch: "Send “continue” to members that stopped",
+    cost: "Continues work without asking and uses your quota, also at night.",
+    host: "Saved on this computer only. Export, Load and Git import do not carry it.",
+    usageMonitor: "Do not use it together with the “autoResume” setting of the usage-monitor plugin. Both would continue the same session.",
+    hint: "After a usage limit, the plugin sends “continue” once when the limit resets. After a network error or an overloaded provider, it tries up to three times. After any other error it only tells you. Turning this off also cancels a planned “continue”.",
+  },
   outage: {
     cannotWork: "{{member}} cannot work: {{reason}}",
     stopped: "{{member}} stopped: {{reason}}",
@@ -248,6 +256,14 @@ export const en = {
     hours: "{{hours}} h",
     minutes: "{{minutes}} min",
     unreadable: "The file that records which members cannot work is damaged. All members are shown as able to work. The next failure replaces the file: {{path}}",
+    continuePlanned: "The plugin sends “continue” in about {{duration}}",
+    continueNow: "The plugin sends “continue” as soon as the session and its provider are free",
+    continueSent: "The plugin sent “continue”. After a good turn this notice goes away.",
+    refused: "“Continue” was not sent. Paseo refused it: {{error}}. Reload the session in Paseo, then try again.",
+    continued: "The plugin sent “continue” to {{member}} (try {{attempt}}, {{reason}})",
+    continuedUnconfirmed: "The plugin sent “continue” to {{member}} (try {{attempt}}, {{reason}}), but Paseo did not confirm it",
+    tryAgainHint: "Sends “continue” to this member now, whatever the automatic setting says. It counts as a try. If the session was used since it stopped, the next message is the test instead.",
+    tryAgainMessage: "Lets one waiting message through as a test. The plugin sends no “continue” after a refused content check.",
     reason: {
       usage_limit: "usage limit reached",
       content_refused: "the provider refused the content",
@@ -1340,6 +1356,14 @@ export const ko: Shape<typeof en> = {
       "settings": "필수 스웜 설정을 확인하세요."
     }
   },
+  automaticContinue: {
+    title: "자동 “continue”",
+    switch: "중단된 멤버에게 “continue” 보내기",
+    cost: "묻지 않고 작업을 계속하며, 밤에도 사용량을 소모합니다.",
+    host: "이 컴퓨터에만 저장됩니다. 내보내기, 불러오기, Git 가져오기에는 포함되지 않습니다.",
+    usageMonitor: "usage-monitor 플러그인의 “autoResume” 설정과 함께 사용하지 마세요. 둘 다 같은 세션을 계속하게 됩니다.",
+    hint: "사용량 한도에 도달한 후에는 한도가 초기화될 때 플러그인이 “continue”를 한 번 보냅니다. 네트워크 오류나 프로바이더 과부하 후에는 최대 세 번 시도합니다. 다른 오류는 알리기만 합니다. 이 설정을 끄면 예정된 “continue”도 취소됩니다.",
+  },
   outage: {
     cannotWork: "{{member}} 작업 불가: {{reason}}",
     stopped: "{{member}} 중단됨: {{reason}}",
@@ -1356,6 +1380,14 @@ export const ko: Shape<typeof en> = {
     hours: "{{hours}}시간",
     minutes: "{{minutes}}분",
     unreadable: "작업할 수 없는 멤버를 기록하는 파일이 손상되었습니다. 모든 멤버가 작업 가능한 것으로 표시됩니다. 다음 실패 때 파일이 새로 기록됩니다: {{path}}",
+    continuePlanned: "약 {{duration}} 후 플러그인이 “continue”를 보냅니다",
+    continueNow: "세션과 프로바이더에 여유가 생기는 즉시 플러그인이 “continue”를 보냅니다",
+    continueSent: "플러그인이 “continue”를 보냈습니다. 턴이 정상적으로 끝나면 이 알림이 사라집니다.",
+    refused: "“continue”를 보내지 못했습니다. Paseo가 거부했습니다: {{error}}. Paseo에서 세션을 다시 로드한 후 다시 시도하세요.",
+    continued: "플러그인이 {{member}}에게 “continue”를 보냈습니다({{attempt}}번째 시도, {{reason}})",
+    continuedUnconfirmed: "플러그인이 {{member}}에게 “continue”를 보냈지만({{attempt}}번째 시도, {{reason}}) Paseo가 확인하지 않았습니다",
+    tryAgainHint: "자동 설정과 관계없이 지금 이 멤버에게 “continue”를 보냅니다. 시도 횟수에 포함됩니다. 중단된 후 세션이 사용되었다면 대신 다음 메시지가 테스트가 됩니다.",
+    tryAgainMessage: "대기 중인 메시지 하나를 테스트로 보냅니다. 콘텐츠 검사에서 거부된 후에는 플러그인이 “continue”를 보내지 않습니다.",
     reason: {
       usage_limit: "사용량 한도 도달",
       content_refused: "제공자가 내용을 거부함",
@@ -2442,6 +2474,14 @@ export const ja: Shape<typeof en> = {
       "settings": "スウォームの必須設定を確認してください。"
     }
   },
+  automaticContinue: {
+    title: "自動「continue」",
+    switch: "停止したメンバーに「continue」を送信する",
+    cost: "確認なしで作業を続け、夜間も使用量を消費します。",
+    host: "このコンピューターにのみ保存されます。エクスポート、読み込み、Git インポートには含まれません。",
+    usageMonitor: "usage-monitor プラグインの「autoResume」設定と併用しないでください。両方が同じセッションを続行してしまいます。",
+    hint: "使用量の上限に達した後は、上限のリセット時にプラグインが「continue」を 1 回送信します。ネットワークエラーやプロバイダーの過負荷の後は、最大 3 回試します。その他のエラーでは通知のみです。オフにすると、予定されている「continue」も取り消されます。",
+  },
   outage: {
     cannotWork: "{{member}} は作業できません: {{reason}}",
     stopped: "{{member}} は停止しました: {{reason}}",
@@ -2458,6 +2498,14 @@ export const ja: Shape<typeof en> = {
     hours: "{{hours}}時間",
     minutes: "{{minutes}}分",
     unreadable: "作業できないメンバーを記録するファイルが壊れています。すべてのメンバーが作業可能として表示されます。次に失敗したときにファイルは置き換えられます: {{path}}",
+    continuePlanned: "約{{duration}}後にプラグインが「continue」を送信します",
+    continueNow: "セッションとプロバイダーが空き次第、プラグインが「continue」を送信します",
+    continueSent: "プラグインが「continue」を送信しました。ターンが正常に終わると、この通知は消えます。",
+    refused: "「continue」は送信されませんでした。Paseo が拒否しました: {{error}}。Paseo でセッションを再読み込みしてから、再試行してください。",
+    continued: "プラグインが {{member}} に「continue」を送信しました（{{attempt}} 回目、{{reason}}）",
+    continuedUnconfirmed: "プラグインが {{member}} に「continue」を送信しましたが（{{attempt}} 回目、{{reason}}）、Paseo の確認がありません",
+    tryAgainHint: "自動設定に関係なく、今すぐこのメンバーに「continue」を送信します。試行回数に含まれます。停止後にセッションが使われていた場合は、代わりに次のメッセージがテストになります。",
+    tryAgainMessage: "待機中のメッセージを 1 件だけテストとして送ります。コンテンツの確認で拒否された後、プラグインは「continue」を送信しません。",
     reason: {
       usage_limit: "使用量の上限に達しました",
       content_refused: "プロバイダーが内容を拒否しました",
@@ -3544,6 +3592,14 @@ export const zh: Shape<typeof en> = {
       "settings": "请检查 swarm 的必填设置。"
     }
   },
+  automaticContinue: {
+    title: "自动“continue”",
+    switch: "向停止工作的成员发送“continue”",
+    cost: "无需询问即继续工作并消耗您的用量，夜间也是如此。",
+    host: "仅保存在这台计算机上。导出、加载和 Git 导入都不包含此设置。",
+    usageMonitor: "请勿与 usage-monitor 插件的“autoResume”设置同时使用，否则两者会继续同一个会话。",
+    hint: "达到用量上限后，插件会在上限重置时发送一次“continue”。网络错误或提供商过载后，最多尝试三次。其他错误只会通知您。关闭此设置也会取消已计划的“continue”。",
+  },
   outage: {
     cannotWork: "{{member}} 无法工作：{{reason}}",
     stopped: "{{member}} 已停止：{{reason}}",
@@ -3560,6 +3616,14 @@ export const zh: Shape<typeof en> = {
     hours: "{{hours}} 小时",
     minutes: "{{minutes}} 分钟",
     unreadable: "记录哪些成员无法工作的文件已损坏。所有成员都显示为可以工作。下次出错时会替换此文件：{{path}}",
+    continuePlanned: "插件将在约 {{duration}}后发送“continue”",
+    continueNow: "会话和提供商一有空闲，插件就会发送“continue”",
+    continueSent: "插件已发送“continue”。回合正常结束后，此提示会消失。",
+    refused: "未发送“continue”。Paseo 拒绝了它：{{error}}。请在 Paseo 中重新加载该会话，然后重试。",
+    continued: "插件已向 {{member}} 发送“continue”（第 {{attempt}} 次，{{reason}}）",
+    continuedUnconfirmed: "插件已向 {{member}} 发送“continue”（第 {{attempt}} 次，{{reason}}），但 Paseo 未确认",
+    tryAgainHint: "立即向该成员发送“continue”，与自动设置无关，并计入尝试次数。如果会话在停止后被使用过，则改由下一条消息作为测试。",
+    tryAgainMessage: "放行一条等待中的消息作为测试。内容检查拒绝后，插件不会发送“continue”。",
     reason: {
       usage_limit: "已达到用量上限",
       content_refused: "提供方拒绝了内容",

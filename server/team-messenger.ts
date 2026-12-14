@@ -20,7 +20,8 @@ import { exclusive, readResearchRuntime, researchContext, withProjectWriteLock }
 import { projectOf, projectTeamWorkspaces, resolveProjectTeam, teamFileErrors } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { outageView } from "../shared/member-outage";
-import { allHeld, openOutages, outageGate, recordTurn, waitingText } from "./member-outage";
+import type { ContinueSide } from "./member-continue";
+import { allHeld, justContinued, openOutages, outageGate, recordTurn, waitingText } from "./member-outage";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, promotedSession } from "./generated-layer";
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
@@ -746,14 +747,53 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
   const observer = shadowRuntime(paseo)?.observer;
   const capture = observer?.active(scope) ?? false;
   const gate = await outageGate(scope, own.team.orchestratorMemberId, outbox.items);
+  const sessions = countableSessions(scope, effective, agents, capture);
+  // Paseo can show a session as idle for a moment after it took "continue".
+  for (const agentId of gate?.continued ?? []) {
+    const session = sessions.get(agentId);
+    if (session) sessions.set(agentId, { ...session, occupied: true });
+  }
   await drainMessageOutbox(outbox, own.team.concurrency, {
     ...nativeDelivery(scope, paseo, effective, () => assertNativeOwned(paseo, scope), capture),
-    out: gate?.out, held: gate?.held, claiming: gate?.claiming,
-    sessions: countableSessions(scope, effective, agents, capture),
+    out: gate?.out, held: gate?.held, claiming: gate?.claiming, sessions,
     capture: capture && observer ? operation => observer.attempt(scope, operation) : undefined,
     occupancy: capture && observer ? data => observer.fact(scope, "occupancy", data) : undefined,
   });
   await projectOutboxStatus(scope, outbox, paseo);
+}
+
+/** What Paseo and the Project say about the sessions, before the plugin starts a turn in one. The caller holds the outbox lock. */
+export async function nativeContinueSide(scope: QueueScope, paseo: Api): Promise<ContinueSide | undefined> {
+  if (await nativeFence(paseo, scope)) return;
+  await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
+  const { listing, byWorkspaceId } = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
+  const { own, errors } = resolveProjectTeam(listing, scope.teamId);
+  if (errors.length || !own || byWorkspaceId.get(scope.workspaceId)?.file !== own.file) return;
+  const effective = effectiveGenerated(own.team, await activeGenerated(scope.root, scope.projectId, own.team, scope.workspaceId));
+  const runtime = await readResearchRuntime(scope.root, scope.teamId);
+  const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
+  const sessions = countableSessions(scope, effective, agents.map(entry => entry.agent));
+  const taken = new Map<string, Set<string>>();
+  const take = (provider: string, agentId: string) => taken.set(provider, (taken.get(provider) ?? new Set()).add(agentId));
+  for (const [agentId, { provider, occupied }] of sessions) if (occupied) take(provider, agentId);
+  for (const item of (await openMessageOutbox(scope)).items) if (item.reserved) take(item.provider, item.message.toAgentId);
+  for (const { provider, agentId } of justContinued(await openOutages(scope))) take(provider, agentId);
+  return {
+    orchestratorMemberId: own.team.orchestratorMemberId,
+    session(memberId) {
+      const bound = runtime?.workspaceId === scope.workspaceId ? runtime.members.filter(entry => entry.id === memberId) : undefined;
+      if (!bound) return null;
+      return bound.length === 1 && bound[0]!.agentId && sessions.has(bound[0]!.agentId) ? bound[0]!.agentId : undefined;
+    },
+    mayStart(provider, agentId) {
+      const cap = own.team.concurrency?.perProvider[provider], others = taken.get(provider);
+      return !others?.has(agentId) && (cap === undefined || (others?.size ?? 0) < cap);
+    },
+    async own() {
+      await assertNoPendingMigration(scope.root, scope.projectId, scope.teamId);
+      await assertNativeOwned(paseo, scope);
+    },
+  };
 }
 
 export type OpenNativeMessage = { message: StructuredFeedMessage; provider?: string; expiresAt?: number;

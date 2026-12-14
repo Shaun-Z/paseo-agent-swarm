@@ -36,6 +36,8 @@ export const GeneratedFeedEventSchema = z.object({
   // Any member: one entry when it stops being able to work, one after its next good turn. No text of the provider.
   z.object({ kind: z.literal("member-unavailable"), reason: OutageReasonSchema }),
   z.object({ kind: z.literal("member-available") }),
+  // The plugin sent "continue" to a member that had stopped. `unconfirmed`: Paseo's answer was lost, so it may not have arrived.
+  z.object({ kind: z.literal("member-continued"), reason: OutageReasonSchema, attempt: z.number().int().positive(), unconfirmed: z.literal(true).optional() }),
 ]));
 export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;
 

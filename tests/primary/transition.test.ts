@@ -4,13 +4,15 @@ import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Params, KernelV03Result } from "../../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../../server/kernel-client/framing";
-import { AttachmentManager } from "../../server/primary/attachment";
+import { AttachmentManager, type DriverAttachment } from "../../server/primary/attachment";
 import { contentDigest } from "../../server/primary/content-bundles";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore, type FencePlan, type FenceRevisions } from "../../server/primary/fence-store";
 import { initializeWorkerGenerations, WorkerGeneration } from "../../server/primary/generation";
 import { hostClock, readPendingNativeTransition, settlementManifestDigest, type SettlementItem } from "../../server/primary/settlement";
+import { continueNextSession } from "../../server/primary/session-continue";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
+import { hold } from "../fixtures/async";
 import { deliveryId, fakeKernel, nodeId, signedHello, suffix, swarmId, type RequestFrame } from "../kernel-client/fake-kernel";
 import { defaultSpawnPolicy, enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
 
@@ -23,6 +25,9 @@ const revisions = { control: 1, mode: 0, driver: 0, worker: 0, placement: 0, pol
 const commit = { operation_id: operationId, bindings: [] };
 const nativeItem: SettlementItem = { item_ref: deliveryId, kind: "message", state: "accepted", originalId: "old-accepted",
   requestKey: "old-key", workspaceRef: "workspace", sourceRevision: 1, evidence: "native-handoff" };
+
+const continues = vi.hoisted(() => ({ next: async (): Promise<boolean> => false }));
+vi.mock("../../server/member-continue", async original => ({ ...await original<object>(), continueDue: async () => true, continueNext: () => continues.next() }));
 
 const placement = { project_ref: "project", workspace_ref: "workspace" };
 
@@ -233,6 +238,31 @@ it("plans a hand-back on the original fence after reattach advances the Driver e
   const expected = { ...x.stable.revisions, driver: reattached.driverEpoch };
   await expect(x.planner.plan(await x.operator(), x.stable.revision, { ...x.plan, expected }, x.barrier))
     .resolves.toMatchObject({ phase: "blocking", revisions: x.stable.revisions, plan: { expected } });
+});
+
+it("does not begin a hand-back while a continue call holds the gate, and sends none after it has begun", { timeout: 15_000 }, async () => {
+  const x = await fixture(true);
+  const operator = await x.operator();
+  const call = hold(), order: string[] = [];
+  continues.next = async () => { call.markReached(); await call.wait; order.push("Paseo answered"); return true; };
+  const attachment = { swarmId, availability: true } as DriverAttachment;
+  const pass = () => continueNextSession({ fence: x.fence, gate: x.gate, scope: async () => ({}) } as never, attachment);
+  const sending = pass();
+  await call.reached;
+  const planned = x.planner.plan(operator, x.stable.revision, x.plan, x.barrier).then(record => { order.push("hand-back"); return record; });
+  // The last step of a switch takes the same gate.
+  const committed = x.planner.commit(operator, x.stable.revision, { ...swarm, operation_id: operationId } as never).catch(error => { order.push("commit refused"); return error; });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  expect(order).toEqual([]);
+  await expect(x.fence.read()).resolves.toEqual(x.stable);
+  call.release();
+  await expect(sending).resolves.toBe(true);
+  await expect(planned).resolves.toMatchObject({ phase: "blocking" });
+  await committed;
+  expect(order).toEqual(["Paseo answered", "hand-back", "commit refused"]);
+  expect(x.requests.map(frame => frame.method)).not.toContain("swarm.mode.commit");
+  continues.next = async () => { throw new Error("Nothing may be sent now."); };
+  await expect(pass()).resolves.toBe(false);
 });
 
 it.each(["worker", "policy", "lineage"] as const)(

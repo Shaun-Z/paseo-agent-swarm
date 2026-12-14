@@ -1,5 +1,5 @@
 import type { MemberTurn, memberTurns } from "../member-outage";
-import { PROBE_GAP_MS } from "../../shared/member-outage";
+import { isContinue, PROBE_GAP_MS } from "../../shared/member-outage";
 import { KernelClientError } from "../kernel-client";
 import { sessionBindingKey, type DriverAttachment } from "./attachment";
 import type { DrainHost, Members } from "./drain";
@@ -57,7 +57,7 @@ export class AvailabilityReports {
     if (!turns.some(turn => open(turn) || (turn.probe && sessions.length))) return sessions;
 
     const bound = new Map((await this.view(!sessions.length)).members.map(member => [member.memberId, member]));
-    const heldBack = new Set<string>();
+    const heldBack = new Set<string>(), started = new Set<string>();
     for (const turn of turns) {
       const { memberId, agentId, report, probe } = turn;
       const member = bound.get(memberId);
@@ -71,9 +71,11 @@ export class AvailabilityReports {
         heldBack.add(key);
       }
       const state = sessions.find(item => sessionBindingKey(item.session) === key)?.state;
-      if (probe && state && await this.#unclear(memberId, probe, state, now)) heldBack.add(key);
+      // Nothing leased "continue", so the kernel would give the slot of this turn to another member.
+      if (probe && state && await this.#unclear(memberId, probe, state, now)) (isContinue(probe) ? started : heldBack).add(key);
     }
-    return sessions.filter(({ session, state }) => state !== "idle" || !heldBack.has(sessionBindingKey(session)));
+    return sessions.filter(({ session, state }) => state !== "idle" || !heldBack.has(sessionBindingKey(session)))
+      .map(item => item.state === "idle" && started.has(sessionBindingKey(item.session)) ? { ...item, state: "running" as const } : item);
   };
 
   /** False: the kernel has not taken it yet. A lost answer ends the connection, and the next one compares again. */

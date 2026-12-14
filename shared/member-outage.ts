@@ -52,6 +52,14 @@ export const OutageSchema = z.object({
   askReady: z.boolean().optional(),
   /** "Can probably work again" goes out at most once per outage. */
   readyNotice: z.boolean().optional(),
+  /** How often the plugin sent "continue" during this outage. A try is counted before the call to Paseo, so it can be lost but never repeated. */
+  continues: z.number().int().positive().optional(),
+  /** The user selected Try again, and "continue" has not been sent yet. */
+  wish: z.boolean().optional(),
+  /** Somebody used the session after its last failed turn, so "continue" would name the wrong turn. */
+  used: z.boolean().optional(),
+  /** Paseo refused "continue" for this failure. Only another click tries it again. */
+  refused: z.boolean().optional(),
   /** It has no Feed entry, because the kernel that served the Swarm does not know about outages. */
   unlisted: z.boolean().optional(),
 });
@@ -167,6 +175,7 @@ export function outageAfterFailure(previous: Outage | undefined, failure: { memb
       : wait === undefined ? {} : { nextTryAt: now + wait }),
     ...(facts.reason === "usage_limit" && resetAt === undefined && { usageCheckAt: now + USAGE_RECHECK_MS }),
     ...(previous?.stoppedNotice && { stoppedNotice: true }), ...(previous?.readyNotice && { readyNotice: true }),
+    ...(previous?.continues && { continues: previous.continues }),
   };
 }
 
@@ -175,6 +184,24 @@ export function probing(outage: Outage, agentId = outage.agentId): Outage {
   const { nextTryAt: _next, usageCheckAt: _check, askReady: _ask, probe: _probe, spacingMs: _spacing, ...rest } = outage;
   return { ...rest, agentId, state: "probing" };
 }
+
+/** How many times the plugin sends "continue" by itself during one outage. For the other reasons it cannot help, or nobody knows whether it can. */
+const CONTINUES: Partial<Record<OutageReason, number>> = { usage_limit: 1, overloaded: 3, network: 3 };
+
+/**
+ * From when "continue" may go to the member instead of its next message. Undefined: it is not planned. The caller has checked
+ * that the last known turn of the session is the one that failed.
+ */
+export function continueAt(outage: Outage, automatic: boolean): number | undefined {
+  if (outage.probe || outage.used) return;
+  if (outage.wish) return 0;
+  if (!automatic || outage.refused || (outage.continues ?? 0) >= (CONTINUES[outage.reason] ?? 0)) return;
+  return outage.state === "probing" ? 0 : outage.nextTryAt;
+}
+
+/** The ID of a "continue" that the plugin sent. It also marks it as the test of the member. */
+export const CONTINUE_ID = "swarm-continue-";
+export const isContinue = (probe: Outage["probe"]) => !!probe?.deliveryId.startsWith(CONTINUE_ID);
 
 /** Another waiting time without a new turn. */
 export function newWait(outage: Outage, wait: Pick<Outage, "nextTryAt" | "resetAt" | "usageCheckAt">): Outage {
@@ -233,6 +260,10 @@ export const OutageViewSchema = z.object({
   waiting: z.number().int().min(0).optional(),
   /** The kernel is in charge but did not answer, so this is what the plugin saw last. */
   lastKnown: z.literal(true).optional(),
+  /** `planned`: the plugin sends "continue" when the time is over. `sent`: the turn that it started has not ended yet. */
+  continues: z.enum(["planned", "sent"]).optional(),
+  /** Paseo's own text, when it refused "continue". */
+  refusal: z.string().optional(),
 });
 export type OutageView = z.infer<typeof OutageViewSchema>;
 export function outageView(outage: Outage, now: number): OutageView {
