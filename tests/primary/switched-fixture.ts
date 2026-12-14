@@ -14,7 +14,7 @@ import { hostClock } from "../../server/primary/settlement";
 import { PrimaryTransition, transitionCommitPlanDigest } from "../../server/primary/transition";
 import { runKernelPty } from "../kernel-client/operator-pty";
 import { enrolmentFixture, fixtureDefinition } from "./enrolment-fixture";
-import { approve, baselineFixture, controlDirectory, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
+import { approve, baselineFixture, controlDirectory, digest, placement, policy } from "./kernel-fixture";
 
 /** In the layout of the YAML writer, so that a hand-back changes only the one value. */
 export const spawningSource = `version: 2
@@ -37,8 +37,8 @@ export const spawning: typeof policy = { ...policy, roles: [{ role_id: "member",
   spawn_policy: { auto_approve: true, max_generated_members: 4, max_depth: 2, allowed_providers: ["claude"] } };
 
 /** A disposable Swarm that is registered with the kernel and still native. */
-export async function native(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
-  const x = await baselineFixture(approved, contentDigest(text), leaseMs);
+export async function native(text = fixtureDefinition, approved = policy) {
+  const x = await baselineFixture(approved, contentDigest(text));
   const passphrase = randomBytes(24).toString("base64url");
   await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", x.operatorId],
     ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
@@ -59,8 +59,8 @@ export async function native(text = fixtureDefinition, approved = policy, leaseM
 }
 
 /** The production planner has settled a switch to the kernel. Only the commit is missing. */
-export async function settleCutover(text = fixtureDefinition, approved = policy, leaseMs = leaseTtlMs) {
-  const { baseline, ...x } = await native(text, approved, leaseMs);
+export async function settleCutover(text = fixtureDefinition, approved = policy) {
+  const { baseline, ...x } = await native(text, approved);
   const { operator, passphrase } = x;
   const { planner } = x.open();
   const sample = hostClock().sample();

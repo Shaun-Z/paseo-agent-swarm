@@ -23,7 +23,9 @@ export const policy: KernelV03Params<"policy.commit">["policy"] = {
 };
 export const digest = contentDigest(fixtureDefinition);
 export const placement = { project_ref: "reset-wire-project", workspace_ref: "reset-wire-workspace" };
-export const leaseTtlMs = 5_000;
+/** The kernel's default. A slow disk can stall a write for 15 s, and a delivery whose time is up stays with the human unsent.
+ *  A test that waits until that time is up asks for a short value by itself. */
+export const leaseTtlMs = 120_000;
 export const approvalRequired = { code: "forbidden", reason: "approval_required" };
 
 /** The plugin's own directory stays on disk, because the plugin refuses files on tmpfs. */

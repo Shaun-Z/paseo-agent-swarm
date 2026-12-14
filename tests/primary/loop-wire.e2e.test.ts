@@ -17,6 +17,7 @@ import { adopt, cutover, drainHost, queueMessages, spawning, spawningSource } fr
 type Cutover = Awaited<ReturnType<typeof cutover>>;
 type Send = DrainHost["messages"]["send"];
 type Session = KernelV03Params<"driver.occupancy">["sessions"][number]["session"];
+/** Under constant writes to a slow card, the takeover cases end correctly but can take longer than this and then fail by time. */
 const slow = 90_000;
 /** What the loops and the kernel show, for a failed wait. The kernel is gone before vitest's own failure hook runs. */
 let explain: (() => Promise<string>)[] = [];
@@ -25,13 +26,6 @@ const until = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 4
   throw error;
 });
 const handedOff = { kind: "handed_off", evidence: "fixture-accepted" } as const;
-
-/**
- * With the kernel's default lease. On a slow disk, saving a record can take longer than the short lease of the fixture, and
- * the message then stays with the human unsent. No case here waits for a lease to lapse.
- * Under constant writes to a slow card, the takeover cases end correctly but can take longer than `slow` and then fail by time.
- */
-const switched = (text?: string, approved?: Parameters<typeof cutover>[1]) => cutover(text, approved, 120_000);
 
 /** The production loop of one plugin process, with a fake native side. */
 function startLoop(x: Cutover, worker: WorkerGeneration, session: Session, send: Send, find: DrainHost["messages"]["find"] = async () => undefined,
@@ -91,7 +85,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
 
   it.each([["before", "verify", 0], ["after", "send", 1]] as const)(
     "lets only the newer plugin process act when the older one stops %s the last check", async (_label, pauseAt, late) => {
-      const x = await switched();
+      const x = await cutover();
       const { sessions } = await queueMessages(x, 2);
       const session = sessions.get("worker")!;
       const old = startProcess({ root: x.root, scope: x.scope, control: x.enrolment.control(), operatorToken: x.operatorToken,
@@ -122,7 +116,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
     }, slow);
 
   it("carries a member's message and its reply, and shows both with their state", async () => {
-    const x = await switched();
+    const x = await cutover();
     const { worker, sessions } = await queueMessages(x, 1);
     const send = sendSpy();
     const loop = startLoop(x, worker, sessions.get("worker")!, send);
@@ -150,7 +144,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
   }, slow);
 
   it("makes one message when the connection is lost after the kernel has taken it", async () => {
-    const x = await switched();
+    const x = await cutover();
     const { worker, sessions } = await queueMessages(x, 1);
     const send = sendSpy();
     const answers: { seq: number; duplicate: boolean }[] = [];
@@ -183,7 +177,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
   }, slow);
 
   it.each(["killed", "blocked"] as const)("waits while the kernel is %s, then reports the finished send and goes on", async outage => {
-    const x = await switched();
+    const x = await cutover();
     const { worker, sessions } = await queueMessages(x, 2);
     const send = sendSpy(async (command, confirm) => {
       await confirm();
@@ -210,7 +204,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
   }, slow);
 
   it("holds an unclear send, goes on with the next message, and looks before it sends again", async () => {
-    const x = await switched();
+    const x = await cutover();
     const { worker, sessions } = await queueMessages(x, 2);
     let arrived = false;
     const send = sendSpy(async (command, confirm) => {
@@ -232,7 +226,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
 
   it.each([[1, "waits too, because the kernel counts the held message"], [2, "goes on"]] as const)(
     "keeps the messages for a session that reloads; with a provider limit of %i, a message for another session %s", async (limit, _other) => {
-      const x = await switched();
+      const x = await cutover();
       const policy = { ...x.policy, members: [...x.policy.members, { member_id: "second", role_id: "member", provider: "claude" }],
         concurrency: { ...x.policy.concurrency, per_provider: { claude: limit } } };
       const { worker, sessions } = await queueMessages(x, 1, policy, async (attachment, bound) => {
@@ -258,7 +252,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
     }, slow);
 
   it("serves an adopted Swarm although a send of the revoked Driver never ended", async () => {
-    const x = await switched();
+    const x = await cutover();
     const { worker, sessions } = await queueMessages(x, 1);
     const session = sessions.get("worker")!;
     const hanging = deferred<void>();
@@ -287,7 +281,7 @@ describe.skipIf(!!skip)(`Kernel delivery loop over the kernel 0.3 socket${skip ?
   it.each((["archive", "cleanup"] as const).flatMap(kind => [
     [kind, "done before its report was lost", "done"], [kind, "refused before its report was lost", "failed"], [kind, "unclear, but its session has ended", "done"],
   ] as const))("closes an %s that was %s, and goes on", async (kind, result, state) => {
-    const x = await switched(spawningSource, spawning);
+    const x = await cutover(spawningSource, spawning);
     const { swarm } = x;
     const { worker, sessions } = await queueMessages(x, 1, spawning, async (attachment, bound) => {
       await expect(attachment.request("member.spawn", { ...swarm, parent: bound.get("lead")!, member_id: "helper", provider: "claude", grants: [],

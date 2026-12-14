@@ -19,7 +19,7 @@ import { requestReset } from "../../server/primary/reset";
 import { hostClock, settlementManifestDigest } from "../../server/primary/settlement";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
 import { enrolmentFixture } from "./enrolment-fixture";
-import { approvalRequired, approve, baselineFixture, binary, controlDirectory, digest, leaseTtlMs, placement, policy } from "./kernel-fixture";
+import { approvalRequired, approve, baselineFixture, binary, controlDirectory, digest, placement, policy } from "./kernel-fixture";
 
 const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : process.platform !== "linux" ? "requires Linux" : undefined;
 describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (skipped: ${skip})` : ""}`, () => {
@@ -29,7 +29,9 @@ describe.skipIf(!!skip)(`Reset fixture over the kernel 0.3 socket${skip ? ` (ski
   }, 30_000);
 
   it.skipIf(!!operatorPtySkipReason)(`recovers cutover and Reset across restarts and hands back lapsed delivery and intent leases${operatorPtySkipReason ? ` (skipped: ${operatorPtySkipReason})` : ""}`, async () => {
-    const x = await baselineFixture();
+    // This test waits until a delivery's time is up.
+    const leaseTtlMs = 5_000;
+    const x = await baselineFixture(policy, digest, leaseTtlMs);
     let operator = x.operator;
     const passphrase = randomBytes(24).toString("base64url");
     await runKernelPty(x.binary, x.home, ["operator", "passphrase", "set", "--id", x.operatorId],
