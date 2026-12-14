@@ -357,7 +357,6 @@ export const en = {
     code: "Code: {{code}}",
     details: "Details",
     state: {
-      unavailable: "Switching to the kernel is not available in this version. Paseo delivers the messages of this Swarm.",
       missing: "Paseo is in charge. The kernel is not set up on this host yet: {{missing}}.",
       notEnrolled: "Paseo is in charge. This Swarm is not enrolled with the kernel yet.",
       ready: "Paseo is in charge. This Swarm can be switched to the kernel.",
@@ -1466,7 +1465,6 @@ export const ko: Shape<typeof en> = {
     code: "코드: {{code}}",
     details: "세부 정보",
     state: {
-      unavailable: "이 버전에서는 커널로 전환할 수 없습니다. 이 스웜의 메시지는 Paseo가 전달합니다.",
       missing: "현재 Paseo가 담당합니다. 이 호스트의 커널 설정이 끝나지 않았습니다: {{missing}}.",
       notEnrolled: "현재 Paseo가 담당합니다. 이 스웜은 아직 커널에 등록되지 않았습니다.",
       ready: "현재 Paseo가 담당합니다. 이 스웜은 커널로 전환할 수 있습니다.",
@@ -2569,7 +2567,6 @@ export const ja: Shape<typeof en> = {
     code: "コード: {{code}}",
     details: "詳細",
     state: {
-      unavailable: "このバージョンではカーネルに切り替えられません。このスウォームのメッセージは Paseo が配信します。",
       missing: "現在は Paseo が担当しています。このホストのカーネル設定が完了していません: {{missing}}。",
       notEnrolled: "現在は Paseo が担当しています。このスウォームはまだカーネルに登録されていません。",
       ready: "現在は Paseo が担当しています。このスウォームはカーネルに切り替えられます。",
@@ -3672,7 +3669,6 @@ export const zh: Shape<typeof en> = {
     code: "代码：{{code}}",
     details: "详情",
     state: {
-      unavailable: "此版本尚不支持切换到内核。此蜂群的消息由 Paseo 投递。",
       missing: "目前由 Paseo 负责。此主机尚未完成内核设置，缺少：{{missing}}。",
       notEnrolled: "目前由 Paseo 负责。此蜂群尚未在内核中登记。",
       ready: "目前由 Paseo 负责。此蜂群可以切换到内核。",

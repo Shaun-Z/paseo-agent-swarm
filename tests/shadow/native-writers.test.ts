@@ -67,11 +67,11 @@ const unguardedRpcs: Record<string, string> = {
   "kernel.state": READ_ONLY,
   "kernel.check-settings": READ_ONLY,
   "kernel.held": READ_ONLY,
-  "kernel.start": "answers unavailable until activation; the run protects the Swarm itself",
-  "kernel.run": "answers unavailable until activation; it continues or cancels an open run",
-  "kernel.reload": "answers unavailable until activation; it only marks a reload for the Driver loop",
-  "kernel.decide": "answers unavailable until activation; it changes the kernel's records or the effect journal, never a definition or a session",
-  "kernel.withdraw": "answers unavailable until activation; it only removes the request file of an approval, never a definition or a session",
+  "kernel.start": "the run protects the Swarm itself",
+  "kernel.run": "it continues or cancels an open run",
+  "kernel.reload": "it only marks a reload for the Driver loop",
+  "kernel.decide": "it changes the kernel's records or the effect journal, never a definition or a session",
+  "kernel.withdraw": "it only removes the request file of an approval, never a definition or a session",
   "kernel.confirm-comparison": SHADOW,
   "shadow.operator.prepare": SHADOW,
   "shadow.operator.consume": SHADOW,
@@ -323,8 +323,13 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
     const run = await prepare(x);
     await x.enrol(true);
     const before = await x.effects();
+    // Remove and Stop All ask the kernel, which this host cannot reach, and say that nothing ended and what still runs.
+    if (["research.generated.stop-all", "research.generated-member.remove"].includes(name)) {
+      const running = expect.objectContaining({ memberId: "helper" });
+      await expect(run()).resolves.toMatchObject({ kernel: { state: "unavailable", sessions: [running] } });
+    }
     // Reset has its own kernel route, which refuses earlier when that route is not configured.
-    await expect(run()).rejects.toThrow(name === "research.reset" ? /kernel/i : /managed by the swarm kernel or is switching to it\. Nothing was changed\./);
+    else await expect(run()).rejects.toThrow(name === "research.reset" ? /kernel/i : /managed by the swarm kernel or is switching to it\. Nothing was changed\./);
     expect(await x.effects()).toEqual(before);
   });
 

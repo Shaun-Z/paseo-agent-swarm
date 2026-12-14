@@ -5,7 +5,6 @@ import { expect, onTestFinished, vi } from "vitest";
 import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import type { SwitchedSwarms } from "../../server/primary/switched";
-import { nativeFence } from "../../server/shadow/native-guard";
 import { shadowRuntime } from "../../server/shadow/runtime";
 import { ensureTeamStorage } from "../../server/team-environment";
 import { createTeamSendMessageTool, readTeamFeed } from "../../server/team-messenger";
@@ -18,8 +17,9 @@ import { shadowFixture, workspaceId } from "../shadow/passphrase-fixture";
 export const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
 export const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : operatorPtySkipReason;
 
-/** The whole plugin side over a real kernel: only Paseo, the human at the terminal and the activation constant are replaced. */
-export async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixture>>) => Promise<unknown> = async () => {}) {
+/** The whole plugin side over a real kernel: only Paseo and the human at the terminal are replaced. */
+export async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixture>>) => Promise<unknown> = async () => {},
+  { operatorPassphrase = true } = {}) {
   // On disk, because the plugin refuses its own files on tmpfs.
   const x = await shadowFixture("/tmp");
   await prepare(x);
@@ -43,7 +43,7 @@ export async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixtur
   await kernel.prepare();
   const operator = await kernel.createOperator(), observer = await kernel.createObserver(operator), driver = await kernel.createDriver(operator);
   const passphrase = randomBytes(24).toString("base64url");
-  await runKernelPty(binary!, x.paths.kernel, ["operator", "passphrase", "set", "--id", operator.principalId],
+  if (operatorPassphrase) await runKernelPty(binary!, x.paths.kernel, ["operator", "passphrase", "set", "--id", operator.principalId],
     ["New passphrase: ", "Repeat the new passphrase: "], passphrase);
   await kernel.start();
   /** Run the command as the panel shows it. */
@@ -51,7 +51,10 @@ export async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixtur
     const [, , , ...args] = [...command.matchAll(/'([^']*)'|(\S+)/g)].map(match => match[1] ?? match[2]!);
     await runKernelPty(binary!, x.paths.kernel, args, ["Passphrase: "], passphrase);
   };
-  const approveNext = async (method: string) => approve((await x.waiting(method)).command);
+  const approveNext = async (method: string) => {
+    // Without a passphrase the kernel carries out the Shadow requests at once.
+    if (operatorPassphrase) await approve((await x.waiting(method)).command);
+  };
   await x.act({ action: "configure", path: binary! });
   await x.credentials(operator.token, observer.token);
   await x.act({ action: "enrol", workspaceId });
@@ -91,11 +94,10 @@ export async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixtur
   let live = runtime;
   /** The member tools use this runtime from now on, as after a plugin restart. */
   const use = (next: PrimaryRuntime) => { live = next; };
-  /** What the runtime answers once the constant is true. */
   const switched: SwitchedSwarms = {
-    switched: async (api, target) => await nativeFence(api, target) ? live["findSwitched"](api, target) : undefined,
-    stopWhileSwitching: (...args) => live["stopOpenSwitch"](...args), stopPending: (...args) => live["savedStop"](...args),
-    opened: (...args) => live["recordOpened"](...args), unsavedMessages: (...args) => live["stillInKernel"](...args),
+    switched: (...args) => live.switched(...args),
+    stopWhileSwitching: (...args) => live.stopWhileSwitching(...args), stopPending: (...args) => live.stopPending(...args),
+    opened: (...args) => live.opened(...args), unsavedMessages: (...args) => live.unsavedMessages(...args),
   };
   const { key, teamId, definition } = x.row()!;
   const agent = (memberId: string) => fixture.agents.find(item => item.labels[MEMBER_LABEL] === memberId)!;

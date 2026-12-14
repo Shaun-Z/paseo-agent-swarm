@@ -24,7 +24,7 @@ import { downgradeCommands, type DowngradeChoice } from "./downgrade-commands";
 import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
 import { assertNativeReady, enrolmentDigest, planRowWrite, type EnrolmentPorts } from "./enrolment";
-import { FenceInstallationMismatch, FenceStore, recordedHome, switchOutcome, type FenceRecord, type FenceScope } from "./fence-store";
+import { fenceDirectory, FenceInstallationMismatch, FenceStore, recordedHome, switchOutcome, type FenceRecord, type FenceScope } from "./fence-store";
 import { generatedSessions } from "./generated-sessions";
 import { provisionWorkerGenerations, WorkerGeneration } from "./generation";
 import { saveKernelMessages, unsavedMessages } from "./kernel-period";
@@ -70,9 +70,6 @@ type ActiveSwitch = { cancel: AbortController; step?: SwitchStep; since: number;
 /** Carry out a saved Stop All in Paseo. It refuses while the Swarm is protected. */
 type NativeStop = (paseo: Api, workspaceId: string, clicks: StopClicks, click: StopClick) => Promise<NativeStopResult>;
 type ResolveResetHost = (paseo: Api, workspaceId: string, memberId: string) => Promise<ResetHost | undefined>;
-
-// Activation requires a later change. There is no setting or environment override.
-const primaryActivationEnabled: boolean = false;
 
 /** Between two looks for Swarms whose loop does not run. Every turn and every opened session asks for one. */
 const startIntervalMs = 5_000;
@@ -123,6 +120,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
   readonly #protectedWorkspaces = new Map<string, Pick<Enrolment, "key" | "modeRevision">>();
   readonly #fences = new Map<string, FenceStore>();
   #snapshot: ControlSnapshot = { state: "off" };
+  /** The last look at the host's records, and the one that waits for it. */
+  #look: Promise<ControlSnapshot> = Promise.resolve(this.#snapshot);
+  #nextLook?: Promise<ControlSnapshot>;
   #worker?: Promise<WorkerGeneration | undefined>;
   #gate?: EffectGate;
   #paseo?: Api;
@@ -185,21 +185,15 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   /** Every reason why this Swarm cannot switch now, and what the user decides about. Changes nothing and needs no approval. */
   async check(workspaceId: string, paseo: Api): Promise<SwitchCheck> {
-    if (!primaryActivationEnabled) return { available: false };
     const found = await this.runCheck(workspaceId, paseo);
     return { ...found, digest: checkDigest(found) };
   }
 
-  /** Save the user's confirmation of the Shadow report. Only the switch needs it. */
-  async confirmComparison(confirm: () => Promise<RpcOutput<typeof kernelConfirmRpc>>): Promise<RpcOutput<typeof kernelConfirmRpc>> {
-    return primaryActivationEnabled ? confirm() : { state: "unavailable" };
-  }
-
-  private async runCheck(workspaceId: string, paseo: Api): Promise<Omit<SwitchCheck & { available: true }, "digest">> {
+  private async runCheck(workspaceId: string, paseo: Api): Promise<Omit<SwitchCheck, "digest">> {
     this.#paseo = paseo;
     const reasons = new SwitchReasons();
     const answer = (shown: SwitchDetails = { waiting: [], sessions: [] }) =>
-      ({ available: true as const, reasons: reasons.found, ...shown });
+      ({ reasons: reasons.found, ...shown });
     const snapshot = await this.#witness();
     const ports = this.enrolment;
     if (snapshot.state !== "ready" || !this.paths || !ports) {
@@ -258,11 +252,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   /** Everything that the panel shows. Changes nothing and needs no approval. */
-  async state(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelStateRpc>> {
-    return primaryActivationEnabled ? { available: true, ...await this.readState(workspaceId, paseo) } : { available: false };
-  }
-
-  private async readState(workspaceId: string, paseo: Api): Promise<KernelState> {
+  async state(workspaceId: string, paseo: Api): Promise<KernelState> {
     this.#paseo = paseo;
     const settings = await this.settings.read().catch(() => undefined);
     const values: PrimarySettings = settings?.status === "ready" ? settings.values : {};
@@ -346,10 +336,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   /** What the form for the settings needs, and every problem of the values that the user wants to save. Saves nothing. */
   async checkSettings({ values }: RpcInput<typeof kernelSettingsRpc>, paseo: Api): Promise<RpcOutput<typeof kernelSettingsRpc>> {
-    return primaryActivationEnabled ? { available: true, ...await this.readSettings(values, paseo) } : { available: false };
-  }
-
-  private async readSettings(values: PrimarySettings | undefined, paseo: Api) {
     this.#paseo = paseo;
     const snapshot = await this.#witness();
     if (!this.paths || snapshot.state === "unavailable") return { suggested: {}, left: [], problems: [{ problem: "host_unchecked" as const }] };
@@ -389,10 +375,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   async heldMessages(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelHeldRpc>> {
-    return primaryActivationEnabled ? this.readHeld(workspaceId, paseo) : { state: "unavailable" };
-  }
-
-  private async readHeld(workspaceId: string, paseo: Api): Promise<RpcOutput<typeof kernelHeldRpc>> {
     const messages = await this.#panelRow(workspaceId, paseo).then(located => this.#readHeld(located, paseo)).catch(() => undefined);
     return messages ? { state: "read", messages } : { state: "unknown" };
   }
@@ -405,10 +387,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   /** Start a switch or a hand-back. The run goes on after the answer, and `state` shows it. */
   async start(input: RpcInput<typeof kernelStartRpc>, paseo: Api): Promise<RpcOutput<typeof kernelStartRpc>> {
-    return primaryActivationEnabled ? this.startRun(input, paseo) : { state: "unavailable" };
-  }
-
-  private async startRun(input: RpcInput<typeof kernelStartRpc>, paseo: Api): Promise<RpcOutput<typeof kernelStartRpc>> {
     const { workspaceId } = input;
     try {
       const located = await this.#panelRow(workspaceId, paseo);
@@ -433,11 +411,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   /** Continue or cancel what is open, or name the commands for the terminal. */
-  async run(input: RpcInput<typeof kernelRunRpc>, paseo: Api): Promise<RpcOutput<typeof kernelRunRpc>> {
-    return primaryActivationEnabled ? this.runAction(input, paseo) : { state: "unavailable" };
-  }
-
-  private async runAction({ workspaceId, action }: RpcInput<typeof kernelRunRpc>, paseo: Api): Promise<RpcOutput<typeof kernelRunRpc>> {
+  async run({ workspaceId, action }: RpcInput<typeof kernelRunRpc>, paseo: Api): Promise<RpcOutput<typeof kernelRunRpc>> {
     try {
       const { row: { key } } = await this.#panelRow(workspaceId, paseo);
       if (action === "commands" || action === "prepare_again") {
@@ -450,10 +424,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   async reload({ workspaceId, agentId, ...choice }: RpcInput<typeof kernelReloadRpc>, paseo: Api): Promise<RpcOutput<typeof kernelReloadRpc>> {
-    return primaryActivationEnabled ? this.reloadSession(workspaceId, agentId, choice, paseo) : { state: "unavailable" };
-  }
-
-  private async reloadSession(workspaceId: string, agentId: string, choice: ReloadChoice, paseo: Api): Promise<RpcOutput<typeof kernelReloadRpc>> {
     try {
       const { row: { key } } = await this.#panelRow(workspaceId, paseo);
       const answer = await this.requestReload(key, agentId, choice, paseo);
@@ -494,17 +464,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     if (fence) await saveLastRun(fence, last).catch(error => this.#logOnce(key, `the result of the last run was not saved (${String(error).slice(0, 200)})`));
   }
 
-  /** Carry out one choice for one item, or name the command that approves it. */
-  async decide(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
-    return primaryActivationEnabled ? this.runDecision(input, paseo) : { state: "unavailable" };
-  }
-
   /** Give up the approval that a card asked for. The kernel is not needed for this. */
   async withdraw(input: DecisionInput, paseo: Api): Promise<WithdrawResult> {
-    return primaryActivationEnabled ? this.runWithdrawal(input, paseo) : { state: "unavailable" };
-  }
-
-  private async runWithdrawal(input: DecisionInput, paseo: Api): Promise<WithdrawResult> {
     try {
       const located = await this.#decisionRow(input.workspaceId, paseo);
       if (!located || !this.paths) return { state: "kept" };
@@ -548,7 +509,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     } catch (error) { return { items: [], refusal: refusal ?? this.#refusalOf(workspaceId, error) }; }
   }
 
-  private async runDecision(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
+  /** Carry out one choice for one item, or name the command that approves it. */
+  async decide(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
     let located: { row: Enrolment; fence: FenceStore } | undefined;
     try {
       located = await this.#decisionRow(input.workspaceId, paseo);
@@ -627,7 +589,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   async beforeReset(workspaceId: string, paseo: Api, memberId?: string): Promise<{ agentId: string } | undefined> {
     return this.#withFence({ workspaceId }, paseo, "reset", async trusted => {
       const { connection, fence, worker } = trusted;
-      if (!primaryActivationEnabled || !memberId || !this.resolveResetHost) throw new PrimaryUnavailable("reset_not_wired");
+      if (!memberId || !this.resolveResetHost) throw new PrimaryUnavailable("reset_not_wired");
       const host = await this.resolveResetHost(paseo, workspaceId, memberId);
       if (!host || host.target.workspaceRef !== workspaceId) throw new PrimaryUnavailable("reset_not_wired");
       return this.#withoutLoop(trusted, async operations => {
@@ -643,7 +605,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
    * also starts again this way after a plugin or daemon restart. This never fails and never waits.
    */
   wake(paseo: Api) {
-    if (!primaryActivationEnabled) return;
     void this.serveSwitched(paseo);
   }
 
@@ -652,10 +613,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
    * this only compares what is in memory, and starts the loops that are missing.
    */
   called(paseo: Api) {
-    if (primaryActivationEnabled) this.startMissing(paseo);
-  }
-
-  private startMissing(paseo: Api) {
     if (!this.#known) this.#start(paseo, "first");
     else if (this.#missing().length) this.#start(paseo, "missing");
   }
@@ -689,9 +646,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
     this.#readers.clear();
   }
 
-  async switched(paseo: Api, target: NativeTarget) {
-    if (!primaryActivationEnabled || !await nativeFence(paseo, target)) return;
-    return this.findSwitched(paseo, target);
+  /** False for a Swarm that no switch has ever touched: it has no fence, so there is nothing to find and no settings to read. */
+  async #hasFence({ primaryFence, swarmId }: Enrolment) {
+    return !!primaryFence || !this.paths || lstat(fenceDirectory(this.paths.control, swarmId)).then(() => true, error => !missing(error));
   }
 
   /** The row and its fence, from the host's records and settings alone. */
@@ -702,18 +659,13 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const row = snapshot.state === "ready" ? find(snapshot.index.enrolments) : undefined;
     if (!row) return;
     if (row.retired) throw new PrimaryUnavailable("fence_untrusted");
-    const settings = await this.settings.read();
-    const kernelHome = settings.status === "ready" ? settings.values.kernelHome : undefined;
+    const settings = await this.settings.read().catch(() => undefined);
+    const kernelHome = settings?.status === "ready" ? settings.values.kernelHome : undefined;
     if (!absolutePath(kernelHome)) throw new PrimaryUnavailable(kernelHome ? "kernel_configuration_invalid" : "kernel_home_not_configured");
     return { row, fence: this.#fenceFor(this.#ready().installation, row, kernelHome, this.paths) };
   }
 
   async opened(paseo: Api, target: NativeTarget, agentId: string) {
-    if (!primaryActivationEnabled) return;
-    return this.recordOpened(paseo, target, agentId);
-  }
-
-  private async recordOpened(paseo: Api, target: NativeTarget, agentId: string) {
     const located = await this.#located(paseo, rows => protectedEnrolment(rows, target));
     if (!located) return;
     const record = await located.fence.inspect();
@@ -740,11 +692,6 @@ export class PrimaryRuntime implements SwitchedSwarms {
   async waitingReloads(key: string, paseo: Api) { return (await this.#openReloads(key, paseo))?.sessions ?? []; }
 
   /** Reload one session at the next look. The loop applies the same rule to what it finds then. */
-  async reloadNow(key: string, agentId: string, choice: ReloadChoice, paseo: Api) {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.requestReload(key, agentId, choice, paseo);
-  }
-
   private async requestReload(key: string, agentId: string, choice: ReloadChoice, paseo: Api) {
     const open = await this.#openReloads(key, paseo);
     const session = open?.sessions.find(item => item.agentId === agentId);
@@ -755,12 +702,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return { state: "requested" as const };
   }
 
-  async stopWhileSwitching(paseo: Api, target: NativeTarget, request: StopRequest) {
-    if (!primaryActivationEnabled) return;
-    return this.stopOpenSwitch(paseo, target, request);
-  }
-
-  private async stopOpenSwitch(paseo: Api, target: NativeTarget, request: StopRequest): Promise<SwitchStopAnswer | undefined> {
+  async stopWhileSwitching(paseo: Api, target: NativeTarget, request: StopRequest): Promise<SwitchStopAnswer | undefined> {
     const located = await this.#located(paseo, rows => protectedEnrolment(rows, target));
     if (!located) return;
     const { row: { key }, fence } = located;
@@ -779,28 +721,21 @@ export class PrimaryRuntime implements SwitchedSwarms {
     });
   }
 
-  async stopPending(paseo: Api, target: NativeTarget) {
-    if (!primaryActivationEnabled) return false;
-    return this.savedStop(paseo, target);
-  }
-
-  /** As `#located`, also for a Swarm that Paseo serves. Undefined without readable records or settings. */
-  #enrolled(paseo: Api, target: NativeTarget) {
-    return this.#located(paseo, rows => {
-      const found = protectedEnrolment(rows.filter(row => !row.retired).map(row => ({ ...row, primaryFence: true as const })), target);
-      return rows.find(row => row.key === found?.key);
-    }).catch(error => {
+  /** As `#located`, also for a Swarm that Paseo serves. Undefined without readable records or settings, and before the first switch. */
+  async #enrolled(paseo: Api, target: NativeTarget) {
+    this.#paseo = paseo;
+    const snapshot = await this.#witness();
+    const rows = snapshot.state === "ready" ? snapshot.index.enrolments.filter(row => !row.retired) : [];
+    const found = protectedEnrolment(rows.map(row => ({ ...row, primaryFence: true as const })), target);
+    const own = rows.find(row => row.key === found?.key);
+    if (!own || !await this.#hasFence(own)) return;
+    return this.#located(paseo, all => all.find(row => row.key === own.key)).catch(error => {
       if (error instanceof PrimaryUnavailable) return undefined;
       throw error;
     });
   }
 
   async unsavedMessages(paseo: Api, target: NativeTarget) {
-    if (!primaryActivationEnabled) return;
-    return this.stillInKernel(paseo, target);
-  }
-
-  private async stillInKernel(paseo: Api, target: NativeTarget) {
     const located = await this.#enrolled(paseo, target);
     const found = located && await unsavedMessages(located.fence);
     if (found) void this.#keepMessages(located.row.key, paseo);
@@ -827,7 +762,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     }).catch(() => {});
   }
 
-  private async savedStop(paseo: Api, target: NativeTarget) {
+  async stopPending(paseo: Api, target: NativeTarget) {
     // Without a saved click to find, the native guard decides.
     const located = await this.#enrolled(paseo, target);
     if (!located) return false;
@@ -927,7 +862,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     }
   }
 
-  private async findSwitched(paseo: Api, target: NativeTarget) {
+  async switched(paseo: Api, target: NativeTarget) {
+    if (!await nativeFence(paseo, target)) return;
     const located = await this.#located(paseo, rows => protectedEnrolment(rows, target));
     if (!located) return;
     const { row, fence } = located;
@@ -1020,8 +956,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
     this.#paseo = paseo;
     const snapshot = await this.#witness();
     if (snapshot.state !== "ready") return;
-    for (const { key, swarmId, primaryFence, retired } of by === "missing" ? this.#missing() : snapshot.index.enrolments) {
-      if (retired || this.#held.has(swarmId)) continue;
+    for (const row of by === "missing" ? this.#missing() : snapshot.index.enrolments) {
+      const { key, swarmId, primaryFence, retired } = row;
+      if (retired || this.#held.has(swarmId) || !await this.#hasFence(row)) continue;
       // A delivery loop does not wait for this.
       if ((by === "wake" || (by === "first" && primaryFence)) && !this.#resuming.has(key)) {
         this.#resuming.add(key);
@@ -1127,30 +1064,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     }
   }
 
-  /** Protect the enrolment, then create or reuse its fence. Nothing calls this before activation. */
-  async withCutover<T>(workspaceId: string, paseo: Api, work: TransitionWork<T>) {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.runTransition("cutover", { workspaceId }, paseo, work);
-  }
-
-  /** Switch a Swarm to the kernel. The result also comes when the user has not approved it in time. */
-  async startSwitch(workspaceId: string, paseo: Api, choices: Pick<SwitchRunInput, "confirmedDifferences" | "endBackgroundWork" | "givenUp">): Promise<SwitchResult> {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.runSwitch({ workspaceId }, paseo, choices);
-  }
-
-  /** Give a Swarm back to Paseo. The kernel goes on working until the user has approved it. */
-  async startHandback(key: string, paseo: Api, choices: { nativeMode?: "off" | "shadow" } = {}): Promise<HandbackResult> {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.runHandback(key, paseo, choices);
-  }
-
-  /** The commands for the terminal if the kernel cannot run any more. This asks the kernel nothing. `continueSwitch` finishes afterwards. */
-  async offlineHandback(key: string, paseo: Api, choice: DowngradeChoice = {}) {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.offlineCommands(key, paseo, choice);
-  }
-
+  /** The commands for the terminal if the kernel cannot run any more. This asks the kernel nothing. `resumeRun` finishes afterwards. */
   private async offlineCommands(key: string, paseo: Api, choice: DowngradeChoice) {
     const located = await this.#located(paseo, rows => rows.find(row => row.key === key && row.primaryFence && !row.retired));
     if (!located) throw new PrimaryUnavailable("fence_missing");
@@ -1168,14 +1082,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
 
   /**
    * Go on with a switch or a hand-back that a restart left open, or end it. Nothing that may have begun does that by itself.
-   * This also accepts what another Operator, or a downgrade in the terminal, has changed.
+   * This also accepts what another Operator, or a downgrade in the terminal, has changed. Undefined: the run had ended by itself
+   * before the user's click arrived, so nothing was left to do.
    */
-  async continueSwitch(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult | HandbackResult | undefined> {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.resumeRun(key, paseo, action);
-  }
-
-  /** Undefined: the run had ended by itself before the user's click arrived, so nothing was left to do. */
   private async resumeRun(key: string, paseo: Api, action: "continue" | "cancel"): Promise<SwitchResult | HandbackResult | undefined> {
     const located = await this.#located(paseo, rows => rows.find(row => row.key === key && !row.retired));
     if (!located) throw new PrimaryUnavailable("fence_missing");
@@ -1402,12 +1311,10 @@ export class PrimaryRuntime implements SwitchedSwarms {
     } catch { return false; }
   }
 
-  /** Address the enrolment by key because its Workspace may no longer exist. Nothing calls this before activation. */
-  async withHandback<T>(key: string, paseo: Api, work: TransitionWork<T>) {
-    if (!primaryActivationEnabled) throw new PrimaryUnavailable("transition_not_wired");
-    return this.runTransition("handback", { key }, paseo, work);
-  }
-
+  /**
+   * Protect the enrolment before a cutover, then create or reuse its fence. A hand-back addresses the enrolment by key, because its
+   * Workspace may no longer exist.
+   */
   private async runTransition<T>(purpose: "cutover" | "handback", target: Target, paseo: Api, work: TransitionWork<T>) {
     const located = await this.#located(paseo, rows => {
       const matches = rows.filter(row => !row.retired && ("key" in target ? row.key === target.key : row.workspaceId === target.workspaceId));
@@ -1463,11 +1370,18 @@ export class PrimaryRuntime implements SwitchedSwarms {
   }
 
   async #witness() {
-    if (!this.#control) this.#known = [];
-    if (!this.#paseo || !this.#control) return this.#snapshot;
-    this.#snapshot = await this.#control.refresh(this.#paseo, { readOnly: true });
-    if (this.#snapshot.state !== "unavailable") this.#known = this.#snapshot.state === "ready" ? this.#snapshot.index.enrolments : [];
-    return this.#snapshot;
+    const control = this.#control;
+    if (!control) this.#known = [];
+    if (!this.#paseo || !control) return this.#snapshot;
+    // Everybody who asks before the next look begins shares it. Many open panels then cost no more than a few.
+    const look = async () => {
+      this.#nextLook = undefined;
+      this.#snapshot = await control.refresh(this.#paseo!, { readOnly: true });
+      if (this.#snapshot.state !== "unavailable") this.#known = this.#snapshot.state === "ready" ? this.#snapshot.index.enrolments : [];
+      return this.#snapshot;
+    };
+    // A failed look is an error for those who asked for it, never for the next ones.
+    return this.#nextLook ??= this.#look = this.#look.then(look, look);
   }
 
   /** Find the protected row, or the unprotected row that a cutover may protect. */

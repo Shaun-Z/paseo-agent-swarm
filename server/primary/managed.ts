@@ -34,7 +34,7 @@ export class ManagedPrimary {
 
   get loopStatus() { return this.#loop?.status; }
 
-  /** Start the daily work of a switched Swarm. Nothing calls this before activation. */
+  /** Start the daily work of a switched Swarm. */
   serve(input: Omit<DriverLoopInput, "fence" | "gate">) {
     if (this.serving) return;
     if (this.#resetting || this.#draining) throw new EffectsBlocked(this.#draining ? "drain_in_progress" : "reset_in_progress");

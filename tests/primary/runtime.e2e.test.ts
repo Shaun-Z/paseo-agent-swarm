@@ -11,7 +11,7 @@ import { FenceStore } from "../../server/primary/fence-store";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { shadowPaths } from "../../server/shadow/paths";
 import { stopGenerated } from "../../server/swarm-spawn";
-import { kernelStateRpc, type DecisionChoice, type DecisionItem } from "../../shared/kernel-rpc";
+import { behaviourDifferences, kernelStateRpc, type DecisionChoice, type DecisionItem } from "../../shared/kernel-rpc";
 import { teamFeedFile, teamKernelFeedFile } from "../../shared/team-storage";
 import { addGeneratedMember } from "../fixtures/generated-member";
 import { workspaceId } from "../shadow/passphrase-fixture";
@@ -30,6 +30,20 @@ function timerPasses() {
 }
 
 describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped: ${skip})` : ""}`, () => {
+  it("never switches for an Operator without a passphrase", async () => {
+    const x = await plugin(undefined, { operatorPassphrase: false });
+    const { digest, reasons } = await x.runtime.check(workspaceId, x.paseo);
+    expect(reasons).toEqual([]);
+    await expect(x.runtime.start({ to: "kernel", workspaceId, digest, confirmed: [...behaviourDifferences], endBackgroundWork: true }, x.paseo)).resolves.toEqual({ state: "started" });
+    // The kernel refused the request without an approval, and nobody can give one.
+    await expect(x.approveRun()).rejects.toThrow();
+    expect(await x.runtime.state(workspaceId, x.paseo)).toMatchObject({ charge: "closed", run: { to: "kernel", step: "approving", committed: false } });
+    await expect(x.runtime.run({ workspaceId, action: "cancel" }, x.paseo)).resolves.toEqual({ state: "started" });
+    await vi.waitFor(async () => expect(await x.runtime.state(workspaceId, x.paseo)).toMatchObject({ charge: "paseo", last: { to: "kernel", state: "cancelled" } }), { timeout: 20_000, interval: 200 });
+    await expect(x.send("Still through Paseo")).resolves.toMatchObject({ structuredContent: { seq: 1 } });
+    expect(x.sends).toHaveLength(1);
+  }, 120_000);
+
   it("numbers every message once, and keeps the kernel's messages in the Feed", async () => {
     const x = await plugin();
     const ledger = () => readFile(join(x.root, teamFeedFile(x.teamId)), "utf8");
@@ -46,7 +60,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       messages: [{ seq: 1 }, { seq: 2, deliveryStatus: "delivered" }] }), { timeout: 10_000, interval: 100 });
     expect(await ledger()).toBe(before);
     // What the panel shows, from the real kernel.
-    const panel = async () => kernelStateRpc.output.parse({ available: true, ...await x.runtime["readState"](workspaceId, x.paseo) });
+    const panel = async () => kernelStateRpc.output.parse(await x.runtime.state(workspaceId, x.paseo));
     expect(await panel()).toMatchObject({ charge: "kernel", ledgerBytes: expect.any(Number), kernel: { answers: true, returned: false, waiting: 0, uncertain: 0, delivery: { state: expect.any(String) } },
       decisions: { items: [] }, last: { to: "kernel", state: "switched", messages: [] } });
 
@@ -81,14 +95,14 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await Promise.race([x.approveRun(), there]);
     await expect(there).resolves.toMatchObject({ state: "switched" });
     // The first attach of the Driver changes the kernel's record, and a hand-back that was planned before it is cancelled.
-    await vi.waitFor(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"), { timeout: 20_000, interval: 100 });
+    await vi.waitFor(async () => expect((await x.runtime.state(workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"), { timeout: 20_000, interval: 100 });
     const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
     await Promise.race([x.approveRun(), back]);
     await expect(back).resolves.toMatchObject({ state: "returned" });
     const check = async () => (await x.runtime["runCheck"](workspaceId, x.paseo)).reasons;
 
     await mkdir(other, { mode: 0o700 });
-    expect((await x.runtime["readSettings"]({ ...x.values, kernelHome: other }, x.paseo)).left).toEqual([x.teamId]);
+    expect((await x.runtime.checkSettings({ values: { ...x.values, kernelHome: other } }, x.paseo)).left).toEqual([x.teamId]);
     x.values.kernelHome = other;
     expect(await check()).toContainEqual({ reason: "kernel_home_changed", home });
     expect(await check()).not.toContainEqual({ reason: "fence_untrusted" });
@@ -225,7 +239,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
 
     const passes = timerPasses();
     const next = x.start(), from = x.lines.length;
-    next["startMissing"](x.paseo);
+    next.called(x.paseo);
     await vi.waitFor(() => expect(x.lines.slice(from)).toEqual([expect.stringContaining("kernel delivery not started (kernel_unavailable)")]), { timeout: 10_000, interval: 50 });
     await x.kernel.start();
     const before = passes();
@@ -245,7 +259,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     };
     if (way === "hand-back") {
       await expect(there()).resolves.toMatchObject({ state: "switched" });
-      await vi.waitFor(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"), { timeout: 20_000, interval: 100 });
+      await vi.waitFor(async () => expect((await x.runtime.state(workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"), { timeout: 20_000, interval: 100 });
     }
     // The kernel commits, but the plugin ends before it reads the answer.
     const recover = FenceStore.prototype.recover;
@@ -264,8 +278,8 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
 
     const passes = timerPasses();
     const next = x.start(), from = x.lines.length;
-    const panel = () => next["readState"](workspaceId, x.paseo);
-    next["startMissing"](x.paseo);
+    const panel = () => next.state(workspaceId, x.paseo);
+    next.called(x.paseo);
     await vi.waitFor(() => expect(x.lines.slice(from)).toEqual([expect.stringContaining("It waits for the user.")]), { timeout: 10_000, interval: 50 });
     expect(await panel()).toMatchObject({ charge: "closed", run: { running: false, committed: true } });
     await x.kernel.start();
@@ -287,7 +301,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       const there = switchThere();
       await Promise.race([x.approveRun(), there]);
       await expect(there).resolves.toMatchObject({ state: "switched" });
-      await vi.waitFor(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"),
+      await vi.waitFor(async () => expect((await x.runtime.state(workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"),
         { timeout: 20_000, interval: 100 });
     }
 
@@ -327,7 +341,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     await x.kernel.stop();
 
     const restarted = x.start(), logStart = x.lines.length;
-    restarted["startMissing"](x.paseo);
+    restarted.called(x.paseo);
     await vi.waitFor(() => expect(x.lines.slice(logStart)).toContainEqual(expect.stringContaining("It waits for the user.")),
       { timeout: 10_000, interval: 50 });
     await expect(record()).resolves.toEqual(waiting);
@@ -387,7 +401,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       const savedPlan = () => readFile(join(fence, "switch-run.json"), "utf8").then(JSON.parse);
       const original = await savedPlan();
       const next = x.start();
-      for (let index = 0; index < 20; index++) next["startMissing"](x.paseo);
+      for (let index = 0; index < 20; index++) next.called(x.paseo);
       const resumed = await approving(next);
       expect(resumed.expiresAt).toBeLessThanOrEqual(initial.expiresAt);
       expect(await savedPlan()).toEqual(original);
@@ -398,9 +412,9 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       const time = vi.spyOn(Date, "now").mockImplementation(() => Math.max(realNow(), elapsedAt));
       try {
         const expired = x.start();
-        expired["startMissing"](x.paseo);
+        expired.called(x.paseo);
         await vi.waitFor(() => expect(x.lines).toContainEqual(expect.stringContaining("was cancelled (expired)")), wait);
-        expect(await expired["readState"](workspaceId, x.paseo)).toMatchObject({
+        expect(await expired.state(workspaceId, x.paseo)).toMatchObject({
           charge: "paseo", last: { to: "kernel", state: "cancelled", reason: "expired" },
         });
         expect(outcomes).toEqual(["approval_required", "approval_required"]);
@@ -416,7 +430,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     const x = await plugin();
     const list = () => x.runtime["listDecisions"](workspaceId, x.paseo);
     const decide = ({ id, state }: DecisionItem, choice: DecisionChoice) =>
-      x.runtime["runDecision"]({ workspaceId, id, state, choice, continuation: "a".repeat(64) }, x.paseo);
+      x.runtime.decide({ workspaceId, id, state, choice, continuation: "a".repeat(64) }, x.paseo);
     const approved = async (item: DecisionItem, choice: DecisionChoice) => {
       const asked = await decide(item, choice);
       if (asked.state !== "approval") throw new Error(`No approval was asked: ${JSON.stringify(asked)}`);
@@ -428,11 +442,8 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       expect(items).toMatchObject([{ kind: "message", seq, known: "unknown", agentId: x.agent("coder-a").id }]);
       return items[0]!;
     }, { timeout: 30_000, interval: 200 });
-    // Before the first switch there is nothing to read, and the entry points stay behind the activation check.
+    // Before the first switch there is nothing to read.
     expect(await list()).toEqual({ items: [] });
-    expect(await x.runtime.state(workspaceId, x.paseo)).toEqual({ available: false });
-    expect(await x.runtime.decide({ workspaceId, id: "message:1:d", state: "0".repeat(64), choice: "settled", continuation: "a".repeat(64) }, x.paseo))
-      .toEqual({ state: "unavailable" });
 
     const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
     await Promise.race([x.approveRun(), there]);
@@ -499,7 +510,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
       await writeFile(path, JSON.stringify({ ...marker, process: { ...marker.process, boot: randomUUID() } }));
     }
     const decide = ({ id, state }: DecisionItem) =>
-      runtime["runDecision"]({ workspaceId, id, state, choice: "record_unknown", continuation: "a".repeat(64) }, x.paseo);
+      runtime.decide({ workspaceId, id, state, choice: "record_unknown", continuation: "a".repeat(64) }, x.paseo);
     // While the loop still looks for the kernel, the item takes 30 s to appear.
     const offered = (offline: boolean) => vi.waitFor(async () => {
       const { items } = await list();

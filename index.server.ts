@@ -64,7 +64,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(kernelReloadRpc, (input, { paseo }) => primary.reload(input, paseo));
   server.handle(kernelDecideRpc, (input, { paseo }) => primary.decide(input, paseo));
   server.handle(kernelWithdrawRpc, (input, { paseo }) => primary.withdraw(input, paseo));
-  server.handle(kernelConfirmRpc, (input, context) => primary.confirmComparison(() => confirmComparison(input, context)));
+  server.handle(kernelConfirmRpc, confirmComparison);
   server.handle(researchDraftContextRpc, swarmDraftContext);
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);

@@ -44,22 +44,18 @@ const switchReason = z.strictObject({
 });
 export type SwitchReason = z.infer<typeof switchReason>;
 
-export const switchCheck = z.discriminatedUnion("available", [
-  z.strictObject({ available: z.literal(false) }),
-  z.strictObject({
-    available: z.literal(true),
-    reasons: z.array(switchReason),
-    /** No refusals. The user decides about these. */
-    waiting: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string(),
-      /** The recipient stopped after an error and has not shown yet that it can work again. The switch starts only if the user gives these messages up. */ out: z.literal(true).optional() })),
-    /** Absent without a confirmation for this window and baseline. `accepted` lists the operations that nobody compared. */
-    confirmation: z.strictObject({ confirmedAt: z.number(), accepted: z.array(z.enum(shadowOperations)) }).optional(),
-    /** Of everything that the user agrees to. A switch names it, and starts only if a new check gives the same one. */
-    digest: z.string(),
-    /** `backgroundWork` is absent if Paseo reports nothing for the session. That is not the same as none. */
-    sessions: z.array(z.strictObject({ memberId: z.string(), agentId: z.string(), provider: z.string(), backgroundWork: z.number().optional() })),
-  }),
-]);
+export const switchCheck = z.strictObject({
+  reasons: z.array(switchReason),
+  /** No refusals. The user decides about these. */
+  waiting: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string(),
+    /** The recipient stopped after an error and has not shown yet that it can work again. The switch starts only if the user gives these messages up. */ out: z.literal(true).optional() })),
+  /** Absent without a confirmation for this window and baseline. `accepted` lists the operations that nobody compared. */
+  confirmation: z.strictObject({ confirmedAt: z.number(), accepted: z.array(z.enum(shadowOperations)) }).optional(),
+  /** Of everything that the user agrees to. A switch names it, and starts only if a new check gives the same one. */
+  digest: z.string(),
+  /** `backgroundWork` is absent if Paseo reports nothing for the session. That is not the same as none. */
+  sessions: z.array(z.strictObject({ memberId: z.string(), agentId: z.string(), provider: z.string(), backgroundWork: z.number().optional() })),
+});
 export type SwitchCheck = z.infer<typeof switchCheck>;
 
 export const settingProblems = ["required", "not_absolute", "not_found", "unusable", "sha_format", "sha_mismatch", "home_in_use",
@@ -72,17 +68,14 @@ const settingText = z.string().max(4096).optional();
 export const kernelSettingsRpc = defineRpc({ name: "kernel.check-settings",
   input: z.strictObject({ values: z.strictObject({ kernelHome: settingText, binaryPath: settingText, binarySha256: settingText, operatorTokenPath: settingText,
     driverTokenPath: settingText }).optional() }),
-  output: z.discriminatedUnion("available", [
-    z.strictObject({ available: z.literal(false) }),
-    z.strictObject({ available: z.literal(true),
-      /** From the Shadow setup. */
-      suggested: z.strictObject({ kernelHome: z.string().optional(), binaryPath: z.string().optional(), binarySha256: z.string().optional() }),
-      /** Protected Swarms, and those in a run, need exactly this home. */
-      home: z.strictObject({ path: z.string(), teams: z.array(z.string()) }).optional(),
-      /** Swarms that Paseo serves, if their records name another home than the new one in `values`. They cannot switch with it. */
-      left: z.array(z.string()),
-      problems: z.array(settingProblem) }),
-  ]) });
+  output: z.strictObject({
+    /** From the Shadow setup. */
+    suggested: z.strictObject({ kernelHome: z.string().optional(), binaryPath: z.string().optional(), binarySha256: z.string().optional() }),
+    /** Protected Swarms, and those in a run, need exactly this home. */
+    home: z.strictObject({ path: z.string(), teams: z.array(z.string()) }).optional(),
+    /** Swarms that Paseo serves, if their records name another home than the new one in `values`. They cannot switch with it. */
+    left: z.array(z.string()),
+    problems: z.array(settingProblem) }) });
 export type SettingsCheck = z.infer<(typeof kernelSettingsRpc)["output"]>;
 
 export const kernelCheckRpc = defineRpc({ name: "kernel.check",
@@ -94,7 +87,6 @@ export const kernelConfirmRpc = defineRpc({ name: "kernel.confirm-comparison",
     /** Operations without a compared pair that the user accepts, one by one. */
     accept: z.array(z.enum(shadowOperations)).max(shadowOperations.length) }),
   output: z.discriminatedUnion("state", [
-    z.strictObject({ state: z.literal("unavailable") }),
     /** The kernel shows its report only after this command. Then confirm again. */
     z.strictObject({ state: z.literal("approval"), command: z.string(), expiresAt: z.number() }),
     /** Nothing was saved: there is no open window, or its report is no evidence. */
@@ -235,16 +227,16 @@ export type KernelState = z.infer<typeof kernelState>;
 
 export const kernelStateRpc = defineRpc({ name: "kernel.state",
   input: z.strictObject({ workspaceId: workspace }),
-  output: z.discriminatedUnion("available", [z.strictObject({ available: z.literal(false) }), kernelState.extend({ available: z.literal(true) })]) });
+  output: kernelState });
 
 /** `started` only says that the run goes on. `kernel.state` shows what becomes of it. */
-const runAnswer = [z.strictObject({ state: z.literal("unavailable") }), z.strictObject({ state: z.literal("started") }),
+const runAnswer = [z.strictObject({ state: z.literal("started") }),
   z.strictObject({ state: z.literal("refused"), reason: code })] as const;
 
 /** The messages that wait in the kernel for members that cannot work. A hand-back ends them. */
 export const kernelHeldRpc = defineRpc({ name: "kernel.held",
   input: z.strictObject({ workspaceId: workspace }),
-  output: z.discriminatedUnion("state", [z.strictObject({ state: z.literal("unavailable") }),
+  output: z.discriminatedUnion("state", [
     /** The kernel did not answer. This never holds up a hand-back. */ z.strictObject({ state: z.literal("unknown") }),
     z.strictObject({ state: z.literal("read"), messages: z.array(z.strictObject({ seq: z.number(), from: z.string(), to: z.string(), summary: z.string() })) })]) });
 
@@ -271,7 +263,7 @@ export const kernelRunRpc = defineRpc({ name: "kernel.run",
 /** Reload one session that may still use Paseo messages. The Driver loop applies the same rule again before it does so. */
 export const kernelReloadRpc = defineRpc({ name: "kernel.reload",
   input: z.strictObject({ workspaceId: workspace, agentId: workspace, endBackgroundWork: z.boolean().optional(), acceptedUnclear: z.array(z.int().min(1)).max(1024).optional() }),
-  output: z.discriminatedUnion("state", [z.strictObject({ state: z.literal("unavailable") }), z.strictObject({ state: z.literal("requested") }),
+  output: z.discriminatedUnion("state", [z.strictObject({ state: z.literal("requested") }),
     z.strictObject({ state: z.literal("not_waiting") }), z.strictObject({ state: z.literal("refused"), reason: z.string().max(300) })]) });
 
 /** Decide about one item. Repeat the same call while the approval is open: the one after the approval carries it out. */
@@ -279,7 +271,6 @@ export const kernelDecideRpc = defineRpc({ name: "kernel.decide",
   input: z.strictObject({ workspaceId: z.string().min(1).max(256), id: common.id, state: common.state, choice: z.enum(decisionChoices),
     continuation: z.string().regex(/^[a-f0-9]{64}$/) }),
   output: z.discriminatedUnion("state", [
-    z.strictObject({ state: z.literal("unavailable") }),
     /** Nothing has happened yet. `passphrase` is false for an approval that only writes a file on this host. */
     z.strictObject({ state: z.literal("approval"), command: z.string(), expiresAt: z.number(), passphrase: z.boolean() }),
     z.strictObject({ state: z.literal("approval_ended"), reason: z.enum(["expired", "failed"]) }),
@@ -299,7 +290,7 @@ export const kernelDecideRpc = defineRpc({ name: "kernel.decide",
  */
 export const kernelWithdrawRpc = defineRpc({ name: "kernel.withdraw",
   input: kernelDecideRpc.input,
-  output: z.strictObject({ state: z.enum(["unavailable", "withdrawn", "kept"]) }) });
+  output: z.strictObject({ state: z.enum(["withdrawn", "kept"]) }) });
 export type WithdrawResult = z.infer<(typeof kernelWithdrawRpc)["output"]>;
 
 export type DecisionInput = z.infer<(typeof kernelDecideRpc)["input"]>;

@@ -62,7 +62,7 @@ export type PanelView = { state: StateText; primary?: PanelButton; secondary: Pa
 
 /** The one sentence, and the buttons that fit it. `check` is only asked while Paseo is in charge. */
 export function panelView({ charge, enrolled, missing, supported, blocked, run, failed, kernel, decisions }: KernelState,
-  check?: Extract<SwitchCheck, { available: true }>): PanelView {
+  check?: SwitchCheck): PanelView {
   const silent = decisions.refusal === "kernel_unavailable";
   if (run?.running) {
     const back = run.to === "native", cancel: PanelButton[] = run.committed || !run.step ? [] : ["cancel"];

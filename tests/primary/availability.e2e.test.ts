@@ -167,7 +167,7 @@ describe.skipIf(!!skip)(`members that cannot work, under the real kernel${skip ?
   it("reports a pending failure during hand-back and the kernel refuses it once native authority returns", async context => {
     const x = await switched();
     if (!x.capable) return context.skip("this kernel does not know SPEC 14.15");
-    await until(async () => expect((await x.runtime["readState"](workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"));
+    await until(async () => expect((await x.runtime.state(workspaceId, x.paseo)).kernel?.delivery?.state).toBe("running"));
 
     const request = DriverAttachment.prototype.request;
     let accepted: KernelV03Params<"driver.availability"> | undefined;
@@ -249,7 +249,7 @@ describe.skipIf(!!skip)(`members that cannot work, under the real kernel${skip ?
     const { structuredContent } = await x.send("Held");
     await x.send("Peer", "lead", "coder-b");
     await until(() => expect(x.got()).toEqual(["other:Peer"]));
-    expect(await x.runtime["readHeld"](workspaceId, x.paseo)).toEqual({ state: "read", messages: [{ seq: structuredContent!.seq, from: "lead", to: "coder-a", summary: "Held" }] });
+    expect(await x.runtime.heldMessages(workspaceId, x.paseo)).toEqual({ state: "read", messages: [{ seq: structuredContent!.seq, from: "lead", to: "coder-a", summary: "Held" }] });
     const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
     await Promise.race([x.approveRun(), back]);
     await expect(back).resolves.toMatchObject({ state: "returned" });

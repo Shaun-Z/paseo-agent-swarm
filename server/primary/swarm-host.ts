@@ -13,7 +13,7 @@ export type SwarmBindings = (fence: FenceStore, row: Enrolment, members: readonl
 
 /**
  * The Paseo session behind each member that the kernel calls bound, from the host's own files. A member without a certain
- * record is left out, and the adapter then refuses to use its session. Nothing constructs this in production before activation.
+ * record is left out, and the adapter then refuses to use its session.
  */
 export function swarmBindings(paseo: PluginHandlerContext["paseo"]): SwarmBindings {
   return async (fence, { projectId, workspaceId, teamId, definition }, members) => {

@@ -18,7 +18,6 @@ const shownMessages = 50;
 const time = (at: number) => new Date(at).toLocaleString();
 const numbers = (seqs: readonly number[]) => seqs.map(seq => `#${seq}`).join(", ");
 
-type Ready = Extract<SwitchCheck, { available: true }>;
 type SettingName = (typeof primarySettingNames)[number];
 type Commands = Extract<RpcOutput<typeof kernelRunRpc>, { state: "commands" }>;
 const useTexts = () => useTranslation(messages);
@@ -38,12 +37,9 @@ function KernelWorkspacePanel({ workspaceId, theme, navigation, openShadow }: Pl
   const [stranded, setStranded] = useState<KernelState["stranded"][number]>();
   const target = stranded?.workspaceId ?? workspaceId;
   const read = useRpc(kernelStateRpc);
-  const state = useQuery({ queryKey: ["kernel-state", target], queryFn: () => read({ workspaceId: target }), retry: false,
-    // Without activation there is nothing to wait for.
-    refetchInterval: query => query.state.data?.available === false ? false : 5_000 });
+  const state = useQuery({ queryKey: ["kernel-state", target], queryFn: () => read({ workspaceId: target }), retry: false, refetchInterval: 5_000 });
   const data = state.data;
 
-  if (data && !data.available) return <View style={s.body}><Text style={s.text}>{t("kernelPanel.state.unavailable")}</Text></View>;
   return <ScrollView style={s.screen} contentContainerStyle={s.body}>
     {state.isError && <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.readError")}</Text>}
     {!data ? !state.isError && <Text style={s.muted}>{t("kernelPanel.loading")}</Text>
@@ -96,7 +92,7 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
   const { charge, run, blocked, kernel, missing, supported, enrolled, decisions, last, failed } = state;
   const asksCheck = charge === "paseo" && enrolled && supported && !missing.length && !blocked && !run;
   const check = useQuery({ queryKey: ["kernel-check", workspaceId], queryFn: () => readCheck({ workspaceId }), enabled: asksCheck, retry: false });
-  const found = asksCheck && !check.isFetching && check.data?.available ? check.data : undefined;
+  const found = asksCheck && !check.isFetching ? check.data : undefined;
   const [asking, setAsking] = useState<"switch" | "handBack">();
   const [endBackgroundWork, setEndBackgroundWork] = useState(false);
   /** The check whose messages the user gives up. Another check asks again. */
@@ -222,7 +218,7 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
 }
 
 function AskSwitch({ found, endBackgroundWork, onEndBackgroundWork, giveUp, onGiveUp, s, ...ask }: {
-  found: Ready; endBackgroundWork: boolean; onEndBackgroundWork(value: boolean): void; giveUp: boolean; onGiveUp(value: boolean): void; s: Styles; busy: boolean; onConfirm(): void; onCancel(): void;
+  found: SwitchCheck; endBackgroundWork: boolean; onEndBackgroundWork(value: boolean): void; giveUp: boolean; onGiveUp(value: boolean): void; s: Styles; busy: boolean; onConfirm(): void; onCancel(): void;
 }) {
   const { t } = useTexts();
   const unknown = found.sessions.filter(session => session.backgroundWork === undefined);
@@ -269,14 +265,13 @@ function KernelPaths({ s, colors, onSaved }: { s: Styles; colors: PluginWorkspac
   const [busy, setBusy] = useState(false);
   const editable = settings.status === "ready" || settings.status === "invalid";
   const saved: PrimarySettings = settings.status === "ready" ? settings.values : {};
-  const home = known.data?.available ? known.data.home : undefined;
-  const suggested: PrimarySettings = known.data?.available ? known.data.suggested : {};
+  const home = known.data?.home;
+  const suggested: PrimarySettings = known.data?.suggested ?? {};
   const shown = (name: SettingName) => name === "kernelHome" && home ? home.path : draft[name] ?? saved[name] ?? suggested[name] ?? "";
   const save = async () => {
     if (!editable) return;
     const values: PrimarySettings = Object.fromEntries(primarySettingNames.flatMap(name => shown(name).trim() ? [[name, shown(name).trim()]] : []));
     const found = await checkSettings({ values });
-    if (!found.available) throw new Error();
     setProblems(found.problems);
     if (found.problems.length) return void known.refetch();
     // The second click has to be about the same folder and the same Swarms.

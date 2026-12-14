@@ -7,7 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { judgeReport } from "../shared/shadow-evidence";
 import { shadowCancelRpc, shadowClassifications, type shadowOperations, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowPrepareRpc,
   shadowStagesRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
-import { kernelConfirmRpc, kernelStateRpc } from "../shared/kernel-rpc";
+import { kernelConfirmRpc } from "../shared/kernel-rpc";
 import { CommandBox } from "./CommandBox";
 import { messages } from "./i18n";
 import { KernelPanelLink } from "./KernelNotice";
@@ -203,16 +203,14 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
   </ScrollView>;
 }
 
-/** The switch to the kernel needs the user's confirmation of this report. Without activation, nothing is shown or sent. */
+/** The switch to the kernel needs the user's confirmation of this report. */
 export function ConfirmReport({ workspaceId, continuation, unpaired, s }: { workspaceId: string; continuation: string; unpaired: readonly Operation[]; s: Styles }) {
   const { t } = useTranslation(messages);
-  const readState = useRpc(kernelStateRpc), confirm = useRpc(kernelConfirmRpc);
-  const kernel = useQuery({ queryKey: ["kernel-state", workspaceId], queryFn: () => readState({ workspaceId }), retry: false });
+  const confirm = useRpc(kernelConfirmRpc);
   const open = useContext(KernelPanelLink);
   const [accepted, setAccepted] = useState<readonly Operation[]>([]);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<RpcOutput<typeof kernelConfirmRpc> | "error">();
-  if (!kernel.data?.available) return null;
   const saved = result !== "error" && result?.state === "saved" ? result : undefined;
   return <View style={s.card}>
     <Text style={s.title}>{t("kernelPanel.report.title")}</Text>
@@ -227,7 +225,7 @@ export function ConfirmReport({ workspaceId, continuation, unpaired, s }: { work
       setResult(undefined);
       void confirm({ workspaceId, continuation, accept: [...accepted] }).then(setResult, () => setResult("error")).finally(() => setBusy(false));
     }} />
-    {result === "error" || (result && result.state === "unavailable") ? <Text accessibilityRole="alert" style={s.danger}>{t("shadow.error")}</Text>
+    {result === "error" ? <Text accessibilityRole="alert" style={s.danger}>{t("shadow.error")}</Text>
       : result?.state === "unusable" ? <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.report.unusable")}</Text>
         : result?.state === "approval" && <>
           <Text style={s.text}>{t("kernelPanel.decide.approve", { button: t("kernelPanel.report.confirm") })}</Text>

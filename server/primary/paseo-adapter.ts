@@ -92,10 +92,7 @@ export async function findDelivery(paseo: Pick<PluginHandlerContext["paseo"], "a
 
 const archives = (intent: Readonly<Intent>) => intent.kind === "archive" || intent.kind === "cleanup";
 
-/**
- * Perform kernel decisions through Paseo, and claim only what Paseo can prove. One instance serves one Swarm.
- * Nothing constructs this in production before activation.
- */
+/** Perform kernel decisions through Paseo, and claim only what Paseo can prove. One instance serves one Swarm. */
 export class PaseoAdapter implements DrainHost {
   #view?: SwarmView;
   #command?: NativeIntentCommand;

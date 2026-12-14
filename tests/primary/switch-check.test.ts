@@ -11,7 +11,7 @@ import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { repeatedBy } from "../../server/primary/switch-check";
-import type { SwitchReason } from "../../shared/kernel-rpc";
+import { behaviourDifferences, type SwitchReason } from "../../shared/kernel-rpc";
 import { StopClicks } from "../../server/primary/stop-click";
 import { memberTurns, recordTurn, releaseMember } from "../../server/member-outage";
 import { checkDigest } from "../../server/primary/panel";
@@ -144,13 +144,10 @@ async function ready() {
   };
   const confirm = (value: Partial<Confirmation>) => saveConfirmation(paths, row.key, { ...confirmed, ...value });
   await confirm({});
-  const check = async () => {
-    const result = await runtime["runCheck"]("wks", paseo);
-    if (!result.available) throw new Error("The private check is always available.");
-    return result;
-  };
+  const check = () => runtime["runCheck"]("wks", paseo);
   const reasons = async () => (await check()).reasons;
-  return { ...x, enrolmentKey: row.key, home, paths, values, storage, kernel, ports, runtime, fence, makeFence, edit, editRuntime, generate, spawn, definition, text, check, reasons, confirm, savedRow };
+  const start = (digest: string) => runtime.start({ to: "kernel", workspaceId: "wks", digest, confirmed: [...behaviourDifferences], endBackgroundWork: true }, paseo);
+  return { ...x, enrolmentKey: row.key, home, paths, values, storage, kernel, ports, runtime, fence, makeFence, edit, editRuntime, generate, spawn, definition, text, check, reasons, start, confirm, savedRow };
 }
 type Fixture = Awaited<ReturnType<typeof ready>>;
 
@@ -162,35 +159,6 @@ it("finds nothing for a Swarm that could switch now", async () => {
   expect(result.sessions.map(({ memberId }) => memberId)).toEqual(["lead", "coder-a", "coder-b"]);
   expect(x.kernel.requests).toEqual(["operator swarm.mode.get", "operator policy.get"]);
   expect(x.kernel.closed).toBe(2);
-});
-
-it("stays unavailable before activation and reads nothing", async () => {
-  const x = await ready();
-  const settings = vi.fn();
-  const runtime = new PrimaryRuntime({ read: settings }, x.paths, async () => true, undefined, () => { throw new Error("A port was built."); });
-  expect(await runtime.check("wks", x.f.ctx.paseo)).toEqual({ available: false });
-  expect(settings).not.toHaveBeenCalled();
-  expect(KernelClient.prototype.openV03).not.toHaveBeenCalled();
-});
-
-it("builds no ports while activation is off, on no entry point", async () => {
-  const x = await ready();
-  await x.makeFence();
-  await x.edit(row => { row.primaryFence = true; });
-  const ports = vi.fn(() => x.ports);
-  const { paseo } = x.f.ctx, target = { projectId: "prj_1", workspaceId: "wks", teamId: x.team.id, definition: x.row.definition };
-  const runtime = new PrimaryRuntime({ read: async () => ({ status: "ready", revision: "1", values: x.values }) }, x.paths, async () => true,
-    async () => { throw new Error("Reset looked for its host."); }, ports);
-  await runtime.check("wks", paseo);
-  runtime.wake(paseo);
-  await expect(runtime.beforeReset("wks", paseo, "lead")).rejects.toThrow();
-  await expect(runtime.switched(paseo, target)).resolves.toBeUndefined();
-  await expect(runtime.stopWhileSwitching(paseo, target, {} as never)).resolves.toBeUndefined();
-  await expect(runtime.stopPending(paseo, target)).resolves.toBe(false);
-  await expect(runtime.withCutover("wks", paseo, vi.fn())).rejects.toMatchObject({ reason: "transition_not_wired" });
-  await expect(runtime.withHandback(x.enrolmentKey, paseo, vi.fn())).rejects.toMatchObject({ reason: "transition_not_wired" });
-  await runtime.stop();
-  expect(ports).not.toHaveBeenCalled();
 });
 
 const error = (code: string) => new KernelClientError(code as KernelClientError["code"], "fixture");
@@ -255,6 +223,29 @@ it.each(cases)("names one reason for %s", async (_label, prepare, expected) => {
   const row = await x.savedRow();
   const reviewed = expected.filter(item => repeatedBy[(item as SwitchReason).reason] === "review");
   if (reviewed.length) expect(await x.ports.review(row.index, row.row)).toEqual(reviewed);
+  // The server refuses it too, whatever the panel showed: a client that confirms exactly this list starts nothing.
+  const { digest } = await x.runtime.check("wks", x.f.ctx.paseo), files = await readdir(x.paths.control);
+  expect(await x.start(digest)).toEqual({ state: "refused", reason: (expected[0] as SwitchReason).reason });
+  expect(await readdir(x.paths.control)).toEqual(files);
+});
+
+it("draws the panel of a Swarm that could switch without asking the kernel", async () => {
+  const x = await ready();
+  expect(await x.runtime.state("wks", x.f.ctx.paseo)).toMatchObject({ charge: "paseo", enrolled: true, missing: [] });
+  await x.runtime.checkSettings({}, x.f.ctx.paseo);
+  expect(x.kernel.requests).toEqual([]);
+  expect(KernelClient.prototype.openV03).not.toHaveBeenCalled();
+  // Only the check connects.
+  await x.runtime.check("wks", x.f.ctx.paseo);
+  expect(x.kernel.requests).not.toEqual([]);
+});
+
+it("refuses a switch whose confirmed list is not the list of now", async () => {
+  const x = await ready();
+  const { digest } = await x.runtime.check("wks", x.f.ctx.paseo);
+  x.agent("coder-b").model = "alternative";
+  expect(await x.start(digest)).toEqual({ state: "changed" });
+  expect((await x.savedRow()).row).not.toHaveProperty("primaryFence");
 });
 
 it("lets a stopped spawn pass once its session has ended, and one that is approved", async () => {

@@ -87,7 +87,7 @@ export async function closeSettledMessages(paseo: Api, row: Readonly<Enrolment>,
   });
 }
 
-/** The native side of a switch, through Paseo. Nothing constructs this in production before activation. */
+/** The native side of a switch, through Paseo. */
 export function paseoCutoverHost(paseo: Api): CutoverHost {
   return {
     freeze: row => nativeSettlementItems(paseo, row),

@@ -169,10 +169,7 @@ export async function readMovedWorkspace(reader: PlacementReader, index: Readonl
   return saved.workspaceId;
 }
 
-/**
- * The row writer over the current control index. A lost revision is read again before the next attempt.
- * Nothing constructs this in production before activation.
- */
+/** The row writer over the current control index. A lost revision is read again before the next attempt. */
 export function controlEnrolmentWriter(control: Pick<ControlStore, "refresh" | "update">,
   paseo: PluginHandlerContext["paseo"]): EnrolmentWriter {
   return {

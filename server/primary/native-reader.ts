@@ -10,7 +10,7 @@ import { projectOf, teamFileErrors } from "../team-directory";
 import { highestNativeSeq, withMessagingStopped } from "../team-messenger";
 import type { NativeReader } from "./enrolment";
 
-/** Read the bound Paseo sessions. Before activation, nothing calls it in production. */
+/** Read the bound Paseo sessions. */
 export function paseoNativeReader(paseo: PluginHandlerContext["paseo"]): NativeReader {
   return {
     now: () => performance.now(),

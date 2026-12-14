@@ -17,16 +17,15 @@ const p = (key: string, values?: Record<string, unknown>) => translate(`kernelPa
 const colors = new Proxy({}, { get: (_target, name) => `color-${String(name)}` });
 const paseo: KernelState = { charge: "paseo", enrolled: true, missing: [], supported: true, reloads: [], decisions: { items: [] }, stranded: [] };
 const inCharge: KernelState = { ...paseo, charge: "kernel", kernel: { answers: true, returned: false, confirmedAt: 5, waiting: 2, uncertain: 1, delivery: { state: "running", since: 4 } } };
-const ready: Extract<SwitchCheck, { available: true }> = { available: true, digest: "sha256:shown", reasons: [], waiting: [{ seq: 4, from: "lead", to: "dev", summary: "Wait for me" }],
+const ready: SwitchCheck = { digest: "sha256:shown", reasons: [], waiting: [{ seq: 4, from: "lead", to: "dev", summary: "Wait for me" }],
   sessions: [{ memberId: "lead", agentId: "a1", provider: "claude", backgroundWork: 2 }, { memberId: "dev", agentId: "a2", provider: "codex" }] };
 const run = (value: Partial<NonNullable<KernelState["run"]>>): KernelState["run"] => ({ to: "kernel", running: true, committed: false, ...value });
 const silent = { answers: false, returned: false, confirmedAt: 5 };
 
 const answers = new Map<string, unknown>();
 const calls = (name: string) => mockRpc.mock.calls.filter(call => call[0] === name).map(call => call[1]);
-const show = (state: KernelState | undefined, open: object = {}) => {
-  answers.set("kernel.state", state ? { available: true, ...state } : { available: false });
-  if (state) kernelStateRpc.output.parse(answers.get("kernel.state"));
+const show = (state: KernelState, open: object = {}) => {
+  answers.set("kernel.state", kernelStateRpc.output.parse(state));
   return renderClient(<KernelPanel {...{ workspaceId: "wks", theme: { colors }, layout: { compact: false }, ...open } as unknown as Parameters<typeof KernelPanel>[0]} />);
 };
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
@@ -47,21 +46,8 @@ beforeEach(() => {
   });
 });
 
-describe("before activation", () => {
-  it("shows one sentence, offers nothing and asks for nothing but the state, once", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      show(undefined);
-      expect(await screen.findByText(p("state.unavailable"))).toBeDefined();
-      expect(screen.queryAllByRole("button")).toEqual([]);
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(mockRpc.mock.calls).toEqual([["kernel.state", { workspaceId: "wks" }]]);
-    } finally { vi.useRealTimers(); }
-  });
-});
-
 describe("the state, with at most one primary button", () => {
-  const cases: [string, KernelState, Extract<SwitchCheck, { available: true }> | undefined, Partial<PanelView>][] = [
+  const cases: [string, KernelState, SwitchCheck | undefined, Partial<PanelView>][] = [
     ["no settings", { ...paseo, missing: ["kernelHome"] }, undefined, { state: "missing", primary: "paths" }],
     ["another platform", { ...paseo, supported: false, missing: ["kernelHome"] }, undefined, { state: "refused", primary: undefined, secondary: [] }],
     ["no enrolment", { ...paseo, enrolled: false }, undefined, { state: "notEnrolled", primary: "shadow" }],
@@ -152,7 +138,7 @@ describe("the size of the kernel's records", () => {
     const { queryClient } = show({ ...paseo, ledgerBytes: 12_345_678 });
     expect(await screen.findByText(ledger)).toBeDefined();
 
-    answers.set("kernel.state", { available: true, ...paseo });
+    answers.set("kernel.state", paseo);
     await queryClient.refetchQueries({ queryKey: ["kernel-state", "wks"] });
     await waitFor(() => expect(screen.queryByText(ledger)).toBeNull());
     expect(screen.getByText(p("title"))).toBeDefined();
@@ -547,15 +533,8 @@ describe("the confirmation in the Shadow panel", () => {
   const open = vi.fn();
   const confirm = () => renderClient(<KernelPanelLink.Provider value={open}><ConfirmReport workspaceId="wks" continuation="c" unpaired={["direct_send"]} s={styles(colors as Parameters<typeof styles>[0], true)} /></KernelPanelLink.Provider>);
 
-  it("shows and sends nothing before activation", async () => {
-    answers.set("kernel.state", { available: false });
-    confirm();
-    await waitFor(() => expect(mockRpc.mock.calls).toEqual([["kernel.state", { workspaceId: "wks" }]]));
-    expect(screen.queryAllByRole("button")).toEqual([]);
-  });
-
   it("sends only what the user accepts one by one, and shows what stays open", async () => {
-    answers.set("kernel.state", { available: true, ...paseo });
+    answers.set("kernel.state", paseo);
     answers.set("kernel.confirm-comparison", { state: "saved", differences: [], missing: ["direct_send"] });
     confirm();
     const button = await screen.findByRole("button", { name: p("report.confirm") });
@@ -575,7 +554,7 @@ describe("the kernel paths", () => {
     mockSettings.mockReturnValue({ status: "ready", values, revision: "r1", saving: false, saveError: null, save });
     return save;
   };
-  const answer = (value: object) => { answers.set("kernel.check-settings", { available: true, suggested: {}, left: [], problems: [], ...value }); };
+  const answer = (value: object) => { answers.set("kernel.check-settings", { suggested: {}, left: [], problems: [], ...value }); };
   const field = (name: string) => screen.getByLabelText(p(`setting.${name}`));
   const open = async (state: KernelState) => {
     show(state);
