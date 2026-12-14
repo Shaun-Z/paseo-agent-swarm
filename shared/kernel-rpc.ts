@@ -209,6 +209,8 @@ const kernelState = z.strictObject({
   supported: z.boolean(),
   /** Why this host's own records cannot be read. Then `charge` is not certain. */
   blocked: code.optional(),
+  /** What the kernel's records take on its disk. Absent if that cannot be told now. */
+  ledgerBytes: z.int().min(1).optional(),
   run: openRun.optional(),
   /** Why the last attempt in this process did not finish. */
   failed: code.optional(),

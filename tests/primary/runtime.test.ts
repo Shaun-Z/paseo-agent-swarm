@@ -779,6 +779,20 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       expect(await x.route["readState"]("other", x.paseo)).toMatchObject({ charge: "paseo", enrolled: false });
     });
 
+    it("tells what the kernel's records take, whoever is in charge, and leaves it out if nobody can tell", async () => {
+      const x = await panel(), home = join(x.home, "other-kernel");
+      await mkdir(home, { mode: 0o700 });
+      x.values.kernelHome = home;
+      expect(await x.read()).not.toHaveProperty("ledgerBytes");
+      await writeFile(join(home, "ledger.sqlite3"), Buffer.alloc(4_096));
+      expect(await x.read()).toMatchObject({ charge: "paseo", ledgerBytes: 4_096 });
+      expect(await x.route["readState"]("other", x.paseo)).toMatchObject({ enrolled: false, ledgerBytes: 4_096 });
+      for (const value of [undefined, "relative/kernel"]) {
+        x.values.kernelHome = value;
+        expect(await x.read()).not.toHaveProperty("ledgerBytes");
+      }
+    });
+
     it("starts only what the user saw, and only with every difference confirmed", async () => {
       const x = await panel();
       expect(await x.start("sha256:older")).toEqual({ state: "changed" });

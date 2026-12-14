@@ -30,6 +30,15 @@ const texts: Record<string, ReasonText> = {
 const named = new Set<string>(["member_without_session", "member_without_parent", "spawn_unfinished", "too_many_members", "settings_changed",
   "spawn_policy_limit", "comparison_differs", "comparison_incomplete"] satisfies ReasonText[]);
 
+/** A size as disks are sold, with at most one decimal. */
+export function readableSize(bytes: number) {
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = Math.max(bytes / 1000, 1), unit = 0;
+  // 999.95 would read "1000 KB".
+  while (value >= 999.95 && unit < units.length - 1) { value /= 1000; unit += 1; }
+  return `${value.toLocaleString([], { maximumFractionDigits: 1 })} ${units[unit]}`;
+}
+
 export function reasonText(code: string, reasons: Texts["reason"], detailed = false): ReasonText {
   const text = Object.hasOwn(texts, code) ? texts[code]! : Object.hasOwn(reasons, code) ? code as ReasonText : "failed";
   // Only the check names the folder.

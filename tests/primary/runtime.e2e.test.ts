@@ -153,7 +153,7 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     expect(await ledger()).toBe(before);
     // What the panel shows, from the real kernel.
     const panel = async () => kernelStateRpc.output.parse({ available: true, ...await x.runtime["readState"](workspaceId, x.paseo) });
-    expect(await panel()).toMatchObject({ charge: "kernel", kernel: { answers: true, returned: false, waiting: 0, uncertain: 0, delivery: { state: expect.any(String) } },
+    expect(await panel()).toMatchObject({ charge: "kernel", ledgerBytes: expect.any(Number), kernel: { answers: true, returned: false, waiting: 0, uncertain: 0, delivery: { state: expect.any(String) } },
       decisions: { items: [] }, last: { to: "kernel", state: "switched", messages: [] } });
 
     const back = x.runtime["runHandback"](x.key, x.paseo, {});

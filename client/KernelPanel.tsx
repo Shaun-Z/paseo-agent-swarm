@@ -9,7 +9,7 @@ import { behaviourDifferences, kernelCheckRpc, kernelDecideRpc, kernelReloadRpc,
 import { en } from "../shared/messages";
 import { CommandBox } from "./CommandBox";
 import { messages } from "./i18n";
-import { panelView, reasonText, reasonValues, resultText, type PanelButton } from "./kernel-texts";
+import { panelView, readableSize, reasonText, reasonValues, resultText, type PanelButton } from "./kernel-texts";
 import { Button, styles, type Styles } from "./ui";
 
 const reasons = en.kernelPanel.reason;
@@ -167,6 +167,7 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
           secondary={index > 0 || !view.primary} />
         <Text style={s.muted}>{hint(button)}</Text>
       </View>)}
+      {state.ledgerBytes !== undefined && <Text style={s.muted}>{t("kernelPanel.facts.ledger", { size: readableSize(state.ledgerBytes) })}</Text>}
     </View>
     {asking === "switch" && found && <AskSwitch found={found} s={s} busy={busy} endBackgroundWork={endBackgroundWork} onEndBackgroundWork={setEndBackgroundWork}
       onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "kernel", workspaceId, digest: found.digest, confirmed: [...behaviourDifferences], endBackgroundWork }))} />}
@@ -214,6 +215,7 @@ function AskSwitch({ found, endBackgroundWork, onEndBackgroundWork, s, ...ask }:
     {behaviourDifferences.map(item => <Text key={item} style={s.muted}>• {t(`kernelPanel.difference.${item}`)}</Text>)}
     <Text style={s.text}>{t("kernelPanel.ask.stage")}</Text>
     <Text style={s.text}>{t("kernelPanel.ask.native")}</Text>
+    <Text style={s.text}>{t("kernelPanel.ask.composer")}</Text>
     {found.waiting.length > 0 && <>
       <Text style={s.text}>{t("kernelPanel.ask.waiting", { count: found.waiting.length })}</Text>
       <MessageLines items={found.waiting} s={s} />

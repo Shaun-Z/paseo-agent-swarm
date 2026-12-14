@@ -31,6 +31,7 @@ import { checkDigest, codeOf, describeLastRun, kernelFigures, readLastRun, saveL
 import { mayReloadNow, reloadNextSession, SessionReloads, type ReloadCause, type ReloadChoice } from "./session-reload";
 import { absolutePath, checkSettings, readPrimaryToken, supportedStorage, type HomeInUse } from "./settings-check";
 import { unboundSessions, type StopRequest } from "./stop";
+import { ledgerSize } from "./ledger-size";
 import { StopClicks, type StopClick } from "./stop-click";
 import { checkKernelSide, checkNativeSide, SwitchReasons, type SwitchDetails } from "./switch-check";
 import { workspaceLabel } from "../../shared/apply-plan";
@@ -262,7 +263,8 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const snapshot = await this.#witness();
     const rows = snapshot.state === "ready" ? snapshot.index.enrolments.filter(row => !row.retired) : [];
     const own = rows.filter(row => row.workspaceId === workspaceId), row = own.find(item => item.primaryFence) ?? own[0];
-    const common = { enrolled: !!row, missing: primarySettingNames.filter(name => !values[name]), supported: process.platform === "linux",
+    const ledgerBytes = absolutePath(values.kernelHome) ? await ledgerSize(values.kernelHome) : undefined;
+    const common = { ...(ledgerBytes !== undefined && { ledgerBytes }), enrolled: !!row, missing: primarySettingNames.filter(name => !values[name]), supported: process.platform === "linux",
       stranded: await this.#stranded(rows, workspaceId, paseo) };
     const nothing = { reloads: [], decisions: { items: [] } };
     if (!row) return { charge: "paseo", ...common, ...nothing, ...(snapshot.state === "unavailable" && { blocked: "fence_untrusted" }) };

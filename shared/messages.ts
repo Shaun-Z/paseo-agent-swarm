@@ -362,6 +362,7 @@ export const en = {
       blocked: "It is not certain who is in charge of this Swarm, because the plugin's records cannot be read. The Swarm stays closed if it was switched.",
     },
     facts: {
+      ledger: "The kernel's records take {{size}} on this host. The kernel keeps all of them for now.",
       confirmed: "Last confirmed at {{time}}",
       since: "Since {{time}}",
       until: "Until {{time}}",
@@ -469,6 +470,7 @@ export const en = {
       endBackgroundHint: "After the switch, every session reloads once to get its new instructions. Without this choice, a session waits until its commands have ended.",
       stage: "While the kernel is in charge, Apply, spawning, Reset and changes to the spawn settings are refused. Hand the Swarm back first for these.",
       native: "Paseo's own send tool still bypasses the kernel. Such messages are not in the kernel's ledger.",
+      composer: "The model, mode and thinking of a session can still be changed beside the input field, and an app that was paused in the middle of an earlier change can still write the old value. The kernel does not control this. Messages and the permissions of the Roles in this Swarm are not affected.",
       changed: "Something has changed since you opened this. Look at the list again.",
     },
     difference: {
@@ -1438,6 +1440,7 @@ export const ko: Shape<typeof en> = {
       blocked: "플러그인의 기록을 읽을 수 없어 이 스웜을 누가 담당하는지 확실하지 않습니다. 전환된 스웜이라면 닫혀 있습니다.",
     },
     facts: {
+      ledger: "커널 기록이 이 호스트에서 {{size}}를 차지합니다. 지금은 커널이 모든 기록을 보관합니다.",
       confirmed: "마지막 확인: {{time}}",
       since: "{{time}}부터",
       until: "{{time}}까지",
@@ -1545,6 +1548,7 @@ export const ko: Shape<typeof en> = {
       endBackgroundHint: "전환 후 모든 세션은 새 지침을 받기 위해 한 번 다시 로드됩니다. 이 옵션을 선택하지 않으면 세션은 명령이 끝날 때까지 기다립니다.",
       stage: "커널이 담당하는 동안에는 적용, 생성, 초기화, 생성 설정 변경이 거부됩니다. 이런 작업을 하려면 먼저 스웜을 인계하세요.",
       native: "Paseo의 기본 전송 도구는 여전히 커널을 우회합니다. 그런 메시지는 커널 원장에 없습니다.",
+      composer: "세션의 모델, 모드, 사고 설정은 입력란 옆에서 계속 변경할 수 있으며, 이전 변경 도중에 일시 중지된 앱이 이전 값을 다시 쓸 수도 있습니다. 커널은 이를 제어하지 않습니다. 메시지와 이 스웜의 역할 권한에는 영향이 없습니다.",
       changed: "이 화면을 연 뒤에 변경된 내용이 있습니다. 목록을 다시 확인하세요.",
     },
     difference: {
@@ -2508,6 +2512,7 @@ export const ja: Shape<typeof en> = {
       blocked: "プラグインの記録を読み取れないため、このスウォームの担当が確定できません。切り替え済みの場合、スウォームは閉じたままです。",
     },
     facts: {
+      ledger: "カーネルの記録はこのホストで {{size}} を使用しています。現在、カーネルはすべての記録を保持します。",
       confirmed: "最終確認: {{time}}",
       since: "{{time}} から",
       until: "{{time}} まで",
@@ -2615,6 +2620,7 @@ export const ja: Shape<typeof en> = {
       endBackgroundHint: "切り替え後、各セッションは新しい指示を受け取るために一度再読み込みされます。これを選ばない場合、セッションはコマンドが終わるまで待ちます。",
       stage: "カーネルが担当している間は、適用、メンバーの生成、リセット、生成設定の変更は拒否されます。これらを行うには、先にスウォームを引き戻してください。",
       native: "Paseo 自体の送信ツールは引き続きカーネルを迂回します。そのようなメッセージはカーネルの台帳に残りません。",
+      composer: "セッションのモデル、モード、思考の設定は、引き続き入力欄の横で変更できます。また、以前の変更の途中で一時停止したアプリが、古い値を書き込むこともあります。カーネルはこれを制御しません。メッセージと、このスウォームのロールの権限には影響しません。",
       changed: "この画面を開いた後に変更がありました。一覧をもう一度確認してください。",
     },
     difference: {
@@ -3578,6 +3584,7 @@ export const zh: Shape<typeof en> = {
       blocked: "无法读取插件的记录，因此不能确定此蜂群由谁负责。如果蜂群已切换，则保持关闭。",
     },
     facts: {
+      ledger: "内核记录在此主机上占用 {{size}}。目前内核会保留所有记录。",
       confirmed: "上次确认时间：{{time}}",
       since: "自 {{time}} 起",
       until: "截至 {{time}}",
@@ -3685,6 +3692,7 @@ export const zh: Shape<typeof en> = {
       endBackgroundHint: "切换后，每个会话会重新加载一次以获取新的说明。如不选择此项，会话会等待其命令结束。",
       stage: "由内核负责期间，应用、派生、重置以及更改派生设置都会被拒绝。如需进行这些操作，请先交还蜂群。",
       native: "Paseo 自带的发送工具仍会绕过内核。此类消息不在内核账本中。",
+      composer: "会话的模型、模式和思考设置仍可在输入框旁更改；在之前的更改途中被暂停的应用，也仍可能写回旧值。内核无法控制这一点。消息和此蜂群中各角色的权限不受影响。",
       changed: "打开此页后情况有变化。请重新查看列表。",
     },
     difference: {

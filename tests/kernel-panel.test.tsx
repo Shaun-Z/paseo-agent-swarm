@@ -8,7 +8,7 @@ import { KernelPanel } from "../client/KernelPanel";
 import { ConfirmReport } from "../client/ShadowPanel";
 import { styles } from "../client/ui";
 import { KernelNotice, KernelPanelLink } from "../client/KernelNotice";
-import { panelView, reasonText, resultText, type PanelView } from "../client/kernel-texts";
+import { panelView, readableSize, reasonText, resultText, type PanelView } from "../client/kernel-texts";
 import { behaviourDifferences, decisionRefusals, kernelStateRpc, switchRefusals, type DecisionItem, type KernelState, type SwitchCheck } from "../shared/kernel-rpc";
 import { en } from "../shared/messages";
 
@@ -134,6 +134,25 @@ describe("texts for the server's reasons", () => {
   });
 });
 
+describe("the size of the kernel's records", () => {
+  it.each([["Paseo", paseo], ["the kernel", inCharge], ["nobody", { ...paseo, charge: "closed", blocked: "fence_untrusted" } as KernelState]])("is shown while %s is in charge", async (_name, state) => {
+    show({ ...state, ledgerBytes: 12_345_678 });
+    expect(await screen.findByText(p("facts.ledger", { size: readableSize(12_345_678) }))).toBeDefined();
+  });
+
+  it("is left out if nobody can tell", async () => {
+    show(inCharge);
+    await screen.findByText(p("title"));
+    expect(screen.queryByText(new RegExp(p("facts.ledger", { size: "SIZE" }).split("SIZE")[0]!))).toBeNull();
+  });
+
+  it("has a unit that fits", () => {
+    const decimal = (value: number) => value.toLocaleString([], { maximumFractionDigits: 1 });
+    expect([1, 4_096, 999_949, 999_950, 12_345_678, 3_200_000_000, 5e15].map(readableSize)).toEqual(
+      ["1 KB", `${decimal(4.1)} KB`, `${decimal(999.9)} KB`, "1 MB", `${decimal(12.3)} MB`, `${decimal(3.2)} GB`, `${decimal(5000)} TB`]);
+  });
+});
+
 describe("a switch", () => {
   it("asks once, names what the user agrees to, and sends the digest of exactly that", async () => {
     answers.set("kernel.start", { state: "started" });
@@ -145,6 +164,8 @@ describe("a switch", () => {
     expect(screen.getByText(p("last.message", ready.waiting[0]))).toBeDefined();
     expect(screen.getByText(p("ask.background", { member: "lead", count: 2 }))).toBeDefined();
     expect(screen.getByText(p("ask.backgroundUnknown", { members: "dev" }))).toBeDefined();
+    // What stays outside the kernel.
+    for (const risk of ["native", "composer"]) expect(screen.getByText(p(`ask.${risk}`))).toBeDefined();
     press(p("button.switch"));
     await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "kernel", workspaceId: "wks", digest: ready.digest, confirmed: [...behaviourDifferences], endBackgroundWork: false }]));
   });
