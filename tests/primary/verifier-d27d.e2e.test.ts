@@ -3,7 +3,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { parse } from "yaml";
 import { paseoEnrolmentPorts } from "../../server/primary/enrolment-ports";
+import { checkDigest } from "../../server/primary/panel";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import type { SwitchedSwarms } from "../../server/primary/switched";
 import { nativeFence } from "../../server/shadow/native-guard";
@@ -11,6 +13,7 @@ import { shadowRuntime } from "../../server/shadow/runtime";
 import { stopGenerated } from "../../server/swarm-spawn";
 import { ensureTeamStorage } from "../../server/team-environment";
 import { createTeamSendMessageTool, readTeamFeed } from "../../server/team-messenger";
+import { behaviourDifferences } from "../../shared/kernel-rpc";
 import { MEMBER_LABEL } from "../../shared/research-team";
 import { shadowOperations } from "../../shared/shadow-rpc";
 import { teamKernelFeedFile } from "../../shared/team-storage";
@@ -139,24 +142,15 @@ it.skipIf(!!skip)("keeps both original session IDs and the delivery ID across a 
   await handBack();
   await vi.waitFor(async () => expect(await copy()).toEqual([earlier]), wait);
 
-  const baseline = async () => {
-    const window = x.row()!.window?.id;
-    await x.act({ action: "apply", workspaceId });
-    await x.approveNext("policy.commit");
-    await x.approveNext("shadow.window.open");
-    await vi.waitFor(() => expect(x.row()!.window?.id).not.toBe(window), wait);
-    await x.settled({ baseline: true, window: true });
-    await x.confirmReport();
-    return (await x.runtime["runCheck"](workspaceId, x.paseo)).reasons;
-  };
-  const reasons = await baseline();
-  // The Stop All policy can require another Apply on the D2-7d tree, before D2-7c.
-  if (reasons.some(reason => reason.reason === "definition_changed")) {
-    expect(reasons).toEqual([{ reason: "definition_changed" }]);
-    expect(await baseline()).toEqual([]);
-  } else {
-    expect(reasons).toEqual([]);
-  }
+  const row = x.row()!;
+  await x.act({ action: "apply", workspaceId });
+  await x.approveNext("policy.commit");
+  await x.approveNext("shadow.window.open");
+  await vi.waitFor(() => expect(x.row()!.window?.id).not.toBe(row.window?.id), wait);
+  await x.settled({ baseline: true, window: true });
+  await x.confirmReport();
+  expect(x.row()!.baselineRevision).toBe(row.baselineRevision + 1);
+  expect((await x.runtime["runCheck"](workspaceId, x.paseo)).reasons).toEqual([]);
   await switchToKernel();
   const live = await x.feed();
   expect(live.kernel?.state).toBe("connected");
@@ -168,3 +162,52 @@ it.skipIf(!!skip)("keeps both original session IDs and the delivery ID across a 
   await handBack();
   await vi.waitFor(async () => expect(await copy()).toMatchObject([earlier, { seq: 2, deliveryStatus: "delivered" }]), wait);
 }, 300_000);
+
+
+it.skipIf(!!skip)("rejects a definition edit made between Apply and the kernel commit", async () => {
+  const x = await plugin();
+  const row = x.row()!;
+  const definition = join(x.fixture.root, row.definition);
+  const { goal: _goal, ...team } = parse(await readFile(definition, "utf8"));
+  const handwritten = `# Team definition\n${JSON.stringify(team, null, 4)}\n`;
+  await writeFile(definition, handwritten);
+  await x.act({ action: "apply", workspaceId });
+  await x.waiting("policy.commit");
+  const applied = await readFile(definition, "utf8");
+  expect(applied).not.toBe(handwritten);
+
+  // A comment changes the file bytes while leaving the approved Policy intact.
+  const edited = `${applied}# Edited after Apply and before the kernel commit\n`;
+  await writeFile(definition, edited);
+  await x.approveNext("policy.commit");
+  await x.approveNext("shadow.window.open");
+  await vi.waitFor(() => {
+    expect(x.row()!.baselineRevision).toBe(row.baselineRevision + 1);
+    expect(x.row()!.window?.id).not.toBe(row.window?.id);
+  }, { timeout: 30_000, interval: 100 });
+  expect(await readFile(definition, "utf8")).toBe(edited);
+
+  // Wait for the drift observation before restoring the bytes. It invalidates the baseline independently.
+  const check = () => x.runtime["runCheck"](workspaceId, x.paseo);
+  await x.settled({ baseline: false, window: true });
+  const changed = await check();
+  expect(changed.reasons).toEqual(expect.arrayContaining([{ reason: "definition_changed" }, { reason: "baseline_missing" }]));
+  const start = (shown: Awaited<ReturnType<typeof check>>) => x.runtime["startRun"]({
+    workspaceId, to: "kernel", digest: checkDigest(shown), confirmed: [...behaviourDifferences], endBackgroundWork: false,
+  }, x.paseo);
+
+  await writeFile(definition, applied);
+  const restored = await check();
+  expect(restored.reasons).toEqual([{ reason: "baseline_missing" }]);
+  await expect(start(restored)).resolves.toEqual({ state: "refused", reason: "baseline_missing" });
+
+  const editedWindow = x.row()!.window?.id;
+  await x.act({ action: "apply", workspaceId });
+  await x.approveNext("policy.commit");
+  await x.approveNext("shadow.window.open");
+  await vi.waitFor(() => expect(x.row()!.window?.id).not.toBe(editedWindow), { timeout: 30_000, interval: 100 });
+  await x.settled({ baseline: true, window: true });
+  await x.confirmReport();
+  expect(x.row()!.baselineRevision).toBe(row.baselineRevision + 2);
+  expect((await check()).reasons).toEqual([]);
+}, 180_000);
