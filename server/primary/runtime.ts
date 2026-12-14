@@ -37,7 +37,7 @@ import { workspaceLabel } from "../../shared/apply-plan";
 import { behaviourDifferences, decisionRefusals, primarySettingNames, primarySettings, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions,
   type kernelConfirmRpc, type kernelReloadRpc, type kernelRunRpc, type kernelSettingsRpc, type kernelStartRpc, type KernelState, type kernelStateRpc, type LastRun,
   type PrimarySettings, type SwitchCheck } from "../../shared/kernel-rpc";
-import { settleKernelMessage, uncertainKernelMessages } from "../kernel-feed";
+import { savedRecipients, settleKernelMessage, uncertainKernelMessages } from "../kernel-feed";
 import { ApprovalStore } from "../shadow/approvals";
 import { swarmBindings, type SwarmBindings } from "./swarm-host";
 import { stopAfterRecordedHandback, stopDuringSwitch, waitingFor, type SwitchStop } from "./switch-stop";
@@ -535,6 +535,12 @@ export class PrimaryRuntime implements SwitchedSwarms {
     return located && await lstat(located.fence.directory).then(() => located, error => { if (missing(error)) return undefined; throw error; });
   }
 
+  /** Before the user decides, they look into the conversation that had the message. That can be an earlier session of the member. */
+  async #uncertain(fence: FenceStore, row: Enrolment, paseo: Api, root: string) {
+    const [messages, recipient] = [await this.#swarmOf(fence, row, paseo).uncertain(), await savedRecipients(root, row.teamId)];
+    return messages.map(({ message, agentId }) => ({ message, agentId: recipient(message.delivery.delivery_id, agentId) }));
+  }
+
   async #decisionPlace({ row, fence }: { row: Enrolment; fence: FenceStore }, paseo: Api, trusted?: Trusted): Promise<DecisionPlace> {
     const record = await this.#readFence(fence);
     // After a downgrade in the terminal, the hand-back on this host comes first.
@@ -550,7 +556,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       ...(this.#runs.has(row.key) ? { busy: "switch_running" as const }
         : status && !(status.state === "blocked" && status.reason && settlesNothing.has(status.reason)) ? { busy: "recovering" as const } : {}),
       messages: async () => charge !== "kernel" ? uncertainKernelMessages(await root(), row.teamId)
-        : trusted ? this.#swarmOf(fence, row, paseo).uncertain() : [],
+        : trusted ? this.#uncertain(fence, row, paseo, await root()) : [],
       live: agentId => paseo.agents.ref(agentId).refresh().then(found => !!found && !found.agent.archivedAt, () => true),
       settled: async deliveryId => settleKernelMessage(await root(), row.teamId, deliveryId),
       approvals: { directory: this.paths!.approvals, kernelHome: fence.scope.kernelHome, ...(trusted?.values.binaryPath && { binary: trusted.values.binaryPath }) } };

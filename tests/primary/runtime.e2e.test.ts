@@ -241,6 +241,14 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     }
     expect(x.row()).not.toHaveProperty("primaryFence");
     expect(!!session().archivedAt).toBe(stopAll);
+    const told = { seq: 1, summary: "To the generated member", toMemberId: "helper", toAgentId: helper.agentId };
+    const copied = (seq: number) => vi.waitFor(async () => {
+      await x.feed();
+      const lines = (await readFile(join(x.root, teamKernelFeedFile(x.teamId)), "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
+      expect(lines.map(line => line.seq)).toContain(seq);
+      return lines;
+    }, { timeout: 60_000, interval: 250 });
+    if (way === "online") expect(await copied(1)).toMatchObject([told]);
     // The Role stays with its receipt. The file only learns that spawning is off.
     const after = await definition();
     expect(after).not.toContain(helper.roleId);
@@ -270,7 +278,14 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     const again = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
     await Promise.race([x.approveRun(), again]);
     await expect(again).resolves.toMatchObject({ state: "switched" });
-    if (!stopAll) await expect(x.send("Again", "lead", "helper")).resolves.toMatchObject({ structuredContent: { seq: 3 } });
+    await expect(x.send("Again", "lead", stopAll ? "coder-a" : "helper")).resolves.toMatchObject({ structuredContent: { seq: 3 } });
+    // The kernel still lists the first message, whose recipient may have ended since.
+    await vi.waitFor(async () => expect(await x.feed()).toMatchObject({ kernel: { state: "connected" },
+      messages: [told, { seq: 2 }, { seq: 3, deliveryStatus: "delivered" }] }), { timeout: 20_000, interval: 100 });
+    const last = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+    await Promise.race([x.approveRun(), last]);
+    await expect(last).resolves.toMatchObject({ state: "returned" });
+    expect(await copied(3)).toMatchObject([told, { seq: 3 }]);
   }, 300_000);
 
   it("lets the user decide about unclear messages with the kernel and after the hand-back", async () => {

@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeF
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { saveKernelFeed } from "../../server/kernel-feed";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
 import { EffectsBlocked } from "../../server/primary/attachment";
 import { DefinitionRefused } from "../../server/primary/definition-mirror";
@@ -18,6 +19,7 @@ import { checkDigest } from "../../server/primary/panel";
 import { PrimaryRuntime } from "../../server/primary/runtime";
 import { SessionReloads } from "../../server/primary/session-reload";
 import { StopClicks, type StopClick } from "../../server/primary/stop-click";
+import { SwitchedSwarm } from "../../server/primary/switched";
 import { switchToKernel, type SwitchRunInput } from "../../server/primary/switch-run";
 import { applyResearch, resetResearchMember, withProjectWriteLock } from "../../server/research-team";
 import { ControlStore } from "../../server/shadow/control-store";
@@ -547,6 +549,19 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
     await expect(restarted["runDecision"]({ workspaceId: "wks", id: items[0]!.id, state: items[0]!.state, choice: "record_unknown", continuation: hash("window") }, x.paseo))
       .resolves.toEqual({ state: "refused", reason: "kernel_unavailable" });
     expect(await readdir(directory)).toContain("pending-effect.json");
+  });
+
+  it("shows the conversation that had an uncertain message, not the member's session of today", async () => {
+    const x = await fixture("primary"), { paseo } = x.f.ctx;
+    const route = x.runtime();
+    cleanups.push(() => route.stop());
+    const message = (seq: number) => ({ message_id: { origin_seq: seq }, from_member_id: "lead", to_member_id: "coder", thread_id: "t", summary: `m${seq}`, body: "Body",
+      admitted_at_ms: 1, delivery: { delivery_id: `dlv_${seq}`, state: "uncertain" } });
+    vi.spyOn(SwitchedSwarm.prototype, "uncertain").mockResolvedValue([1, 2].map(seq => ({ message: message(seq), agentId: "agent-now" })) as never);
+    x.request.mockImplementation(async method => method === "intent.list" ? { intents: [] } as never : x.authority);
+    await saveKernelFeed(x.f.root, "team", [{ seq: 1, deliveryId: "dlv_1", threadId: "t", fromMemberId: "lead", fromAgentId: "agent-lead", toMemberId: "coder",
+      toAgentId: "agent-before", summary: "m1", body: "Body", timestamp: 1, deliveryStatus: "uncertain" }]);
+    expect(await route["listDecisions"]("wks", paseo)).toMatchObject({ items: [{ seq: 1, agentId: "agent-before" }, { seq: 2, agentId: "agent-now" }] });
   });
 
   describe("Stop All while a switch is open", () => {

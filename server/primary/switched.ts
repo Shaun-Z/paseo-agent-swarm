@@ -1,5 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { StructuredFeedMessage } from "../../shared/team-feed";
+import { unknownSession } from "../kernel-feed";
 import { KernelClientError, type KernelV03Connection, type KernelV03Params, type KernelV03Result } from "../kernel-client";
 import type { NativeTarget } from "../shadow/native-guard";
 import { EffectsBlocked } from "./attachment";
@@ -50,7 +51,7 @@ const deliveryStatus = { admitted: "queued", queued: "queued", dispatching: "que
   uncertain: "uncertain", failed: "failed", expired: "expired" } as const satisfies Record<Message["delivery"]["state"], StructuredFeedMessage["deliveryStatus"]>;
 
 function feedMessage({ message_id, reply_to, delivery, ...message }: Message, agents: ReadonlyMap<string, string>): StructuredFeedMessage {
-  const agent = (memberId: string) => agents.get(memberId) ?? `kernel:${memberId}`;
+  const agent = (memberId: string) => agents.get(memberId) ?? unknownSession(memberId);
   return {
     seq: message_id.origin_seq, deliveryId: delivery.delivery_id, threadId: message.thread_id,
     ...(message.thread_title && { threadTitle: message.thread_title }), ...(reply_to && { replyToSeq: reply_to.origin_seq }),

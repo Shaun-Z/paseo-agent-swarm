@@ -23,7 +23,7 @@ import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession }
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, isWaiting, openMessageOutbox, providerCounts, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
-import { readKernelFeed } from "./kernel-feed";
+import { keepSavedSessions, readKernelFeed } from "./kernel-feed";
 import { kernelSide, sendThroughKernel } from "./kernel-messages";
 import { assertNoPendingMigration } from "./migration-guard";
 import type { SwitchedSwarms } from "./primary/switched";
@@ -162,8 +162,9 @@ export async function readTeamFeed(
     if (swarm || unavailable) {
       // What Paseo delivered before the switch stays as history. Nothing here may wake the native queue.
       const feed = await swarm?.feed();
-      const current = new Set(feed?.messages.map(message => message.deliveryId));
-      messages.push(...feed?.messages ?? [], ...saved.messages.filter(message => !current.has(message.deliveryId)));
+      const fromKernel = await keepSavedSessions(root, own.team.id, feed?.messages ?? []);
+      const current = new Set(fromKernel.map(message => message.deliveryId));
+      messages.push(...fromKernel, ...saved.messages.filter(message => !current.has(message.deliveryId)));
       messages.sort((a, b) => a.seq - b.seq);
       return { teamId: own.team.id, messages, ...(events.length ? { events } : {}), ...(kernelHistory && { kernelHistory }),
         kernel: { state: feed?.live ? "connected" : "unavailable", ...(feed?.confirmedAt !== undefined && { confirmedAt: feed.confirmedAt }) } };
