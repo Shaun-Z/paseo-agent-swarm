@@ -42,12 +42,13 @@ async function plugin(x: Cutover, worker: WorkerGeneration, session: Parameters<
     return items();
   };
   const decide = ({ id, state }: DecisionItem, choice: DecisionChoice) => maker.decide(place, { workspaceId: "wks", id, state, choice, continuation });
+  const withdraw = ({ id, state }: DecisionItem, choice: DecisionChoice) => maker.withdraw(fence, { workspaceId: "wks", id, state, choice, continuation });
   const command = async (item: DecisionItem, choice: DecisionChoice) => {
     const asked = await decide(item, choice);
     if (asked.state !== "approval") throw new Error(`No approval was asked: ${JSON.stringify(asked)}`);
     return asked;
   };
-  return { managed, gate, fence, paths, items, settledItems, decide, command };
+  return { managed, gate, fence, paths, items, settledItems, decide, withdraw, command };
 }
 
 /** Run the command as the panel shows it. */
@@ -94,6 +95,34 @@ describe.skipIf(!!skip)(`Decisions of the user over the kernel 0.3 socket${skip 
     expect(send.mock.calls.map(([command]) => command.message.summary)).toEqual(["Queued message 1", "Queued message 2", "Queued message 2"]);
     expect(await p.items()).toEqual([]);
     expect(await readdir(p.paths.approvals)).toEqual([]);
+  }, slow);
+
+  it("ends the command of an approval that was given up, and uses no approval that came before", async () => {
+    const x = await cutover();
+    const { worker, sessions } = await queueMessages(x, 1);
+    const p = await plugin(x, worker, sessions.get("worker")!, async (_command, confirm) => {
+      await confirm();
+      throw new Error("The fixture lost the answer.");
+    });
+    await until(async () => expect((await p.items()).map(item => item.kind)).toEqual(["message"]));
+    const [item] = await p.settledItems() as [DecisionItem];
+    const state = async () => (await x.operator.request("message.list", x.swarm)).messages.map(({ delivery }) => delivery.state);
+
+    const first = await p.command(item, "settled");
+    expect(await p.withdraw(item, "settled")).toBe(true);
+    await expect(inTerminal(x, first.command)).rejects.toThrow();
+    expect(await readdir(p.paths.approvals)).toEqual([]);
+
+    const second = await p.command(item, "settled");
+    await inTerminal(x, second.command);
+    expect(await p.withdraw(item, "settled")).toBe(true);
+    const third = await p.command(item, "settled");
+    expect(third.command).not.toBe(second.command);
+    expect(await p.decide(item, "settled")).toEqual(third);
+    expect(await state()).toEqual(["uncertain"]);
+    await inTerminal(x, third.command);
+    expect(await p.decide(item, "settled")).toEqual({ state: "decided" });
+    expect(await state()).toEqual(["failed"]);
   }, slow);
 
   it("lets an adopted Swarm go on after the user recorded a create of the revoked Driver as unknown", async () => {

@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isObject } from "../kernel-client/errors";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 import { digest } from "./policy";
-import { missing, privateRead, privateWrite } from "./private-files";
+import { missing, privateRead, privateWrite, removed } from "./private-files";
 
 /** The kernel reads no larger request file (SPEC §12.4). */
 const requestLimit = 64 * 1024;
@@ -30,7 +30,8 @@ export type KernelApproval = {
   command: string; expiresAt: number;
   /** Whether the command wrote its receipt. A receipt of another request throws. */
   granted(): Promise<boolean>;
-  discard(): Promise<void>;
+  /** False if a file may still be there. */
+  discard(): Promise<boolean>;
 };
 
 async function prune(directory: string, before: number) {
@@ -74,9 +75,7 @@ export async function requestApproval({ directory, kernelHome, binary }: Approva
       }
       return true;
     },
-    async discard() {
-      await Promise.all([request, receipt].map(path => unlink(path).catch(() => {})));
-    },
+    discard: () => removed(request, receipt),
   };
 }
 

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { readFile } from "node:fs/promises";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { mockCopyText, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
 import { KernelPanel } from "../client/KernelPanel";
 import { ConfirmReport } from "../client/ShadowPanel";
 import { styles } from "../client/ui";
@@ -28,6 +29,11 @@ const show = (state: KernelState | undefined, open: object = {}) => {
   return renderClient(<KernelPanel {...{ workspaceId: "wks", theme: { colors }, layout: { compact: false }, ...open } as unknown as Parameters<typeof KernelPanel>[0]} />);
 };
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+/** An answer is shown a moment before its card takes the next click. */
+const pressNext = async (name: string) => {
+  await waitFor(() => expect((screen.getByRole("button", { name }) as unknown as { disabled?: boolean }).disabled).toBeFalsy());
+  press(name);
+};
 
 beforeEach(() => {
   answers.clear();
@@ -92,7 +98,10 @@ describe("the state, with at most one primary button", () => {
     show(state, { openShadow: () => {} });
     const view = panelView(state, check);
     expect(await screen.findByText(p(`state.${view.state}`, { missing: p("setting.kernelHome"), time: state.run?.until ? new Date(state.run.until).toLocaleString() : "" }))).toBeDefined();
-    for (const button of [...view.primary ? [view.primary] : [], ...view.secondary]) expect(screen.getByRole("button", { name: p(`button.${button}`) })).toBeDefined();
+    for (const button of [...view.primary ? [view.primary] : [], ...view.secondary]) {
+      const name = button !== "cancel" ? button : state.run?.to === "native" ? "cancelHandback" : "cancelSwitch";
+      expect(screen.getByRole("button", { name: p(`button.${name}`) })).toBeDefined();
+    }
     expect(mockRpc.mock.calls.every(([name]) => name === "kernel.state" || name === "kernel.check")).toBe(true);
   });
 });
@@ -179,7 +188,8 @@ describe("a hand-back", () => {
     show({ ...inCharge, run: run({ to: "native", step: "approving", command: "swarm-kernel operator approve", until: 9 }) });
     expect(await screen.findByText("swarm-kernel operator approve")).toBeDefined();
     expect(screen.getByText(p("hint.cancelHandback"))).toBeDefined();
-    press(p("button.cancel"));
+    expect(screen.queryByRole("button", { name: p("button.cancel") })).toBeNull();
+    press(p("button.cancelHandback"));
     await waitFor(() => expect(calls("kernel.run")).toEqual([{ workspaceId: "wks", action: "cancel" }]));
   });
 
@@ -208,6 +218,59 @@ describe("a hand-back", () => {
   });
 });
 
+/** The copy button in the frame of this command. */
+const framed = (text: unknown) => within((text as { parentElement: never }).parentElement).getByRole("button", { name: p("command.copy") });
+
+describe("a command that the user has to run", () => {
+  const long = `'/opt/${"deep/".repeat(40)}swarm-kernel' operator approve`;
+  it("stands in a frame, can be selected and copied, and says so if copying failed", async () => {
+    mockCopyText.mockReset().mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+    show({ ...inCharge, run: run({ to: "native", step: "approving", command: long, until: 9 }) });
+    const text = await screen.findByText(long);
+    expect(framed(text)).toBeDefined();
+    press(p("command.copy"));
+    expect(await screen.findByText(p("command.copyFailed"))).toBeDefined();
+    press(p("command.copy"));
+    expect(await screen.findByRole("button", { name: p("command.copied") })).toBeDefined();
+    expect(screen.queryByText(p("command.copyFailed"))).toBeNull();
+    expect(mockCopyText.mock.calls).toEqual([[long], [long]]);
+  });
+
+  it("frames each terminal command, but not the step that the plugin runs itself", async () => {
+    answers.set("kernel.run", { state: "commands", status: "show status", prepare: "write request", downgrade: "hand back" });
+    show({ ...inCharge, kernel: silent, decisions: { items: [], refusal: "kernel_unavailable" } });
+    press(await screen.findByRole("button", { name: p("button.commands") }).then(() => p("button.commands")));
+    await screen.findByText("hand back");
+    expect(screen.getAllByRole("button", { name: p("command.copy") })).toHaveLength(3);
+    cleanup();
+    show({ ...inCharge, run: run({ to: "native", step: "reading", command: "swarm show" }) });
+    expect(await screen.findByText(p("facts.command", { command: "swarm show" }))).toBeDefined();
+    expect(screen.queryByRole("button", { name: p("command.copy") })).toBeNull();
+  });
+
+  it.each(["KernelPanel", "ShadowPanel"])("has one component for this in %s", async name => {
+    const source = await readFile(`client/${name}.tsx`, "utf8");
+    expect(source.match(/<CommandBox /g)).toHaveLength(4);
+    expect(source.match(/<Text[^\n]*>\{[\w.]*commands?\b[^}]*\}<\/Text>/g)).toBeNull();
+  });
+
+  it("uses a monospace font, a border and a background, and cuts nothing off", () => {
+    const s = styles(colors as never, true);
+    expect(s.command).toMatchObject({ fontFamily: "monospace", color: "color-foreground", flexShrink: 1 });
+    expect(s.commandBox).toMatchObject({ borderWidth: 1, borderColor: "color-border", backgroundColor: "color-surface0", alignSelf: "stretch" });
+    for (const style of [s.command, s.commandBox]) expect(Object.keys(style)).not.toContain("overflow");
+  });
+});
+
+it("names the settings that differ while the approved copy is missing", async () => {
+  const state: KernelState = { ...inCharge, charge: "closed", run: run({ to: "native", running: false, committed: true }), failed: "definition_copy_missing" };
+  show({ ...state, failedFields: ["roles.one.grants", "spawnPolicy.autoApprove"] });
+  expect(await screen.findByText(p("reason.definition_copy_missing", { fields: "roles.one.grants, spawnPolicy.autoApprove" }))).toBeDefined();
+  cleanup();
+  show(state);
+  expect(await screen.findByText(p("reason.failed"))).toBeDefined();
+});
+
 describe("decisions", () => {
   const message: DecisionItem = { kind: "message", id: "message:1", state: "a".repeat(64), seq: 7, from: "lead", memberId: "dev", agentId: "a2", summary: "Please look",
     known: "paseo_accepted", choices: ["settled", "send_again"] };
@@ -223,13 +286,49 @@ describe("decisions", () => {
     const question = screen.getByText(p("decide.askTwice")) as unknown as { parentElement: never };
     expect(within(question.parentElement).getByText(p("fact.paseo_accepted"))).toBeDefined();
     press(p("choice.send_again"));
-    expect(await screen.findByText("approve this")).toBeDefined();
+    expect(framed(await screen.findByText("approve this"))).toBeDefined();
     answers.set("kernel.decide", { state: "decided" });
-    press(p("button.approved"));
+    await pressNext(p("button.approved"));
     expect(await screen.findByText(p("answer.decided"))).toBeDefined();
     const [first, second] = calls("kernel.decide");
     expect(first).toMatchObject({ workspaceId: "wks", id: "message:1", state: message.state, choice: "send_again", continuation: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(second).toEqual(first);
+  });
+
+  it.each([
+    ["withdrawn", { state: "withdrawn" }, false], ["kept", { state: "kept" }, true], ["lost", () => { throw new Error("fixture"); }, true],
+  ])("withdraws the request on Cancel and closes the card, with a warning unless it is certain (%s)", async (_name, answer, warns) => {
+    answers.set("kernel.decide", { state: "approval", command: "approve this", expiresAt: 9, passphrase: true });
+    show({ ...withItems(message), run: run({ to: "native", step: "approving" }) });
+    await screen.findByText(p("decide.title"));
+    press(p("choice.settled"));
+    await screen.findByText("approve this");
+    // The run that can be cancelled at the same time has another name.
+    expect(screen.getAllByRole("button", { name: p("button.cancel") })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: p("button.cancelHandback") })).toBeDefined();
+
+    answers.set("kernel.withdraw", answer);
+    await pressNext(p("button.cancel"));
+    await waitFor(() => expect(screen.queryByText("approve this")).toBeNull());
+    expect(!!screen.queryByText(p("answer.kept"))).toBe(warns);
+    const [asked] = calls("kernel.decide") as { continuation: string }[];
+    expect(calls("kernel.withdraw")).toEqual([asked]);
+    expect(calls("kernel.run")).toEqual([]);
+
+    // The next choice asks for something new.
+    await pressNext(p("choice.settled"));
+    await screen.findByText("approve this");
+    expect(screen.queryByText(p("answer.kept"))).toBeNull();
+    expect((calls("kernel.decide").at(-1) as { continuation: string }).continuation).not.toBe(asked!.continuation);
+  });
+
+  it("closes the question about a second sending on Cancel, and asks for nothing", async () => {
+    show(withItems(message));
+    await screen.findByText(p("decide.title"));
+    press(p("choice.send_again"));
+    press(p("button.cancel"));
+    expect(screen.queryByText(p("decide.askTwice"))).toBeNull();
+    expect([...calls("kernel.decide"), ...calls("kernel.withdraw")]).toEqual([]);
   });
 
   it("repeats the same request after a lost answer, and starts again after a changed item", async () => {
@@ -239,9 +338,9 @@ describe("decisions", () => {
     press(p("choice.settled"));
     expect(await screen.findByText(p("answer.unanswered"))).toBeDefined();
     answers.set("kernel.decide", { state: "changed" });
-    press(p("choice.settled"));
+    await pressNext(p("choice.settled"));
     expect(await screen.findByText(p("answer.changed"))).toBeDefined();
-    press(p("choice.settled"));
+    await pressNext(p("choice.settled"));
     await waitFor(() => expect(calls("kernel.decide")).toHaveLength(3));
     const [first, second, third] = calls("kernel.decide") as { continuation: string }[];
     expect(second).toEqual(first);
@@ -271,7 +370,7 @@ describe("decisions", () => {
     expect(await screen.findByText(p("decide.offline"))).toBeDefined();
     press(p("choice.record_unknown"));
     expect(await screen.findByText(p("reason.ledger_older"))).toBeDefined();
-    expect(screen.getByText("principal list")).toBeDefined();
+    expect(framed(screen.getByText("principal list"))).toBeDefined();
   });
 });
 

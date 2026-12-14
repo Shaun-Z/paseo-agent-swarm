@@ -36,6 +36,11 @@ export async function privateRead(path: string, limit: number): Promise<string> 
   } finally { await handle.close(); }
 }
 
+/** Remove files that may already be gone. False if one may still be there. */
+export async function removed(...paths: string[]) {
+  return (await Promise.all(paths.map(path => unlink(path).then(() => true, missing)))).every(Boolean);
+}
+
 export async function syncDirectory(path: string) {
   const handle = await open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { await handle.sync(); } finally { await handle.close(); }

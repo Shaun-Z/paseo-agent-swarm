@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { KernelClientError } from "../../server/kernel-client";
@@ -130,7 +130,10 @@ async function fixture() {
     if (answer.state !== "approval") throw new Error(`No approval was asked: ${JSON.stringify(answer)}`);
     return answer;
   };
-  return { ...fake, snapshot, place, fence, gate, worker, live, settled, marker, journal, pending, write, items, item, decide, approve, ask, control, paths,
+  const withdraw = ({ id, state }: Pick<DecisionItem, "id" | "state">, choice: DecisionChoice, continuation = window("a"), by = maker, at: DecisionPlace = place) =>
+    by.withdraw(at.fence, { workspaceId: "wks", id, state, choice, continuation });
+  const restarted = () => new DecisionMaker(new ApprovalStore<MarkerApproval>(paths));
+  return { ...fake, withdraw, restarted, snapshot, place, fence, gate, worker, live, settled, marker, journal, pending, write, items, item, decide, approve, ask, control, paths,
     uncertain: (...seqs: number[]) => { for (const seq of seqs) fake.messages.set(seq, { state: "uncertain", outcome_unknown: true }); },
     intent: (index: number, kind: string, more: object = {}) => { fake.intents.set(intentOf(index), { intent_id: intentOf(index), swarm_id: swarmId, kind, member_id: "helper",
       generation: 1, replay_key: `replay-${index}`, state: "uncertain", lease_epoch: 1, outcome_unknown: true, issued_at_ms: 50, expires_at_ms: 900, ...more }); },
@@ -247,6 +250,130 @@ describe("one approval for one item", () => {
     const shown = await x.item("message:1");
     await x.ask(shown, "send_again");
     expect(x.resolved).toEqual([]);
+  });
+
+  it("gives an approval up, so that its command finds nothing and nothing is decided", async () => {
+    const x = await fixture();
+    x.uncertain(1, 2);
+    const [first, second] = await x.items();
+    const asked = await x.ask(first!, "send_again"), other = await x.ask(second!, "settled");
+    x.kernel.online = false;
+    expect(await x.withdraw(first!, "send_again")).toBe(true);
+    x.kernel.online = true;
+    await expect(access(/--request '([^']+)'/.exec(asked.command)![1]!)).rejects.toMatchObject({ code: "ENOENT" });
+    // Only its own request went.
+    expect(await x.files()).toHaveLength(1);
+    expect(await x.decide(second!, "settled")).toEqual(other);
+    // A late or repeated click changes nothing, and claims nothing.
+    expect(await x.withdraw(first!, "send_again")).toBe(false);
+    expect([x.resolved, x.messages.get(1)!.state, (await x.files()).length]).toEqual([[], "uncertain", 1]);
+  });
+
+  it("does not use an approval that arrived before it was given up", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const found = await x.item("message:1");
+    const asked = await x.ask(found, "send_again");
+    await x.approve(asked.command);
+    expect(await x.withdraw(found, "send_again")).toBe(true);
+    expect(await x.files()).toEqual([]);
+    // Even the very same values ask for a new approval.
+    const next = await x.ask(found, "send_again");
+    expect(next.command).not.toBe(asked.command);
+    expect(x.resolved).toEqual([]);
+    await x.approve(next.command);
+    expect(await x.decide(found, "send_again")).toEqual({ state: "decided" });
+    expect(await x.withdraw(found, "send_again")).toBe(false);
+    expect(x.resolved).toHaveLength(1);
+  });
+
+  it("leaves the request of another window alone", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const found = await x.item("message:1");
+    await x.ask(found, "settled");
+    const other = await x.ask(found, "settled", window("b"));
+    expect(await x.withdraw(found, "settled")).toBe(false);
+    expect(await x.decide(found, "settled", window("b"))).toEqual(other);
+    await x.approve(other.command);
+    expect(await x.decide(found, "settled", window("b"))).toEqual({ state: "decided" });
+  });
+
+  it("claims nothing after a restart, and removes nothing", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    x.intent(1, "archive");
+    const found = await x.item("message:1"), action = await x.item("action:");
+    await x.approve((await x.ask(found, "settled")).command);
+    await x.ask(action, "try_again");
+    const before = await x.files(), maker = x.restarted();
+    expect(await x.withdraw(found, "settled", undefined, maker)).toBe(false);
+    expect(await x.withdraw(action, "try_again", undefined, maker)).toBe(false);
+    expect(await x.files()).toEqual(before);
+    expect(x.resolved).toEqual([]);
+  });
+
+  it.each(["running", "restarted"])("leaves the request of another Swarm alone, although an action names no Swarm (%s plugin)", async plugin => {
+    const x = await fixture();
+    x.intent(1, "archive");
+    x.intent(2, "archive");
+    const own = await x.item(`action:${intentOf(1)}`), other = await x.item(`action:${intentOf(2)}`);
+    const scope = { ...x.fence.scope, swarmId: "swarm_01J00000000000000000000009" };
+    const at = { ...x.place, fence: new FenceStore(dirname(dirname(x.fence.directory)), scope, x.snapshot) };
+    expect(at.fence.directory).not.toBe(x.fence.directory);
+    // The other Swarm has a request too.
+    await x.ask(own, "try_again", undefined, at);
+    const asked = await x.ask(other, "try_again");
+    await x.approve(asked.command);
+    const before = await x.files();
+    expect(before).toHaveLength(3);
+    expect(await x.withdraw(other, "try_again", undefined, plugin === "running" ? undefined : x.restarted(), at)).toBe(false);
+    expect(await x.files()).toEqual(before);
+    expect(await x.decide(other, "try_again")).toEqual({ state: "decided" });
+  });
+
+  it("keeps a request that was sent without an answer, so that only the same operation is repeated", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const found = await x.item("message:1");
+    await x.approve((await x.ask(found, "send_again")).command);
+    const answer = x.request.getMockImplementation()!, sent: unknown[] = [];
+    x.request.mockImplementation(async (method, params) => {
+      if (method !== "delivery.resolve") return answer(method, params);
+      sent.push(params.operation_id);
+      if (sent.length > 1) return answer(method, params);
+      throw new KernelClientError("kernel_unavailable", "fixture");
+    });
+    expect(await x.decide(found, "send_again")).toEqual({ state: "unanswered" });
+    expect(await x.withdraw(found, "send_again")).toBe(false);
+    expect(await x.decide(found, "send_again")).toEqual({ state: "decided" });
+    expect(new Set(sent).size).toBe(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("says so if the request file stays, and uses no approval then either", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const found = await x.item("message:1");
+    const asked = await x.ask(found, "send_again");
+    await x.approve(asked.command);
+    await chmod(x.paths.approvals, 0o500);
+    onTestFinished(() => chmod(x.paths.approvals, 0o700).catch(() => {}));
+    expect(await x.withdraw(found, "send_again")).toBe(false);
+    await chmod(x.paths.approvals, 0o700);
+    expect((await x.ask(found, "send_again")).command).not.toBe(asked.command);
+    expect(x.resolved).toEqual([]);
+  });
+
+  it("says so if only the receipt of the request stays", async () => {
+    const x = await fixture();
+    x.uncertain(1);
+    const found = await x.item("message:1");
+    const { command } = await x.ask(found, "send_again");
+    const { receipt } = JSON.parse(await readFile(/--request '([^']+)'/.exec(command)![1]!, "utf8"));
+    // Nothing can unlink a folder.
+    await mkdir(receipt);
+    expect(await x.withdraw(found, "send_again")).toBe(false);
+    expect(await x.files()).toEqual([basename(receipt)]);
   });
 
   it("shows the item again if the kernel refuses the request after the approval", async () => {
@@ -456,6 +583,39 @@ describe("an earlier action without a result", () => {
     expect((await x.ask(next!, "record_unknown")).command).not.toBe(asked.command);
     expect(await x.gate.pending(x.fence)).toEqual(second);
     expect(await readdir(x.fence.directory)).not.toContain(`resolution-${first.journalId}.json`);
+  });
+
+  it("gives the approval up, and the command is worth nothing afterwards", async () => {
+    const x = await fixture();
+    const marker = await x.pending();
+    const [shown] = await x.items();
+    const asked = await x.ask(shown!, "record_unknown");
+    expect(await x.withdraw(shown!, "record_unknown", window("b"))).toBe(false);
+    expect(await x.decide(shown!, "record_unknown")).toEqual(asked);
+    await x.approve(asked.command);
+    expect(await x.withdraw(shown!, "record_unknown")).toBe(true);
+    expect(await x.files()).toEqual([]);
+    // The text in the terminal can still write its file. Nothing accepts it.
+    await x.approve(asked.command);
+    const next = await x.ask(shown!, "record_unknown");
+    expect(next.command).not.toBe(asked.command);
+    expect(await x.decide(shown!, "record_unknown")).toEqual(next);
+    expect(await x.gate.pending(x.fence)).toEqual(marker);
+    expect(await readdir(x.fence.directory)).not.toContain(`resolution-${marker.journalId}.json`);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("says so if the receipt stays, and uses it no more", async () => {
+    const x = await fixture();
+    const marker = await x.pending();
+    const [shown] = await x.items();
+    const asked = await x.ask(shown!, "record_unknown");
+    await x.approve(asked.command);
+    await chmod(x.paths.approvals, 0o500);
+    onTestFinished(() => chmod(x.paths.approvals, 0o700).catch(() => {}));
+    expect(await x.withdraw(shown!, "record_unknown")).toBe(false);
+    expect((await x.ask(shown!, "record_unknown")).command).not.toBe(asked.command);
+    await chmod(x.paths.approvals, 0o700);
+    expect(await x.gate.pending(x.fence)).toEqual(marker);
   });
 
   it("keeps a saved result, and shows the record again if one arrives after it was shown", async () => {

@@ -69,6 +69,7 @@ const unguardedRpcs: Record<string, string> = {
   "kernel.run": "answers unavailable until activation; it continues or cancels an open run",
   "kernel.reload": "answers unavailable until activation; it only marks a reload for the Driver loop",
   "kernel.decide": "answers unavailable until activation; it changes the kernel's records or the effect journal, never a definition or a session",
+  "kernel.withdraw": "answers unavailable until activation; it only removes the request file of an approval, never a definition or a session",
   "kernel.confirm-comparison": SHADOW,
   "shadow.operator.prepare": SHADOW,
   "shadow.operator.consume": SHADOW,

@@ -8,6 +8,7 @@ import { judgeReport } from "../shared/shadow-evidence";
 import { shadowCancelRpc, shadowClassifications, type shadowOperations, shadowCode, shadowConsumeRpc, shadowDiagnosticsRpc, shadowKey, shadowPrepareRpc,
   shadowStagesRpc, shadowStateRpc, type ShadowAction } from "../shared/shadow-rpc";
 import { kernelConfirmRpc, kernelStateRpc } from "../shared/kernel-rpc";
+import { CommandBox } from "./CommandBox";
 import { messages } from "./i18n";
 import { KernelPanelLink } from "./KernelNotice";
 import { Button, styles, type Styles } from "./ui";
@@ -112,7 +113,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
     {approval?.state === "waiting" && <View style={s.card}>
       <Text style={s.title}>{t("shadow.passphrase")}</Text>
       <Text style={s.text}>{t("shadow.passphraseHelp", { method: approval.method, time: new Date(approval.expiresAt).toLocaleTimeString() })}</Text>
-      <Text selectable style={s.text}>{approval.command}</Text>
+      <CommandBox command={approval.command} s={s} />
       <Button s={s} label={t("shadow.cancel")} disabled={busy} secondary onPress={() => void run(async () => {
         await cancel({ workspaceId, id: approval.id });
         await state.refetch();
@@ -150,7 +151,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
       <Text style={s.title}>{t("shadow.approval")}</Text>
       <Text style={s.text}>{t("shadow.approvalHelp")}</Text>
       {!!pending.detail && <Text selectable style={s.muted}>{pending.detail}</Text>}
-      <Text selectable style={s.text}>{pending.command}</Text>
+      <CommandBox command={pending.command} s={s} />
       <View style={s.row}>
         <Button s={s} label={t("shadow.confirm")} disabled={busy} onPress={finish} />
         <Button s={s} label={t("shadow.cancel")} disabled={busy} onPress={() => setPending(undefined)} secondary />
@@ -160,7 +161,7 @@ function ShadowWorkspacePanel({ workspaceId, theme }: PluginWorkspacePanelProps)
       <Text style={s.title}>{t("shadow.windows")}</Text>
       {page?.approval && <>
         <Text style={s.text}>{t("shadow.passphraseRead")}</Text>
-        <Text selectable style={s.text}>{page.approval.command}</Text>
+        <CommandBox command={page.approval.command} s={s} />
         <Button s={s} label={t("shadow.passphraseCheck")} disabled={busy} onPress={() => inspect()} />
       </>}
       {windows?.windows.map(window => <Button key={window.window_id} s={s} label={`${new Date(window.opened_at).toLocaleString()} · ${window.state}`}
@@ -230,7 +231,7 @@ export function ConfirmReport({ workspaceId, continuation, unpaired, s }: { work
       : result?.state === "unusable" ? <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.report.unusable")}</Text>
         : result?.state === "approval" && <>
           <Text style={s.text}>{t("kernelPanel.decide.approve", { button: t("kernelPanel.report.confirm") })}</Text>
-          <Text selectable style={s.text}>{result.command}</Text>
+          <CommandBox command={result.command} s={s} />
         </>}
     {saved && <Text accessibilityRole="alert" style={s.text}>{saved.differences.length ? t("kernelPanel.report.differs", { operations: saved.differences.join(", ") })
       : saved.missing.length ? t("kernelPanel.report.missing", { operations: saved.missing.join(", ") }) : t("kernelPanel.report.saved")}</Text>}

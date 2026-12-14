@@ -34,7 +34,7 @@ import { unboundSessions, type StopRequest } from "./stop";
 import { StopClicks, type StopClick } from "./stop-click";
 import { checkKernelSide, checkNativeSide, SwitchReasons, type SwitchDetails } from "./switch-check";
 import { workspaceLabel } from "../../shared/apply-plan";
-import { behaviourDifferences, decisionRefusals, primarySettingNames, primarySettings, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions,
+import { behaviourDifferences, decisionRefusals, primarySettingNames, primarySettings, type DecisionInput, type DecisionRefusal, type DecisionResult, type Decisions, type WithdrawResult,
   type kernelConfirmRpc, type kernelReloadRpc, type kernelRunRpc, type kernelSettingsRpc, type kernelStartRpc, type KernelState, type kernelStateRpc, type LastRun,
   type PrimarySettings, type SwitchCheck } from "../../shared/kernel-rpc";
 import { savedRecipients, settleKernelMessage, uncertainKernelMessages } from "../kernel-feed";
@@ -106,6 +106,10 @@ function modeOf(connection: KernelV03Connection, swarmId: string) {
   });
 }
 
+/** Why a run ended, for the panel, with the settings that the user has to look at. */
+const failureOf = (error: unknown): Pick<KernelState, "failed" | "failedFields"> => ({ failed: codeOf(error),
+  ...(error instanceof DefinitionRefused && error.fields.length && { failedFields: [...error.fields] }) });
+
 /** Resolve Reset authority before the native handler can acquire the Project lock. */
 export class PrimaryRuntime implements SwitchedSwarms {
   readonly #control?: ControlStore;
@@ -149,7 +153,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
   /** Enrolment keys of runs that the user has just started and that have no entry in `#runs` yet. */
   readonly #launching = new Set<string>();
   /** Why the last attempt of a run did not finish, and how the last run ended, by enrolment key. */
-  readonly #failed = new Map<string, string>();
+  readonly #failed = new Map<string, Pick<KernelState, "failed" | "failedFields">>();
   readonly #last = new Map<string, LastRun>();
   /** What the kernel said last, for the panel, by enrolment key. */
   readonly #seen = new Map<string, PanelRead>();
@@ -263,7 +267,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     const nothing = { reloads: [], decisions: { items: [] } };
     if (!row) return { charge: "paseo", ...common, ...nothing, ...(snapshot.state === "unavailable" && { blocked: "fence_untrusted" }) };
     const { key } = row;
-    const failed = this.#failed.get(key), failure = failed === undefined ? {} : { failed };
+    const failure = this.#failed.get(key) ?? {};
     let fence: FenceStore, record: FenceRecord | undefined;
     try {
       const located = await this.#located(paseo, all => all.find(item => item.key === key));
@@ -443,7 +447,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
     this.#failed.delete(key);
     void work().catch(error => {
       const code = codeOf(error);
-      this.#failed.set(key, code);
+      this.#failed.set(key, failureOf(error));
       this.#logOnce(key, `the run did not finish (${code === "failed" ? String(error).replace(/\s+/g, " ").slice(0, 300)
         // The code alone does not say which settings the user has to look at.
         : error instanceof DefinitionRefused && error.fields.length ? `${code}: ${error.fields.join(", ").slice(0, 300)}` : code})`);
@@ -464,6 +468,23 @@ export class PrimaryRuntime implements SwitchedSwarms {
   /** Carry out one choice for one item, or name the command that approves it. */
   async decide(input: DecisionInput, paseo: Api): Promise<DecisionResult> {
     return primaryActivationEnabled ? this.runDecision(input, paseo) : { state: "unavailable" };
+  }
+
+  /** Give up the approval that a card asked for. The kernel is not needed for this. */
+  async withdraw(input: DecisionInput, paseo: Api): Promise<WithdrawResult> {
+    return primaryActivationEnabled ? this.runWithdrawal(input, paseo) : { state: "unavailable" };
+  }
+
+  private async runWithdrawal(input: DecisionInput, paseo: Api): Promise<WithdrawResult> {
+    try {
+      const located = await this.#decisionRow(input.workspaceId, paseo);
+      if (!located || !this.paths) return { state: "kept" };
+      const maker = this.#decisions ??= new DecisionMaker(new ApprovalStore(this.paths));
+      return { state: await maker.withdraw(located.fence, input) ? "withdrawn" : "kept" };
+    } catch (error) {
+      this.#logOnce(input.workspaceId, `the approval was not withdrawn (${String(error).replace(/\s+/g, " ").slice(0, 300)})`);
+      return { state: "kept" };
+    }
   }
 
   /** Why a decision was refused. A reason that the panel has no text for is logged, and reads as a failure, never as a missing kernel. */
@@ -862,7 +883,13 @@ export class PrimaryRuntime implements SwitchedSwarms {
       this.#refused.delete(name);
     } catch (error) {
       const reason = error instanceof PrimaryUnavailable || error instanceof EffectsBlocked ? error.reason : String(error);
-      if (this.#refused.get(name) !== reason) this.#logStop(fence, error);
+      // The records were not readable just now. Without a saved click there is no Stop All to speak of.
+      const saved = await this.#clicks(fence).read().then(click => !!click, () => undefined);
+      if (saved === false) return void this.#refused.delete(name);
+      if (this.#refused.get(name) !== reason) {
+        if (saved) this.#logStop(fence, error);
+        else this.log(`Swarm ${fence.scope.swarmId}: whether a Stop All is saved cannot be read (${reason.replace(/\s+/g, " ").slice(0, 300)})`);
+      }
       this.#refused.set(name, reason);
     }
   }
@@ -1193,7 +1220,7 @@ export class PrimaryRuntime implements SwitchedSwarms {
       this.#nextStart = 0;
       return result;
     } catch (error) {
-      if (continues && !this.#stopped) this.#failed.set(key, codeOf(error));
+      if (continues && !this.#stopped) this.#failed.set(key, failureOf(error));
       throw error;
     } finally {
       this.#runs.delete(key);

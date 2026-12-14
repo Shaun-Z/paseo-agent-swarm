@@ -4,9 +4,10 @@ import { useRpc, useSettings, useTranslation, type PluginWorkspacePanelProps } f
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { useQuery } from "@tanstack/react-query";
-import { behaviourDifferences, kernelCheckRpc, kernelDecideRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, primarySettingNames, primarySettings,
+import { behaviourDifferences, kernelCheckRpc, kernelDecideRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, kernelWithdrawRpc, primarySettingNames, primarySettings,
   sessionGroups, type DecisionChoice, type DecisionItem, type DecisionResult, type KernelState, type PrimarySettings, type SettingProblem, type SwitchCheck, type SwitchReason, type WaitingReload } from "../shared/kernel-rpc";
 import { en } from "../shared/messages";
+import { CommandBox } from "./CommandBox";
 import { messages } from "./i18n";
 import { panelView, reasonText, reasonValues, resultText, type PanelButton } from "./kernel-texts";
 import { Button, styles, type Styles } from "./ui";
@@ -59,22 +60,22 @@ function KernelWorkspacePanel({ workspaceId, theme, navigation, openShadow }: Pl
   </ScrollView>;
 }
 
-function Reason({ code, reason, s, result }: { code: string; reason?: SwitchReason; s: Styles; result?: "kernel" | "native" }) {
+function Reason({ code, reason, fields, s, result }: { code: string; reason?: SwitchReason; fields?: readonly string[]; s: Styles; result?: "kernel" | "native" }) {
   const { t } = useTexts();
-  const text = result ? resultText(code, result, reasons) : reasonText(code, reasons, !!reason);
+  const text = result ? resultText(code, result, reasons) : reasonText(code, reasons, !!reason || !!fields?.length);
   const limits = reason?.limits?.map(({ setting, value, limit }) => {
     const name = setting === "generated" || setting === "depth" || setting === "others" ? t(`kernelPanel.limit.${setting}`) : t("kernelPanel.limit.spawn", { name: setting });
     return `${name}: ${value} > ${limit}`;
   }).join(", ") ?? "";
   const role = reason?.role ? t(`kernelPanel.role.${reason.role}`) : `${t("kernelPanel.role.operator")} / ${t("kernelPanel.role.driver")}`;
   return <View>
-    <Text style={s.text}>{t(`kernelPanel.reason.${text}`, { ...reasonValues(reason ?? {}), limits, role })}</Text>
+    <Text style={s.text}>{t(`kernelPanel.reason.${text}`, { ...reasonValues(reason ?? {}), fields: fields?.join(", ") ?? "", limits, role })}</Text>
     <Text selectable style={s.muted}>{t("kernelPanel.code", { code })}</Text>
   </View>;
 }
 
-function Ask({ title, children, confirm, onConfirm, onBack, busy, s }: {
-  title: string; children?: ReactNode; confirm: string; onConfirm(): void; onBack(): void; busy: boolean; s: Styles;
+function Ask({ title, children, confirm, onConfirm, onCancel, busy, s }: {
+  title: string; children?: ReactNode; confirm: string; onConfirm(): void; onCancel(): void; busy: boolean; s: Styles;
 }) {
   const { t } = useTexts();
   return <View style={s.card}>
@@ -82,7 +83,7 @@ function Ask({ title, children, confirm, onConfirm, onBack, busy, s }: {
     {children}
     <View style={s.row}>
       <Button s={s} label={confirm} disabled={busy} onPress={onConfirm} />
-      <Button s={s} secondary label={t("kernelPanel.button.back")} disabled={busy} onPress={onBack} />
+      <Button s={s} secondary label={t("kernelPanel.button.cancel")} disabled={busy} onPress={onCancel} />
     </View>
   </View>;
 }
@@ -131,6 +132,8 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
     paths: () => setEditing(!editing),
   };
   const hint = (button: PanelButton) => t(`kernelPanel.hint.${button === "cancel" && run?.to === "native" ? "cancelHandback" : button === "finishSwitch" ? "continue" : button}`);
+  // A dialog below can have its own “Cancel”.
+  const label = (button: PanelButton) => t(`kernelPanel.button.${button !== "cancel" ? button : run?.to === "native" ? "cancelHandback" : "cancelSwitch"}`);
   const offered = ([...view.primary ? [view.primary] : [], ...view.secondary])
     // A Swarm without its Workspace can only go back.
     .filter(button => openShadow || (button !== "shadow" && (button !== "switch" || !gone)));
@@ -146,36 +149,36 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
       {run?.running && run.since !== undefined && <Text style={s.muted}>{t("kernelPanel.facts.since", { time: time(run.since) })}</Text>}
       {run?.running && run.step === "approving" && run.command && <>
         <Text style={s.text}>{t("kernelPanel.hint.approve")}</Text>
-        <Text selectable style={s.text}>{run.command}</Text>
+        <CommandBox command={run.command} s={s} />
         {run.until !== undefined && <Text style={s.muted}>{t("kernelPanel.facts.until", { time: time(run.until) })}</Text>}
       </>}
       {run?.running && run.step === "reading" && run.command && <Text style={s.muted}>{t("kernelPanel.facts.command", { command: run.command })}</Text>}
       {blocked && <Reason code={blocked} s={s} />}
       {!supported && <Reason code="unsupported_platform" s={s} />}
       {refusal && <Reason code={refusal} s={s} />}
-      {trouble && <Reason code={trouble} s={s} />}
+      {trouble && <Reason code={trouble} fields={state.failedFields} s={s} />}
       {asksCheck && check.isError && <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.readError")}</Text>}
       {found?.reasons.map(reason => <Reason key={`${reason.reason}:${reason.role ?? ""}`} code={reason.reason} reason={reason} s={s} />)}
       {answer === "changed" ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t("kernelPanel.ask.changed")}</Text>
         : answer === "error" ? <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.answer.error")}</Text>
           : answer && <Reason code={answer.refused} s={s} />}
       {!asking && offered.map((button, index) => <View key={button} style={{ gap: 2, alignItems: "flex-start" }}>
-        <Button s={s} label={t(`kernelPanel.button.${button}`)} disabled={busy || (button === "check" && check.isFetching)} onPress={press[button]}
+        <Button s={s} label={label(button)} disabled={busy || (button === "check" && check.isFetching)} onPress={press[button]}
           secondary={index > 0 || !view.primary} />
         <Text style={s.muted}>{hint(button)}</Text>
       </View>)}
     </View>
     {asking === "switch" && found && <AskSwitch found={found} s={s} busy={busy} endBackgroundWork={endBackgroundWork} onEndBackgroundWork={setEndBackgroundWork}
-      onBack={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "kernel", workspaceId, digest: found.digest, confirmed: [...behaviourDifferences], endBackgroundWork }))} />}
+      onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "kernel", workspaceId, digest: found.digest, confirmed: [...behaviourDifferences], endBackgroundWork }))} />}
     {asking === "handBack" && <Ask title={t("kernelPanel.ask.handBack")} confirm={t("kernelPanel.button.handBack")} busy={busy} s={s}
-      onBack={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "native", workspaceId }))}>
+      onCancel={() => setAsking(undefined)} onConfirm={() => ask(() => start({ to: "native", workspaceId }))}>
       <Text style={s.text}>{t("kernelPanel.ask.handBackText")}</Text>
     </Ask>}
     {commands && <View style={s.card}>
       <Text accessibilityRole="header" style={s.title}>{t("kernelPanel.offline.title")}</Text>
       {(["status", "prepare", "downgrade"] as const).map(step => <View key={step} style={{ gap: 4 }}>
         <Text style={s.text}>{t(`kernelPanel.offline.${step}`)}</Text>
-        <Text selectable style={s.muted}>{commands[step]}</Text>
+        <CommandBox command={commands[step]} s={s} />
       </View>)}
       <Text style={s.text}>{t("kernelPanel.offline.finish")}</Text>
       <Text style={s.muted}>{t("kernelPanel.offline.again")}</Text>
@@ -200,7 +203,7 @@ function SwarmKernel({ state, workspaceId, s, colors, openShadow, gone, onOpenAg
 }
 
 function AskSwitch({ found, endBackgroundWork, onEndBackgroundWork, s, ...ask }: {
-  found: Ready; endBackgroundWork: boolean; onEndBackgroundWork(value: boolean): void; s: Styles; busy: boolean; onConfirm(): void; onBack(): void;
+  found: Ready; endBackgroundWork: boolean; onEndBackgroundWork(value: boolean): void; s: Styles; busy: boolean; onConfirm(): void; onCancel(): void;
 }) {
   const { t } = useTexts();
   const unknown = found.sessions.filter(session => session.backgroundWork === undefined);
@@ -361,18 +364,20 @@ function Decision({ item, workspaceId, s, colors, onOpenAgent, refresh, onResult
   item: DecisionItem; workspaceId: string; s: Styles; colors: PluginWorkspacePanelProps["theme"]["colors"]; onOpenAgent: OpenAgent; refresh(): void; onResult(result: "decided" | "changed" | undefined): void;
 }) {
   const { t } = useTexts();
-  const decide = useRpc(kernelDecideRpc);
+  const decide = useRpc(kernelDecideRpc), withdraw = useRpc(kernelWithdrawRpc);
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   // The same continuation repeats the same request, so a click after a lost answer never asks for something new.
   const [open, setOpen] = useState<{ choice: DecisionChoice; state: string; continuation: string }>();
   const [answer, setAnswer] = useState<DecisionResult | "error">();
+  const [kept, setKept] = useState(false);
   const candidates = item.kind === "session" ? item.candidates : [];
   const choose = (choice: DecisionChoice) => {
     const request = open?.choice === choice && open.state === item.state ? open : { choice, state: item.state, continuation: newContinuation() };
     setOpen(request);
     setBusy(true);
     setAsking(false);
+    setKept(false);
     onResult(undefined);
     void decide({ workspaceId, id: item.id, ...request }).then(result => {
       setAnswer(result);
@@ -380,6 +385,15 @@ function Decision({ item, workspaceId, s, colors, onOpenAgent, refresh, onResult
       // Only an open approval and an unknown result go on with the same request.
       if (result.state !== "approval" && result.state !== "unanswered") setOpen(undefined);
     }, () => setAnswer("error")).finally(() => { setBusy(false); refresh(); });
+  };
+  /** The card closes in every case, so a later choice always asks for a new approval. Without a clear answer, the old command may still run. */
+  const giveUp = (request: NonNullable<typeof open>) => {
+    setBusy(true);
+    void withdraw({ workspaceId, id: item.id, ...request }).then(result => setKept(result.state !== "withdrawn"), () => setKept(true)).finally(() => {
+      setOpen(undefined);
+      setAnswer(undefined);
+      setBusy(false);
+    });
   };
   const hint = (choice: DecisionChoice) => choice === "leave" ? item.agentId ? t("kernelPanel.choiceHint.leave", { session: item.memberId ?? item.agentId }) : t("kernelPanel.choiceHint.leaveUnknown")
     : t(`kernelPanel.choiceHint.${choice}`);
@@ -398,21 +412,22 @@ function Decision({ item, workspaceId, s, colors, onOpenAgent, refresh, onResult
     {approval && open && <View style={{ gap: 4 }}>
       <Text style={s.text}>{t("kernelPanel.decide.approve", { button: t("kernelPanel.button.approved") })}</Text>
       {approval.passphrase && <Text style={s.text}>{t("kernelPanel.decide.passphrase")}</Text>}
-      <Text selectable style={s.text}>{approval.command}</Text>
+      <CommandBox command={approval.command} s={s} />
       <Text style={s.muted}>{t("kernelPanel.facts.until", { time: time(approval.expiresAt) })}</Text>
       <View style={s.row}>
         <Button s={s} label={t("kernelPanel.button.approved")} disabled={busy} onPress={() => choose(open.choice)} />
-        <Button s={s} secondary label={t("kernelPanel.button.back")} disabled={busy} onPress={() => { setOpen(undefined); setAnswer(undefined); }} />
+        <Button s={s} secondary label={t("kernelPanel.button.cancel")} disabled={busy} onPress={() => giveUp(open)} />
       </View>
     </View>}
+    {kept && <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t("kernelPanel.answer.kept")}</Text>}
     {answer === "error" ? <Text accessibilityRole="alert" style={s.danger}>{t("kernelPanel.answer.error")}</Text>
       : answer?.state === "unanswered" || answer?.state === "approval_ended" ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t(`kernelPanel.answer.${answer.state}`)}</Text>
         : answer?.state === "refused" && <>
           <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t("kernelPanel.answer.refused")}</Text>
           <Reason code={answer.reason} s={s} />
-          {answer.command && <Text selectable style={s.text}>{answer.command}</Text>}
+          {answer.command && <CommandBox command={answer.command} s={s} />}
         </>}
-    {asking ? <Ask title={t("kernelPanel.decide.askTwice")} confirm={label("send_again")} busy={busy} s={s} onConfirm={() => choose("send_again")} onBack={() => setAsking(false)}>
+    {asking ? <Ask title={t("kernelPanel.decide.askTwice")} confirm={label("send_again")} busy={busy} s={s} onConfirm={() => choose("send_again")} onCancel={() => setAsking(false)}>
       {item.kind === "message" && <Text style={s.text}>{t(`kernelPanel.fact.${item.known}`)}</Text>}
     </Ask> : !approval && item.choices.map(choice => <View key={choice} style={{ gap: 2, alignItems: "flex-start" }}>
       <Button s={s} secondary label={label(choice)} disabled={busy} onPress={() => choice === "send_again" ? setAsking(true) : choose(choice)} />
@@ -448,7 +463,7 @@ function ReloadList({ reloads, workspaceId, s, onOpenAgent, refresh }: { reloads
     {reloads.map(item => <View key={item.agentId} style={s.card}>
       <SessionLink member={item.memberId} agentId={item.agentId} s={s} onOpenAgent={onOpenAgent} />
       <Text style={s.muted}>{cause(item)}</Text>
-      {asking?.agentId === item.agentId ? <Ask busy={busy} s={s} onBack={() => setAsking(undefined)} onConfirm={() => request(asking)}
+      {asking?.agentId === item.agentId ? <Ask busy={busy} s={s} onCancel={() => setAsking(undefined)} onConfirm={() => request(asking)}
         title={asking.cause === "background_commands" ? t("kernelPanel.reload.askEnd", { member: asking.memberId }) : t("kernelPanel.reload.askUnclear", { member: asking.memberId, numbers: numbers(asking.others ?? []) })}
         confirm={t(asking.cause === "background_commands" ? "kernelPanel.reload.end" : "kernelPanel.reload.now")} />
         : allowed(item) && <>

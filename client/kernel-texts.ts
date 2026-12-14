@@ -34,6 +34,8 @@ export function reasonText(code: string, reasons: Texts["reason"], detailed = fa
   const text = Object.hasOwn(texts, code) ? texts[code]! : Object.hasOwn(reasons, code) ? code as ReasonText : "failed";
   // Only the check names the folder.
   if (text === "kernel_home_changed" && !detailed) return "kernel_home_other";
+  // The settings to look at are the point of this text.
+  if (text === "definition_copy_missing" && !detailed) return "failed";
   return named.has(text) && !detailed ? "changed_after_check" : text;
 }
 

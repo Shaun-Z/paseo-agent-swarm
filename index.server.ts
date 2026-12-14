@@ -28,7 +28,7 @@ import { shadowRuntime, startShadowRuntime } from "./server/shadow/runtime";
 import { PrimaryRuntime, primarySettings } from "./server/primary/runtime";
 import { reportCalls } from "./server/primary/called";
 import { paseoEnrolmentPorts } from "./server/primary/enrolment-ports";
-import { kernelCheckRpc, kernelConfirmRpc, kernelDecideRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc } from "./shared/kernel-rpc";
+import { kernelCheckRpc, kernelConfirmRpc, kernelDecideRpc, kernelReloadRpc, kernelRunRpc, kernelSettingsRpc, kernelStartRpc, kernelStateRpc, kernelWithdrawRpc } from "./shared/kernel-rpc";
 import { cancelShadowApproval, confirmComparison, consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "./server/shadow/operator";
 import { shadowCancelRpc, shadowConsumeRpc, shadowDiagnosticsRpc, shadowPrepareRpc, shadowStagesRpc, shadowStateRpc } from "./shared/shadow-rpc";
 import { researchConcurrencySetRpc, researchApplyRpc, researchBrowseHostRpc, researchDismissHintRpc, researchExportRpc, researchFeedRpc, researchLoadRpc, researchPromptFilesRpc, researchReadRpc, researchResetRpc, teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "./shared/research-rpc";
@@ -58,6 +58,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(kernelRunRpc, (input, { paseo }) => primary.run(input, paseo));
   server.handle(kernelReloadRpc, (input, { paseo }) => primary.reload(input, paseo));
   server.handle(kernelDecideRpc, (input, { paseo }) => primary.decide(input, paseo));
+  server.handle(kernelWithdrawRpc, (input, { paseo }) => primary.withdraw(input, paseo));
   server.handle(kernelConfirmRpc, (input, context) => primary.confirmComparison(() => confirmComparison(input, context)));
   server.handle(researchDraftContextRpc, swarmDraftContext);
   server.handle(researchDraftStartRpc, startSwarmDraft);

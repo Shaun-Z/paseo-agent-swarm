@@ -3,7 +3,7 @@ import { readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { shellQuote } from "./kernel-approval";
 import type { ShadowPaths } from "./paths";
-import { privateDirectory, privateRead, privateWrite } from "./private-files";
+import { privateDirectory, privateRead, privateWrite, removed } from "./private-files";
 
 const MAX_PENDING = 64;
 const MAX_SPENT = 1_000;
@@ -47,6 +47,12 @@ export class ApprovalStore<T> {
   async given(operationId: string) {
     const action = this.#pending.get(operationId);
     return !!action && await privateRead(join(this.paths.approvals, `${operationId}.json`), 4096).catch(() => "") === `${action.receipt}\n`;
+  }
+
+  /** Give up an action before it was used. Whatever its command writes is worth nothing afterwards. False if its file may still be there. */
+  async withdraw(operationId: string) {
+    this.#pending.delete(operationId);
+    return removed(join(this.paths.approvals, `${operationId}.json`));
   }
 
   async consume(operationId: string, continuation: string, installation: string, indexRevision: number) {

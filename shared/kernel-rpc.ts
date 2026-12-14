@@ -212,6 +212,8 @@ const kernelState = z.strictObject({
   run: openRun.optional(),
   /** Why the last attempt in this process did not finish. */
   failed: code.optional(),
+  /** The settings of the definition that `failed` is about. */
+  failedFields: z.array(z.string()).optional(),
   /** Only while the kernel is in charge. Without an answer, the last known values. */
   kernel: z.strictObject({
     answers: z.boolean(), confirmedAt: z.number().optional(), waiting: z.number().optional(), uncertain: z.number().optional(),
@@ -277,5 +279,14 @@ export const kernelDecideRpc = defineRpc({ name: "kernel.decide",
     z.strictObject({ state: z.literal("unanswered") }),
     z.strictObject({ state: z.literal("refused"), reason: z.enum(decisionRefusals), /** For the user's terminal. */ command: z.string().optional() }),
   ]) });
+/**
+ * Give up an approval that was asked for with the same values. It decides nothing. `kept` means that nothing is remembered for
+ * these values, for example after a restart, or that a file may still be there. The command may still run then.
+ */
+export const kernelWithdrawRpc = defineRpc({ name: "kernel.withdraw",
+  input: kernelDecideRpc.input,
+  output: z.strictObject({ state: z.enum(["unavailable", "withdrawn", "kept"]) }) });
+export type WithdrawResult = z.infer<(typeof kernelWithdrawRpc)["output"]>;
+
 export type DecisionInput = z.infer<(typeof kernelDecideRpc)["input"]>;
 export type DecisionResult = z.infer<(typeof kernelDecideRpc)["output"]>;

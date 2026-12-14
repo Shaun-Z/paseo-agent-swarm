@@ -33,6 +33,14 @@ describe.skipIf(process.platform !== "linux")("host-local Operator approvals", (
     return path;
   }
 
+  it("uses no approval that was given up, even if its command runs afterwards", async () => {
+    const pending = prepare();
+    expect(await approvals.withdraw(pending.operationId)).toBe(true);
+    await approve(pending);
+    expect(await approvals.given(pending.operationId)).toBe(false);
+    await expect(approvals.consume(pending.operationId, secret, installation, 4)).rejects.toThrow("invalid or expired");
+  });
+
   it("treats direct generic RPC inputs as untrusted even with claimed human origin", async () => {
     const pending = prepare();
     expect(pending.command).not.toContain(secret);

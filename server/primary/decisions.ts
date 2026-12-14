@@ -313,6 +313,26 @@ export class DecisionMaker {
     if (asked && "request" in asked) await asked.approval?.discard();
   }
 
+  /**
+   * The user gave the approval up. This decides nothing and asks no kernel. It touches only what this process remembers for this
+   * Swarm and this very input, because a request file does not always say which Swarm asked. False if nothing is remembered, for
+   * example after a restart, or if a file may still be there. The approval is of no use here either way, and the file expires.
+   */
+  withdraw(fence: FenceStore, input: DecisionInput): Promise<boolean> {
+    const run = this.#tail.then(() => this.#withdraw(fence, input));
+    this.#tail = run.catch(() => {});
+    return run;
+  }
+
+  async #withdraw(fence: FenceStore, input: DecisionInput) {
+    const slot = JSON.stringify([fence.directory, input.id]), asked = this.#asked.get(slot);
+    if (!asked || !same(asked, input)) return false;
+    // This request was sent, and the kernel may have carried it out. The window that sent it can still repeat the same operation.
+    if ("request" in asked && !asked.approval) return false;
+    this.#asked.delete(slot);
+    return "receipt" in asked ? this.markers.withdraw(asked.receipt.operationId) : asked.approval!.discard();
+  }
+
   async #resolve(place: DecisionPlace, connection: KernelV03Connection, slot: string, item: DecisionItem,
     { state, choice, continuation }: DecisionInput): Promise<DecisionResult> {
     let asked = this.#asked.get(slot);

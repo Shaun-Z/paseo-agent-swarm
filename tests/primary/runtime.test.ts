@@ -559,8 +559,18 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       status: "may_have_run", journalId, swarmId, workerGeneration: 1, driverEpoch: 1, modeRevision: 1, startedAt: 1_000, process: { ...await processIdentity(), boot: randomUUID() } }), { mode: 0o600 });
     const { items } = await list();
     expect(items).toMatchObject([{ kind: "earlier", action: "message", agentId: "agent-a", choices: ["record_unknown"] }]);
+    const input = { workspaceId: "wks", id: items[0]!.id, state: items[0]!.state, choice: "record_unknown", continuation: hash("window") } as const;
+    const given = await decide(items[0]!);
+    // Giving up needs no kernel, but the Swarm has to be this host's.
+    expect(await route.withdraw(input, x.paseo)).toEqual({ state: "unavailable" });
+    expect(await route["runWithdrawal"]({ ...input, workspaceId: "wks_other" }, x.paseo)).toEqual({ state: "kept" });
+    expect(await decide(items[0]!)).toEqual(given);
+    const asking = x.request.mock.calls.length;
+    expect(await route["runWithdrawal"](input, x.paseo)).toEqual({ state: "withdrawn" });
+    expect(x.request).toHaveBeenCalledTimes(asking);
     const asked = await decide(items[0]!);
     expect(asked).toMatchObject({ state: "approval", passphrase: false });
+    expect(asked).not.toEqual(given);
 
     // A run of this process may still settle it.
     let end = () => {};
@@ -649,6 +659,36 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await restarted["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, work);
       expect(work).toHaveBeenCalledOnce();
       expect(x.nativeStop).toHaveBeenCalledTimes(calls);
+    });
+
+    it("speaks of a saved Stop All only if there is one, and says so if nobody can tell", async () => {
+      const x = await openSwitch();
+      await x.first["runTransition"]("cutover", { workspaceId: "wks" }, x.paseo, (planner, connection) => planner.cancel(connection, 1));
+      const stopLines = () => x.lines.filter(line => line.includes("Stop All"));
+      const route = x.route(), read = vi.spyOn(StopClicks.prototype, "read"), clock = vi.spyOn(Date, "now"), real = Date.now();
+      let passed = 0;
+      const wake = async () => {
+        const before = read.mock.calls.length;
+        clock.mockReturnValue(real + (passed += 60_000));
+        await route["serveSwitched"](x.paseo);
+        // The look after the failed one decides what is said.
+        await until(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(before + 2));
+        await new Promise(resolve => setTimeout(resolve, 50));
+      };
+      try {
+        // As in the drill: one look failed while another part of the plugin wrote the records, and nothing was saved.
+        read.mockRejectedValueOnce(new EffectsBlocked("fence_untrusted"));
+        await wake();
+        expect(stopLines()).toEqual([]);
+
+        read.mockRejectedValue(new Error("EACCES: fixture"));
+        await wake();
+        await wake();
+        expect(stopLines()).toEqual([expect.stringContaining("whether a Stop All is saved cannot be read (Error: EACCES: fixture)")]);
+      } finally {
+        read.mockRestore();
+        clock.mockRestore();
+      }
     });
 
     it("finds the click again when the kernel home comes back, and refuses no spawn without it", async () => {
@@ -795,12 +835,13 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await until(async () => expect(await x.read()).toMatchObject({ last: { state: "cancelled", reason: "cancelled", to: "kernel" } }));
     });
 
-    it("names the settings that a hand-back could not write in the log", async () => {
+    it("names the settings that a hand-back could not write, in the panel and in the log", async () => {
       const x = await panel();
       vi.spyOn(x.route as unknown as { serveSwitched(): Promise<void> }, "serveSwitched").mockResolvedValue();
       run.mockRejectedValueOnce(new DefinitionRefused("definition_copy_missing", "/swarm.yaml", ["roles.one", "roles.two"]));
       await x.start();
-      await until(async () => expect(await x.read()).toMatchObject({ failed: "definition_copy_missing" }));
+      await until(async () => expect(await x.read()).toMatchObject({ failed: "definition_copy_missing", failedFields: ["roles.one", "roles.two"] }));
+      expect(kernelStateRpc.output.safeParse({ available: true, ...await x.read() }).success).toBe(true);
       expect(x.lines).toContainEqual(expect.stringContaining("the run did not finish (definition_copy_missing: roles.one, roles.two)"));
     });
 
