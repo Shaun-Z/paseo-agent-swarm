@@ -21,14 +21,14 @@ import { projectOf, projectTeamWorkspaces, resolveProjectTeam, teamFileErrors } 
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { outageView } from "../shared/member-outage";
 import { allHeld, openOutages, outageGate, recordTurn, waitingText } from "./member-outage";
-import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "./generated-layer";
+import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedHash, promotedSession } from "./generated-layer";
 
 import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, holdExpiry, isWaiting, openMessageOutbox, outboxLock, providerCounts, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { keepSavedSessions, readKernelFeed } from "./kernel-feed";
 import { kernelSide, sendThroughKernel } from "./kernel-messages";
 import { assertNoPendingMigration } from "./migration-guard";
-import type { SwitchedSwarms } from "./primary/switched";
+import type { ExpiredMessage, SwitchedSwarms } from "./primary/switched";
 import { assertNativeOwned, nativeFence } from "./shadow/native-guard";
 import { serializeTeamConfig } from "./team-config";
 import { nativeOutcome, observedDefinitionChange, shadowRuntime } from "./shadow/runtime";
@@ -49,12 +49,15 @@ const ToolInputSchema = z.object({
 // A persisted "delivered" marker records Paseo's acceptance. Accepted and pending records can be cited.
 type DeliveryStatus = "delivered" | "failed";
 const deliveryKey = (seq: number, deliveryId: string) => JSON.stringify([seq, deliveryId]);
+/** A native message belongs to the session that sent it. The kernel names only the member, so any later session of it gets the note. */
 const ExpiryNoticeSchema = z.object({
-  seq: z.number().int().positive(), deliveryId: z.string(), senderAgentId: z.string(),
+  seq: z.number().int().positive(), deliveryId: z.string(), senderAgentId: z.string().optional(), senderMemberId: z.string().optional(),
   recipient: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/), minutes: z.number().int().positive().optional(),
   switched: z.boolean().optional(),
 });
 type ExpiryNotice = z.infer<typeof ExpiryNoticeSchema>;
+
+const feedLock = ({ root, teamId }: Pick<QueueScope, "root" | "teamId">) => `${root}:${teamId}:feed`;
 
 function appendLedger(root: string, rel: string, entry: object, leadingNewline = false) {
   return appendFile(join(root, rel), `${leadingNewline ? "\n" : ""}${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
@@ -69,6 +72,8 @@ async function readLedger(root: string, rel: string) {
   const records = new Map<number, { message: StructuredFeedMessage; pending: boolean }>();
   const outcomes = new Map<string, DeliveryStatus>();
   const expiryNotices = new Map<string, ExpiryNotice>();
+  /** The user knows of these messages of the kernel. The plugin's own outbox keeps this for its messages. */
+  const told = new Set<string>();
   const noted = new Set<string>();
   let maxSeq = 0;
   let maybeLost = 0;
@@ -87,6 +92,7 @@ async function readLedger(root: string, rel: string) {
     if ("deliveryId" in entry && typeof entry.deliveryId === "string") {
       const key = deliveryKey(seq, entry.deliveryId);
       if (status === "expiry-noted") { noted.add(key); continue; }
+      if (status === "expiry-told") { told.add(key); continue; }
       if (status === "queue-expired") {
         const notice = ExpiryNoticeSchema.safeParse(entry);
         if (notice.success) expiryNotices.set(key, notice.data);
@@ -110,7 +116,7 @@ async function readLedger(root: string, rel: string) {
     references.set(seq, { message, status });
     if (status === "delivered") messages.push(message);
   }
-  return { messages, references, maxSeq, maybeLost, expiryNotices, noted, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
+  return { messages, references, maxSeq, maybeLost, expiryNotices, noted, told, needsNewline: raw.length > 0 && !raw.endsWith("\n") };
 }
 
 export async function readFeedLedger(projectRoot: string, teamId: string): Promise<StructuredFeedMessage[]> {
@@ -292,7 +298,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         return { isError: true, text: `Could not read the Project checkout: ${String(error)}` };
       }
       const acquireOutboxLock = Symbol("Provider queue requires outbox lock");
-      const prepare = (outboxLocked: boolean) => exclusive(`${root}:${params.teamId}:feed`, async () => {
+      const prepare = (outboxLocked: boolean) => exclusive(feedLock({ root, teamId: params.teamId }), async () => {
         const resolution = await projectTeamWorkspaces({ id: params.projectId, name: params.projectName, root }, params.paseo);
         const { own, errors } = resolveProjectTeam(resolution.listing, params.teamId, params.teamFile);
         if (errors.length) {
@@ -329,10 +335,16 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         if (swarm) {
           // The kernel keeps the order and the numbers, so this needs none of the native locks.
           attributed = true;
-          return { drain: () => sendThroughKernel(swarm, { senderMemberId: params.senderMemberId, senderAgentId: params.senderAgentId,
+          return { drain: async () => {
+            const sent = await sendThroughKernel(swarm, { senderMemberId: params.senderMemberId, senderAgentId: params.senderAgentId,
             toMemberId: input.toMemberId, thread_id: input.threadId, ...(input.threadTitle && { thread_title: input.threadTitle }),
             summary: input.summary, body: input.body, ...(input.tag && { tag: input.tag }),
-            ...(input.replyTo && { replyToSeq: Number(input.replyTo.slice(1)) }) }) };
+            ...(input.replyTo && { replyToSeq: Number(input.replyTo.slice(1)) }) });
+            if ("isError" in sent) return sent;
+            const notice = await exclusive(feedLock({ root, teamId: params.teamId }), async () => takeExpiryNotices(root,
+              teamFeedFile(params.teamId, await resolveTeamStorageRoot(root, params.teamId)), params)).catch(() => "");
+            return { ...sent, text: sent.text + notice };
+          } };
         }
 
         const scope = { ...params, root };
@@ -454,8 +466,8 @@ export function createTeamSendMessageTool(params: MessengerScope) {
               const deliveryStatus = state === "delivered" ? "accepted" : state;
               const outage = deliveryStatus === "queued" ? (await openOutages(scope)).find(input.toMemberId) : undefined;
               const { reason: _reason, forMs: _since, ...availability } = outage ? outageView(outage, Date.now()) : {};
-              const notice = await exclusive(`${root}:${params.teamId}:feed`,
-                () => takeExpiryNotices(root, rel, params.senderAgentId, item.message.seq)).catch(() => "");
+              const notice = await exclusive(feedLock({ root, teamId: params.teamId }),
+                () => takeExpiryNotices(root, rel, params, item.message.seq)).catch(() => "");
               observe?.("outcome", state === "delivered" ? "handed_off" : state,
                 { ...lineage, ledger_marker: "not_applicable" });
               return {
@@ -514,7 +526,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           console.warn(`Could not confirm delivery for swarm ${params.teamId} message #${seq}: ${String(error)}`);
         }
 
-        const notice = await takeExpiryNotices(root, rel, params.senderAgentId, undefined, ledger).catch(() => "");
+        const notice = await takeExpiryNotices(root, rel, params, undefined, ledger).catch(() => "");
         observe?.("outcome", "handed_off", { ...lineage, ledger_marker: warning ? "failed" : "written" });
         return {
           text: acceptedText + warning + notice + busyHint + bindingNotice,
@@ -565,7 +577,7 @@ let notify: PluginServerContext["notifications"] | undefined;
 
 /** Run `work` after every send and drain in progress has ended. Callers that need the Project lock take it first. */
 export function withMessagingStopped<T>(scope: QueueScope, work: () => Promise<T>) {
-  return exclusive(outboxLock(scope), () => exclusive(`${scope.root}:${scope.teamId}:feed`, work));
+  return exclusive(outboxLock(scope), () => exclusive(feedLock(scope), work));
 }
 const logQueueError = () => console.warn("Could not reconcile the Swarm message outbox. It will be retried.");
 
@@ -610,16 +622,45 @@ function formatExpiryNotice({ seq, recipient, minutes, switched }: ExpiryNotice)
     : `Your message #${seq} to ${recipient} expired because its session or permissions changed.`;
 }
 
-async function takeExpiryNotices(root: string, rel: string, senderAgentId: string, currentSeq?: number,
+/** The caller has checked that this session is this member now. */
+async function takeExpiryNotices(root: string, rel: string, sender: Pick<MessengerScope, "senderMemberId" | "senderAgentId">, currentSeq?: number,
   ledger?: Awaited<ReturnType<typeof readLedger>>) {
   const { expiryNotices, noted } = ledger ?? await readLedger(root, rel);
   const notices: string[] = [];
   for (const [key, notice] of expiryNotices) {
-    if (noted.has(key) || notice.senderAgentId !== senderAgentId) continue;
+    const own = notice.senderMemberId === undefined ? notice.senderAgentId === sender.senderAgentId : notice.senderMemberId === sender.senderMemberId;
+    if (noted.has(key) || !own) continue;
     await appendLedger(root, rel, { seq: notice.seq, deliveryId: notice.deliveryId, status: "expiry-noted" });
     if (notice.seq !== currentSeq) notices.push(formatExpiryNotice(notice));
   }
   return notices.length ? ` Note: ${notices.join(" ")}` : "";
+}
+
+/**
+ * Messages that expired in the kernel: a line for the sender's next answer, and one notice for the user. Both are in the ledger, so a
+ * restart repeats neither, and a sender that has not seen its line before a hand-back still gets it. False: the user's notice has to wait.
+ */
+export async function noteKernelExpiry(scope: QueueScope, expired: readonly ExpiredMessage[]) {
+  return exclusive(feedLock(scope), async () => {
+    const rel = teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId));
+    const ledger = await readLedger(scope.root, rel);
+    let { needsNewline } = ledger;
+    const write = async (entry: object) => { await appendLedger(scope.root, rel, entry, needsNewline); needsNewline = false; };
+    const keyOf = ({ seq, deliveryId }: ExpiredMessage) => deliveryKey(seq, deliveryId);
+    for (const { openAgentId: _now, ...message } of expired) if (!ledger.expiryNotices.has(keyOf(message))) await write({ ...message, status: "queue-expired" });
+    const untold = expired.filter(message => !ledger.told.has(keyOf(message)));
+    if (!untold.length) return true;
+    if (!notify) return false;
+    const shown = untold.slice(0, 5).map(({ seq, recipient }) => `#${seq} to ${recipient.slice(0, 60)}`).join(", ");
+    const sender = untold.find(message => message.openAgentId)?.openAgentId;
+    const { status } = await notify.send({ key: `${generatedHash(untold.map(message => message.deliveryId))}:expired`,
+      ...(untold.length === 1 ? { title: "Swarm message expired", body: formatExpiryNotice(untold[0]!) }
+        : { title: `${untold.length} Swarm messages expired`, body: `They were not delivered: ${shown}${untold.length > 5 ? ` and ${untold.length - 5} more` : ""}.` }),
+      ...(sender && { open: { type: "agent" as const, agentId: sender } }) });
+    if (status === "rate_limited") return false;
+    for (const { seq, deliveryId } of untold) await write({ seq, deliveryId, status: "expiry-told" });
+    return true;
+  });
 }
 
 const needsOutboxWork = (item: QueueItem) => isWaiting(item) || item.reserved || (item.status === "expired" && !item.expiryReported);
@@ -627,7 +668,7 @@ const needsOutboxWork = (item: QueueItem) => isWaiting(item) || item.reserved ||
 async function projectOutboxStatus(scope: QueueScope, outbox: Awaited<ReturnType<typeof openMessageOutbox>>, paseo: Api) {
   const unreported = outbox.items.filter(item => item.status === "expired" && !item.expiryReported);
   if (unreported.length) {
-    await exclusive(`${scope.root}:${scope.teamId}:feed`, async () => {
+    await exclusive(feedLock(scope), async () => {
       const rel = teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId));
       const ledger = await readLedger(scope.root, rel);
       for (const item of unreported) {
@@ -793,7 +834,7 @@ export function closeNativeMessages(scope: QueueScope, paseo: Api, settled: Read
     }
     await outbox.save();
     const closed = outbox.items.map(item => item.message);
-    await exclusive(`${scope.root}:${scope.teamId}:feed`, async () => {
+    await exclusive(feedLock(scope), async () => {
       const rel = teamFeedFile(scope.teamId, await resolveTeamStorageRoot(scope.root, scope.teamId));
       const { references, needsNewline } = await readLedger(scope.root, rel);
       const queued = new Set(outbox.items.map(item => item.message.deliveryId));

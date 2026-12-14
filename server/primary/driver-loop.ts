@@ -2,7 +2,7 @@ import type { KernelClient, KernelV03Connection, KernelV03Params, KernelV03Resul
 import { KernelClientError } from "../kernel-client";
 import { AttachmentManager, CredentialRejected, EffectsBlocked, openAs, type DriverAttachment } from "./attachment";
 import { ContentBundles } from "./content-bundles";
-import { memberRows, type DrainHost } from "./drain";
+import { memberRows, type DrainHost, type Members } from "./drain";
 import type { EffectGate } from "./effect-gate";
 import { recoverEffect, runEffect } from "./effect-step";
 import type { FenceStore } from "./fence-store";
@@ -20,6 +20,8 @@ export type DriverLoopInput = {
   connect(wake: () => void): Promise<{ operator: Client; driver: Client }>;
   /** Work that must not run beside an effect, such as reloading a session. Called when the kernel has nothing to do. */
   maintain?(attachment: DriverAttachment): Promise<unknown>;
+  /** Tell the user and the members what they have to know of the last status. Called after every pass without an effect. */
+  notice?(seen: { members: Members; queued: number }): Promise<unknown>;
   /** One line for each change of state, never for each attempt. */
   log(line: string): void;
   now?: () => number;
@@ -67,6 +69,7 @@ export class DriverLoop {
   #attachment?: DriverAttachment;
   /** Why the last `maintain` failed. Each reason is logged once, until a pass works again. */
   #maintainFailed?: string;
+  #noticeFailed?: string;
   readonly #onAttached = new Set<() => void>();
   readonly #now: () => number;
 
@@ -189,6 +192,18 @@ export class DriverLoop {
     }
   }
 
+  /** A notice that fails is late, and nothing else. */
+  async #notice(seen: { members: Members; queued: number }) {
+    try {
+      await this.input.notice?.(seen);
+      this.#noticeFailed = undefined;
+    } catch (error) {
+      const cause = String(error).replace(/\s+/g, " ").slice(0, 300);
+      if (this.#noticeFailed !== cause) this.input.log(`Swarm ${this.input.fence.scope.swarmId}: notices are late (${cause})`);
+      this.#noticeFailed = cause;
+    }
+  }
+
   /** Wait up to `ms`. A wake ends only a wait that is not a retry delay. */
   async #rest(ms: number, wakeable: boolean) {
     const until = this.#now() + ms;
@@ -271,10 +286,11 @@ export class DriverLoop {
       const { record, providers, intents } = status;
       // Anyone may read the status, so an idle loop would not notice otherwise that another worker has replaced it.
       if (record.driver_epoch !== attachment.driverEpoch) throw new EffectsBlocked("epoch_advanced");
-      const members = attachment.availability ? await memberRows(attachment, status) : [];
+      const members = attachment.availability ? await memberRows(attachment.swarmId, params => attachment.request("swarm.status", params), status) : [];
       // Nothing can be done for a member that cannot work. While the kernel tests one, its messages are work.
       const held = members.reduce((sum, { availability }) => sum + (availability?.state === "unavailable" ? availability.held : 0), 0);
-      const work = { intent: intents.pending > 0, message: providers.reduce((sum, { queued }) => sum + queued, 0) > held };
+      const queued = providers.reduce((sum, row) => sum + row.queued, 0);
+      const work = { intent: intents.pending > 0, message: queued > held };
       for (const kind of ["intent", "message"] as const) if (!work[kind]) delete reasons[kind], kinds[kind].reset();
       const due = (["intent", "message"] as const).filter(kind => work[kind] && this.#now() >= kinds[kind].until);
       let progressed = false;
@@ -310,6 +326,7 @@ export class DriverLoop {
       }
       if (this.#stopping) return;
       await this.#maintain(attachment);
+      await this.#notice({ members, queued });
       // Work without a lease waits for a free provider or a session. Every look at it reads all sessions, so look less often.
       restMs = this.#woken ? firstRetryMs : Math.min(idleMs, work.intent || work.message ? restMs * 2 : idleMs);
       await this.#rest(restMs, true);

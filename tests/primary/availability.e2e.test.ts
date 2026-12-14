@@ -4,10 +4,10 @@ import { readFile, realpath } from "node:fs/promises";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { DriverAttachment } from "../../server/primary/attachment";
 import type { KernelV03Params } from "../../server/kernel-client";
-import { openOutages, recordTurn } from "../../server/member-outage";
-import { exclusive } from "../../server/research-team";
+import { openOutages, recordTurn, registerOutages, releaseMember } from "../../server/member-outage";
+import { exclusive, readResearch } from "../../server/research-team";
 import { outboxLock } from "../../server/provider-queue";
-import { registerConcurrencyHooks } from "../../server/team-messenger";
+import { registerConcurrencyHooks, setTeamConcurrency } from "../../server/team-messenger";
 import { hold } from "../fixtures/async";
 import { workspaceId } from "../shadow/passphrase-fixture";
 import { plugin, skip } from "./plugin-fixture";
@@ -20,8 +20,11 @@ const until = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 3
 });
 
 /** A Swarm under the real kernel. Turns end only where a test says so, and Paseo's hook is called by hand. */
-async function switched() {
-  const x = await plugin();
+async function switched(...prepare: Parameters<typeof plugin>) {
+  const notices: string[] = [];
+  const notifications = { send: async ({ title, body }: { title: string; body: string }) => { notices.push(`${title}: ${body}`); return { status: "sent" }; } };
+  for (const stop of [registerOutages({ notifications } as never), registerConcurrencyHooks({ notifications, addHook: () => () => {} } as never)]) onTestFinished(stop);
+  const x = await plugin(...prepare);
   const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
   await Promise.race([x.approveRun(), there]);
   await expect(there).resolves.toMatchObject({ state: "switched" });
@@ -32,7 +35,7 @@ async function switched() {
   const open = () => x.kernel.client("operator", token, { versions: ["0.3"], capabilities: ["availability"] }).openV03();
   let operator = await open();
   explain = async () => [...x.lines, JSON.stringify(await openOutages(scope)), JSON.stringify(await operator.request("swarm.status", { swarm_id: x.row()!.swarmId }))].join("\n");
-  return { ...x, capable: operator.session.capabilities.includes("availability"),
+  return { ...x, notices, capable: operator.session.capabilities.includes("availability"),
     scope,
     status: () => operator.request("swarm.status", { swarm_id: x.row()!.swarmId }),
     release: (memberId: string) => operator.request("member.release", { swarm_id: x.row()!.swarmId, member_id: memberId, operation_id: randomUUID() }),
@@ -183,6 +186,40 @@ describe.skipIf(!!skip)(`members that cannot work, under the real kernel${skip ?
     const driver = await client.openV03();
     await expect(driver.request("driver.availability", accepted!)).rejects.toMatchObject({ code: "conflict", reason: "not_kernel_primary" });
   }, 180_000);
+
+  it("shows the kernel's state, tells the sender and the user, and releases the member for one message", async context => {
+    const x = await switched();
+    if (!x.capable) return context.skip("this kernel does not know SPEC 14.15");
+    const shown = async () => (await readResearch({ workspaceId }, x.context, x.switched)).members.find(member => member.id === "coder-a")!.outage;
+    await x.fail("coder-a", "You've hit your weekly limit");
+    await until(async () => expect(await shown()).toMatchObject({ state: "unavailable", reason: "usage_limit", waiting: 0 }));
+    expect((await x.send("One")).text).toMatch(/waits because coder-a cannot work now\. It can probably work again in about (29|30) min\.$/);
+    await x.send("Two");
+    expect(await shown()).toMatchObject({ waiting: 2 });
+    await until(() => expect(x.notices).toEqual([expect.stringContaining("the usage limit is reached")]));
+    expect(x.got()).toEqual([]);
+    await expect(releaseMember({ workspaceId, memberId: "coder-a" }, x.context, x.switched)).resolves.toEqual({ released: true });
+    await until(() => expect(x.got()).toEqual(["coder-a:One"]));
+    expect(await shown()).toMatchObject({ state: "probing", waiting: 1 });
+    await x.kernel.stop("SIGKILL");
+    await until(async () => expect(await shown()).toMatchObject({ lastKnown: true }));
+    await expect(releaseMember({ workspaceId, memberId: "coder-a" }, x.context, x.switched)).rejects.toThrow();
+  }, 180_000);
+
+  it("tells the user and the sender of a message that expired in the kernel", async context => {
+    const x = await switched(async ({ context }) => {
+      await setTeamConcurrency({ workspaceId, policy: { perProvider: { test: 1 }, expiryMinutes: 1 } }, context);
+    });
+    if (!x.capable) return context.skip("this kernel does not know SPEC 14.15");
+    // The sender is at work and has the only slot of the provider.
+    x.agent("lead").status = "running";
+    const { structuredContent } = await x.send("Late");
+    await vi.waitFor(() => expect(x.notices).toEqual([`Swarm message expired: Your message #${structuredContent!.seq} to coder-a expired after 1 min.`]), { timeout: 150_000, interval: 500 });
+    expect(x.got()).toEqual([]);
+    x.agent("lead").status = "idle";
+    expect((await x.send("Next")).text).toContain(`Note: Your message #${structuredContent!.seq} to coder-a expired after 1 min.`);
+    expect((await x.send("Last")).text).not.toContain("Note:");
+  }, 240_000);
 
   it("delivers as before over a kernel without this capability", async context => {
     const x = await switched();

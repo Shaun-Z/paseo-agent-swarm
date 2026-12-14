@@ -13,13 +13,17 @@ type State = Page["messages"][number]["delivery"]["state"];
 const session = (member: string) => ({ session_id: `sess_${member}`, epoch: 1 });
 
 function fixture(pageLength = 2) {
-  const rows: { state: State; summary: string }[] = [];
-  const kernel = { online: true, authority: "kernel", cursors: "a" };
+  const rows: { state: State; summary: string; expires?: number }[] = [];
+  const kernel = { online: true, authority: "kernel", cursors: "a", availability: true, lost: 0, bindings: true };
   const members = [{ member_id: "lead", state: "active", session: session("lead") }, { member_id: "coder", state: "active", session: session("coder") },
     { member_id: "ended", state: "terminated" }, { member_id: "starting", state: "active" }];
   const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
     if (!kernel.online) throw new KernelClientError("kernel_unavailable", "fixture outage");
     const as_of = { mode_revision: 1, policy_revision: 1, lineage_revision: 1, placement_revision: 1, driver_epoch: 1, read_at_ms: 77 };
+    if (method === "member.release") {
+      if (kernel.lost-- > 0) throw new KernelClientError("request_timeout", "fixture outage");
+      return { released: true };
+    }
     if (method === "swarm.status") return { record: { authority: kernel.authority, placement: { project_ref: "project" } }, members, as_of,
       providers: [] };
     const cursor = params.cursor as string | undefined;
@@ -29,17 +33,17 @@ function fixture(pageLength = 2) {
     return { as_of, ...(end < rows.length && { next_cursor: `${kernel.cursors}${end}` }), messages: rows.slice(start, end).map((row, index) => ({
       message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: start + index + 1 }, from_member_id: "lead", to_member_id: "coder",
       thread_id: "thread", summary: row.summary, body: "Body", admitted_at_ms: 5,
-      delivery: { delivery_id: `dlv_${suffix}${start + index}`, state: row.state, outcome_unknown: false, expires_at_ms: 9 } })) };
+      delivery: { delivery_id: `dlv_${suffix}${start + index}`, state: row.state, outcome_unknown: false, expires_at_ms: row.expires ?? 9 } })) };
   });
   const send = vi.fn(async (params: KernelV03Params<"message.send">, _limitMs: number) =>
-    ({ message_id: { swarm_id: params.swarm_id, origin_node: nodeId, origin_seq: 8 }, state: "admitted" as const }));
+    ({ message_id: { swarm_id: params.swarm_id, origin_node: nodeId, origin_seq: 8 }, state: "admitted" as const }) as object);
   const directory = mkdtempSync(join(tmpdir(), "switched-"));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   const terminate = vi.fn(async (_params: KernelV03Params<"member.terminate">, _limitMs: number) =>
     ({ terminated: [{ member_id: "coder", generation: 1, reason: "terminated" as const }], intents: [], lineage_revision: 2, policy_revision: 1 }));
-  const swarm = new SwitchedSwarm(swarmId, nodeId, { reader: async () => ({ request }) as never, send: send as never, terminate,
+  const swarm = new SwitchedSwarm(swarmId, nodeId, { reader: async () => ({ request, session: { capabilities: kernel.availability ? ["availability"] : [] } }) as never, send: send as never, terminate,
     fence: { directory } as FenceStore,
-    bindings: async current => new Map(current.map(({ memberId }) => [memberId, { agentId: `agent-${memberId}`, provider: "test" }])) });
+    bindings: async current => { if (!kernel.bindings) throw new Error("fixture: no sessions"); return new Map(current.map(({ memberId }) => [memberId, { agentId: `agent-${memberId}`, provider: "test" }])); } });
   const add = (...states: State[]) => { for (const state of states) rows.push({ state, summary: `Message ${rows.length + 1}` }); };
   const listed = () => request.mock.calls.filter(([method]) => method === "message.list").map(([, params]) => params.cursor ?? "start");
   return { kernel, members, rows, add, request, listed, send, terminate, swarm, directory };
@@ -140,4 +144,58 @@ it("starts again once when the kernel no longer takes a saved cursor", async () 
   x.request.mockClear();
   await expect(x.swarm.feed()).resolves.toMatchObject({ live: true, messages: { length: 5 } });
   expect(x.listed()).toEqual(["a4", "start", "b2", "b4"]);
+});
+
+it("names who cannot work, and says when the kernel does not know about it", async () => {
+  const x = fixture();
+  const availability = { state: "unavailable", reason: "network", for_ms: 1, held: 2 };
+  Object.assign(x.members[1]!, { availability });
+  expect(await x.swarm.outages()).toEqual(new Map([["coder", availability]]));
+  x.kernel.availability = false;
+  const asked = x.request.mock.calls.length;
+  expect(await x.swarm.outages()).toBeUndefined();
+  expect(x.swarm.holdsMessages).toBe(false);
+  // An unknown method would close the connection.
+  await expect(x.swarm.release("coder")).resolves.toBe(false);
+  expect(x.request).toHaveBeenCalledTimes(asked);
+  x.kernel.online = false;
+  x.kernel.availability = true;
+  await expect(x.swarm.outages()).rejects.toMatchObject({ code: "kernel_unavailable" });
+  expect(x.swarm.holdsMessages).toBe(true);
+});
+
+it("releases a member with one operation for each click, also after a lost answer", async () => {
+  const x = fixture();
+  x.kernel.lost = 1;
+  await expect(x.swarm.release("coder")).resolves.toBe(true);
+  await expect(x.swarm.release("coder")).resolves.toBe(true);
+  x.kernel.lost = 2;
+  await expect(x.swarm.release("coder")).rejects.toMatchObject({ code: "request_timeout" });
+  const ids = x.request.mock.calls.filter(([method]) => method === "member.release").map(([, params]) => params.operation_id);
+  expect(ids.map(value => ids.indexOf(value))).toEqual([0, 0, 2, 3, 3]);
+});
+
+it("passes on that the recipient cannot work", async () => {
+  const x = fixture();
+  x.send.mockResolvedValueOnce({ message_id: { swarm_id: swarmId, origin_node: nodeId, origin_seq: 8 }, state: "admitted", recipient_availability: { state: "probing" } });
+  await expect(x.swarm.send(message)).resolves.toEqual({ seq: 8, toAgentId: "agent-coder", availability: { state: "probing" } });
+});
+
+it("names expired messages with their sender, and their time only if it was over", async () => {
+  const x = fixture();
+  x.add("expired", "handed_off", "expired", "queued");
+  // The fixture reads at 77 and messages end at 9.
+  expect(await x.swarm.expired()).toEqual([1, 3].map(seq => ({ seq, deliveryId: `dlv_${suffix}${seq - 1}`, senderMemberId: "lead", openAgentId: "agent-lead", recipient: "coder", minutes: 1 })));
+  // One that the kernel ended before its time, for example at a hand-back.
+  x.rows[2]!.expires = 78;
+  expect((await x.swarm.expired())[1]).toEqual({ seq: 3, deliveryId: `dlv_${suffix}2`, senderMemberId: "lead", openAgentId: "agent-lead", recipient: "coder" });
+  x.kernel.online = false;
+  await expect(x.swarm.expired()).rejects.toMatchObject({ code: "kernel_unavailable" });
+});
+
+it("names the sending member of an expired message also when its session cannot be read", async () => {
+  const x = fixture();
+  x.add("expired");
+  x.kernel.bindings = false;
+  expect(await x.swarm.expired()).toEqual([{ seq: 1, deliveryId: `dlv_${suffix}0`, senderMemberId: "lead", recipient: "coder", minutes: 1 }]);
 });

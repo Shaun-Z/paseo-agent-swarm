@@ -101,7 +101,7 @@ async function run({ fence, gate, operator, host, signal, now = Date.now, wait =
     if (signal?.aborted) return { state: "stalled", reason: "stopped" };
     const observed = await host.occupancy();
     const sessions = host.availability && attachment.availability
-      ? await host.availability(attachment, await memberRows(attachment), observed, now()) : observed;
+      ? await host.availability(attachment, await memberRows(attachment.swarmId, params => attachment.request("swarm.status", params)), observed, now()) : observed;
     if (sessions.length) await attachment.request("driver.occupancy", { sessions });
     let progressed = false;
     for (const kind of ["intent", "message"] as const) {
@@ -134,13 +134,14 @@ async function run({ fence, gate, operator, host, signal, now = Date.now, wait =
 }
 
 /** Every member row. `first` is a page that was read already. */
-export async function memberRows(attachment: DriverAttachment, first?: KernelV03Result<"swarm.status">) {
+export async function memberRows(swarmId: string, status: (params: KernelV03Params<"swarm.status">) => Promise<KernelV03Result<"swarm.status">>,
+  first?: KernelV03Result<"swarm.status">) {
   const seen = new Set<string>();
-  let page = first ?? await attachment.request("swarm.status", { swarm_id: attachment.swarmId });
+  let page = first ?? await status({ swarm_id: swarmId });
   const rows = [...page.members];
   for (let cursor = page.members_next_cursor; cursor && !seen.has(cursor); cursor = page.members_next_cursor) {
     seen.add(cursor);
-    page = await attachment.request("swarm.status", { swarm_id: attachment.swarmId, member_cursor: cursor });
+    page = await status({ swarm_id: swarmId, member_cursor: cursor });
     rows.push(...page.members);
   }
   return rows;

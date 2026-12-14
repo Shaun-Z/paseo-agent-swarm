@@ -37,6 +37,14 @@ it("has no button while the next message is the test, and says what to do after 
   expect(screen.queryByText(en.outage.tryAgain)).toBeNull();
 });
 
+it("says how many messages wait, and offers no click on a last known state", () => {
+  show([member("a", { state: "unavailable", reason: "network", forMs: 0, waiting: 2 }), member("b", { state: "unavailable", reason: "network", forMs: 0, waiting: 0, lastKnown: true })]);
+  expect(text()).toContain(translate("outage.waiting", { count: 2 }));
+  expect(text()).not.toContain(translate("outage.waiting", { count: 0 }));
+  expect(text()).toContain(en.outage.lastKnown);
+  expect(screen.getAllByText(en.outage.tryAgain)).toHaveLength(1);
+});
+
 it("says what to do without a time, and names a damaged file", () => {
   show([member("a", { state: "unavailable", reason: "signed_out", forMs: 0 })], "/home/x/file.json");
   expect(text()).toContain(en.outage.signIn);

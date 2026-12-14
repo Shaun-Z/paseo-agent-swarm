@@ -15,6 +15,8 @@ import { allPages } from "./pagination";
 import { projectFileInfo, writeProjectFile } from "./project-files";
 import { holdMessages, isWaiting, openMessageOutbox, outboxLock, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { exclusive, readResearchRuntime, researchContext } from "./research-team";
+import { kernelSide } from "./kernel-messages";
+import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
 import { nativeFence } from "./shadow/native-guard";
 import { projectTeamWorkspaces, resolveProjectTeam } from "./team-directory";
 import { wakeTeamQueue } from "./team-messenger";
@@ -207,7 +209,7 @@ async function recordGoodTurn(scope: QueueScope, paseo: Api, turn: Turn, reportI
     return outage;
   });
   // The outage was shorter than the delay of its notice. The user should still know that it happened.
-  if (ended && !ended.stoppedNotice && !await nativeFence(paseo, scope)) await notice([ended], "The member works again.").catch(() => {});
+  if (ended && !ended.stoppedNotice && (reported.has(queueKey(scope)) || !await nativeFence(paseo, scope))) await notice([ended], "The member works again.").catch(() => {});
 }
 
 /** Take the reset time from Paseo's usage data for the members that wait for this provider's limit. */
@@ -269,7 +271,8 @@ function notice(outages: readonly Outage[], next: string, names = outages.map(ou
 }
 
 /** Members whose notice is due, together with those that stopped for the same reason at the same provider since then. */
-async function sendNotices(book: Outages, waits: (outage: Outage) => boolean, name: (memberId: string) => string) {
+async function sendNotices(book: Outages, waits: (outage: Outage) => boolean, name: (memberId: string) => string,
+  shown: (outage: Outage) => boolean = () => true) {
   const now = Date.now();
   let refused = false;
   const groups = (entries: readonly Outage[]) => {
@@ -287,12 +290,12 @@ async function sendNotices(book: Outages, waits: (outage: Outage) => boolean, na
     await book.save();
   };
 
-  for (const outage of book.members.filter(entry => entry.askReady && waits(entry))) {
+  for (const outage of book.members.filter(entry => entry.askReady && shown(entry) && waits(entry))) {
     const { askReady: _ask, ...rest } = outage;
     book.put(outage.memberId, rest);
     await book.save();
   }
-  for (const all of groups(book.members.filter(outage => !outage.stoppedNotice))) {
+  for (const all of groups(book.members.filter(outage => !outage.stoppedNotice && shown(outage)))) {
     if (!all.some(due)) continue;
     // A member that can be tried at once gets only this notice, not a second one that says so.
     const idle = all.every(outage => outage.askReady);
@@ -305,7 +308,7 @@ async function sendNotices(book: Outages, waits: (outage: Outage) => boolean, na
         : wait > 0 ? `${they} can probably work again in about ${spoken(wait)}.` : `${they} will be tried again with the next message.`,
       group.map(outage => name(outage.memberId))));
   }
-  for (const group of groups(book.members.filter(outage => outage.askReady && outage.stoppedNotice))) {
+  for (const group of groups(book.members.filter(outage => outage.askReady && outage.stoppedNotice && shown(outage)))) {
     const it = group.length > 1 ? "them" : "it";
     await deliver(group, { readyNotice: true, askReady: undefined }, () => send(group, "ready",
       group.length > 1 ? `${group.length} Swarm members can go on` : "A Swarm member can go on",
@@ -396,10 +399,23 @@ export async function allHeld(scope: QueueScope, items: readonly QueueItem[]) {
 }
 
 /** What the sender of a waiting message may know: that the recipient cannot work and for how long, never why. */
-export function waitingText(seq: number, memberId: string, { state, retryAfterMs }: OutageView) {
+export function waitingText(seq: number, memberId: string, { state, retryAfterMs }: Pick<OutageView, "state" | "retryAfterMs">) {
   return state === "probing" ? `Message #${seq} waits until ${memberId} has shown that it can work again.`
     : `Message #${seq} waits because ${memberId} cannot work now.` +
       (retryAfterMs === undefined ? " It is not known how long this takes." : ` It can probably work again in about ${spoken(retryAfterMs)}.`);
+}
+
+async function teamMembers(scope: QueueScope, paseo: Api) {
+  const { listing, byWorkspaceId } = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
+  const { own, errors } = resolveProjectTeam(listing, scope.teamId);
+  if (errors.length) throw new Error("The Swarm definition is changing.");
+  const here = own && byWorkspaceId.get(scope.workspaceId)?.file === own.file;
+  return here ? effectiveGenerated(own.team, await activeGenerated(scope.root, scope.projectId, own.team, scope.workspaceId)).team.members : [];
+}
+
+function nameIn(members: Awaited<ReturnType<typeof teamMembers>>) {
+  const names = new Map(members.map(member => [member.id, member.name ?? member.id]));
+  return (memberId: string) => names.get(memberId) ?? memberId;
 }
 
 /** Do what is due: the notices, the second look at the usage, and the end of a waiting time. */
@@ -415,11 +431,7 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
     const { members } = await openOutages(scope);
     return arm(scope, paseo, { members }, Math.min(Date.now() + LONGEST_TIMER_MS, ...members.map(outage => outage.usageCheckAt ?? Infinity)));
   }
-  const { listing, byWorkspaceId } = await projectTeamWorkspaces({ id: scope.projectId, name: scope.projectId, root: scope.root }, paseo);
-  const { own, errors } = resolveProjectTeam(listing, scope.teamId);
-  if (errors.length) throw new Error("The Swarm definition is changing.");
-  const here = own && byWorkspaceId.get(scope.workspaceId)?.file === own.file;
-  const members = here ? effectiveGenerated(own.team, await activeGenerated(scope.root, scope.projectId, own.team, scope.workspaceId)).team.members : [];
+  const members = await teamMembers(scope, paseo);
   const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
   const open = agents.flatMap(({ agent }) => !agent.archivedAt && agent.workspaceId === scope.workspaceId && agent.labels[TEAM_LABEL] === scope.teamId ? [agent] : []);
 
@@ -438,17 +450,43 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
     book.keepTurnsOf(members.map(member => member.id));
     await book.save();
     const outbox = await openMessageOutbox(scope);
-    const names = new Map(members.map(member => [member.id, member.name ?? member.id]));
-    const refused = await sendNotices(book, outage => outbox.items.some(item => isWaiting(item) && item.message.toMemberId === outage.memberId),
-      memberId => names.get(memberId) ?? memberId);
+    const refused = await sendNotices(book, outage => outbox.items.some(item => isWaiting(item) && item.message.toMemberId === outage.memberId), nameIn(members));
     arm(scope, paseo, book, refused ? now + NOTICE_RETRY_MS : 0);
   });
   wakeTeamQueue(scope, paseo);
 }
 
+/**
+ * The notices while the kernel serves the Swarm. It says when a waiting time is over and how many messages wait; `rows` is its
+ * last status. A member that the kernel does not name is either not reported yet or works again.
+ */
+export async function noticeOutages(scope: QueueScope, paseo: Api, rows: ReadonlyMap<string, { state: Outage["state"]; held: number }>) {
+  if (!rows.size) return;
+  // The status can be older than the last turn, so the time in the record has to be over too. A message that is the test right now is no
+  // reason to write to the member.
+  const ready = (outage: Outage) => outage.state === "unavailable" && !outage.probe && rows.get(outage.memberId)?.state === "probing" &&
+    (outage.nextTryAt ?? Infinity) + (outage.spacingMs ?? 0) <= Date.now();
+  const due = (outage: Outage) => rows.has(outage.memberId) &&
+    (ready(outage) || ((!outage.stoppedNotice || outage.askReady) && Date.now() >= outage.since + NOTICE_DELAY_MS));
+  if (!(await openOutages(scope)).members.some(due)) return;
+  const members = await teamMembers(scope, paseo);
+  await exclusive(outboxLock(scope), async () => {
+    const book = await openOutages(scope);
+    for (const outage of book.members.filter(ready)) {
+      const running = !outage.readyNotice && (await paseo.agents.ref(outage.agentId).refresh())?.agent.status === "running";
+      book.put(outage.memberId, { ...probing(outage), ...(!outage.readyNotice && !running && { askReady: true }) });
+      await book.save();
+    }
+    await sendNotices(book, outage => !!rows.get(outage.memberId)?.held, nameIn(members), outage => rows.has(outage.memberId));
+  });
+}
+
 /** The last completed or failed turn of a member, for the kernel. Without `report`, it was not a turn of this session. */
 export type MemberTurn = { memberId: string; agentId: string; probe?: Outage["probe"];
   report?: { id: string } & ({ state: "available" } | { state: "unavailable"; reason: OutageReason; retryAfterMs?: number }) };
+
+/** A changed waiting time is a new report for the kernel. */
+const kernelReportId = ({ reportId, revision }: Outage) => revision ? `${reportId}-${revision}` : reportId;
 
 /**
  * What the Driver of a Swarm under the kernel has to know. `first` is asked only when members of one provider wait for the
@@ -481,9 +519,9 @@ export function memberTurns(scope: () => Promise<QueueScope>, first: () => Promi
         });
       }
       const found = book.members.map((outage): MemberTurn => {
-        const { memberId, agentId, probe, state, reason, reportId, revision, nextTryAt, spacingMs = 0 } = outage;
+        const { memberId, agentId, probe, state, reason, nextTryAt, spacingMs = 0 } = outage;
         return { memberId, agentId, ...(probe && { probe }), ...(book.turnOf(memberId)?.agentId === agentId && { report: {
-          id: revision ? `${reportId}-${revision}` : reportId, state: "unavailable", reason,
+          id: kernelReportId(outage), state: "unavailable", reason,
           ...(state === "probing" ? { retryAfterMs: 0 } : nextTryAt !== undefined && { retryAfterMs: Math.max(0, nextTryAt - now) + spacingMs }),
         } }) };
       });
@@ -511,6 +549,18 @@ export function memberTurns(scope: () => Promise<QueueScope>, first: () => Promi
   };
 }
 
+/** What the dashboard shows while the kernel is in charge. `unreadable` then matters only if the kernel does not answer. */
+export async function kernelOutageViews(swarm: SwitchedSwarm | undefined, fromFile: () => ReturnType<typeof outageViews>): ReturnType<typeof outageViews> {
+  const rows = await swarm?.outages().catch(() => null);
+  if (rows) {
+    return { unreadable: undefined, views: new Map([...rows].map(([memberId, { state, reason, for_ms, held, ...rest }]) => [memberId, { state, reason, forMs: for_ms, waiting: held,
+      ...("retry_after_ms" in rest && rest.retry_after_ms !== undefined && { retryAfterMs: rest.retry_after_ms }) }])) };
+  }
+  if (swarm && !swarm.holdsMessages) return { unreadable: undefined, views: new Map() };
+  const { views, unreadable } = await fromFile();
+  return { unreadable, views: new Map([...views].map(([memberId, view]) => [memberId, { ...view, lastKnown: true }])) };
+}
+
 /** For the dashboard. `sessionOf` gives the member's current session. */
 export async function outageViews(scope: QueueScope, sessionOf: (memberId: string) => string | null | undefined) {
   const { members, unreadable } = await openOutages(scope), now = Date.now();
@@ -523,20 +573,32 @@ export async function outageViews(scope: QueueScope, sessionOf: (memberId: strin
 
 /** The user wants the member to be tried again now. Only a good turn ends the outage. */
 export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof researchReleaseRpc>,
-  { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchReleaseRpc>> {
+  { paseo }: PluginHandlerContext, kernel?: SwitchedSwarms): Promise<RpcOutput<typeof researchReleaseRpc>> {
   const { project, own } = await researchContext({ workspaceId }, paseo);
   if (!own) throw new Error("The Workspace has no valid Swarm definition.");
   const scope = { root: await realpath(project.root), projectId: project.id, workspaceId, teamId: own.team.id };
-  if (await nativeFence(paseo, { ...scope, definition: own.file })) return { released: false };
+  const target = { projectId: project.id, workspaceId, teamId: own.team.id, definition: own.file };
+  const fenced = !!await nativeFence(paseo, target);
+  const clicked = (await openOutages(scope)).find(memberId);
+  if (fenced) {
+    const { swarm } = await kernelSide(kernel, paseo, target);
+    if (!swarm) throw new Error("This Swarm is switching between the kernel and Paseo, or the kernel cannot be reached. Try again later.");
+    const released = await swarm.release(memberId).catch(error => {
+      throw new Error(`The swarm kernel did not confirm this. Try again later. (${error instanceof Error ? error.message : String(error)})`);
+    });
+    if (!released) return { released };
+  }
   const answer = await exclusive(outboxLock(scope), async () => {
     const book = await openOutages(scope), outage = book.find(memberId);
-    if (outage?.state !== "unavailable") return { released: false };
+    if (outage?.state !== "unavailable") return { released: fenced };
+    // The kernel answered about the report that the user saw. A newer one goes to the kernel as usual.
+    if (fenced && (!clicked || kernelReportId(outage) !== kernelReportId(clicked))) return { released: true };
     book.put(memberId, probing(outage));
     await book.save();
     arm(scope, paseo, book);
     return { released: true };
   });
-  if (answer.released) wakeTeamQueue(scope, paseo);
+  if (answer.released && !fenced) wakeTeamQueue(scope, paseo);
   return answer;
 }
 

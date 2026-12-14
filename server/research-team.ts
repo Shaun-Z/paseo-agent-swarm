@@ -31,9 +31,9 @@ import { hintPreferencesFile, isManagedDefinition, RUNTIME_ROOTS, swarmPackageDi
 import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
-import { outageViews } from "./member-outage";
+import { kernelOutageViews, outageViews } from "./member-outage";
 import { kernelConcurrency, kernelSide } from "./kernel-messages";
-import type { SwitchedSwarms } from "./primary/switched";
+import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
 import { ApplySessionConflictError, GeneratedStartupError, generatedHarnessName, generatedHarnessVersion } from "./generated-providers";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, generatedApprovalState, generatedHash, generatedKey, promotedSession, reserveGeneratedSession, spawnRateStatus, type GeneratedIntent } from "./generated-layer";
 import { recordSpawnPlacement } from "./generated-events";
@@ -235,6 +235,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
   let rateStatus: RpcOutput<typeof researchReadRpc>["spawnRateStatus"];
   let unreadableOutages: string | undefined;
   let kernelState: RpcOutput<typeof researchReadRpc>["kernel"];
+  let switched: SwitchedSwarm | undefined;
   if (team && workspace && own) {
     try {
       const dismissed = await readHintDismissals(project.root, team.id);
@@ -256,6 +257,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       effective = generated.team;
       generatedMembers = generated.members;
       const { swarm, unavailable } = await kernelSide(kernel, paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
+      switched = swarm;
       if (swarm || unavailable) ({ status: concurrencyStatus, kernel: kernelState } = await kernelConcurrency(swarm));
       else concurrencyStatus = await teamConcurrencyStatus({ root: await realpath(project.root), projectId: project.id,
         workspaceId: workspace.id, teamId: team.id }, paseo, generated, entries.map(entry => entry.agent)).catch(() => ({ available: false, providers: [] }));
@@ -279,10 +281,10 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
     // An open client pushes every update listed here, so a swarm under kernel control lists none.
     const listUpdates = !runtime?.members.some(entry => entry.pendingFingerprint) ||
       !await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
-    const outages = await outageViews({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id },
-      memberId => runtime?.members.find(entry => entry.id === memberId)?.agentId).catch(() => undefined);
-    // Under the kernel this record is only what its Driver reports. The kernel has the state.
-    if (outages?.views.size && await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file })) outages.views.clear();
+    const fromFile = async () => outageViews({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id },
+      memberId => runtime?.members.find(entry => entry.id === memberId)?.agentId);
+    const outages = await (kernelState || await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file })
+      ? kernelOutageViews(switched, fromFile) : fromFile()).catch(() => undefined);
     unreadableOutages = outages?.unreadable;
     for (const member of effective.members) {
       const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);

@@ -98,7 +98,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchApplyRpc, applyResearch);
   server.handle(researchResetRpc, (input, context) => resetResearchMember(input, context, primary));
   server.handle(researchLiveSyncRpc, confirmLiveSync);
-  server.handle(researchReleaseRpc, releaseMember);
+  server.handle(researchReleaseRpc, (input, context) => releaseMember(input, context, primary));
   server.handle(researchStewardReadRpc, readSteward);
   server.handle(researchStewardStartRpc, startSteward);
   server.handle(researchStewardStopRpc, stopSteward);

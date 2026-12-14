@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { StructuredFeedMessage } from "../../shared/team-feed";
 import { unknownSession } from "../kernel-feed";
@@ -6,8 +7,9 @@ import type { NativeTarget } from "../shadow/native-guard";
 import { EffectsBlocked } from "./attachment";
 import type { FenceStore } from "./fence-store";
 import { settleStop, stopAsOperator } from "./kernel-stop";
+import { memberRows } from "./drain";
 import { readSwarmView } from "./paseo-adapter";
-import type { StopRequest } from "./stop";
+import { unanswered, type StopRequest } from "./stop";
 import type { SwitchStop } from "./switch-stop";
 
 type Page = KernelV03Result<"message.list">;
@@ -34,6 +36,11 @@ export type NativeStopResult = { terminated: string[]; failed: string[] };
 export type SwitchStopAnswer = Exclude<SwitchStop, { state: "native" | "outdated" }> | ({ state: "switch_cancelled" } & NativeStopResult);
 
 export type UnclearMessage = { seq: number; toMemberId: string };
+/**
+ * `minutes` is how long it waited. Without it, something else than its time ended it. The kernel knows the sender only as a member;
+ * `openAgentId` is the last known session of this member, which need not be the one that sent the message.
+ */
+export type ExpiredMessage = { seq: number; deliveryId: string; senderMemberId: string; recipient: string; minutes?: number; openAgentId?: string };
 
 export type OutgoingMessage = Pick<SendParams, "thread_id" | "thread_title" | "summary" | "tag" | "body"> & {
   senderMemberId: string; senderAgentId: string; toMemberId: string; replyToSeq?: number;
@@ -86,6 +93,8 @@ export class SwitchedSwarm {
   #reading?: Promise<void>;
   /** The last known session of each member, also after it has ended. */
   readonly #agents = new Map<string, string>();
+  /** Whether the kernel that answered last holds messages for members that cannot work (SPEC §14.15). */
+  #holds?: boolean;
 
   constructor(private readonly swarmId: string, private readonly nodeId: string, private readonly ports: {
     reader(): Promise<KernelV03Connection>;
@@ -108,10 +117,10 @@ export class SwitchedSwarm {
     if (!sender?.session || sender.binding?.agentId !== senderAgentId) throw new EffectsBlocked("sender_changed");
     const recipient = members.find(member => member.memberId === toMemberId);
     if (!recipient?.session || !recipient.binding) throw new EffectsBlocked("recipient_inactive");
-    const { message_id } = await this.ports.send({ swarm_id: this.swarmId, from: sender.session, to: toMemberId, ...content,
+    const { message_id, recipient_availability } = await this.ports.send({ swarm_id: this.swarmId, from: sender.session, to: toMemberId, ...content,
       ...(replyToSeq !== undefined && { reply_to: { swarm_id: this.swarmId, origin_node: this.nodeId, origin_seq: replyToSeq } }),
       idempotency_key: key }, sendLimitMs);
-    return { seq: message_id.origin_seq, toAgentId: recipient.binding.agentId };
+    return { seq: message_id.origin_seq, toAgentId: recipient.binding.agentId, ...(recipient_availability && { availability: recipient_availability }) };
   }
 
   /**
@@ -155,6 +164,47 @@ export class SwitchedSwarm {
     await this.#read();
     return this.#pages.flatMap(({ page }) => page.messages.flatMap(message =>
       message.delivery.state === "uncertain" ? [{ message, agentId: this.#agents.get(message.to_member_id) }] : []));
+  }
+
+  /** Every message that expired in the kernel. Throws without a current answer. No text leaves here. */
+  async expired(): Promise<ExpiredMessage[]> {
+    await this.#read();
+    return this.#pages.flatMap(({ page }) => page.messages.flatMap(({ message_id, from_member_id, to_member_id, admitted_at_ms, delivery }) => {
+      const openAgentId = this.#agents.get(from_member_id);
+      return delivery.state !== "expired" ? [] : [{ seq: message_id.origin_seq, deliveryId: delivery.delivery_id, recipient: to_member_id,
+        senderMemberId: from_member_id, ...(openAgentId && { openAgentId }),
+        ...(delivery.expires_at_ms <= page.as_of.read_at_ms && { minutes: Math.max(1, Math.round((delivery.expires_at_ms - admitted_at_ms) / 60_000)) }) }];
+    }));
+  }
+
+  /** Who cannot work, by member ID. Undefined: this kernel knows nothing about it. Throws without a current answer. */
+  async outages() {
+    if (!await this.#outageReader()) return;
+    const rows = await memberRows(this.swarmId, params => this.status(params));
+    return new Map(rows.flatMap(({ member_id, availability }) => availability ? [[member_id, availability] as const] : []));
+  }
+
+  /** False once a kernel has answered that does not know about outages. */
+  get holdsMessages() { return this.#holds !== false; }
+
+  async #outageReader() {
+    const reader = await this.ports.reader();
+    this.#holds = reader.session.capabilities.includes("availability");
+    return this.#holds ? reader : undefined;
+  }
+
+  /** Let one message test a member that cannot work. False: it has no outage, or the next message is the test already. */
+  async release(memberId: string) {
+    const params = { swarm_id: this.swarmId, member_id: memberId, operation_id: `release:${randomUUID()}` };
+    const ask = async () => {
+      const reader = await this.#outageReader();
+      return !!reader && (await reader.request("member.release", params)).released;
+    };
+    // The kernel answers a repeated operation with its first result, so a lost answer never releases a later outage.
+    return ask().catch(error => {
+      if (error instanceof KernelClientError && unanswered.has(error.code)) return ask();
+      throw error;
+    });
   }
 
   /** One read at a time, shared by everyone who asks meanwhile. */

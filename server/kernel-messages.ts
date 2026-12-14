@@ -4,6 +4,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { ConcurrencyStatusSchema } from "../shared/concurrency-policy";
 import type { researchReadRpc } from "../shared/research-rpc";
 import { KernelClientError } from "./kernel-client";
+import { waitingText } from "./member-outage";
 import { EffectsBlocked } from "./primary/attachment";
 import type { OutgoingMessage, SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
 import type { NativeTarget } from "./shadow/native-guard";
@@ -51,12 +52,15 @@ const singleLine = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]+
 export async function sendThroughKernel(swarm: SwitchedSwarm, message: Omit<OutgoingMessage, "key">) {
   const { toMemberId, thread_id: threadId, replyToSeq } = message;
   try {
-    const { seq, toAgentId } = await swarm.send({ ...message, summary: singleLine(message.summary),
+    const { seq, toAgentId, availability } = await swarm.send({ ...message, summary: singleLine(message.summary),
       ...(message.thread_title && { thread_title: singleLine(message.thread_title) }), key: randomUUID() });
+    const outage = availability && { state: availability.state, ...("retry_after_ms" in availability && availability.retry_after_ms !== undefined && { retryAfterMs: availability.retry_after_ms }) };
     return {
-      text: `The kernel took #${seq} for ${toMemberId} in thread "${threadId}" and delivers it when the recipient can take it.`,
+      text: outage ? `The kernel took #${seq} for ${toMemberId} in thread "${threadId}". ${waitingText(seq, toMemberId, outage)}`
+        : `The kernel took #${seq} for ${toMemberId} in thread "${threadId}" and delivers it when the recipient can take it.`,
       structuredContent: { seq, messageId: `#${seq}`, threadId, toMemberId, toAgentId,
-        ...(replyToSeq !== undefined && { replyTo: `#${replyToSeq}` }), deliveryStatus: "queued" },
+        ...(replyToSeq !== undefined && { replyTo: `#${replyToSeq}` }), deliveryStatus: "queued",
+        ...(outage && { recipientAvailability: outage }) },
     };
   } catch (error) { return { isError: true, text: refusal(error) }; }
 }

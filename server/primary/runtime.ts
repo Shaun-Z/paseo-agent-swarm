@@ -8,7 +8,10 @@ import { KernelClient, KernelClientError, KernelNodeMismatch, type KernelV03Conn
 import { ControlStore, type ControlIndex, type ControlSnapshot, type Enrolment } from "../shadow/control-store";
 import { checkKernelBinary } from "../shadow/kernel";
 import { nativeFence, protectedEnrolment, type NativeTarget } from "../shadow/native-guard";
-import { memberTurns } from "../member-outage";
+import { memberTurns, noticeOutages } from "../member-outage";
+import type { QueueScope } from "../provider-queue";
+import { noteKernelExpiry } from "../team-messenger";
+import { ExpiryWatch } from "./expiry-watch";
 import { researchContext } from "../research-team";
 import { projectOf } from "../team-directory";
 import { readResearchRuntime } from "../team-runtime";
@@ -1030,7 +1033,14 @@ export class PrimaryRuntime implements SwitchedSwarms {
       const found = runtime?.members.find(member => member.agentId === agentId);
       return !found || !!(found.pendingFingerprint || found.pendingSettings || found.reloadPending);
     };
+    const scope = this.#scopeOf(row, paseo);
+    const expired = new ExpiryWatch(() => this.#swarmOf(fence, row(), paseo).expired(), async messages => noteKernelExpiry(await scope(), messages));
     this.#operations(fence, worker).serve({ worker, host: adapter, log: this.log,
+      notice: async ({ members, queued }) => {
+        const outages = new Map(members.flatMap(({ member_id, availability }) => availability ? [[member_id, availability] as const] : []));
+        const results = await Promise.allSettled([outages.size ? scope().then(place => noticeOutages(place, paseo, outages)) : undefined, expired.look(queued, Date.now())]);
+        for (const result of results) if (result.status === "rejected") throw result.reason;
+      },
       maintain: attachment => reloadNextSession({ teamId: row().teamId, fence, gate: this.#gateFor(worker), paseo, log: this.log, updatePending,
         reloading: this.#reloading, seen: this.#reloadCauses(key), unclear: () => this.#swarmOf(fence, row(), paseo).unclear(),
         bindings: members => bindings(fence, row(), members) }, attachment), connect: async wake => {
@@ -1043,18 +1053,22 @@ export class PrimaryRuntime implements SwitchedSwarms {
     } });
   }
 
+  /** An idle loop asks for this on every pass, and a Project keeps its folder. */
+  #scopeOf(row: () => Enrolment, paseo: Api) {
+    let root: string | undefined;
+    return async (): Promise<QueueScope> => {
+      const { projectId, workspaceId, teamId } = row();
+      return { root: root ??= await realpath((await projectOf(paseo, { projectId })).root), projectId, workspaceId, teamId };
+    };
+  }
+
   #adapter(fence: FenceStore, row: () => Enrolment, paseo: Api, operator: () => Promise<KernelV03Connection>) {
     const bindings = this.bindings(paseo);
-    // An idle loop asks for the records on every pass, and a Project keeps its folder.
-    let root: string | undefined;
     return new PaseoAdapter(paseo, row().teamId, {
       view: () => readSwarmView(fence.scope.swarmId, async params => (await operator()).request("swarm.status", params),
         members => bindings(fence, row(), members)),
       created: () => unboundSessions(fence), reloading: this.#reloading, log: this.log,
-      turns: memberTurns(async () => {
-        const { projectId, workspaceId, teamId } = row();
-        return { root: root ??= await realpath((await projectOf(paseo, { projectId })).root), projectId, workspaceId, teamId };
-      }, async () => (await researchContext({ workspaceId: row().workspaceId }, paseo)).own?.team.orchestratorMemberId),
+      turns: memberTurns(this.#scopeOf(row, paseo), async () => (await researchContext({ workspaceId: row().workspaceId }, paseo)).own?.team.orchestratorMemberId),
     });
   }
 

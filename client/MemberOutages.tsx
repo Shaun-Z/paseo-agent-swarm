@@ -38,9 +38,11 @@ export function MemberOutages({ workspaceId, members, nameOf, unreadable, colors
         <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontWeight: "600", fontSize: 12 }}>
           {t(outage.state === "probing" ? "outage.stopped" : "outage.cannotWork", { member: nameOf(id), reason: t(`outage.reason.${outage.reason}`) })}
         </Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("outage.since", { duration: duration(outage.forMs) })} · {next(outage)}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{[t("outage.since", { duration: duration(outage.forMs) }), next(outage),
+          ...(outage.waiting ? [t("outage.waiting", { count: outage.waiting })] : [])].join(" · ")}</Text>
+        {outage.lastKnown && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("outage.lastKnown")}</Text>}
       </View>
-      {outage.state === "unavailable" && <TeamAction label={t("outage.tryAgain")} icon="RotateCw" colors={colors}
+      {outage.state === "unavailable" && !outage.lastKnown && <TeamAction label={t("outage.tryAgain")} icon="RotateCw" colors={colors}
         disabled={again.isPending} onPress={() => again.mutate(id)} />}
     </View>)}
     {again.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{String(again.error)}</Text>}

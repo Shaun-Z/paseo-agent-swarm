@@ -513,8 +513,8 @@ it("leaves notices, waiting times and the plugin's own queue alone while the ker
   t.later(10 * minute);
   await checkOutages(t.scope, t.f.ctx.paseo);
   expect(await t.record("coder-a")).toMatchObject({ state: "unavailable", nextTryAt: start });
-  // The panel gets the kernel's state, not this record.
-  expect((await readResearch({ workspaceId: "wks" }, t.f.ctx)).members.filter(member => member.outage)).toEqual([]);
+  // The panel shows this record only as last known. The kernel has the state.
+  expect((await readResearch({ workspaceId: "wks" }, t.f.ctx)).members.flatMap(member => member.outage ?? [])).toEqual([expect.objectContaining({ lastKnown: true })]);
   await t.good("coder-a");
   expect(t.notifications.send).not.toHaveBeenCalled();
   expect(await t.record("coder-a")).toBeUndefined();

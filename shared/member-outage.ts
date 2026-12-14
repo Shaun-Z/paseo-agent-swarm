@@ -229,6 +229,10 @@ export function sameLimit(other: Outage, before: Outage, failed: Outage): Outage
 export const OutageViewSchema = z.object({
   state: OutageSchema.shape.state, reason: OutageReasonSchema,
   forMs: z.number().min(0), retryAfterMs: z.number().min(0).optional(),
+  /** Under the kernel: how many messages wait for the member. */
+  waiting: z.number().int().min(0).optional(),
+  /** The kernel is in charge but did not answer, so this is what the plugin saw last. */
+  lastKnown: z.literal(true).optional(),
 });
 export type OutageView = z.infer<typeof OutageViewSchema>;
 export function outageView(outage: Outage, now: number): OutageView {

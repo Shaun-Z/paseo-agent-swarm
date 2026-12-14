@@ -10,7 +10,7 @@ import { contentDigest } from "../../server/primary/content-bundles";
 import { EffectsBlocked, type DriverAttachment } from "../../server/primary/attachment";
 import { AvailabilityReports, type MemberTurns } from "../../server/primary/availability-reports";
 import type { DrainHost } from "../../server/primary/drain";
-import type { LoopStatus } from "../../server/primary/driver-loop";
+import type { DriverLoopInput, LoopStatus } from "../../server/primary/driver-loop";
 import type { SwarmView } from "../../server/primary/paseo-adapter";
 import { EffectGate } from "../../server/primary/effect-gate";
 import { FenceStore } from "../../server/primary/fence-store";
@@ -212,7 +212,7 @@ async function fixture(options: { count?: number; cleanup?: boolean; lateEvidenc
     const log: string[] = [];
     const connect = vi.fn(async (wake: () => void) => ({ operator: peer.client({ versions: ["0.3"], role: "operator" }),
       driver: peer.client({ versions: ["0.3"], capabilities: options.availability ? ["lifecycle", "availability"] : ["lifecycle"], onEvent: wake }) }));
-    const serve = (maintain?: (attachment: DriverAttachment) => Promise<unknown>) => managed.serve({ worker, host, connect, maintain, now: () => clock.stopped ?? Date.now(), log: line => log.push(line) });
+    const serve = (maintain?: (attachment: DriverAttachment) => Promise<unknown>, notice?: DriverLoopInput["notice"]) => managed.serve({ worker, host, connect, maintain, notice, now: () => clock.stopped ?? Date.now(), log: line => log.push(line) });
     onTestFinished(() => managed.stopServing(1_000).then(() => {}));
     const clock: { stopped?: number } = {};
     const reached = (state: LoopStatus["state"], reason?: string) => until(() =>
@@ -365,6 +365,18 @@ it("does other work only when nothing is due, and goes on when that fails", slow
   x.event();
   await until(() => expect(x.states()[2]).toBe("handed_off"));
   expect(x.managed.loopStatus).toMatchObject({ state: "running" });
+  expect(x.connect).toHaveBeenCalledOnce();
+});
+
+it("passes the last status on for notices, and goes on when they fail", slow, async () => {
+  const x = await fixture({ availability: true });
+  x.unable({ state: "unavailable", held: 1 });
+  const notice = vi.fn<NonNullable<DriverLoopInput["notice"]>>(async () => { throw new Error("no notice"); });
+  x.serve(undefined, notice);
+  x.queue(1);
+  await until(() => { x.event(); expect(notice.mock.calls.length).toBeGreaterThan(2); });
+  expect(notice.mock.calls.at(-1)![0]).toMatchObject({ queued: 1, members: expect.arrayContaining([expect.objectContaining({ availability: expect.objectContaining({ held: 1 }) })]) });
+  expect(x.log.filter(line => line.includes("notices are late (Error: no notice)"))).toHaveLength(1);
   expect(x.connect).toHaveBeenCalledOnce();
 });
 
