@@ -535,6 +535,26 @@ const authority_swarm_status_params = z.strictObject({
 
 const common_occupancy_state = z.enum(["running","awaiting_permission","initializing","idle"]);
 
+const availability_outage_reason = z.enum(["usage_limit","content_refused","overloaded","network","signed_out","runtime_lost","unknown"]);
+
+const availability_retry_after_ms = z.int().min(0).max(604800000);
+
+const availability_member_availability = z.xor([
+  z.strictObject({
+    state: z.literal("unavailable"),
+    reason: availability_outage_reason,
+    for_ms: common_uint53,
+    retry_after_ms: availability_retry_after_ms.optional(),
+    held: common_uint53,
+  }),
+  z.strictObject({
+    state: z.literal("probing"),
+    reason: availability_outage_reason,
+    for_ms: common_uint53,
+    held: common_uint53,
+  }),
+]);
+
 const authority_swarm_status_result = z.strictObject({
   record: authority_authority_record,
   policy_revision: common_uint53,
@@ -556,6 +576,7 @@ const authority_swarm_status_result = z.strictObject({
     occupancy: common_occupancy_state.optional(),
     queued_in: common_uint53,
     queued_out: common_uint53,
+    availability: availability_member_availability.optional(),
   })).max(512),
   intents: z.strictObject({
     pending: common_uint53,
@@ -857,6 +878,42 @@ const lifecycle_intent_list_result = z.strictObject({
   as_of: common_as_of,
 });
 
+const availability_report_id = z.string().regex(new RegExp("^[\\x20-\\x7E]{1,128}$", "u"));
+
+const availability_driver_availability_params = z.xor([
+  z.strictObject({
+    swarm_id: common_swarm_id,
+    session: common_session_ref,
+    report_id: availability_report_id,
+    state: z.literal("available"),
+  }),
+  z.strictObject({
+    swarm_id: common_swarm_id,
+    session: common_session_ref,
+    report_id: availability_report_id,
+    state: z.literal("unavailable"),
+    reason: availability_outage_reason,
+    retry_after_ms: availability_retry_after_ms.optional(),
+  }),
+]);
+
+const availability_availability_state = z.enum(["available","unavailable","probing"]);
+
+const availability_driver_availability_result = z.strictObject({
+  state: availability_availability_state,
+  duplicate: z.boolean(),
+});
+
+const availability_member_release_params = z.strictObject({
+  swarm_id: common_swarm_id,
+  member_id: common_member_id,
+  operation_id: common_operation_id,
+});
+
+const availability_member_release_result = z.strictObject({
+  released: z.boolean(),
+});
+
 const common_locator = z.string().refine(value => [...value].length >= 1).refine(value => [...value].length <= 4096).regex(new RegExp("^[^\\u0000-\\u001F\\u007F-\\u009F]+$", "u")).refine(value => Buffer.byteLength(value) <= 4096);
 
 const policy_swarm_register_params = z.strictObject({
@@ -1056,11 +1113,22 @@ const message_message_send_params = z.strictObject({
   idempotency_key: common_idempotency_key,
 });
 
+const availability_recipient_availability = z.xor([
+  z.strictObject({
+    state: z.literal("unavailable"),
+    retry_after_ms: availability_retry_after_ms.optional(),
+  }),
+  z.strictObject({
+    state: z.literal("probing"),
+  }),
+]);
+
 const message_message_send_result = z.strictObject({
   message_id: common_message_id,
   delivery_id: common_delivery_id,
   state: z.literal("admitted"),
   duplicate: z.boolean(),
+  recipient_availability: availability_recipient_availability.optional(),
 });
 
 const message_message_get_params = z.strictObject({
@@ -1197,6 +1265,8 @@ export const wireV03 = {
   "driver.intent_report": { params: lifecycle_driver_intent_report_params, result: lifecycle_driver_intent_report_result, minVersion: "0.3" },
   "intent.resolve": { params: lifecycle_intent_resolve_params, result: lifecycle_intent_resolve_result, minVersion: "0.3" },
   "intent.list": { params: lifecycle_intent_list_params, result: lifecycle_intent_list_result, minVersion: "0.3" },
+  "driver.availability": { params: availability_driver_availability_params, result: availability_driver_availability_result, minVersion: "0.3" },
+  "member.release": { params: availability_member_release_params, result: availability_member_release_result, minVersion: "0.3" },
   "swarm.register": { params: policy_swarm_register_params, result: policy_swarm_register_result },
   "policy.commit": { params: policy_policy_commit_params, result: policy_policy_commit_result },
   "policy.get": { params: policy_policy_get_params, result: policy_policy_get_result },

@@ -35,7 +35,7 @@ interface Schema {
 }
 
 const sources = [
-  "authority", "lifecycle", "policy", "driver", "delivery", "message", "session", "events", "error", "common",
+  "authority", "lifecycle", "availability", "policy", "driver", "delivery", "message", "session", "events", "error", "common",
 ] as const;
 const documents = sources.map(name => ({
   name,
@@ -188,7 +188,7 @@ export function generateWireV03() {
       const method = key.slice(0, -".params".length);
       const params = reference(document, `/$defs/${key}`);
       const result = reference(document, `/$defs/${method}.result`);
-      const minVersion = ["authority", "lifecycle"].includes(document.name) ? ', minVersion: "0.3"' : "";
+      const minVersion = ["authority", "lifecycle", "availability"].includes(document.name) ? ', minVersion: "0.3"' : "";
       registry.push(`  ${literal(method)}: { params: ${params}, result: ${result}${minVersion} },`);
     }
   }

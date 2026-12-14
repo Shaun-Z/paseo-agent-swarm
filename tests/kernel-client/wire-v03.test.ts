@@ -177,6 +177,24 @@ describe("protocol 0.3 wire client", () => {
     }
   });
 
+  it("reads the optional availability of a member and a recipient strictly", () => {
+    const status = wireV03["swarm.status"].result, send = wireV03["message.send"].result;
+    const statusResult = wireFixtures["swarm.status"][1], sendResult = wireFixtures["message.send"][1];
+    const inStatus = (availability: unknown) => status.safeParse({ ...statusResult, members: [{ ...statusResult.members[0], availability }] }).success;
+    const inSend = (recipient_availability: unknown) => send.safeParse({ ...sendResult, recipient_availability }).success;
+    for (const more of [{ state: "unavailable" }, { state: "unavailable", retry_after_ms: 0 }, { state: "probing" }]) {
+      expect(inStatus({ reason: "network", for_ms: 5, held: 1, ...more }), JSON.stringify(more)).toBe(true);
+      expect(inSend(more), JSON.stringify(more)).toBe(true);
+    }
+    for (const more of [{ state: "probing", retry_after_ms: 0 }, { state: "available" }, { state: "unavailable", retry_after_ms: -1 }, { state: "unavailable", text: "x" }]) {
+      expect(inStatus({ reason: "network", for_ms: 5, held: 1, ...more }), JSON.stringify(more)).toBe(false);
+      expect(inSend(more), JSON.stringify(more)).toBe(false);
+    }
+    // The sender learns that the recipient cannot work, never why.
+    expect(inSend({ state: "unavailable", reason: "network" })).toBe(false);
+    expect(inStatus({ state: "unavailable", for_ms: 5, held: 1 })).toBe(false);
+  });
+
   it("enforces conditional fields and closed difference codes", () => {
     const switchParams = wireV03["swarm.mode.begin"].params;
     expect(switchParams.safeParse({ ...begin, to: "native", native_mode: "off" }).success).toBe(true);
