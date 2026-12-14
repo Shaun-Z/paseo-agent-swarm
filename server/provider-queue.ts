@@ -69,7 +69,8 @@ export function holdExpiry(item: QueueItem, out: boolean, now: number) {
   if (out === (paused !== undefined) || now >= item.expiresAt) return false;
   const hardEnd = item.hold?.hardEnd ?? Math.max(item.message.timestamp + HELD_AT_MOST_MS, item.expiresAt);
   if (paused === undefined) {
-    item.hold = { hardEnd, remainingMs: item.expiresAt - now };
+    // Never more than its lifetime, also when the clock was set back since the message was accepted.
+    item.hold = { hardEnd, remainingMs: item.expiresAt - Math.max(now, item.message.timestamp) };
     item.expiresAt = hardEnd;
   } else {
     item.hold = { hardEnd };
@@ -248,6 +249,11 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
         (blocked.has(item.provider) || (cap !== undefined && (reserved.get(item.provider)?.size ?? 0) >= cap))) {
       decision?.("queued", false, blocked.has(item.provider) ? "fifo" : "cap");
       blockProvider(item.provider);
+      continue;
+    }
+    // The permission check can take a while. The next pass ends a message whose time is over.
+    if (now() >= item.expiresAt) {
+      decision?.("queued", false, "unknown");
       continue;
     }
     await delivery.claiming?.(item);

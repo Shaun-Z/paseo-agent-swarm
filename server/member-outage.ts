@@ -155,10 +155,11 @@ const setClock = (scope: QueueScope, memberId: string, out: boolean, now: number
 
 async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: Parameters<typeof outageReason>[1], reportId: string) {
   const { memberId, agentId, provider } = turn;
-  const now = Date.now();
   const reason = outageReason(provider, error);
-  const resetAt = reason === "usage_limit" ? textResetAt(provider, error.message, now) : undefined;
   await exclusive(outboxLock(scope), async () => {
+    // With a time from before the lock, a message that was accepted meanwhile would get more than its lifetime.
+    const now = Date.now();
+    const resetAt = reason === "usage_limit" ? textResetAt(provider, error.message, now) : undefined;
     const book = await openOutages(scope);
     const previous = book.find(memberId);
     const next = outageAfterFailure(previous, { memberId, agentId, provider, reason, reportId, resetAt }, now);
