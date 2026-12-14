@@ -223,3 +223,35 @@ it("says whether the recipient or the limit of the provider stops a message, and
   expect(await send(1)).toMatchObject({ state: "accepted" });
   expect(x.sent()).toEqual([ids[1]]);
 });
+
+it("keeps a previously given-up message queued if its wait ends while the provider is full", async () => {
+  const x = await waiting(1);
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  x.agent("lead").provider = x.agent("coder-a").provider;
+  x.agent("lead").status = "running";
+  await x.put(1, "lead", "delivered", { reserved: true });
+  const id = await x.put(2, "coder-a", "queued");
+  const fail = () => recordTurn(x.scope, x.paseo, { agentId: x.agent("coder-a").id, memberId: "coder-a", provider: "claude", turnId: randomUUID(),
+    outcome: { kind: "failed", error: { message: "odd error" } } as never });
+  await fail();
+  await fail();
+  const items = await x.items();
+  const adapter = await nativeSettlementAdapter(x.paseo, x.row, x.fenced, new Set([2]));
+  const ref = vi.mocked(x.paseo.agents.ref);
+  const original = ref.getMockImplementation()!;
+  ref.mockImplementation(target => {
+    const agent = original(target);
+    if ((typeof target === "string" ? target : target.id) !== x.agent("lead").id) return agent;
+    return { ...agent, queue: { ...agent.queue, list: async () => {
+      // This read happens after the adapter's first outage check.
+      now += 60_000;
+      return agent.queue.list();
+    } } } as typeof agent;
+  });
+  expect(await adapter.execute(item(items, id), x.signal.signal)).toEqual({ state: "waiting", evidence: "outbox_not_sent" });
+  expect(x.sent()).toEqual([]);
+  x.agent("lead").status = "idle";
+  expect(await adapter.execute(item(items, id), x.signal.signal)).toMatchObject({ state: "accepted" });
+  expect(x.sent()).toEqual([id]);
+});

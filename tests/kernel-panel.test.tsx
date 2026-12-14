@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { onlineManager } from "@tanstack/react-query";
 import { readFile } from "node:fs/promises";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -261,6 +262,44 @@ describe("a hand-back", () => {
     expect(screen.queryByText(p("ask.held", { count: 1 }))).toBeNull();
     await pressNext(p("button.handBack"));
     await waitFor(() => expect(calls("kernel.start")[1]).toEqual({ to: "native", workspaceId: "wks", seen: [] }));
+  });
+
+  it("uses the generic hand-back question if a fresh read fails after an earlier list", async () => {
+    answers.set("kernel.start", { state: "started" });
+    answers.set("kernel.held", { state: "read", messages: [{ seq: 4, from: "lead", to: "dev", summary: "Old list" }] });
+    show(inCharge);
+    await screen.findByText(p("state.kernel"));
+    press(p("button.handBack"));
+    await screen.findByText(p("ask.held", { count: 1 }));
+    press(p("button.cancel"));
+
+    answers.set("kernel.held", () => { throw new Error("The connection went away."); });
+    await pressNext(p("button.handBack"));
+    await waitFor(() => expect(calls("kernel.held")).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByText(p("loading"))).toBeNull());
+    expect(screen.getByText(p("ask.heldUnknown"))).toBeDefined();
+    expect(screen.queryByText(p("ask.held", { count: 1 }))).toBeNull();
+    await pressNext(p("button.handBack"));
+    await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "native", workspaceId: "wks" }]));
+  });
+
+  it("starts with no held list when a fresh read is paused offline", async () => {
+    answers.set("kernel.held", { state: "read", messages: [{ seq: 4, from: "lead", to: "dev", summary: "Old list" }] });
+    const { queryClient } = show(inCharge);
+    await screen.findByText(p("state.kernel"));
+    press(p("button.handBack"));
+    await screen.findByText(p("ask.held", { count: 1 }));
+    press(p("button.cancel"));
+    onlineManager.setOnline(false);
+    try {
+      await pressNext(p("button.handBack"));
+      await waitFor(() => expect(queryClient.getQueryState(["kernel-held", "wks"])?.fetchStatus).toBe("paused"));
+      expect(calls("kernel.held")).toHaveLength(1);
+      expect(screen.queryByText(p("ask.held", { count: 1 }))).toBeNull();
+    } finally {
+      cleanup();
+      onlineManager.setOnline(true);
+    }
   });
 
   it("waits for the list, so that nobody starts without having seen it", async () => {

@@ -660,6 +660,39 @@ describe("frozen settlement lane", { timeout: 15_000 }, () => {
       { item_ref: "a-out", reason: "deadline", evidence: "recipient_unavailable" }, { item_ref: "b-out", reason: "deadline" }]);
   });
 
+  it("keeps a message given up before a worker restart waiting until the cutoff and then lists it", async () => {
+    const x = await fixture();
+    const lane = await x.freeze([
+      item("a-fine", "queued", { queue: "claude", recipient: "fine" }),
+      item("b-out", "queued", { queue: "claude", recipient: "out" }),
+    ]);
+    const native = adapter();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    native.execute.mockImplementationOnce(async () => { await blocked; return { state: "accepted", evidence: "native" }; });
+    // The first worker was told that b-out is given up, but it stops while a-fine is in flight and never reaches b-out.
+    let open = true;
+    const first = lane.drain(x.connection, native, () => open);
+    await vi.waitFor(() => expect(native.execute).toHaveBeenCalledTimes(1));
+    open = false;
+    release();
+    await expect(first).rejects.toThrow("not been fenced");
+    expect(native.execute).toHaveBeenCalledTimes(1);
+    // The new worker does not keep givenUp: b-out waits for its recipient until the cutoff and is listed as abandoned.
+    native.lookup.mockResolvedValue({ state: "waiting", evidence: "outbox_not_sent" });
+    native.execute.mockImplementation(async ({ item_ref }) => item_ref === "b-out"
+      ? { state: "waiting", evidence: "recipient_unavailable", held: true }
+      : { state: "accepted", evidence: "native" });
+    const ticking = setInterval(() => x.clock.set({ monotonicMs: x.clock.clock.sample().monotonicMs + 1_000 }), 5);
+    try {
+      const resumed = lane.drain(x.connection, native, fenced);
+      await vi.waitFor(async () => expect((await lane.list(x.connection, "abandoned")).unresolved).toBe(1));
+      await expect(resumed).resolves.toEqual({ complete: true, count: 2 });
+    } finally { clearInterval(ticking); }
+    expect((await lane.list(x.connection, "abandoned")).rows).toMatchObject([
+      { item_ref: "b-out", reason: "deadline", evidence: "recipient_unavailable" }]);
+  });
+
   it.each([["boot-1", "delivered", 1], ["boot-2", "uncertain", 0]] as const)(
     "after an interrupted try, trusts \"not sent yet\" only in the same boot (%s)", async (boot, disposition, calls) => {
       const x = await fixture();
