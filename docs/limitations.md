@@ -104,7 +104,7 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - Under Paseo, a waiting message expires 24 hours after it was sent, or at its normal deadline if that is later.
 - Detection needs Paseo's lifecycle hooks. A turn that never ends is not detected, and a failed turn without a turn ID counts again each time it is reported.
 - An unrecognised error text is shown as `unknown error` (`unknown`), and the next message is tried at once.
-- A provider added under its own name (for example `claude-work`, extending `claude`) is not recognised, so its failures always show `unknown error` (`unknown`): no reset time is known and no automatic `"continue"` is sent.
+- The plugin recognises errors by the provider's ID only. A provider entry added under its own name (such as `claude-work` extending `claude`) is not recognised as Claude: every failure, including a usage limit or a sign-out, counts as `unknown error` (`unknown`). The next message is tried at once (waiting only after repeated failures), no reset time is shown, and there is no automatic `"continue"`; **Try again** still works.
 - If the file that records which members cannot work is damaged, the member counts as able to work and the dashboard names the file.
 - Outage notices are in English only (Dashboard and Feed are in all four languages). Times depend on the host clock.
 
