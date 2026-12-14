@@ -146,6 +146,17 @@ describe("the size of the kernel's records", () => {
     expect(screen.queryByText(new RegExp(p("facts.ledger", { size: "SIZE" }).split("SIZE")[0]!))).toBeNull();
   });
 
+  it("clears the previously shown size when the refreshed state has no size", async () => {
+    const ledger = p("facts.ledger", { size: readableSize(12_345_678) });
+    const { queryClient } = show({ ...paseo, ledgerBytes: 12_345_678 });
+    expect(await screen.findByText(ledger)).toBeDefined();
+
+    answers.set("kernel.state", { available: true, ...paseo });
+    await queryClient.refetchQueries({ queryKey: ["kernel-state", "wks"] });
+    await waitFor(() => expect(screen.queryByText(ledger)).toBeNull());
+    expect(screen.getByText(p("title"))).toBeDefined();
+  });
+
   it("has a unit that fits", () => {
     const decimal = (value: number) => value.toLocaleString([], { maximumFractionDigits: 1 });
     expect([1, 4_096, 999_949, 999_950, 12_345_678, 3_200_000_000, 5e15].map(readableSize)).toEqual(
@@ -165,7 +176,8 @@ describe("a switch", () => {
     expect(screen.getByText(p("ask.background", { member: "lead", count: 2 }))).toBeDefined();
     expect(screen.getByText(p("ask.backgroundUnknown", { members: "dev" }))).toBeDefined();
     // What stays outside the kernel.
-    for (const risk of ["native", "composer"]) expect(screen.getByText(p(`ask.${risk}`))).toBeDefined();
+    const native = screen.getByText(p("ask.native")) as HTMLElement & { readonly nextElementSibling: HTMLElement | null };
+    expect(native.nextElementSibling).toBe(screen.getByText(p("ask.composer")));
     press(p("button.switch"));
     await waitFor(() => expect(calls("kernel.start")).toEqual([{ to: "kernel", workspaceId: "wks", digest: ready.digest, confirmed: [...behaviourDifferences], endBackgroundWork: false }]));
   });
