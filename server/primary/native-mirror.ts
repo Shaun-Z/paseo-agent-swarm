@@ -3,7 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { MEMBER_LABEL, PackageResearchTeamSchema, ResearchTeamSchema, TEAM_LABEL } from "../../shared/research-team";
 import { swarmPackageDirectory } from "../../shared/swarm-paths";
 import { recordGeneratedEvent } from "../generated-events";
-import { activeGenerated, finishGeneratedApproval, generatedEntries, generatedHash, generatedStore, writeGeneratedMirror } from "../generated-layer";
+import { finishGeneratedApproval, generatedApprovalState, generatedEntries, generatedHash, generatedStore, writeGeneratedMirror } from "../generated-layer";
 import type { KernelV03Connection } from "../kernel-client";
 import { assertNoPendingMigration } from "../migration-guard";
 import { allPages } from "../pagination";
@@ -32,8 +32,8 @@ type Row = Readonly<Enrolment>;
 export interface MirrorReader {
   /** The exact text, or null if the file is missing. */
   definition(row: Row): Promise<string | null>;
-  /** `runtime` is null if the runtime file is missing. */
-  members(row: Row, definition: string): Promise<Pick<SessionSource, "receipts"> & { runtime: SessionSource["runtime"] | null }>;
+  /** `runtime` is null if the runtime file is missing. `generatedRoles` has the Roles of every receipt, also if all its members have ended. */
+  members(row: Row, definition: string): Promise<Pick<SessionSource, "receipts"> & { runtime: SessionSource["runtime"] | null; generatedRoles: string[] }>;
   session: SessionSource["session"];
   labelled(row: Row, memberId: string): Promise<readonly string[]>;
 }
@@ -49,11 +49,13 @@ export function paseoMirrorReader(paseo: PluginHandlerContext["paseo"]): MirrorR
       await assertNoPendingMigration(root, row.projectId, row.teamId);
       const runtime = await readResearchRuntime(root, row.teamId);
       if (runtime && runtime.workspaceId !== row.workspaceId) throw new Error("The Swarm has no runtime binding for this Workspace.");
-      const active = await activeGenerated(root, row.projectId, team, row.workspaceId);
+      const { active, history } = await generatedApprovalState(root, row.projectId, team, row.workspaceId);
       return {
         runtime: runtime && runtime.members.map(({ id, agentId }) => ({ memberId: id, agentId })),
         receipts: active.map(({ key, intent, removed, sessions }) => ({ key, sessions,
           members: intent.members.map(member => member.id).filter(id => !removed.includes(id)) })),
+        // The store holds only this Swarm's receipts. The history also has those from before it moved to another Workspace.
+        generatedRoles: [...new Set(history.filter(entry => entry.status === "approved").flatMap(({ intent }) => intent.roles.map(role => role.id)))],
       };
     },
     async session(agentId) {
@@ -180,9 +182,9 @@ export class NativeMirror implements HandbackMirror {
    */
   async decide(fence: FenceStore, row: Row, record: MemberRecord & Pick<HandbackRecord["handback"], "policy">, policyDigest: string,
     publishDone: (replayKey: string) => Promise<boolean>, phase: "before" | "after") {
-    const { text, definition, lost, evidence, accepted } = await this.#definition(fence, row, record.policy, policyDigest, publishDone, phase);
     const unverified = (cause?: unknown): never => { throw Object.assign(new EffectsBlocked("native_unverified"), { cause }); };
-    const native = await this.reader.members(row, text).catch(unverified);
+    const { native, definition, lost, evidence, accepted } = await this.#definition(fence, row, record.policy, policyDigest, publishDone, phase,
+      text => this.reader.members(row, text).catch(unverified));
     if (!native.runtime) {
       if (phase === "before") unverified(new Error("The runtime file is missing."));
       lost.push("runtime");
@@ -194,11 +196,11 @@ export class NativeMirror implements HandbackMirror {
       session: agentId => this.reader.session(agentId), labelled: memberId => this.reader.labelled(row, memberId),
       lookup: key => this.lookup(key),
     }, phase);
-    return { definition, sessions, lost };
+    return { definition, sessions, lost, generatedRoles: native.generatedRoles };
   }
 
-  async #definition(fence: FenceStore, row: Row, policy: HandbackRecord["handback"]["policy"], policyDigest: string,
-    publishDone: (replayKey: string) => Promise<boolean>, phase: "before" | "after") {
+  async #definition<T extends { generatedRoles?: readonly string[] }>(fence: FenceStore, row: Row, policy: HandbackRecord["handback"]["policy"],
+    policyDigest: string, publishDone: (replayKey: string) => Promise<boolean>, phase: "before" | "after", members: (text: string) => Promise<T>) {
     const lost: string[] = [];
     const evidence = async <T>(name: string, read: () => Promise<T>, absent: T) => {
       try { return await read(); }
@@ -219,8 +221,11 @@ export class NativeMirror implements HandbackMirror {
       });
     }, []);
     const approved = await evidence("approved_definition", async () => approvedDefinition(fence, policyDigest), undefined);
-    const definition = mirrorDefinition(row.definition, text, policy, { published: published[0]?.text, approved });
-    return { text, definition, lost, evidence, accepted: new Set(published.flatMap(copy => copy.members.map(member => member.id))) };
+    // Before the members, whose reader would only say that it failed.
+    try { teamOf(row.definition, text); } catch { throw new DefinitionRefused("definition_unreadable", row.definition); }
+    const native = await members(text);
+    const definition = mirrorDefinition(row.definition, text, policy, { published: published[0]?.text, approved, generatedRoles: native.generatedRoles });
+    return { native, definition, lost, evidence, accepted: new Set(published.flatMap(copy => copy.members.map(member => member.id))) };
   }
 
   async apply(fence: FenceStore, row: Row, { handback, handback_digest: handbackDigest }: HandbackRecord, policyDigest: string) {
@@ -247,7 +252,8 @@ export class NativeMirror implements HandbackMirror {
     for (let attempt = 0; await this.writer.writeDefinition(row, current.definition) === "changed"; attempt++) {
       if (attempt === 2) throw new EffectsBlocked("definition_changed");
       // Somebody edited the file after the decision. Compare again, and keep the decision about sessions.
-      const { definition } = await this.#definition(fence, row, handback.policy, policyDigest, published, "after");
+      const saved = current;
+      const { definition } = await this.#definition(fence, row, handback.policy, policyDigest, published, "after", async () => saved);
       current = await save({ ...current, definition });
     }
     await this.writer.recordEnded(row, endedMembers(current, handback.header.committed_at_ms));

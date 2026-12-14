@@ -130,6 +130,30 @@ describe("native mirror", () => {
     expect(y.log.filter(item => item.startsWith("archive"))).toHaveLength(3);
   });
 
+  it.each([["in the same attempt", false], ["after a crash", true]] as const)(
+    "compares an edited file with the Roles of the first decision, %s", async (_name, crash) => {
+      const x = await setup();
+      x.record.handback.policy.roles.push({ role_id: "role-one", grants: [] } as never);
+      const { removeMembers } = x.writer;
+      x.writer.removeMembers = async (...args) => {
+        await removeMembers(...args);
+        // The receipts are used up now, and the user edits the file before it is written.
+        x.native.generatedRoles = [];
+        x.native.text = x.native.text.replace("model: big", "model: mine");
+        if (crash) {
+          x.writer.removeMembers = removeMembers;
+          throw new Error("fixture crash");
+        }
+      };
+      if (crash) {
+        await expect(x.apply()).rejects.toThrow("fixture crash");
+        await expect(x.verify()).resolves.toBe(false);
+      }
+      await expect(x.apply()).resolves.toMatchObject({ done: true, lost: [], generatedRoles: ["role-one", "role-two"] });
+      expect(x.native.text).toBe(stopped.replace("model: big", "model: mine"));
+      expect(x.native.receipts).toEqual([]);
+    });
+
   it("never writes the file again after the result is saved, even if the user returns to the old value", async () => {
     const x = await setup();
     await x.apply();

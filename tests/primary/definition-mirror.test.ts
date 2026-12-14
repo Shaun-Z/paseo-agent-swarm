@@ -104,6 +104,36 @@ describe("definition mirror", () => {
       .toEqual({ reason: "definition_copy_missing", fields: ["spawnPolicy.autoApprove"] });
   });
 
+  describe("a Role that only the record has", () => {
+    const added = (policy: Policy) => { policy.roles.push({ role_id: "helper", grants: [{ capability: "team.message" }] } as never); };
+    const compare = (record: Policy, generatedRoles: string[], copies: { published?: string; approved?: string } = { published: source, approved: source }) =>
+      mirrorDefinition(file, source, record, { ...copies, generatedRoles });
+    const refused = { reason: "definition_copy_missing", fields: ["roles.helper"] };
+
+    it("is left out if it came with a generated member, also without any saved copy", () => {
+      expect(compare(recordOf(source, added), ["helper"])).toMatchObject({ text: source, changes: [], spawningStopped: false });
+      expect(compare(recordOf(source, added), ["helper"], {})).toMatchObject({ text: source, changes: [] });
+      const off = compare(recordOf(source, policy => { added(policy); stopAll(policy); }), ["other", "helper"]);
+      expect(off.changes).toEqual(["spawnPolicy.autoApprove"]);
+      expect(off.text).toBe(edit(source, ["autoApprove: true", "autoApprove: false"]));
+    });
+
+    it("is refused without a receipt, or while a member of the record uses it", () => {
+      expect(refusal(() => compare(recordOf(source, added), ["Helper", "other"]))).toEqual(refused);
+      expect(refusal(() => compare(recordOf(source, policy => { added(policy); policy.members[1]!.role_id = "helper"; }), ["helper"]))).toEqual(refused);
+    });
+
+    it("stays an entry of the definition if the file or a copy has it", () => {
+      const own = edit(source, ["members:\n", "  - { id: helper, name: Helper, grants: [{ capability: team.message }] }\nmembers:\n"]);
+      // An approved Apply added it, and the file never got it.
+      expect(compare(recordOf(own), ["helper"], { published: source, approved: own }).changes).toEqual(["roles.helper"]);
+      // The user removed it meanwhile.
+      expect(compare(recordOf(own), ["helper"], { published: own, approved: own }).changes).toEqual([]);
+      const changed = recordOf(own, policy => { policy.roles.find(role => role.role_id === "helper")!.grants = []; });
+      expect(refusal(() => compare(changed, ["helper"], { published: own, approved: own }))).toEqual({ reason: "definition_conflict", fields: ["roles.helper"] });
+    });
+  });
+
   it("counts an absent native setting as its default", () => {
     const plain = source.slice(0, source.indexOf("spawnPolicy:"));
     const record = recordOf(source, stopAll);

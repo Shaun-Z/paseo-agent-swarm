@@ -49,7 +49,7 @@ export async function saveCutover(fence: FenceStore, text = source) {
 
 /** An in-memory native side. Stop All ended `one` and `two`; `failed` left an unbound session and `lost` is unknown. */
 export function nativeSide(text = source) {
-  const native = { text, lastSeq: 0, receipts: ["one", "two"], runtime: ["lead", "one", "two"],
+  const native = { text, lastSeq: 0, receipts: ["one", "two"], generatedRoles: ["role-one", "role-two"], runtime: ["lead", "one", "two"],
     ended: new Map<string, EndedMember>(),
     sessions: new Map<string, NativeSession>(["lead", "one", "two"].map(memberId => [`agent-${memberId}`, { state: "live", teamId: "team", memberId }])) };
   native.sessions.set("agent-left", { state: "live", teamId: "team", memberId: "one" });
@@ -66,7 +66,7 @@ export function nativeSide(text = source) {
   const reader: MirrorReader = {
     definition: async () => native.text,
     members: async () => ({ runtime: native.runtime.map(memberId => ({ memberId, agentId: `agent-${memberId}` })),
-      receipts: native.receipts.map(id => ({ key: `receipt-${id}`, members: [id], sessions: new Map([[`agent-${id}`, id]]) })) }),
+      receipts: native.receipts.map(id => ({ key: `receipt-${id}`, members: [id], sessions: new Map([[`agent-${id}`, id]]) })), generatedRoles: native.generatedRoles }),
     session: async agentId => native.sessions.get(agentId) ?? { state: "gone" },
     labelled: async () => ["agent-two", "agent-hint"],
   };

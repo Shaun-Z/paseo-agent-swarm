@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { KernelV03Connection, KernelV03Result } from "../../server/kernel-client";
 import { saveDefinitionCopy, wasPublished } from "../../server/primary/definition-copies";
@@ -11,6 +11,7 @@ import type { Enrolment } from "../../server/shadow/control-store";
 import { digest, policyProjection } from "../../server/shadow/policy";
 import { parseTeamConfig } from "../../server/team-config";
 import { ResearchTeamSchema } from "../../shared/research-team";
+import { addGeneratedMember } from "../fixtures/generated-member";
 import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 import { existingRuntimeFile } from "../../server/swarm-paths";
@@ -50,7 +51,7 @@ async function setup() {
   });
   const mirror = new NativeMirror(paseoMirrorReader(f.ctx.paseo), paseoMirrorWriter(f.ctx.paseo), async () => ({ state: "unknown" }));
   const agent = (memberId: string) => f.agents.find(item => item.labels["paseo-agent-team.member"] === memberId)!;
-  return { f, file, row, fence, text, kernel, policyOf, agent, request,
+  return { home, f, file, row, fence, text, kernel, policyOf, agent, request,
     /** The decision for a saved record. */
     after: () => mirror.decide(fence, row, { policy: kernel.policy as never, lineage: [], intents: [] }, kernel.digest, async () => false, "after"),
     directory, check: () => mirror.check(fence, { request } as unknown as KernelV03Connection, row) };
@@ -125,6 +126,45 @@ it("after the commit continues without lost local evidence and names it, but not
     kernelValues: { orchestratorMemberId: "coder-a" } });
 });
 
+it.each(["before", "after"] as const)("skips the Role of a generated member, alive or ended, and no other (%s the commit)", async phase => {
+  const x = await setup();
+  const decide = phase === "before" ? x.check : x.after;
+  const helper = await addGeneratedMember(x.f, x.row.teamId, "helper");
+  const policy = x.kernel.policy as { roles: object[]; members: object[] };
+  const role = (role_id: string) => ({ role_id, grants: [] });
+  x.kernel.policy = { ...policy, roles: [...policy.roles, role(helper.roleId)] };
+  // Its session is gone, so that only the Role is left to decide about.
+  x.f.agents.find(agent => agent.id === helper.agentId)!.archivedAt = "now";
+  await decide();
+  await helper.retire();
+  await decide();
+  // It moved to another Workspace since the spawn.
+  const receipt = await readFile(helper.receipt, "utf8");
+  await writeFile(helper.receipt, receipt.replace('"workspaceId":"wks"', '"workspaceId":"before"'));
+  await decide();
+
+  const refused = { reason: "definition_copy_missing", fields: ["roles.stranger"] };
+  x.kernel.policy = { ...policy, roles: [...policy.roles, role(helper.roleId), role("stranger")] };
+  await expect(decide()).rejects.toMatchObject(refused);
+  // A receipt of another Swarm in the same Project is no proof.
+  const other = join(x.home, "other");
+  await mkdir(other);
+  await writeFile(join(other, "receipt.json"), receipt.replaceAll(helper.roleId, "stranger").replace(`"teamId":"${x.row.teamId}"`, '"teamId":"other"'));
+  const foreign = join(helper.receipt, "../../other");
+  await rename(other, foreign);
+  await rename(join(foreign, "receipt.json"), join(foreign, basename(helper.receipt)));
+  await expect(decide()).rejects.toMatchObject(refused);
+
+  // Without readable receipts nothing is decided, and the same call works after the repair.
+  x.kernel.policy = { ...policy, roles: [...policy.roles, role(helper.roleId)] };
+  await writeFile(helper.receipt, "{");
+  await expect(decide()).rejects.toMatchObject({ reason: "native_unverified", cause: expect.any(Error) });
+  await writeFile(helper.receipt, receipt);
+  await decide();
+  // A file that cannot be read is named as such, not as an unreadable native side.
+  await writeFile(x.file, "roles: [");
+  await expect(decide()).rejects.toMatchObject({ reason: "definition_unreadable" });
+});
 
 it("recordEnded writes one generated-member-ended Feed entry per member, and logs without throwing on error", async () => {
   const x = await setup();

@@ -87,9 +87,10 @@ const rawList = (raw: Raw, kind: Kind) => raw[kind] as Raw[];
  * the file, `approved` the one behind the record's policy; they differ only when an Apply was not published.
  * A field the kernel did not change keeps the file's value, whatever the user did with it. Only automatic spawning
  * differs: it is never on after a hand-back when the record has it off.
+ * `generatedRoles` are the Roles that came with this Swarm's generated members, from its receipts.
  */
 export function mirrorDefinition(file: string, text: string | null, record: Readonly<Policy>,
-  { published, approved }: { published?: string; approved?: string }): DefinitionMirror {
+  { published, approved, generatedRoles = [] }: { published?: string; approved?: string; generatedRoles?: readonly string[] }): DefinitionMirror {
   let current: Definition;
   try {
     if (text === null) throw new Error("missing");
@@ -143,6 +144,10 @@ export function mirrorDefinition(file: string, text: string | null, record: Read
       if (inRecord !== undefined) wantedValues[field] = record[kind][inRecord];
       if (inRecord !== undefined && inFile) {
         fields(id, { ...(inBase && { base: inBase.index }), record: inRecord, current: inFile.index });
+      } else if (kind === "roles" && !inFile && !inBase && !(target && entries(target, kind).has(id)) &&
+          generatedRoles.includes(id) && !record.members.some(member => member.role_id === id)) {
+        // A switch adds the Roles of the generated members to the policy, and takes out only the members. The file never had them.
+        continue;
       } else if (!base) uncovered.push(field);
       else if (inRecord !== undefined) {
         const view = record[kind][inRecord];

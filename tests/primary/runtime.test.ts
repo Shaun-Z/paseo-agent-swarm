@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KernelClient, KernelClientError, type KernelSession, type KernelV03Connection, type KernelV03Result } from "../../server/kernel-client";
 import { EffectsBlocked } from "../../server/primary/attachment";
+import { DefinitionRefused } from "../../server/primary/definition-mirror";
 import { DriverLoop } from "../../server/primary/driver-loop";
 import { controlEnrolmentWriter, type EnrolmentPorts } from "../../server/primary/enrolment";
 import { processIdentity } from "../../server/primary/effect-release";
@@ -745,6 +746,15 @@ describe("authority transition entry points", { timeout: 20_000 }, () => {
       await until(() => expect(run).toHaveBeenCalledTimes(2));
       expect(await x.route["runAction"]({ workspaceId: "wks", action: "cancel" }, x.paseo)).toEqual({ state: "started" });
       await until(async () => expect(await x.read()).toMatchObject({ last: { state: "cancelled", reason: "cancelled", to: "kernel" } }));
+    });
+
+    it("names the settings that a hand-back could not write in the log", async () => {
+      const x = await panel();
+      vi.spyOn(x.route as unknown as { serveSwitched(): Promise<void> }, "serveSwitched").mockResolvedValue();
+      run.mockRejectedValueOnce(new DefinitionRefused("definition_copy_missing", "/swarm.yaml", ["roles.one", "roles.two"]));
+      await x.start();
+      await until(async () => expect(await x.read()).toMatchObject({ failed: "definition_copy_missing" }));
+      expect(x.lines).toContainEqual(expect.stringContaining("the run did not finish (definition_copy_missing: roles.one, roles.two)"));
     });
 
     it("names every problem of the settings at once, by the rules that apply at use, and no token", async () => {

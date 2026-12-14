@@ -14,6 +14,7 @@ import { shadowPaths, validateHomes, type ShadowPaths } from "../shadow/paths";
 import { missing, privateDirectory } from "../shadow/private-files";
 import { CredentialRejected, EffectsBlocked, openAs } from "./attachment";
 import { DecisionMaker, listDecisions, type DecisionPlace } from "./decisions";
+import { DefinitionRefused } from "./definition-mirror";
 import { downgradeCommands, type DowngradeChoice } from "./downgrade-commands";
 import { EffectGate } from "./effect-gate";
 import type { DrainHost, DrainResult } from "./drain";
@@ -431,7 +432,9 @@ export class PrimaryRuntime implements SwitchedSwarms {
     void work().catch(error => {
       const code = codeOf(error);
       this.#failed.set(key, code);
-      this.#logOnce(key, `the run did not finish (${code === "failed" ? String(error).replace(/\s+/g, " ").slice(0, 300) : code})`);
+      this.#logOnce(key, `the run did not finish (${code === "failed" ? String(error).replace(/\s+/g, " ").slice(0, 300)
+        // The code alone does not say which settings the user has to look at.
+        : error instanceof DefinitionRefused && error.fields.length ? `${code}: ${error.fields.join(", ").slice(0, 300)}` : code})`);
     }).finally(() => this.#launching.delete(key));
     return { state: "started" };
   }

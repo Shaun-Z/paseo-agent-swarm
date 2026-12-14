@@ -11,6 +11,7 @@ import type { SwitchedSwarms } from "../../server/primary/switched";
 import { shadowPaths } from "../../server/shadow/paths";
 import { nativeFence } from "../../server/shadow/native-guard";
 import { shadowRuntime } from "../../server/shadow/runtime";
+import { stopGenerated } from "../../server/swarm-spawn";
 import { ensureTeamStorage } from "../../server/team-environment";
 import { createTeamSendMessageTool, readTeamFeed } from "../../server/team-messenger";
 import { kernelStateRpc, type DecisionChoice, type DecisionItem } from "../../shared/kernel-rpc";
@@ -19,15 +20,17 @@ import { shadowOperations } from "../../shared/shadow-rpc";
 import { teamFeedFile, teamKernelFeedFile } from "../../shared/team-storage";
 import { KernelHarness, resolveExecutable } from "../kernel-client/e2e-harness";
 import { operatorPtySkipReason, runKernelPty } from "../kernel-client/operator-pty";
+import { addGeneratedMember } from "../fixtures/generated-member";
 import { shadowFixture, workspaceId } from "../shadow/passphrase-fixture";
 
 const binary = resolveExecutable(process.env.SWARM_KERNEL_BIN);
 const skip = !binary ? "set SWARM_KERNEL_BIN to a kernel executable" : operatorPtySkipReason;
 
 /** The whole plugin side over a real kernel: only Paseo, the human at the terminal and the activation constant are replaced. */
-async function plugin() {
+async function plugin(prepare: (x: Awaited<ReturnType<typeof shadowFixture>>) => Promise<unknown> = async () => {}) {
   // On disk, because the plugin refuses its own files on tmpfs.
   const x = await shadowFixture("/tmp");
+  await prepare(x);
   const { paseo, context, fixture } = x;
   const ref = paseo.agents.ref.bind(paseo.agents);
   /** Paseo takes the message, but its answer is lost. */
@@ -118,7 +121,12 @@ async function plugin() {
     await approve(command);
   };
   const feed = () => readTeamFeed({ workspaceId }, context, switched);
-  return { ...x, values, confirmReport, approveNext, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
+  const terminal = async (command: string, asks: boolean) => {
+    const script = join(x.home, `command-${randomBytes(8).toString("hex")}.sh`);
+    await writeFile(script, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
+    await runKernelPty(script, x.paths.kernel, [], asks ? ["Passphrase: "] : [], passphrase);
+  };
+  return { ...x, switched, terminal, values, confirmReport, approveNext, kernel, runtime, key, teamId, agent, send, approve, approveRun, lose, start, passphrase, feed, lines, sends: fixture.sends, root: fixture.root };
 }
 
 describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped: ${skip})` : ""}`, () => {
@@ -201,6 +209,68 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     const again = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
     await Promise.race([x.approveRun(), again]);
     await expect(again).resolves.toMatchObject({ state: "switched" });
+  }, 300_000);
+
+  it.each([["online", false], ["online", true], ["offline", false], ["offline", true]] as const)(
+    "gives a Swarm back %s that went to the kernel with a generated member and its Role (Stop All before: %s)", async (way, stopAll) => {
+    let helper!: Awaited<ReturnType<typeof addGeneratedMember>>;
+    const x = await plugin(async ({ fixture }) => { helper = await addGeneratedMember(fixture, "research", "helper"); });
+    const session = () => x.fixture.agents.find(agent => agent.id === helper.agentId)!;
+    const definition = () => readFile(join(x.root, x.row()!.definition), "utf8");
+    const before = await definition();
+    const there = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), there]);
+    await expect(there).resolves.toMatchObject({ state: "switched" });
+    await x.send("To the generated member", "lead", "helper");
+    await vi.waitFor(() => expect(x.sends).toMatchObject([{ agentId: helper.agentId }]), { timeout: 20_000, interval: 50 });
+    if (stopAll) {
+      await stopGenerated({ workspaceId }, x.context, x.switched);
+      await vi.waitFor(() => expect(session().archivedAt).toBeTruthy(), { timeout: 20_000, interval: 50 });
+    }
+
+    if (way === "online") {
+      const back = x.runtime["runHandback"](x.key, x.paseo, { nativeMode: "shadow" });
+      await Promise.race([x.approveRun(), back]);
+      await expect(back).resolves.toMatchObject({ state: "returned" });
+    } else {
+      await x.kernel.stop("SIGKILL");
+      const commands = await x.runtime["offlineCommands"](x.key, x.paseo, { nativeMode: "shadow" });
+      await x.terminal(commands.prepare, false);
+      await x.terminal(commands.downgrade, true);
+      await expect(x.runtime["resumeRun"](x.key, x.paseo, "continue")).resolves.toMatchObject({ state: "returned" });
+    }
+    expect(x.row()).not.toHaveProperty("primaryFence");
+    expect(!!session().archivedAt).toBe(stopAll);
+    // The Role stays with its receipt. The file only learns that spawning is off.
+    const after = await definition();
+    expect(after).not.toContain(helper.roleId);
+    if (stopAll) expect(after).toContain("autoApprove: false"); else expect(after).toBe(before);
+    await expect(x.send("After the hand-back")).resolves.toMatchObject({ structuredContent: { seq: 2 } });
+    if (way === "offline") return;
+
+    // The same Swarm goes to the kernel again, with the generated member if it still runs.
+    const baseline = async () => {
+      const earlier = x.row()!.window?.id;
+      await x.act({ action: "apply", workspaceId });
+      await x.approveNext("policy.commit");
+      await x.approveNext("shadow.window.open");
+      // Until the kernel has answered, the state still shows the window of the last baseline.
+      await vi.waitFor(() => expect(x.row()!.window?.id).not.toBe(earlier), { timeout: 10_000, interval: 50 });
+      await x.settled({ baseline: true, window: true });
+      await x.confirmReport();
+      return (await x.runtime["runCheck"](workspaceId, x.paseo)).reasons;
+    };
+    let reasons = await baseline();
+    if (stopAll) {
+      // The hand-back added one spawn setting. This Apply wrote the others too, after the kernel's digest was taken.
+      expect(reasons).toEqual([{ reason: "definition_changed" }]);
+      reasons = await baseline();
+    }
+    expect(reasons).toEqual([]);
+    const again = x.runtime["runSwitch"]({ workspaceId }, x.paseo, {});
+    await Promise.race([x.approveRun(), again]);
+    await expect(again).resolves.toMatchObject({ state: "switched" });
+    if (!stopAll) await expect(x.send("Again", "lead", "helper")).resolves.toMatchObject({ structuredContent: { seq: 3 } });
   }, 300_000);
 
   it("lets the user decide about unclear messages with the kernel and after the hand-back", async () => {
@@ -300,14 +370,9 @@ describe.skipIf(!!skip)(`a Swarm goes to the kernel and back${skip ? ` (skipped:
     }, { timeout: 45_000, interval: 500 });
     expect(await decide(await offered(true))).toEqual({ state: "refused", reason: "downgrade_required" });
 
-    const terminal = async (command: string, passphrase: boolean) => {
-      const script = join(x.home, `command-${randomBytes(8).toString("hex")}.sh`);
-      await writeFile(script, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
-      await runKernelPty(script, x.paths.kernel, [], passphrase ? ["Passphrase: "] : [], x.passphrase);
-    };
     const commands = await runtime["offlineCommands"](x.key, x.paseo, { nativeMode: "shadow" });
-    await terminal(commands.prepare, false);
-    await terminal(commands.downgrade, true);
+    await x.terminal(commands.prepare, false);
+    await x.terminal(commands.downgrade, true);
     if (after === "a running kernel") await x.kernel.start();
     await expect(runtime["resumeRun"](x.key, x.paseo, "continue")).rejects.toMatchObject({ reason: "pending_effect" });
 

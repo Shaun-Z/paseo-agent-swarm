@@ -20,6 +20,8 @@ const record = z.strictObject({
     runtimeRemovals: z.array(member), receipts: z.array(z.strictObject({ key: ref, memberId: ref })),
     mayStillRun: z.array(left), unexplained: z.array(named), inUse: z.array(named), mislabelled: z.array(named), withoutReceipt: z.array(named),
   }),
+  /** The Roles of the generated members. A repeat uses these, not the receipts that it has changed. */
+  generatedRoles: z.array(ref).optional(),
   /** Local evidence that could not be read. */
   lost: z.array(z.string()),
   /** What the hand-back ended undelivered, or left uncertain. Nothing sends these again. Absent in an older record. */
