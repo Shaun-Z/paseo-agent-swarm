@@ -10,6 +10,7 @@ import { applyResearch, readResearch } from "../../server/research-team";
 import { createTeamSendMessageTool, highestNativeSeq, noteKernelExpiry, readTeamFeed, registerConcurrencyHooks } from "../../server/team-messenger";
 import { MEMBER_LABEL } from "../../shared/research-team";
 import { teamFeedFile } from "../../shared/team-storage";
+import { hold } from "../fixtures/async";
 import { teamFixture } from "../fixtures/research";
 import { createServerFixture } from "../fixtures/team-server";
 
@@ -369,4 +370,112 @@ it("asks again a minute later when the kernel did not answer or the notice was n
   expect(note).toHaveBeenCalledTimes(2);
   await watch.look(0, start + 20 * minute);
   expect(note).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a newer failure when an earlier release answer arrives late", async () => {
+  const t = await setup();
+  await t.fail("coder-a");
+  const release = hold();
+  t.swarm.release.mockImplementationOnce(async () => {
+    release.markReached();
+    await release.wait;
+    return true;
+  });
+  const clicked = t.release("coder-a");
+  await release.reached;
+  try {
+    t.later(1000);
+    await t.fail("coder-a", "Not logged in · Please run /login");
+  } finally {
+    release.release();
+    await clicked;
+  }
+  expect(await t.record("coder-a")).toMatchObject({ state: "unavailable", reason: "signed_out" });
+  const turns = memberTurns(async () => t.scope, async () => "lead");
+  const report = (await turns.read(Date.now())).find(row => row.memberId === "coder-a")?.report;
+  expect(report).toMatchObject({ state: "unavailable", reason: "signed_out" });
+  expect(report).not.toHaveProperty("retryAfterMs");
+});
+
+it.each([true, false])("gives the replacement member its expiry note once (kernel serves: %s)", async kernelServes => {
+  const t = await setup();
+  await expect(noteKernelExpiry(t.scope, [expired(t, 7)])).resolves.toBe(true);
+  const previous = t.agent("lead");
+  await t.replace("lead");
+  expect(t.agent("lead").id).not.toBe(previous.id);
+  t.restart();
+  fence.on = kernelServes;
+
+  const peer = await t.send("coder-b");
+  expect(peer.isError).toBeUndefined();
+  expect(peer.text).not.toContain("#7");
+  const replacement = await t.send("lead");
+  expect(replacement.isError).toBeUndefined();
+  expect(replacement.text).toContain("Note: Your message #7 to coder-a expired after 30 min.");
+  const repeat = await t.send("lead");
+  expect(repeat.isError).toBeUndefined();
+  expect(repeat.text).not.toContain("#7");
+
+  const rows = (await t.ledger()).filter(row => row.seq === 7);
+  expect(rows.filter(row => row.status === "queue-expired")).toEqual([{
+    seq: 7, deliveryId: "dlv_7", senderMemberId: "lead", recipient: "coder-a", minutes: 30, status: "queue-expired",
+  }]);
+  expect(rows.filter(row => row.status === "expiry-noted")).toHaveLength(1);
+});
+
+it("keeps a newer report for the same outage when the release answer arrives late", async () => {
+  const t = await setup();
+  await t.fail("coder-a");
+  await t.fail("coder-b");
+  const before = await t.record("coder-b");
+  expect(before).toMatchObject({ state: "unavailable", reason: "usage_limit" });
+  const release = hold();
+  t.swarm.release.mockImplementationOnce(async () => {
+    release.markReached();
+    await release.wait;
+    return true;
+  });
+  const clicked = t.release("coder-b");
+  await release.reached;
+  let revised;
+  try {
+    t.later(wait);
+    await t.fail("coder-a", "You've hit your weekly limit");
+    revised = await t.record("coder-b");
+    expect(revised).toMatchObject({
+      state: "unavailable", outageId: before!.outageId, reportId: before!.reportId, revision: 1,
+      nextTryAt: expect.any(Number),
+    });
+    expect(revised!.nextTryAt).toBeGreaterThan(before!.nextTryAt!);
+  } finally {
+    release.release();
+    await clicked;
+  }
+  expect(await t.record("coder-b")).toEqual(revised);
+});
+
+it("finds an expiry from while the watch was stopped without repeating the previous notice", async () => {
+  const t = await setup();
+  const history = [expired(t, 7)];
+  const readExpired = vi.fn(async () => history);
+  const startWatch = () => new ExpiryWatch(readExpired, found => noteKernelExpiry(t.scope, found));
+
+  await startWatch().look(0, Date.now());
+  expect((await t.send()).text).toContain("Note: Your message #7 to coder-a expired after 30 min.");
+  history.push(expired(t, 8));
+  t.restart();
+  await startWatch().look(0, Date.now());
+
+  expect(readExpired).toHaveBeenCalledTimes(2);
+  expect(t.told()).toEqual([
+    "Swarm message expired: Your message #7 to coder-a expired after 30 min.",
+    "Swarm message expired: Your message #8 to coder-a expired after 30 min.",
+  ]);
+  const sender = await t.send();
+  expect(sender.text).toContain("Note: Your message #8 to coder-a expired after 30 min.");
+  expect(sender.text).not.toContain("#7");
+  expect((await t.send()).text).not.toContain("#8");
+  const rows = await t.ledger();
+  expect(rows.filter(row => row.status === "expiry-told").map(row => row.seq)).toEqual([7, 8]);
+  expect(rows.filter(row => row.status === "expiry-noted").map(row => row.seq)).toEqual([7, 8]);
 });

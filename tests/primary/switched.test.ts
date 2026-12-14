@@ -15,6 +15,7 @@ const session = (member: string) => ({ session_id: `sess_${member}`, epoch: 1 })
 function fixture(pageLength = 2) {
   const rows: { state: State; summary: string; expires?: number }[] = [];
   const kernel = { online: true, authority: "kernel", cursors: "a", availability: true, lost: 0, bindings: true };
+  const bindings = new Map([["lead", "agent-lead"]]);
   const members = [{ member_id: "lead", state: "active", session: session("lead") }, { member_id: "coder", state: "active", session: session("coder") },
     { member_id: "ended", state: "terminated" }, { member_id: "starting", state: "active" }];
   const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
@@ -43,10 +44,10 @@ function fixture(pageLength = 2) {
     ({ terminated: [{ member_id: "coder", generation: 1, reason: "terminated" as const }], intents: [], lineage_revision: 2, policy_revision: 1 }));
   const swarm = new SwitchedSwarm(swarmId, nodeId, { reader: async () => ({ request, session: { capabilities: kernel.availability ? ["availability"] : [] } }) as never, send: send as never, terminate,
     fence: { directory } as FenceStore,
-    bindings: async current => { if (!kernel.bindings) throw new Error("fixture: no sessions"); return new Map(current.map(({ memberId }) => [memberId, { agentId: `agent-${memberId}`, provider: "test" }])); } });
+    bindings: async current => { if (!kernel.bindings) throw new Error("fixture: no sessions"); return new Map(current.map(({ memberId }) => [memberId, { agentId: bindings.get(memberId) ?? `agent-${memberId}`, provider: "test" }])); } });
   const add = (...states: State[]) => { for (const state of states) rows.push({ state, summary: `Message ${rows.length + 1}` }); };
   const listed = () => request.mock.calls.filter(([method]) => method === "message.list").map(([, params]) => params.cursor ?? "start");
-  return { kernel, members, rows, add, request, listed, send, terminate, swarm, directory };
+  return { kernel, bindings, members, rows, add, request, listed, send, terminate, swarm, directory };
 }
 const message = { senderMemberId: "lead", senderAgentId: "agent-lead", toMemberId: "coder", thread_id: "thread", summary: "Hello", body: "Hello.", key: "key" };
 
@@ -198,4 +199,16 @@ it("names the sending member of an expired message also when its session cannot 
   x.add("expired");
   x.kernel.bindings = false;
   expect(await x.swarm.expired()).toEqual([{ seq: 1, deliveryId: `dlv_${suffix}0`, senderMemberId: "lead", recipient: "coder", minutes: 1 }]);
+});
+
+it("keeps the expiry addressed to the sender member when its session changes", async () => {
+  const x = fixture();
+  x.add("queued");
+  await expect(x.swarm.feed()).resolves.toMatchObject({ messages: [{ fromAgentId: "agent-lead" }] });
+  x.bindings.set("lead", "agent-lead-new");
+  x.members[0]!.session = { session_id: "sess_lead_new", epoch: 2 };
+  x.rows[0]!.state = "expired";
+  expect(await x.swarm.expired()).toEqual([{
+    seq: 1, deliveryId: `dlv_${suffix}0`, senderMemberId: "lead", openAgentId: "agent-lead-new", recipient: "coder", minutes: 1,
+  }]);
 });
