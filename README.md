@@ -51,6 +51,7 @@ Paseo bundles the TypeScript sources. Use `paseo plugin reload paseo-agent-swarm
 | Compare and maintain the Project model guide | [Model guide and Proposals](docs/model-guide.md) |
 | Import a swarm from a Git repository | [Import from Git](docs/git-import.md) |
 | Compare kernel decisions with the native path (Linux, opt-in) | [Shadow mode](docs/shadow-mode.md) |
+| Switch a Swarm's messages to the local kernel (Linux, opt-in) | [Swarm kernel](docs/swarm-kernel.md) |
 | Know what is not guaranteed | [Known limits and caveats](docs/limitations.md) |
 | Work on the plugin | [Development](docs/development.md) |
 

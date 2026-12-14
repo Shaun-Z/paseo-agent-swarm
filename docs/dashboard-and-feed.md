@@ -69,6 +69,16 @@ When the provider has a limit and Paseo rejects the prompt outright, the message
 
 In **General**, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue.
 
+## When a member stops after an error
+
+When a turn of a member ends with an error (usage limit, provider overloaded, network error, content refused, sign-in needed, missing runtime, or an unknown error), the plugin records the reason and how long to wait. New `team_send_message` messages to that member then wait, for up to 24 hours after sending or until the message's normal deadline if that is later.
+
+After the wait, one message goes out as a test. The rest follow after a good turn. Under Paseo the plugin holds the messages; after a plugin reload they move again with the first use of the plugin, such as opening the dashboard or a finished turn. Under the kernel, the kernel holds them, if its version can hold messages.
+
+When this happens, the **Agent dashboard** card shows the reason, how long the member has stopped, when it can probably work again (or that this is unknown, or to sign in again), and how many messages wait; a notice also appears in English. **Try again** lets one message go out as a test (*"The next message is the test. After a good turn this notice goes away."*). Under the kernel, if the kernel does not confirm the click, the panel reports an error. A failure after the click keeps its own waiting time. If the kernel does not answer, or during a switch or hand-back, the dashboard shows the plugin's last known state without **Try again**.
+
+When a recipient cannot work, `team_send_message` tells the sender so and, if known, for how long, never why. If a message expires while waiting, you get a notice and the sending member gets a line with its next `team_send_message` answer. Do not use the automatic resume of the `usage-monitor` plugin beside this. For all caveats and tested scope, see [Known limits and caveats](limitations.md#member-outages).
+
 ## Structured summaries and citations
 
 Structured summaries use one line. Members can cite only structured messages they sent or received. The Swarm ledger supplies the feed's message numbers and explicit citations.

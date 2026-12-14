@@ -21,3 +21,5 @@ Enrol the saved Swarm, enable Shadow, then choose **Apply saved Swarm as baselin
 The baseline includes the Swarm's spawn settings. If an earlier plugin version applied your baseline, choose **Apply saved Swarm as baseline** again; until then, the Shadow report shows spawns as incomplete. Messages, spawns and the rest of the Swarm keep working through Paseo. [Very large spawn limits](limitations.md#shadow-mode) cannot be compared at all.
 
 Choose **Stage details** on a report row to inspect the native and kernel decisions, filter by classification or comparison code, or open all recorded stages for one attempt. After Reconnect or Restore changes the Workspace, use **Apply saved Swarm as baseline** from the new Workspace to open a comparison window for that placement.
+
+To switch a Swarm's messages from Paseo to the kernel after a clean Shadow report, see [Switch a Swarm to the kernel](swarm-kernel.md).

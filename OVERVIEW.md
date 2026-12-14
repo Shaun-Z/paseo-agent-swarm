@@ -68,6 +68,8 @@ Timeline combines current and archived sessions of configured members. It defaul
 
 The tool records each attempt before sending. The sender sees **Accepted by Paseo** once Paseo takes the message into its queue, with a best-effort hint if the recipient was running. A message waiting for a Swarm provider slot is **Queued**. The persisted `delivered` status records Paseo's acceptance. Recipient timeline events show when messages reach a session. Pending and failed ledger attempts still reserve their message numbers.
 
+When a member stops after a turn error (such as a usage limit, network error, refused content, or sign-in failure), the plugin detects the failure when the turn ends and holds new `team_send_message` deliveries to that member (up to 24 hours after sending, or the message's later deadline) under Paseo or in a kernel version that can hold messages. **Agent dashboard** shows the status and **Try again** (to let one test message through), and the plugin notifies the user and senders if waiting messages expire or end at a switch or hand-back.
+
 Each member receives a theme-calibrated circular avatar and color identity (auto-assigned or explicitly selected per member in **Agent swarm**) shared consistently across **Agent swarm**, **Agent dashboard** and **Swarm feed**. Changing a member's color updates its visual identity without resetting its session.
 
 Details: [Configure a swarm](docs/configure-a-swarm.md), [Dashboard and Swarm feed](docs/dashboard-and-feed.md), [Swarm definition](docs/swarm-definition.md) and [Import from Git](docs/git-import.md).
@@ -100,6 +102,8 @@ English, Korean, Japanese and Simplified Chinese UI text are included. Daemon-si
 The plugin reads Project, Workspace, provider, Profile and agent metadata; local prompt files; and member conversation histories. It writes swarm definitions and a local member directory. Member prompts and task content are processed by the selected model providers under their normal behavior. Model turns consume provider usage. The plugin runs no separate external service.
 
 Kernel observation starts off for every Swarm. An Operator can enrol a Swarm, enable Shadow and apply a baseline through host-local approval. Shadow sends bounded decision metadata to a separately started local kernel. Prompt and message text stay on the native path. The kernel stores comparison evidence outside the Project. Paseo continues to deliver messages and the existing Feed continues to show them during kernel outages.
+
+On Linux with local storage, a Swarm with a `token+passphrase` Operator and a confirmed Shadow report without unexplained differences can be switched to the local kernel through **Swarm kernel**, using terminal approval. Every Swarm stays on Paseo until its own approval, agents cannot switch, and there is no automatic fallback to Paseo if the kernel stops answering. While the kernel is in charge, `team_send_message` routes through the kernel and **Apply**, spawning, **Reset**, and spawn-setting changes are refused until hand-back. Details are in [Switch a Swarm to the kernel](docs/swarm-kernel.md).
 
 ## Security and providers
 
