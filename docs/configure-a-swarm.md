@@ -75,6 +75,8 @@ Existing configurations and loaded definitions use **General**, **Roles** and **
 
 General contains common prompts and the swarm definition path; Roles contains Role prompt files; Members contains optional Profile selection, editable launch settings, saved/current parameters, native conversation links and explicit per-member reset. Apply stays in the editor. Cancel discards draft changes and reloads the saved configuration without writing files or changing sessions.
 
+On the **Team** section of the Swarm panel, under **Provider concurrency**, **Automatic “continue”** sends `"continue"` to a member whose turn stopped for a usage limit, a network error or an overloaded provider; see [When a member stops after an error](dashboard-and-feed.md#when-a-member-stops-after-an-error). It is **off by default**, takes effect at once without **Apply**, continues work without asking, and uses quota, also at night. This setting is saved on the agent host for this Workspace rather than in the swarm definition: **Export**, **Load**, and **Git import** do not carry it, deleting the Swarm removes it, and a missing or damaged file means off.
+
 **Open dashboard** opens swarm activity.
 
 The panel opens configured swarms directly; there is no separate summary page or Edit swarm entry. Each step of the guided flow lists its blocking issues, and existing or loaded configurations use the tabbed editor. Member settings include a per-member color style; see [Dashboard and Swarm feed](dashboard-and-feed.md#member-color-and-avatar).

@@ -92,7 +92,14 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 
 - Member outage detection and message holding were tested with simulated failures only.
 - The plugin holds only messages sent with `team_send_message`. Native `send_agent_prompt` and user input still reach a member that cannot work.
-- Do not use the automatic resume of the `usage-monitor` plugin beside this feature.
+- Do not use the automatic resume (`autoResume`) of the `usage-monitor` plugin beside this feature, whether **Automatic “continue”** is on or off. With the switch on, both would continue the same session.
+- **Automatic “continue”** is off by default, continues work without asking (using quota, also at night), and is stored per Workspace on the agent host (a missing or damaged file means off).
+- Pi gets no automatic `"continue"` because the plugin does not know Pi's error texts, so every Pi failure counts as `unknown`.
+- When Pi's provider program has ended, **Try again** is refused until the session is reloaded in Paseo.
+- `"continue"` can be lost but is never repeated. If the plugin stops during the call, it may not arrive or may arrive late. If Paseo's answer is lost, the Feed says that it was not confirmed.
+- A session archived at the same moment could be opened again.
+- If the plugin cannot prove from the session's timeline that the failed turn was the last one, it sends nothing.
+- If Paseo does not answer the call, **Stop All**, a switch, and a hand-back can wait up to 150 seconds for Paseo's answer.
 - Under Paseo, each failed try uses up one message (including a message handed over just before the failure became known); the plugin does not send it again. A message already being handed over when the outage began is not held and ends as uncertain at its normal deadline.
 - Under Paseo, a waiting message expires 24 hours after it was sent, or at its normal deadline if that is later.
 - Detection needs Paseo's lifecycle hooks. A turn that never ends is not detected, and a failed turn without a turn ID counts again each time it is reported.
@@ -160,3 +167,6 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - Both the switch and hand-back confirmations list at most 50 waiting outage messages and count the rest.
 - If a member stops after the pre-switch check, its messages wait until the switch's time limit (at most 60 seconds) and then end. After a plugin restart in the middle of a switch, the plugin no longer knows which messages were given up, so they wait until the time limit.
 - On hand-back, if Paseo limits notices at that moment, the user's notice for ended messages is not repeated. Offline hand-back cannot ask the kernel and shows no list of waiting outage messages.
+- Under the kernel, `"continue"` still goes directly to Paseo (it is not a Swarm message), and nothing is sent while the kernel cannot be reached or if the kernel version cannot hold messages.
+- Under the kernel, the answer to a sender shows a time up to 5 minutes later than the one in the dashboard.
+- Under the kernel, if the turn after `"continue"` runs longer than 30 minutes, the kernel can hand over one held message (Paseo queues it behind the running turn); if the end of that turn is never reported, the next test waits up to 30 minutes.

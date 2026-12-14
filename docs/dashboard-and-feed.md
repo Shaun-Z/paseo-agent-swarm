@@ -73,11 +73,35 @@ In **General**, set optional per-provider concurrency limits for Swarm messages.
 
 When a turn of a member ends with an error (usage limit, provider overloaded, network error, content refused, sign-in needed, missing runtime, or an unknown error), the plugin records the reason and how long to wait. New `team_send_message` messages to that member then wait, for up to 24 hours after sending or until the message's normal deadline if that is later.
 
-After the wait, one message goes out as a test. The rest follow after a good turn. Under Paseo the plugin holds the messages; after a plugin reload they move again with the first use of the plugin, such as opening the dashboard or a finished turn. Under the kernel, the kernel holds them, if its version can hold messages.
+After the wait, one message goes out as a test, and the rest follow after a good turn. Under Paseo the plugin holds the messages; after a plugin reload they move again with the first use of the plugin, such as opening the dashboard or a finished turn. Under the kernel, the kernel holds them if its version can hold messages.
 
-When this happens, the **Agent dashboard** card shows the reason, how long the member has stopped, when it can probably work again (or that this is unknown, or to sign in again), and how many messages wait; a notice also appears in English. **Try again** lets one message go out as a test (*"The next message is the test. After a good turn this notice goes away."*). Under the kernel, if the kernel does not confirm the click, the panel reports an error. A failure after the click keeps its own waiting time. If the kernel does not answer, or during a switch or hand-back, the dashboard shows the plugin's last known state without **Try again**.
+When a member stops, the **Agent dashboard** card shows the reason, how long the member has stopped, when it can probably work again (or that this is unknown, or to sign in again), how many messages wait, and any planned or sent `"continue"`; a notice also appears in English. `team_send_message` tells the sender that the recipient cannot work and, if known, for how long, never why. If a message expires while waiting, you get a notice and the sending member gets a line with its next `team_send_message` answer.
 
-When a recipient cannot work, `team_send_message` tells the sender so and, if known, for how long, never why. If a message expires while waiting, you get a notice and the sending member gets a line with its next `team_send_message` answer. Do not use the automatic resume of the `usage-monitor` plugin beside this. For all caveats and tested scope, see [Known limits and caveats](limitations.md#member-outages).
+Do not use the automatic resume (`autoResume`) of the `usage-monitor` plugin beside this feature, whether **Automatic “continue”** is on or off. With the switch on, both would continue the same session. For all caveats and tested scope, see [Known limits and caveats](limitations.md#member-outages).
+
+### Try again
+
+**Try again** sends `"continue"` at once, whether **Automatic “continue”** is on or off and also after the last automatic try, and counts as a try (if the session or its provider is busy, it goes out as soon as they are free).
+
+After a refused content check, or if the session was used since the failure, **Try again** works as before and lets one waiting message through as a test. If Paseo refuses **Try again**, the dashboard shows Paseo's text and asks you to reload the session in Paseo and try again; the member stays marked and no held message goes out.
+
+Under the kernel, if the kernel does not confirm the click, the panel reports an error. A failure after the click keeps its own waiting time. If the kernel does not answer, or during a switch or hand-back, the dashboard shows the plugin's last known state without **Try again**.
+
+### Automatic “continue”
+
+**Automatic “continue”** is **off by default**. When enabled in the **Team** section under **Provider concurrency** (see [Edit a swarm](configure-a-swarm.md#edit-a-swarm)), it continues work without asking and uses quota, also at night. It takes effect at once without **Apply**.
+
+| Reason | When | How often per outage |
+| --- | --- | --- |
+| Usage limit | After the reset time, or after 30 minutes if unknown | Once |
+| Network error, provider overloaded | After 1, 5 and 15 minutes | At most 3 times |
+| Refused content check, signed out, provider program ended, unknown error | Never; you only get the notice | – |
+
+The `"continue"` prompt tells the member why its last turn stopped, asks it to check what is already done before repeating anything and stop if nothing is left, and states that it comes from the plugin rather than a member or the user. It goes before held messages, which follow after a good turn; once tries are used up, the next waiting message is the test.
+
+Members of one provider start 30 seconds apart, the Orchestrator first, and only when the provider's concurrency limit has a free slot. No `"continue"` is sent if anyone used the session since the failure (any turn or message), if a message waits in the session, or if the member was reset, replaced, terminated, or archived. Turning the switch off cancels any planned `"continue"`.
+
+The **Swarm feed** shows each `"continue"` with the member, reason, and try number. Under the kernel, `"continue"` still goes directly to Paseo and is not a Swarm message.
 
 ## Structured summaries and citations
 
