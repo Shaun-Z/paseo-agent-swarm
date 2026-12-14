@@ -31,7 +31,7 @@ import type { KernelV03Params } from "../server/kernel-client";
 import { FRAME_MAX, serializeObject } from "../server/kernel-client/framing";
 import { contentDigest } from "../server/primary/content-bundles";
 import { settlementManifestDigest } from "../server/primary/settlement";
-import { KernelHarness, resolveExecutable } from "./kernel-client/e2e-harness";
+import { createKernelHome, KernelHarness, resolveExecutable } from "./kernel-client/e2e-harness";
 import { operatorPtySkipReason, runKernelPty } from "./kernel-client/operator-pty";
 
 const ENABLED = process.env.PASEO_E2E === "1";
@@ -39,6 +39,7 @@ const TARGET_URL = process.env.PASEO_URL ?? "ws://127.0.0.1:6768/ws";
 const PRODUCTION_PORT = "6767";
 // Run only in a separately assigned dev-daemon slot, with PASEO_E2E=1,
 // PASEO_ATK_041=1, SWARM_KERNEL_BIN set, and Vitest's -t ATK-041 filter.
+// SWARM_KERNEL_TEST_ROOT=/dev/shm keeps a slow disk from delaying the fixture's kernel.
 const ATK_041 = process.env.PASEO_ATK_041 === "1";
 const kernelBinary = ATK_041 ? resolveExecutable(process.env.SWARM_KERNEL_BIN) : undefined;
 const PRODUCTION_HOME = resolve(homedir(), ".paseo");
@@ -418,7 +419,7 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
       expect(read.generatedMembers).toEqual(expect.arrayContaining([expect.objectContaining({ id: generated.memberId })]));
 
       // Only this disposable kernel fixture changes authority. The dev-daemon plugin stays native.
-      const home = await mkdtemp(join(realpathSync(tmpdir()), "paseo-atk-041-kernel-"));
+      const home = await createKernelHome("paseo-atk-041-");
       const kernel = new KernelHarness(kernelBinary, home);
       onTestFinished(() => kernel.dispose(), 15_000);
       await kernel.prepare();
@@ -469,7 +470,7 @@ describe.skipIf(!ENABLED)("v2 Swarm daemon e2e (zero inference)", () => {
       const approveBegin = async (params: typeof begin) => {
         const file = join(home, `${params.operation_id}.json`);
         await writeFile(file, JSON.stringify({ format: 1, operator: operatorCredential.principalId, kind: "operation",
-          method: "swarm.mode.begin", params }), { mode: 0o600, flag: "wx" });
+          method: "swarm.mode.begin", params, receipt: join(home, `${params.operation_id}-receipt.json`) }), { mode: 0o600, flag: "wx" });
         await runKernelPty(kernelBinary, home, ["operator", "approve", "--request", file], ["Passphrase: "], passphrase);
       };
       const parentless = { ...begin, operation_id: "atk-041-parentless", parentless_generated: [generated.memberId] };
