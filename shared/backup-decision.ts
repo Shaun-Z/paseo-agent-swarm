@@ -23,7 +23,7 @@ export function failureDue({ reason, since, resetAt }: Pick<Outage, "reason" | "
  */
 export type UsedWindow = { provider: string; window: string; resetsAt?: number; empty?: boolean };
 type Usage = { fetchedAt?: string | null; providers: readonly { providerId: string; status: string; windows?: readonly (QuotaWindow & { id: string; label?: string })[] | null }[] };
-/** `percentLeft`, `resetsAt` and `label` are of the window to name to the user. */
+/** `percentLeft`, `resetsAt` and `label` are of the window to name to the user: the one that keeps the account low for the longest time. */
 export type QuotaDecision = { due?: { percentLeft: number; resetsAt?: number; label?: string }; used: UsedWindow[] };
 
 /** The windows of this account with something left. Undefined: there is no fresh reading. */
@@ -59,6 +59,7 @@ export function quotaDue(usage: Usage, provider: string, quota: NonNullable<Back
     ...fresh.map(({ window, resetsAt, left }) => ({ provider, window, ...(resetsAt !== undefined && { resetsAt }), ...(left <= 0 && { empty: true }) }))];
   const spent = Array.isArray(returned) && fresh.some(({ window, left }) => left <= 0 && returned.includes(window));
   if (!fresh.length || (returned && !spent)) return { used: marked };
-  const [lowest] = [...fresh].sort((a, b) => a.left - b.left);
-  return { used: marked, due: { percentLeft: Math.max(0, lowest!.left), ...(lowest!.resetsAt !== undefined && { resetsAt: lowest!.resetsAt }), ...(lowest!.label && { label: lowest!.label }) } };
+  // All that are low keep the account low, also the used ones. One without a reset time can last longest.
+  const [longest] = [...met].sort((a, b) => (b.resetsAt ?? Infinity) === (a.resetsAt ?? Infinity) ? a.left - b.left : (b.resetsAt ?? Infinity) - (a.resetsAt ?? Infinity));
+  return { used: marked, due: { percentLeft: Math.max(0, longest!.left), ...(longest!.resetsAt !== undefined && { resetsAt: longest!.resetsAt }), ...(longest!.label && { label: longest!.label }) } };
 }

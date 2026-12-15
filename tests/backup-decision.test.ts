@@ -31,7 +31,7 @@ describe("a failure condition", () => {
 
 describe("the remaining quota", () => {
   const at = (hours: number) => new Date(now + hours * hour).toISOString();
-  type Window = { id: string; remainingPct?: number; usedPct?: number; resetsAt?: string; durationSeconds?: number };
+  type Window = { id: string; label?: string; remainingPct?: number; usedPct?: number; resetsAt?: string; durationSeconds?: number };
   const five = (remainingPct: number, hours = 3): Window => ({ id: "five", remainingPct, resetsAt: at(hours), durationSeconds: 18_000 });
   const week = (remainingPct: number, hours = 90): Window => ({ id: "week", remainingPct, resetsAt: at(hours), durationSeconds: 604_800 });
   const judge = (windows: Window[], { used = [], returned = false, time = now, quota = { remainingAtMost: 10 }, provider = "claude", usage = {} }:
@@ -60,7 +60,7 @@ describe("the remaining quota", () => {
     expect(judge([], { usage: { providers: [account, account] } })).toBeUndefined();
     expect(judge([], { usage: { providers: [{ ...account, status: "error" }] } })).toBeUndefined();
   });
-  it("uses up every low window with one switch, and names the lowest", () => {
+  it("uses up every low window with one switch, and names the one with the latest reset", () => {
     expect(judge([five(8), week(4), { id: "free", remainingPct: 80 }])).toEqual({ due: { percentLeft: 4, resetsAt: now + 90 * hour },
       used: [{ provider: "claude", window: "five", resetsAt: now + 3 * hour }, { provider: "claude", window: "week", resetsAt: now + 90 * hour }] });
   });
@@ -89,6 +89,14 @@ describe("the remaining quota", () => {
     expect(back).toEqual({ used: [{ provider: "claude", window: "five", resetsAt: now + 3 * hour }] });
     // Another window that gets low later is a new cause.
     expect(judge([five(8), week(10)], { used: back.used })?.due).toMatchObject({ percentLeft: 10 });
+  });
+  it("names the low window that resets last, with its own name and percentage", () => {
+    expect(judge([{ ...five(3), label: "5-hour" }, { ...week(4), label: "Weekly" }])?.due).toEqual({ percentLeft: 4, resetsAt: now + 90 * hour, label: "Weekly" });
+    expect(judge([{ ...five(3), label: "5-hour" }, { ...week(40), label: "Weekly" }])?.due).toMatchObject({ percentLeft: 3, label: "5-hour" });
+  });
+  it("names no time if one of the low windows has none", () => {
+    expect(judge([five(3), week(4), { id: "odd", label: "Odd", remainingPct: 9 }])?.due).toEqual({ percentLeft: 9, label: "Odd" });
+    expect(judge([five(3), { id: "odd", remainingPct: 40 }])?.due).toHaveProperty("resetsAt", now + 3 * hour);
   });
   it("switches once more when a window that was only low is empty, and not again before it has recovered", () => {
     const low = judge([five(90), week(8)])!.used;
@@ -166,7 +174,7 @@ it("uses both low windows on return and rearms only the window seen to recover",
   expect(recovered.due).toBeUndefined();
   expect(recovered.used.map(window => window.window)).toEqual(["weekly"]);
   const fell = evaluate(now + 3 * hour, false, recovered.used, 9);
-  expect(fell.due).toEqual({ percentLeft: 9, resetsAt: now + 8 * hour });
+  expect(fell.due).toEqual({ percentLeft: 4, resetsAt: now + 90 * hour });
   expect(fell.used.map(window => window.window)).toEqual(["weekly", "sliding"]);
   expect(evaluate(now + 4 * hour, false, fell.used, 9).due).toBeUndefined();
 });
