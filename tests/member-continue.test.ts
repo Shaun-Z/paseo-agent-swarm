@@ -48,7 +48,7 @@ async function setup({ on = true } = {}) {
   Object.assign(f.ctx.paseo.providers, { listUsage: async () => { throw new Error("Usage is off on this host."); } });
   const told: string[] = [];
   const notifications = { send: async ({ body }: { body: string }) => { told.push(body); return { status: "sent" }; } };
-  const begin = () => [registerOutages({ notifications } as never), registerConcurrencyHooks({ notifications, addHook: () => () => {} } as never)];
+  const begin = () => [registerOutages({ notifications } as never, { read: async () => ({ status: "ready", revision: "1", values: { sameAs: { "claude-work": "claude" } } }) } as never), registerConcurrencyHooks({ notifications, addHook: () => () => {} } as never)];
   let stops = begin();
   onTestFinished(async () => { stops.forEach(stop => stop()); await f.cleanup(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); });
   const scope = { root: await realpath(f.root), projectId: f.projects[0]!.id, workspaceId: "wks", teamId: team.id };
@@ -591,4 +591,15 @@ it("sends only once after denied ownership, a lost answer, and a restart", async
   expect(t.continued()).toEqual(["coder-a"]);
   expect(fencedAtSend).toEqual([false]);
   expect(await t.record("coder-a")).toMatchObject({ continues: 1 });
+});
+
+it("sends “continue” to a member of a provider with its own name, after the time in its text", async () => {
+  const t = await setup();
+  t.agent("coder-a").provider = "claude-work";
+  await t.fail("coder-a");
+  await t.check();
+  expect(t.continued()).toEqual([]);
+  t.later(reset);
+  await t.check();
+  expect(t.continued()).toEqual(["coder-a"]);
 });

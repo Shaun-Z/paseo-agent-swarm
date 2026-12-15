@@ -1,11 +1,11 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
 import { z } from "zod";
 import { canProbe, continueAt, durationParts, isContinue, newWait, OutageSchema, PROBE_GAP_MS, sameLimit, outageAfterFailure, outageReason, outageView, probing, RESET_MARGIN_MS, spaceTries, textResetAt,
-  usageResetAt, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
+  usageResetAt, errorFamily, type providerErrorSettings, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
 import type { researchReleaseRpc } from "../shared/research-rpc";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
 import { recordGeneratedEvent } from "./generated-events";
@@ -51,6 +51,7 @@ const BookSchema = z.object({
 });
 
 let notifications: PluginServerContext["notifications"] | undefined;
+let settings: PluginSettings<typeof providerErrorSettings.schema> | undefined;
 let active = false;
 let searched = false;
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -189,15 +190,22 @@ function recordCanceledTurn(scope: QueueScope, turn: Turn, reportId: string) {
 const setClock = (scope: QueueScope, memberId: string, out: boolean, now: number) =>
   holdMessages(scope, memberId, out, now).catch(warn("The expiry of the messages for a Swarm member was not changed"));
 
+/** Without readable settings, only the known IDs count. */
+async function errorSettings() {
+  const state = await settings?.read().catch(() => undefined);
+  return state?.status === "ready" ? state.values : undefined;
+}
+
 async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: Parameters<typeof outageReason>[1], reportId: string) {
   const { memberId, agentId, provider } = turn;
-  const reason = outageReason(provider, error);
+  const family = errorFamily(provider, await errorSettings());
+  const reason = outageReason(family, error);
   // A kernel that does not know about outages delivers as before, so the Feed must not say that anything waits.
   const unlisted = !reported.has(queueKey(scope)) && !!await nativeFence(paseo, scope).catch(() => undefined);
   await exclusive(outboxLock(scope), async () => {
     // With a time from before the lock, a message that was accepted meanwhile would get more than its lifetime.
     const now = Date.now();
-    const resetAt = reason === "usage_limit" ? textResetAt(provider, error.message, now) : undefined;
+    const resetAt = reason === "usage_limit" ? textResetAt(family, error.message, now) : undefined;
     const book = await openOutages(scope);
     const previous = book.find(memberId);
     const missing = !previous || !!previous.unlisted;
@@ -706,8 +714,9 @@ export function resumeOutages(paseo: Api) {
   })().catch(warn("The saved outages of Swarm members were not read"));
 }
 
-export function registerOutages(server: Pick<PluginServerContext, "notifications">) {
+export function registerOutages(server: Pick<PluginServerContext, "notifications">, errors?: PluginSettings<typeof providerErrorSettings.schema>) {
   notifications = server.notifications;
+  settings = errors;
   active = true;
   searched = false;
   return () => {

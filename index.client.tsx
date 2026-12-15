@@ -5,6 +5,7 @@ import { AgentDashboard } from "./client/AgentDashboard";
 import { messages } from "./client/i18n";
 import { TeamHeaderIcon, TeamHeaderPopover } from "./client/TeamHeaderButton";
 import { TeamPanel } from "./client/TeamPanel";
+import { ProviderErrorsSettings } from "./client/ProviderErrorsSettings";
 import { ShadowPanel } from "./client/ShadowPanel";
 import { KernelPanel } from "./client/KernelPanel";
 import { KernelPanelLink } from "./client/KernelNotice";
@@ -35,6 +36,7 @@ export default function contribute(client: PluginClientContext) {
   client.addWorkspacePanel({ id: "swarm-kernel", title: messages.message("kernelPanel.title"), icon: "Server", locations: ["workspace"],
     Component: props => <KernelPanel {...props} openShadow={() => client.openPanel("swarm-shadow", { workspaceId: props.workspaceId })} /> });
   client.addScreen({ id: SCREEN_ID, title: messages.message("commandTitle"), Component: (props) => <TeamScreen {...props} openTeamPanel={(workspaceId) => client.openPanel("team", { workspaceId })} /> });
+  client.addSettingsScreen({ id: "provider-errors", title: messages.message("providerErrors.title"), icon: "Plug", Component: ProviderErrorsSettings });
   client.addSidebarHeaderItem({ id: "team", title: messages.message("commandTitle"), Component: TeamSidebarItem });
   client.addCommandCenterItem({
     id: "team",

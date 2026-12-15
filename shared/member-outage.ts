@@ -1,3 +1,4 @@
+import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { ResearchIdSchema } from "./research-team";
 
@@ -101,12 +102,29 @@ const codes: Record<string, Readonly<Record<string, OutageReason>>> = {
   opencode: { ECONNREFUSED: "runtime_lost" },
 };
 
+/** The providers whose errors the plugin knows. */
+export const ERROR_FAMILIES = ["claude", "codex", "opencode", "agy"] as const;
+export type ErrorFamily = (typeof ERROR_FAMILIES)[number];
 /** The provider plugin for agy registers under these names. */
-const aliases: Record<string, string> = { antigravity: "agy", "antigravity-cli": "agy" };
+const aliases: Record<string, ErrorFamily> = { antigravity: "agy", "antigravity-cli": "agy" };
+/** The known provider behind this ID, if the ID alone says it. */
+export const knownFamily = (provider: string): ErrorFamily | undefined =>
+  Object.hasOwn(aliases, provider) ? aliases[provider] : ERROR_FAMILIES.find(family => family === provider);
 
-/** Why a failed turn ended. `error` must be the error of the turn itself, never text that the member wrote. */
+/** Paseo does not tell plugins what a provider with its own name is based on, so the user says it, per host. */
+export const providerErrorSettings = defineSettings({ id: "provider-errors", scope: "host", version: 1,
+  schema: z.object({ sameAs: z.record(z.string(), z.enum(ERROR_FAMILIES)).default({}) }) });
+export type ProviderErrorSettings = z.output<typeof providerErrorSettings.schema>;
+/**
+ * Whose error texts a provider has. A known ID always means itself. This is only about texts: usage, limits and launches stay
+ * with the provider's own ID, because it can be another account.
+ */
+export const errorFamily = (provider: string, { sameAs }: ProviderErrorSettings = { sameAs: {} }): string =>
+  knownFamily(provider) ?? (Object.hasOwn(sameAs, provider) ? sameAs[provider]! : provider);
+
+/** Why a failed turn ended. `provider` is what `errorFamily` says. `error` must be the error of the turn itself, never text that the member wrote. */
 export function outageReason(provider: string, error: TurnError): OutageReason {
-  const family = Object.hasOwn(aliases, provider) ? aliases[provider]! : provider;
+  const family = knownFamily(provider) ?? provider;
   const byCode = Object.hasOwn(codes, family) && error.code !== undefined && Object.hasOwn(codes[family]!, error.code)
     ? codes[family]![error.code] : undefined;
   if (byCode) return byCode;
@@ -142,8 +160,8 @@ export function usageResetAt(usage: UsageList, provider: string, now: number): n
 }
 
 /** The reset time in Claude's own text. It has no date, so it counts only within the length of the window that the text names. */
-export function textResetAt(provider: string, message: string, now: number): number | undefined {
-  if (provider !== "claude") return;
+export function textResetAt(family: string, message: string, now: number): number | undefined {
+  if (family !== "claude") return;
   const found = /^You['’]ve hit your (\d{1,2})-hour limit\b.*?\bresets (\d{1,2})(?::(\d{2}))?(am|pm) \(([\w+\-/]+)\)/.exec(message.trim());
   if (!found) return;
   const [, length, hourText, minuteText = "0", half, timeZone] = found;

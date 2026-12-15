@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { durationParts, outageAfterFailure, outageReason, outageView, probing, sameLimit, textResetAt, usageResetAt, waitAfterFailure, type Outage } from "../shared/member-outage";
+import { durationParts, errorFamily, outageAfterFailure, outageReason, outageView, probing, providerErrorSettings, sameLimit, textResetAt, usageResetAt, waitAfterFailure, type Outage } from "../shared/member-outage";
 import { GeneratedFeedEventSchema } from "../shared/swarm-spawn";
 
 const minute = 60_000, hour = 60 * minute;
@@ -138,5 +138,18 @@ describe("the record", () => {
   it("has Feed entries without text of the provider", () => {
     const entry = { eventId: "e", at: "2026-12-14T02:00:00.000Z", memberId: "coder", agentId: "a1", kind: "member-unavailable", reason: "usage_limit" };
     expect(GeneratedFeedEventSchema.parse({ ...entry, message: limit })).toEqual(entry);
+  });
+});
+
+describe("a provider with its own name", () => {
+  const settings = { sameAs: { "claude-work": "claude", claude: "codex", antigravity: "claude", "my-codex": "codex" } } as const;
+  it("has the errors of the provider that the user chose, and a known ID always means itself", () => {
+    expect(["claude-work", "my-codex", "claude", "antigravity", "other", "constructor"].map(provider => errorFamily(provider, settings)))
+      .toEqual(["claude", "codex", "claude", "agy", "other", "constructor"]);
+    expect(errorFamily("claude-work")).toBe("claude-work");
+  });
+  it("accepts only known families, and no settings as none", () => {
+    expect(providerErrorSettings.schema.parse({})).toEqual({ sameAs: {} });
+    expect(providerErrorSettings.schema.safeParse({ sameAs: { x: "gemini" } }).success).toBe(false);
   });
 });

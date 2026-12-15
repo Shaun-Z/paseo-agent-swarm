@@ -13,6 +13,7 @@ import { backupQuota } from "./server/member-backup";
 import { moveMember, registerMoves, resumeMoves } from "./server/backup-move";
 import { setAutomaticContinue } from "./server/member-continue";
 import { registerOutages, releaseMember, resumeOutages } from "./server/member-outage";
+import { providerErrorSettings } from "./shared/member-outage";
 import { approveStewardChange, discardStewardChange, editStewardChange, readSteward, startSteward, stopSteward } from "./server/steward";
 import { researchStewardApproveRpc, researchStewardDiscardRpc, researchStewardEditRpc, researchStewardReadRpc, researchStewardStartRpc, researchStewardStopRpc } from "./shared/steward";
 import { deleteTeam, previewTeamDelete, projectTeamsList, reconnectTeam, restoreTeam } from "./server/team-directory";
@@ -73,7 +74,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchDraftStartRpc, startSwarmDraft);
   server.handle(researchDraftStatusRpc, swarmDraftStatus);
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
-  const stopOutages = registerOutages(server);
+  const stopOutages = registerOutages(server, server.registerSettings(providerErrorSettings));
   const stopMoves = registerMoves(server);
   // The kernel has to hear of a failed turn before it hears that the session is free, so its Driver looks only after the record.
   const stopConcurrency = registerConcurrencyHooks(server, reloadAfterTurn, paseo => primary.wake(paseo));

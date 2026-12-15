@@ -425,6 +425,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
       addTimelineRenderer: vi.fn(),
       addWorkspacePanel: vi.fn(),
       addScreen: vi.fn(),
+      addSettingsScreen: vi.fn(),
       addSidebarHeaderItem: vi.fn(),
       addCommandCenterItem: vi.fn(),
       addHeaderButton: vi.fn(),

@@ -143,12 +143,13 @@ function yamlEntryIdentity(value: unknown) {
   return "vendor" in value ? JSON.stringify(["entry", value.model.trim()]) : modelGuideKey({ provider: value.provider.trim(), model: value.model.trim() });
 }
 
+/** `refused`: this session may not act for the member, whatever its Role allows. Undefined: no Role grant can be shown. */
 async function guideActor(scope: OrchestratorToolScope, project: Project) {
   const { own, workspace, listing } = await researchContext({ workspaceId: scope.workspaceId }, scope.paseo, project);
   if (!own || own.team.id !== scope.teamId || teamFileErrors(listing, own.file).length ||
       !workspace || await realpath(workspace.workspaceDirectory).catch(() => null) !== project.root) return;
   try { await assertActsFor({ root: project.root, projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, scope.senderMemberId, scope.senderAgentId); }
-  catch { return; }
+  catch (error) { return { refused: error instanceof Error ? error.message : String(error) }; }
   const entries = await activeGenerated(project.root, project.id, own.team, scope.workspaceId);
   const effective = effectiveGenerated(own.team, entries);
   const auth = await swarmActor({ paseo: scope.paseo, own, effective, root: project.root, projectId: project.id, workspaceId: scope.workspaceId },
@@ -177,6 +178,10 @@ export function createSwarmModelGuideTool(scope: OrchestratorToolScope) {
         const actor = await guideActor(scope, project);
         const observe = observeNative(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, "model_guide");
         const data = { actor_member_id: scope.senderMemberId, action: "read" };
+        if (actor && "refused" in actor) {
+          observe?.("submit", "deny", data);
+          return { isError: true, text: actor.refused };
+        }
         if (!actor || !actor.chain.every(({ memberId, role }) => canReadModelGuide(role, actor.team.orchestratorMemberId === memberId))) {
           observe?.("submit", "deny", data);
           return denied;
@@ -209,6 +214,10 @@ export function createSwarmProposeModelGuideTool(scope: OrchestratorToolScope) {
           const observe = observeNative(scope.paseo, { projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, "model_guide");
           const data = { actor_member_id: scope.senderMemberId, action: "propose" };
           const actor = await guideActor(scope, project);
+          if (actor && "refused" in actor) {
+            observe?.("submit", "deny", data);
+            return { isError: true, text: actor.refused };
+          }
           if (!actor || !actor.chain.every(({ memberId, role }) =>
             canProposeModelGuide(role, actor.team.orchestratorMemberId === memberId))) {
             observe?.("submit", "deny", data);

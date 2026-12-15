@@ -29,14 +29,16 @@ async function setup({ usage }: { usage?: () => Promise<unknown> } = {}) {
   const sent: { key: string; title: string; body: string; open: unknown }[] = [];
   const notifications = { answer: "sent", send: vi.fn(async (value: never) => { sent.push(value); return { status: notifications.answer }; }) };
   const scope = { root: await realpath(f.root), projectId: f.projects[0]!.id, workspaceId: "wks", teamId: team.id };
-  let stop = registerOutages({ notifications } as never);
+  /** What the host's settings say about providers with their own name. */
+  const errors = { read: async (): Promise<unknown> => ({ status: "ready", revision: "1", values: { sameAs: {} } }) };
+  let stop = registerOutages({ notifications } as never, errors as never);
   onTestFinished(async () => { stop(); await f.cleanup(); await rm(home, { recursive: true, force: true }); });
   const agent = (memberId: string) => f.agents.findLast(entry => entry.labels[MEMBER_LABEL] === memberId && !entry.archivedAt)!;
   let turn = 0;
   const end = (memberId: string, outcome: object, more: object = {}) => recordTurn(scope, f.ctx.paseo, { agentId: agent(memberId)?.id, memberId,
     provider: "claude", turnId: `turn-${++turn}`, outcome: outcome as never, ...more });
   const fail = (memberId: string, message: string, more: object = {}) => end(memberId, { kind: "failed", error: { message } }, more);
-  return { f, home, team, scope, sent, notifications, agent, end, fail,
+  return { f, home, team, scope, sent, notifications, errors, agent, end, fail,
     good: (memberId: string) => end(memberId, { kind: "completed" }),
     later: (ms: number) => vi.setSystemTime(Date.now() + ms),
     check: () => checkOutages(scope, f.ctx.paseo),
@@ -393,4 +395,42 @@ it("ignores a repeated successful turn from before a later outage", async () => 
 
   await t.end("coder-a", { kind: "completed" }, success);
   expect(await t.record("coder-a")).toEqual(persisted);
+});
+
+it("reads the errors of a provider with its own name as the user said", async () => {
+  const t = await setup();
+  const own = { provider: "claude-work" };
+  await t.fail("coder-a", limit, own);
+  expect(await t.record("coder-a")).toMatchObject({ provider: "claude-work", reason: "unknown" });
+  expect(await t.record("coder-a")).not.toHaveProperty("resetAt");
+  t.errors.read = async () => ({ status: "ready", revision: "2", values: { sameAs: { "claude-work": "claude" } } });
+  await t.fail("coder-a", limit, own);
+  expect(await t.record("coder-a")).toMatchObject({ provider: "claude-work", reason: "usage_limit", resetAt: expect.any(Number) });
+  // Settings that cannot be read never stop the record of a failure.
+  for (const read of [async () => ({ status: "invalid", revision: "3", error: "x" }), async () => { throw new Error("gone"); }]) {
+    t.errors.read = read;
+    await t.fail("coder-b", limit, own);
+    expect(await t.record("coder-b")).toMatchObject({ reason: "unknown" });
+  }
+  await t.fail("coder-b", limit);
+  expect(await t.record("coder-b")).toMatchObject({ reason: "usage_limit" });
+});
+
+it("takes the reset time of a provider with its own name only from that account", async () => {
+  const at = (hours: number) => new Date(Date.now() + hours * 60 * 60_000).toISOString();
+  const account = (providerId: string, hours: number) => ({ providerId, status: "available", windows: [{ usedPct: 100, resetsAt: at(hours) }] });
+  let providers = () => [account("claude", 1)];
+  const asked = vi.fn(async () => ({ providers: providers() }));
+  const t = await setup({ usage: asked });
+  t.errors.read = async () => ({ status: "ready", revision: "1", values: { sameAs: { "claude-work": "claude" } } });
+  const weekly = "You've hit your weekly limit";
+  await t.fail("coder-a", weekly, { provider: "claude-work" });
+  await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+  await new Promise(done => setImmediate(done));
+  expect(await t.record("coder-a")).toMatchObject({ reason: "usage_limit" });
+  expect(await t.record("coder-a")).not.toHaveProperty("resetAt");
+  providers = () => [account("claude", 1), account("claude-work", 3)];
+  const reset = Date.parse(at(3));
+  await t.fail("coder-a", weekly, { provider: "claude-work" });
+  await vi.waitFor(async () => expect(await t.record("coder-a")).toMatchObject({ resetAt: reset }));
 });

@@ -291,10 +291,13 @@ function runtimeMemberMatch(runtime: Awaited<ReturnType<typeof readResearchRunti
   return matches.length === 1 && matches[0].agentId === agentId;
 }
 
+const TWO_ROWS = "The Swarm's runtime file binds this member more than once, so nobody can say which session it is. Nothing was done. Ask the user to Apply to repair the bindings.";
 const OTHER_SESSION = "This member works in another session now, so this one can no longer act for it. Nothing was done.";
 /** Throws unless this session is the member. Without a binding, for example during a repair, the labels and the record of moves decide. */
 export async function assertActsFor(scope: QueueScope, memberId: string, agentId: string) {
-  const bound = runtimeMemberMatch(await readResearchRuntime(scope.root, scope.teamId).catch(() => null), scope.workspaceId, memberId, agentId);
+  const runtime = await readResearchRuntime(scope.root, scope.teamId).catch(() => null);
+  const bound = runtimeMemberMatch(runtime, scope.workspaceId, memberId, agentId);
+  if (bound === false && runtime!.members.filter(({ id }) => id === memberId).length > 1) throw new Error(TWO_ROWS);
   if (!(bound ?? mayActUnbound(await openMoves(scope), { memberId, agentId }))) throw new Error(OTHER_SESSION);
 }
 

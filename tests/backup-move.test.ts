@@ -328,8 +328,7 @@ it("lets only the bound session act, with every tool, also if the old one is sti
   expect(early).toMatchObject({ isError: true, text: expect.stringContaining("works in another session") });
   expect(t.live()).toHaveLength(2);
   expect(await t.send("lead", "late", "coder-a", old)).toMatchObject({ isError: true, text: expect.stringContaining("works in another session") });
-  for (const act of [tools(old).spawn, tools(old).terminate]) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining("works in another session") });
-  for (const act of [tools(old).guide, tools(old).propose]) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining("The current Role requires") });
+  for (const act of Object.values(tools(old))) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining("works in another session") });
   expect(await tools((await t.bound()).agentId).guide()).not.toHaveProperty("isError", true);
   expect(await t.send("lead", "now", "coder-a")).not.toHaveProperty("isError", true);
   // Others reach the member, and the dashboard shows no second session.
@@ -351,10 +350,9 @@ it("without a binding, refuses a session that the member has left or that an ope
   const [{ home, file }] = await hostFiles("member-moves") as [{ home: string; file: string }], book = join(home, file), saved = JSON.parse(await readFile(book, "utf8"));
   const bindings = JSON.parse(await readFile(runtime, "utf8"));
   const refused = async (agentId: string, text: string) => {
-    const before = t.sends.length, { spawn, terminate, guide, propose } = toolsOf(t, agentId);
+    const before = t.sends.length;
     expect(await t.send("lead", "x", "coder-a", agentId)).toMatchObject({ isError: true, text: expect.stringContaining(text) });
-    for (const act of [spawn, terminate]) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining(text) });
-    for (const act of [guide, propose]) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining("The current Role requires") });
+    for (const act of Object.values(toolsOf(t, agentId))) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining(text) });
     expect(t.sends).toHaveLength(before);
   };
   // The member's row is gone, then the whole file, then it cannot be read.
@@ -373,6 +371,16 @@ it("without a binding, refuses a session that the member has left or that an ope
     await writeFile(book, "{");
     for (const agentId of [old, now]) await refused(agentId, "is damaged");
   }
+});
+
+it("refuses a member with two rows in the runtime file, and names the repair", async () => {
+  const t = await setup(everyTool), { agentId } = await t.bound(), file = join(t.scope.root, ".agents/.runtime/paseo-agent-swarm", `${t.team.id}.json`);
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  await writeFile(file, JSON.stringify({ ...saved, members: [...saved.members, saved.members.find((member: { id: string }) => member.id === "coder-a")] }));
+  const { spawn, terminate, guide, propose } = toolsOf(t, agentId);
+  expect(await t.send("lead", "x", "coder-a", agentId)).toMatchObject({ isError: true, text: expect.stringContaining("Ask the user to Apply") });
+  for (const act of [spawn, terminate]) expect(await act()).toMatchObject({ isError: true, text: expect.stringContaining("Ask the user to Apply") });
+  for (const act of [guide, propose]) expect.soft(await act()).toMatchObject({ isError: true, text: expect.stringContaining("Ask the user to Apply") });
 });
 
 it("waits for a free slot of the backup's provider before it sends “continue”, and holds the messages until then", async () => {
