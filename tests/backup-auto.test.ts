@@ -6,6 +6,7 @@ import { stringify } from "yaml";
 import { checkSwitches, registerSwitches } from "../server/backup-auto";
 import { lookAtMoves, moveMember, registerMoves } from "../server/backup-move";
 import { setAutomaticContinue } from "../server/member-continue";
+import { hostFiles } from "../server/generated-layer";
 import { openMoves } from "../server/member-moves";
 import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
 import { createSpawnMemberTool } from "../server/swarm-spawn";
@@ -1116,6 +1117,80 @@ describe("the automatic switch for little remaining quota (REQ-1e)", () => {
     expect([await t.moved(), (await t.moves()).windows]).toEqual([false, before]);
     t.agent(agentId).status = "idle"; t.later(minute); await t.look();
     expect(await t.moved()).toBe(true);
+  });
+
+  it("reads the quota once on Switch back and saves the windows that still had something left", async () => {
+    const t = await ready();
+    expect(await turn(t, { five: [90, 3], week: [8, 90] })).toBe(true);
+    t.left({ five: [90, 3], week: [8, 90] });
+    const before = t.usage.reads;
+    expect(await t.back()).toMatchObject({ status: "moved" });
+    expect(t.usage.reads - before).toBe(1);
+    const saved = (await t.moves()).windows;
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ memberId: "coder-a", returned: true, withQuota: ["five", "week"] });
+    // The first turn after the return uses up the rest of the week: the member switches once more.
+    expect(await turn(t, { five: [90, 3], week: [0, 90] })).toBe(true);
+  });
+
+  it("names the latest-reset window in the notice and Feed, and uses its reset for the backup state", async () => {
+    const t = await ready();
+    expect(await turn(t, { five: [3, 3], week: [4, 90] })).toBe(true);
+    expect(t.told.at(-1)).toContain("4% of its quota left (week limit)");
+    expect(t.told.at(-1)).toContain("resets in about 90 h");
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "member-moved", percentLeft: 4, window: "week limit" })]);
+    const { members } = await readResearch({ workspaceId: "wks" }, t.f.ctx);
+    expect(members.find(({ id }) => id === "coder-a")!.onBackup).toMatchObject({ retryAfterMs: 90 * hour + RESET_MARGIN_MS });
+  });
+  it("names no time when the selected low window has none, and still names its own label and percentage", async () => {
+    const t = await ready();
+    t.later(2 * minute);
+    const reset = new Date(Date.now() + 3 * hour).toISOString();
+    t.usage.value = { fetchedAt: new Date().toISOString(), providers: [
+      { providerId: "claude", status: "available", windows: [{ id: "five", label: "5-hour limit", remainingPct: 3, resetsAt: reset }, { id: "week", label: "Weekly", remainingPct: 9 }] },
+      { providerId: "opencode", status: "available", windows: [{ id: "five", remainingPct: 90, resetsAt: reset }] }] };
+    await t.done(); await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(t.told.at(-1)).toContain("9% of its quota left (Weekly)");
+    expect(t.told.at(-1)).not.toContain("resets in about");
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "member-moved", percentLeft: 9, window: "Weekly" })]);
+    const { members } = await readResearch({ workspaceId: "wks" }, t.f.ctx);
+    expect(members.find(({ id }) => id === "coder-a")!.onBackup).not.toHaveProperty("retryAfterMs");
+  });
+
+  it("gives up a second switch that Paseo cannot create, and does not try again until the window recovers", async () => {
+    const t = await ready();
+    expect(await turn(t, { week: [8, 90] })).toBe(true);
+    t.left({ week: [8, 90] });
+    await t.back();
+    expect(await turn(t, { week: [4, 90] })).toBe(false);
+    t.at.create = () => { throw new Error("No"); };
+    const created = t.creates.length;
+    expect(await turn(t, { week: [0, 90] })).toBe(false);
+    for (const wait of [minute, 5 * minute]) { t.later(wait - second); await t.look(); t.later(second); t.left({ week: [0, 90] }); await t.look(); }
+    expect(t.creates.length - created).toBe(3);
+    expect(await t.moved()).toBe(false);
+    expect((await t.moves()).windows).toEqual([{ memberId: "coder-a", used: [expect.objectContaining({ window: "week", empty: true })] }]);
+    t.at.create = undefined;
+    expect(await turn(t, { week: [0, 90] })).toBe(false);
+    expect(await t.moved()).toBe(false);
+    expect(await turn(t, { week: [0, 90] })).toBe(false);
+    expect(await turn(t, { week: [50, 90] })).toBe(false);
+    expect(await turn(t, { week: [5, 90] })).toBe(true);
+  });
+
+  it("reads a move record written before empty and withQuota existed", async () => {
+    const t = await ready();
+    expect(await turn(t, { week: [8, 90] })).toBe(true);
+    t.left({ week: [8, 90] });
+    await t.back();
+    const [{ home, file }] = await hostFiles("member-moves") as [{ home: string; file: string }];
+    const saved = JSON.parse(await readFile(join(home, file), "utf8"));
+    saved.windows = [{ memberId: "coder-a", returned: true, used: saved.windows[0].used.map(({ provider, window, resetsAt }: Record<string, unknown>) => ({ provider, window, resetsAt })) }];
+    await writeFile(join(home, file), JSON.stringify(saved));
+    expect((await t.moves()).windows).toEqual(saved.windows);
+    // Without withQuota, the first reading after the return counts as the state at the return.
+    expect(await turn(t, { week: [0, 90] })).toBe(false);
   });
 
   it("switches a member that came back with enough quota when that runs low later", async () => {

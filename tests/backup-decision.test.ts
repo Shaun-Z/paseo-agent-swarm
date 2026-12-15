@@ -123,6 +123,17 @@ describe("the remaining quota", () => {
     expect(windowsWithQuota(at(now - hour), "claude", now)).toBeUndefined();
     expect(windowsWithQuota(at(now), "codex", now)).toBeUndefined();
   });
+  it("names an already-used low window when it resets later than the fresh cause", () => {
+    // First switch at week 8%, while the short window is not low. Both are low at the next reading.
+    const first = judge([{ ...five(80), label: "5-hour" }, { ...week(8), label: "Weekly" }])!;
+    expect(first.used.map(window => window.window)).toEqual(["week"]);
+    const next = judge([{ ...five(3), label: "5-hour" }, { ...week(4), label: "Weekly" }], { used: first.used, time: now + hour })!;
+    expect(next.due).toEqual({ percentLeft: 4, resetsAt: now + 90 * hour, label: "Weekly" });
+    expect(next.used).toEqual([
+      { provider: "claude", window: "week", resetsAt: now + 90 * hour },
+      { provider: "claude", window: "five", resetsAt: now + 3 * hour },
+    ]);
+  });
   it("keeps two windows of the same length apart", () => {
     const { used } = judge([week(5), { ...week(50), id: "week-opus" }])!;
     expect(judge([week(5), { ...week(5), id: "week-opus" }], { used })?.due).toMatchObject({ percentLeft: 5 });

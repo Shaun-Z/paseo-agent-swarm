@@ -519,6 +519,34 @@ describe("Try again", () => {
     expect(await t.click("coder-a")).toEqual({ released: false });
     expect(t.got()).toEqual(["coder-a:continue"]);
   });
+  it("sends one continue when Try again is clicked twice at once while waiting for a test", async () => {
+    const t = await setup({ on: false });
+    await t.fail("coder-a", "Something new");
+    await t.check();
+    expect(await t.view("coder-a")).toMatchObject({ state: "probing", reason: "unknown", canContinue: true });
+    await Promise.all([t.click("coder-a"), t.click("coder-a")]);
+    expect(t.continued()).toEqual(["coder-a"]);
+    expect(await t.record("coder-a")).toMatchObject({ continues: 1, probe: { deliveryId: t.sends[0]!.options.messageId } });
+    await t.check();
+    await t.drain();
+    expect(t.continued()).toEqual(["coder-a"]);
+  });
+  it("sends no continue when Try again is clicked while a waiting message is already on its way", async () => {
+    const t = await setup({ on: false });
+    await t.fail("coder-a", "Something new");
+    await t.check();
+    const call = hold();
+    t.paseo.during = async () => { call.markReached(); await call.wait; };
+    const sending = t.send("coder-a", "one");
+    await call.reached;
+    expect(await t.view("coder-a")).not.toHaveProperty("canContinue");
+    const clicked = t.click("coder-a");
+    call.release();
+    await sending;
+    expect(await clicked).toEqual({ released: false });
+    expect(t.got()).toEqual(["coder-a:one"]);
+    expect(t.continued()).toEqual([]);
+  });
   it("offers no continue in that state after refused content, after a use of the session and while a test message is on its way", async () => {
     const t = await setup({ on: false });
     t.agent("coder-a").provider = "codex";
