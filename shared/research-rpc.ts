@@ -152,6 +152,9 @@ export const researchReleaseRpc = defineRpc({ name: "research.member.release", i
 /** Let the plugin send "continue" by itself after an outage, or stop it. */
 export const researchContinueSetRpc = defineRpc({ name: "research.continue.set", input: z.object({ workspaceId: z.string(), on: z.boolean() }),
   output: z.object({ on: z.boolean() }) });
+/** Providers whose remaining quota this host can read, for the backup editor. `available` is false when usage could not be read at all. */
+export const researchBackupQuotaRpc = defineRpc({ name: "research.backup.quota", input: z.object({}),
+  output: z.object({ available: z.boolean(), providers: z.array(z.string()) }) });
 export const researchLiveSyncRpc = defineRpc({ name: "research.live-sync", input: z.object({ workspaceId: z.string(), memberId: z.string(), agentId: z.string(), fingerprint: z.string() }),
   output: z.object({ synced: z.boolean() }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });

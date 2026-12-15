@@ -1,9 +1,9 @@
 import type { SwarmDraft } from "../shared/swarm-draft";
-import { ProjectPathSchema, ResearchIdSchema, type Member, type ResearchTeam } from "../shared/research-team";
+import { ProjectPathSchema, ResearchIdSchema, type Member, type MemberBackup, type ResearchTeam } from "../shared/research-team";
 import { rebaseTeamStoragePath, TEAM_STORAGE_ROOT } from "../shared/team-storage";
 import { serializeRoleGrants } from "./role-permissions";
 
-import type { TeamEditorDraft } from "../shared/create-draft";
+import type { DraftMemberBackup, TeamEditorDraft } from "../shared/create-draft";
 export type { TeamEditorDraft } from "../shared/create-draft";
 
 type Role = ResearchTeam["roles"][number];
@@ -31,7 +31,8 @@ export function serializeTeamEditorDraft(draft: TeamEditorDraft): { team: Resear
       ...team,
       roles: roles.map(({ rowKey: _rowKey, promptSources: _promptSources, promptText: _text, promptPath: _path, promptPathDefault: _default, grants, ...role }) =>
         grants === undefined ? role : { ...role, grants: serializeRoleGrants(grants) }),
-      members: members.map(({ rowKey: _rowKey, roleRowKey: _roleRowKey, profileBinding: _binding, saved: _saved, ...member }) => member),
+      members: members.map(({ rowKey: _rowKey, roleRowKey: _roleRowKey, profileBinding: _binding, saved: _saved, backup, ...member }) =>
+        backup === undefined ? member : { ...member, backup: backupFromDraft(backup) }),
     },
     ...(!draft.hasSavedDefinition && (roles.some(role => role.promptText?.trim()) || draft.commonPromptText?.trim()) ? { promptWrites: [
       ...roles.flatMap(role => role.promptText?.trim() && role.promptPath ? [{ path: role.promptPath, text: role.promptText }] : []),
@@ -41,6 +42,14 @@ export function serializeTeamEditorDraft(draft: TeamEditorDraft): { team: Resear
       ? [[member.id.trim(), member.profileBinding]]
       : [])),
   };
+}
+
+/** Only a whole number becomes a number. Any other text goes on unchanged, so that validation refuses what the user typed. */
+function backupFromDraft(backup: DraftMemberBackup): MemberBackup {
+  const quota = backup.when?.quota;
+  if (typeof quota?.remainingAtMost !== "string") return backup as MemberBackup;
+  const text = quota.remainingAtMost.trim();
+  return { ...backup, when: { ...backup.when, quota: { ...quota, remainingAtMost: /^[1-9]\d*$/.test(text) ? Number(text) : text } } } as MemberBackup;
 }
 
 function projectPaths(paths: string[], originId: string, id: string): string[] {
@@ -152,7 +161,13 @@ export function updateEditorMember(draft: TeamEditorDraft, rowKey: number, updat
   return {
     ...draft,
     orchestratorMemberId: rowKey === draft.orchestratorRowKey && updates.id !== undefined ? updates.id : draft.orchestratorMemberId,
-    members: draft.members.map(member => member.rowKey === rowKey ? { ...member, ...updates } : member),
+    members: draft.members.map(member => {
+      if (member.rowKey !== rowKey) return member;
+      const next = { ...member, ...updates };
+      // A removed backup leaves no empty key in the definition.
+      if ("backup" in updates && updates.backup === undefined) delete next.backup;
+      return next;
+    }),
   };
 }
 

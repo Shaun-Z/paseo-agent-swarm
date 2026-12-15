@@ -329,3 +329,73 @@ describe("Git field selection preview", () => {
     expect(cleared.members[0]).not.toHaveProperty("color");
   });
 });
+
+describe("Git import of a backup launch (REQ-1e)", () => {
+  it("offers the backup as its own field and warns when its mode allows more than the primary's", async () => {
+    const remote = teamFixture();
+    const backup = { launch: { provider: "other", model: "m", modeId: "full" }, when: { failure: { usageLimitOver: "2h" } } };
+    const incoming = ResearchTeamSchema.parse({ ...remote, members: remote.members.map(member => member.id === "lead" ? { ...member, backup } : member) });
+    const f = await fixture(incoming, teamFixture());
+    (f.ctx.paseo as unknown as { providers: unknown }).providers = { snapshot: async () => ({ entries: [
+      { provider: "test", enabled: true, status: "ready", modes: [{ id: "plan" }, { id: "ask" }] },
+      { provider: "other", enabled: true, status: "ready", modes: [{ id: "safe" }, { id: "full", isUnattended: true }] },
+    ] }) };
+    const plan = await f.compare();
+    const change = plan.changes.find(entry => entry.kind === "member" && entry.key === "lead" && entry.field[0] === "backup")!;
+    expect(change).toMatchObject({ field: ["backup"], status: "added", allowsMore: true });
+    // Not selected: the member keeps no backup.
+    const without = await importResearchGit({ ...target, planId: plan.planId, selected: plan.changes.filter(entry => entry.id !== change.id).map(entry => entry.id) }, f.ctx);
+    expect(without.team.members.find(member => member.id === "lead")).not.toHaveProperty("backup");
+    const again = await f.compare();
+    const selected = again.changes.find(entry => entry.field[0] === "backup")!;
+    const imported = await importResearchGit({ ...target, planId: again.planId, selected: [selected.id] }, f.ctx);
+    expect(imported.team.members.find(member => member.id === "lead")!.backup).toEqual(backup);
+    expect((parse(await readFile(imported.file, "utf8")) as ResearchTeam).members.find(member => member.id === "lead")!.backup).toEqual(backup);
+  });
+
+  it.each([
+    // The primary as [provider, mode] here and in the repository, the backup here and in the repository, and the marked fields.
+    ["a stricter incoming primary", ["test", "yolo"], ["test", "ask"], null, "full", ["backup"]],
+    ["a stricter local primary", ["test", "ask"], ["test", "yolo"], null, "full", ["backup"]],
+    ["only a mix of both primaries", ["test", "yolo"], ["third", "free"], null, "full", ["backup"]],
+    ["a stricter primary beside a backup that stays", ["test", "yolo"], ["test", "ask"], "full", "full", ["launchSnapshot.modeId"]],
+    ["no case, as both primaries run unattended", ["test", "yolo"], ["test", "wild"], null, "full", []],
+    ["no case, as the backup asks too", ["test", "yolo"], ["test", "ask"], null, "safe", []],
+  ] as const)("warns for %s", async (_name, here, there, localBackup, nextBackup, marked) => {
+    const lead = ([provider, modeId]: readonly [string, string], mode: string | null) => ResearchTeamSchema.parse({ ...teamFixture(), members: teamFixture().members.map(member =>
+      member.id === "lead" ? { ...member, launchSnapshot: { provider, model: "m", modeId }, ...mode ? { backup: { launch: { provider: "other", model: "m", modeId: mode } } } : {} } : member) });
+    const f = await fixture(lead(there, nextBackup), lead(here, localBackup));
+    (f.ctx.paseo as unknown as { providers: unknown }).providers = { snapshot: async () => ({ entries: [
+      { provider: "test", enabled: true, status: "ready", modes: [{ id: "ask" }, { id: "yolo", isUnattended: true }, { id: "wild", isUnattended: true }] },
+      { provider: "third", enabled: true, status: "ready", modes: [{ id: "free", isUnattended: true }] },
+      { provider: "other", enabled: true, status: "ready", modes: [{ id: "safe" }, { id: "full", isUnattended: true }] },
+    ] }) };
+    const { changes } = await f.compare();
+    expect(changes.filter(change => change.allowsMore).map(change => change.field.join("."))).toEqual(marked);
+  });
+
+  it("does not warn when the host cannot say which modes run unattended", async () => {
+    const remote = teamFixture();
+    const incoming = ResearchTeamSchema.parse({ ...remote, members: remote.members.map(member => member.id === "lead" ? { ...member, backup: { launch: { provider: "other", model: "m" } } } : member) });
+    const f = await fixture(incoming, teamFixture());
+    const plan = await f.compare();
+    expect(plan.changes.find(entry => entry.field[0] === "backup")).toMatchObject({ allowsMore: false });
+  });
+});
+
+it("warns when importing both the primary mode and a more permissive backup", async () => {
+  const local = teamFixture(), remote = teamFixture();
+  local.members[0]!.launchSnapshot.modeId = "full";
+  remote.members[0]!.backup = { launch: { provider: "other", model: "m", modeId: "full" } };
+  const f = await fixture(remote, local);
+  (f.ctx.paseo as unknown as { providers: unknown }).providers = { snapshot: async () => ({ entries: [
+    { provider: "test", enabled: true, status: "ready", modes: [{ id: "plan" }, { id: "full", isUnattended: true }] },
+    { provider: "other", enabled: true, status: "ready", modes: [{ id: "full", isUnattended: true }] },
+  ] }) };
+  const plan = await f.compare();
+  const selected = plan.changes.map(change => change.id);
+  const proposed = mergeGitTeam(plan.before ? ResearchTeamSchema.parse(plan.before) : null, ResearchTeamSchema.parse(plan.incoming), plan.changes, selected);
+  expect(proposed.members[0]!.launchSnapshot.modeId).toBe("plan");
+  expect(proposed.members[0]!.backup?.launch.modeId).toBe("full");
+  expect(plan.changes.find(change => change.field[0] === "backup")?.allowsMore).toBe(true);
+});

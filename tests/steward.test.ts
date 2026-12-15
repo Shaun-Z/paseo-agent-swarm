@@ -244,3 +244,56 @@ describe("Swarm Steward for a saved swarm", () => {
     });
   });
 });
+
+describe("Steward proposals with a backup launch (REQ-1e)", () => {
+  it("shows the backup on its own outline line with the permission warning and applies it without touching sessions", async () => {
+    const { fixture, file, call } = await savedSwarm();
+    fixture.setProvidersSnapshot({ entries: [
+      { provider: "test", enabled: true, status: "ready", models: [{ id: "m", label: "M" }], modes: [{ id: "auto" }] },
+      { provider: "other", enabled: true, status: "ready", models: [{ id: "m", label: "M" }], modes: [{ id: "safe" }, { id: "full", isUnattended: true }] },
+    ] });
+    const backup = { launch: { provider: "other", model: "m", modeId: "full" }, when: { quota: { remainingAtMost: 10 } } };
+    const base = team();
+    const definition = { ...base, members: base.members.map(member => member.id === "lead" ? { ...member, backup } : member) };
+    const proposed = await call(STEWARD_PROPOSE_CHANGE_TOOL, { summary: "Add a backup", definition, files: [] });
+    expect(proposed.isError).toBeFalsy();
+    const review = await readSteward({ workspaceId: "wks" }, fixture.ctx);
+    expect(review.change!.issues).toEqual([]);
+    const lines = review.change!.outline.filter(entry => entry.id === "lead");
+    // The member line does not hide the backup; the backup has its own line.
+    expect(lines).toEqual([expect.objectContaining({ kind: "added", subject: "backup", backup, allowsMore: true })]);
+    const creates = fixture.creates.length, reloads = fixture.reloads.length;
+    await approveStewardChange({ workspaceId: "wks", revision: review.change!.revision }, fixture.ctx);
+    const saved = parse(await readFile(file, "utf8")) as { members: Array<{ id: string; backup?: unknown }> };
+    expect(saved.members.find(member => member.id === "lead")!.backup).toEqual(backup);
+    // The backup is outside the fingerprint: no session is created or reloaded.
+    expect(fixture.creates.length).toBe(creates);
+    expect(fixture.reloads.length).toBe(reloads);
+  });
+
+  it("checks the backup launch against the host like the primary and fills agy's defaults for a new one", async () => {
+    const { fixture, call } = await savedSwarm();
+    const base = team();
+    const withLaunch = (launch: Record<string, unknown>) => ({ ...base, members: base.members.map(member => member.id === "lead" ? { ...member, backup: { launch } } : member) });
+    const proposed = await call(STEWARD_PROPOSE_CHANGE_TOOL, { summary: "Backup", definition: withLaunch({ provider: "other", model: "gone" }), files: [] });
+    expect(proposed.isError).toBeFalsy();
+    expect((await readSteward({ workspaceId: "wks" }, fixture.ctx)).change!.issues).toEqual(["lead (backup): model is not available on this host."]);
+    fixture.setProvidersSnapshot({ entries: [
+      { provider: "test", enabled: true, status: "ready", models: [{ id: "m", label: "M" }], modes: [{ id: "auto" }] },
+      { provider: "antigravity", enabled: true, status: "ready", models: [{ id: "g", label: "G" }], modes: [{ id: "full-access" }] },
+    ] });
+    const agy = await call(STEWARD_PROPOSE_CHANGE_TOOL, { summary: "Agy backup", definition: withLaunch({ provider: "antigravity", model: "g" }), files: [] });
+    expect(agy.isError).toBeFalsy();
+    const saved = parse((await readSteward({ workspaceId: "wks" }, fixture.ctx)).change!.definitionText) as { members: Array<{ id: string; backup?: { launch: { modeId?: string } } }> };
+    expect(saved.members.find(member => member.id === "lead")!.backup!.launch.modeId).toBe("full-access");
+  });
+
+  it("refuses a proposal whose backup repeats the primary launch", async () => {
+    const { call } = await savedSwarm();
+    const base = team();
+    const definition = { ...base, members: base.members.map(member => member.id === "lead" ? { ...member, backup: { launch: { provider: "test", model: "m" } } } : member) };
+    const proposed = await call(STEWARD_PROPOSE_CHANGE_TOOL, { summary: "Useless backup", definition, files: [] });
+    expect(proposed.isError).toBe(true);
+    expect(proposed.text).toContain("same provider, model and mode");
+  });
+});

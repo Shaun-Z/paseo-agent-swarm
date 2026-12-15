@@ -5,7 +5,7 @@ import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type ComponentProps, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { mergeGitTeam } from "../shared/git-team";
+import { mergeGitTeam, toggleGitChange } from "../shared/git-team";
 import { ResearchTeamSchema, type ResearchTeam } from "../shared/research-team";
 import { researchGitCompareRpc, researchGitFetchRpc, researchGitImportRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
@@ -87,12 +87,13 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
                 const statusColor = change.status === "removed" ? c.statusDanger : change.status === "added" ? c.statusSuccess : c.statusWarning;
                 return <View key={change.id} style={{ borderWidth: 1, borderColor: checked ? c.accent : c.border, borderRadius: 10, backgroundColor: c.surface0 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: 8 }}>
-                    <Pressable accessibilityRole="checkbox" accessibilityLabel={`${t(`research.git.${change.kind}`)} ${change.key} ${change.field.join(".")}`} accessibilityState={{ checked }} disabled={busy} onPress={() => { setSelected(checked ? selected.filter(id => id !== change.id) : [...selected, change.id]); importing.reset(); }} style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 4, flex: 1 }}>
+                    <Pressable accessibilityRole="checkbox" accessibilityLabel={`${t(`research.git.${change.kind}`)} ${change.key} ${change.field.join(".")}`} accessibilityState={{ checked }} disabled={busy} onPress={() => { setSelected(toggleGitChange(plan.changes, selected, change.id)); importing.reset(); }} style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 4, flex: 1 }}>
                       <View style={{ width: 18, height: 18, borderWidth: 1, borderColor: checked ? c.accent : c.border, borderRadius: 5, backgroundColor: checked ? c.accent : c.surface1, alignItems: "center", justifyContent: "center" }}>{checked && <Icon name="Check" size={12} color={c.accentForeground} />}</View>
                       <View style={{ flex: 1, gap: 4 }}><Text style={{ color: c.foreground, fontSize: 12 }}>{change.key}{change.field.length ? ` · ${change.field.join(".")}` : ""}</Text><Text style={{ color: statusColor, fontSize: 11 }}>{t(`research.git.${change.kind}`)} · {t(`research.git.${change.status}`)}</Text></View>
                     </Pressable>
                     <TeamAction label={t("research.git.details")} icon={detail ? "ChevronUp" : "ChevronDown"} iconOnly colors={c} onPress={() => setExpanded(detail ? null : change.id)} />
                   </View>
+                  {change.allowsMore && <Text style={{ color: c.statusWarning, fontSize: 12, paddingHorizontal: 12, paddingBottom: 8 }}>{t("backup.allowsMore")}</Text>}
                   {detail && <View style={{ gap: 10, padding: 12, borderTopWidth: 1, borderColor: c.border }}>
                     <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("research.git.current")}</Text><Text selectable style={{ color: c.foreground, fontSize: 12 }}>{change.before ?? t("research.git.absent")}</Text>
                     <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.git.incoming")}</Text><Text selectable style={{ color: c.foreground, fontSize: 12 }}>{change.after ?? t("research.git.absent")}</Text>

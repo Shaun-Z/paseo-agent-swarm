@@ -7,6 +7,7 @@ import { catalogFrom, providerReadinessError, type ProviderEntry } from "./valid
 import { TEAM_ID_PATTERN, TEAM_PROMPTS_ENV, TEAM_STATE_ENV, TEAM_STORAGE_ROOT, teamStoragePathParts } from "./team-storage";
 import { SwarmGrantsSchema } from "./swarm-grants";
 import { runtimeFile } from "./swarm-paths";
+import { BackupWhenSchema, sameLaunch } from "./member-backup";
 export { runtimeFile } from "./swarm-paths";
 
 export const ResearchIdSchema = z.string().trim().regex(TEAM_ID_PATTERN, "use letters, digits, underscores or hyphens");
@@ -43,7 +44,11 @@ export const AgentProfileSchema = z.object({
 export type AgentProfile = z.infer<typeof AgentProfileSchema>;
 export const ResearchRoleSchema = z.object({ id, name: text, promptFiles: z.array(ProjectPathSchema).default([]), grants: SwarmGrantsSchema.optional() });
 export const MemberColorSchema = z.enum(MEMBER_HUE_NAMES);
-export const MemberSchema = z.object({ id, roleId: id, name: text.optional(), color: MemberColorSchema.optional(), launchSnapshot: LaunchSchema });
+/** A backup launch for a configured member (REQ-1e). Without `when`, only the user's button switches to it. */
+export const MemberBackupSchema = z.strictObject({ launch: LaunchSchema, when: BackupWhenSchema.optional() });
+export type MemberBackup = z.infer<typeof MemberBackupSchema>;
+export const MemberSchema = z.object({ id, roleId: id, name: text.optional(), color: MemberColorSchema.optional(), launchSnapshot: LaunchSchema,
+  backup: MemberBackupSchema.optional() });
 const PackagePathSchema = z.string().superRefine((path, ctx) => {
   if (!ProjectPathSchema.safeParse(path).success) {
     ctx.addIssue({ code: "custom", params: { kind: "outsideSwarmPackage" }, message: "Use a relative file path inside the Swarm package" });
@@ -52,7 +57,8 @@ const PackagePathSchema = z.string().superRefine((path, ctx) => {
 
 type ResearchTeamRelations = {
   id: string; commonPromptFiles: string[]; recordFiles?: string[]; orchestratorMemberId: string;
-  roles: { id: string; promptFiles: string[] }[]; members: { id: string; roleId: string }[];
+  roles: { id: string; promptFiles: string[] }[];
+  members: { id: string; roleId: string; launchSnapshot?: { provider: string; model: string; modeId?: string }; backup?: { launch?: { provider: string; model: string; modeId?: string } } }[];
 };
 type ResearchTeamRelationIssue = {
   code: "custom"; path: (string | number)[]; message: string; params?: Record<string, unknown>;
@@ -89,6 +95,9 @@ export function researchTeamRelationIssues(team: ResearchTeamRelations, inPackag
   const roles = new Set(team.roles.map(role => role.id.trim()));
   team.members.forEach((member, index) => {
     if (!roles.has(member.roleId.trim())) issues.push({ code: "custom", path: ["members", index, "roleId"], message: "unknown role" });
+    const backup = member.backup?.launch;
+    if (backup && member.launchSnapshot && sameLaunch(member.launchSnapshot, backup)) issues.push({ code: "custom", path: ["members", index, "backup", "launch"],
+      params: { kind: "backupSameLaunch" }, message: "The backup launch has the same provider, model and mode as the primary launch. Choose another one." });
   });
   if (!team.members.some(member => member.id.trim() === team.orchestratorMemberId.trim())) issues.push({ code: "custom", path: ["orchestratorMemberId"], message: "unknown member" });
   return issues;
@@ -138,12 +147,12 @@ export function legacyView(team: ResearchTeam): Team {
 }
 export function validateResearch(team: ResearchTeam, entries: readonly ProviderEntry[]): string[] {
   const catalog = catalogFrom(entries);
-  return team.members.flatMap(member => {
-    const { provider, model } = member.launchSnapshot;
+  return team.members.flatMap(member => [[member.id, member.launchSnapshot] as const,
+    ...member.backup ? [[`${member.id} (backup)`, member.backup.launch] as const] : []].flatMap(([name, { provider, model }]) => {
     const error = providerReadinessError(entries.find(entry => entry.provider === provider));
-    if (error) return [`${member.id}: provider ${provider} ${error}`];
-    return catalog.find(entry => entry.id === provider)?.models.some(choice => choice.id === model) ? [] : [`${member.id}: model ${model} is not available`];
-  });
+    if (error) return [`${name}: provider ${provider} ${error}`];
+    return catalog.find(entry => entry.id === provider)?.models.some(choice => choice.id === model) ? [] : [`${name}: model ${model} is not available`];
+  }));
 }
 export function memberPrompt(team: ResearchTeam, member: Member, file: string, common: string, role: string, directory = runtimeFile(team.id), generated = false): string {
   return [common, role, "## Paseo swarm coordination",

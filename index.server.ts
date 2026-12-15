@@ -8,7 +8,8 @@ import { runSavedStop, setSpawnPolicy, stopGenerated } from "./server/swarm-spaw
 import { researchSpawnPolicyRpc, researchStopGeneratedRpc } from "./shared/research-rpc";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
-import { researchContinueSetRpc, researchLiveSyncRpc, researchReleaseRpc } from "./shared/research-rpc";
+import { researchBackupQuotaRpc, researchContinueSetRpc, researchLiveSyncRpc, researchReleaseRpc } from "./shared/research-rpc";
+import { backupQuota } from "./server/member-backup";
 import { setAutomaticContinue } from "./server/member-continue";
 import { registerOutages, releaseMember, resumeOutages } from "./server/member-outage";
 import { approveStewardChange, discardStewardChange, editStewardChange, readSteward, startSteward, stopSteward } from "./server/steward";
@@ -102,6 +103,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchLiveSyncRpc, confirmLiveSync);
   server.handle(researchContinueSetRpc, (input, context) => setAutomaticContinue(input, context, primary));
   server.handle(researchReleaseRpc, (input, context) => releaseMember(input, context, primary));
+  server.handle(researchBackupQuotaRpc, backupQuota);
   server.handle(researchStewardReadRpc, readSteward);
   server.handle(researchStewardStartRpc, startSteward);
   server.handle(researchStewardStopRpc, stopSteward);

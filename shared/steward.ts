@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { LaunchSchema } from "./research-team";
+import { LaunchSchema, MemberBackupSchema } from "./research-team";
 import { SWARM_RUNTIME_ROOT } from "./swarm-paths";
 import { SwarmDraftSchema } from "./swarm-draft";
 import { researchApplyRpc } from "./research-rpc";
@@ -57,7 +57,9 @@ export const StewardChangeViewSchema = z.object({
   file: z.string(), definitionText: z.string(), currentDefinitionText: z.string(),
   files: z.array(z.object({ path: z.string(), text: z.string(), current: z.string().nullable() })),
   /** Readable diff of members, Roles and the Orchestrator. */
-  outline: z.array(z.object({ kind: z.enum(["added", "removed", "changed"]), subject: z.enum(["member", "role", "orchestrator", "settings", "file"]), id: z.string(), detail: z.string().optional() })),
+  outline: z.array(z.object({ kind: z.enum(["added", "removed", "changed"]), subject: z.enum(["member", "role", "orchestrator", "settings", "file", "backup"]), id: z.string(), detail: z.string().optional(),
+    /** For `backup`: the new backup (absent when removed), and whether its mode allows more than the member's primary mode. */
+    backup: MemberBackupSchema.optional(), allowsMore: z.boolean().optional() })),
   issues: z.array(z.string()), stale: z.boolean(),
 });
 export type StewardChangeView = z.infer<typeof StewardChangeViewSchema>;

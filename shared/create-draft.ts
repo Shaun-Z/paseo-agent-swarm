@@ -9,6 +9,17 @@ export type CreateTarget = z.infer<typeof CreateTargetSchema>;
 export const CreateStepSchema = z.enum(["team", "roles", "members", "review"]);
 const strings = z.array(z.string());
 const rowKey = z.number().int().nonnegative();
+const DraftLaunchSchema = LaunchSchema.extend({ provider: z.string(), model: z.string(), modeId: z.string().optional(), thinkingOptionId: z.string().optional() });
+const draftTime = z.string().optional();
+/**
+ * An unfinished backup: times and the percent stay exactly as typed until validation. The percent is a number only in a saved
+ * definition and in a draft that was made from one.
+ */
+export const DraftMemberBackupSchema = z.object({ launch: DraftLaunchSchema, when: z.object({
+  failure: z.object({ usageLimitOver: draftTime, signedOutAfter: draftTime, runtimeLostAfter: draftTime }).optional(),
+  quota: z.object({ remainingAtMost: z.union([z.number(), z.string()]), resetsLaterThan: draftTime }).optional(),
+}).optional() });
+export type DraftMemberBackup = z.infer<typeof DraftMemberBackupSchema>;
 // Incomplete and invalid editor fields must survive exactly; Apply owns definition validation.
 export const CreateEditorDraftSchema = z.object({
   ...ResearchTeamSchema.shape, id: z.string(), workspace: z.string(), goal: z.string(), commonPromptFiles: strings,
@@ -16,7 +27,7 @@ export const CreateEditorDraftSchema = z.object({
   roles: z.array(ResearchRoleSchema.extend({ id: z.string(), name: z.string(), promptFiles: strings, grants: DraftSwarmGrantsSchema.optional(), rowKey, promptSources: strings,
     promptText: z.string().optional(), promptPath: z.string().optional(), promptPathDefault: z.boolean().optional() })),
   members: z.array(MemberSchema.extend({ id: z.string(), name: z.string().optional(), roleId: z.string(), rowKey,
-    launchSnapshot: LaunchSchema.extend({ provider: z.string(), model: z.string(), modeId: z.string().optional(), thinkingOptionId: z.string().optional() }),
+    launchSnapshot: DraftLaunchSchema, backup: DraftMemberBackupSchema.optional(),
     roleRowKey: rowKey.nullable(), profileBinding: z.string().optional(), saved: z.boolean() })),
   nextRowKey: rowKey, orchestratorRowKey: rowKey.nullable(), storageOriginId: z.string(), hasSavedDefinition: z.boolean(), teamIdEditable: z.boolean(),
   commonPromptSources: strings, recordSources: strings.optional(), commonPromptText: z.string().optional(), commonPromptPath: z.string().optional(),

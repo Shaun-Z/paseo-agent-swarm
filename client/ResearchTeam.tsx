@@ -46,6 +46,7 @@ import { TeamAction } from "./TeamControls";
 import { InfoTip } from "./InfoTip";
 import { useDismissInfoTipOnScroll } from "./InfoTipHost";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
+import { MemberBackupEditor } from "./MemberBackupEditor";
 import { GitTeamImport } from "./GitTeamImport";
 import { invalidateTeamQueries } from "./team-cache";
 import { addEditorMember, addEditorRole, createEditorRoleForMember, fillTeamEditorDraft, updateEditorRolePrompt, updateEditorCommonPrompt, createTeamEditorDraft, removeEditorMember, removeEditorRole, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorMember, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
@@ -720,7 +721,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     </>}
     {visibleSection === "members" && <>
     {!draft.members.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Users" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyMembers")}</Text></View>}
-    {draft.members.map(member => {
+    {draft.members.map((member, memberIndex) => {
       const mv = draftVisuals.get(member.id, member.name ?? member.id);
       const savedLaunch = data.team?.members.find(saved => saved.id === member.id)?.launchSnapshot;
       const autoVisual = buildMemberVisuals({
@@ -781,6 +782,10 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.profiles.some(profile => profile.id === member.profileBinding && canonical(launchFromProfile(profile)) !== canonical(member.launchSnapshot)) && <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.launch.customized")}</Text>}
       <MemberLaunchEditor key={member.rowKey} value={member.launchSnapshot} cwd={data.project.root} colors={c}
         description={t("research.launch.sessionHint")} onChange={launchSnapshot => changeDraft(current => updateEditorMember(current, member.rowKey, { launchSnapshot }))} />
+      <MemberBackupEditor value={member.backup} primary={member.launchSnapshot} cwd={data.project.root} colors={c} disabled={busy}
+        issues={parsed.error?.issues.flatMap(issue => issue.path[0] === "members" && issue.path[1] === memberIndex && issue.path[2] === "backup"
+          ? [{ path: issue.path.slice(3), params: "params" in issue ? issue.params as Record<string, unknown> | undefined : undefined }] : []) ?? []}
+        onChange={backup => changeDraft(current => updateEditorMember(current, member.rowKey, { backup }))} />
       {savedLaunch && <SettingsLine settings={savedLaunch} saved colors={c} />}
       <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} launchSnapshot={savedLaunch} colors={c} />
       {(() => { const state = data.members.find(m => m.id === member.id); return <>

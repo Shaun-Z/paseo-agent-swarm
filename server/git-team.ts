@@ -18,6 +18,10 @@ import { projectFileInfo, projectImportText } from "./project-files";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import type { TeamStorageRoot } from "../shared/team-storage";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
+import { backupAllowsMore } from "../shared/member-backup";
+import { providerCatalogEntries } from "../shared/provider-catalog";
+import { launchCatalog } from "./launch-catalog";
+type Api = PluginHandlerContext["paseo"];
 
 type Target = { workspaceId: string } | { projectId: string };
 type Source = { snapshot: GitSnapshot; root: string; target: string; expires: number; users: number };
@@ -99,6 +103,7 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
       const before = own?.team ?? null, file = own?.file ?? teamFileFor(incoming, [], listing.names);
       const fileSource = await projectImportText(source.root, file);
       const changes = gitTeamChanges(before, incoming), baseline = new Map<string, string | null>();
+      await markPermissiveBackups(paseo, source.root, changes, before, incoming);
       let localBytes = Buffer.byteLength(fileSource ?? "");
       for (const [path, text] of [...prompts, ...records]) {
         // An existing working state is never compared with, or replaced by, a template.
@@ -119,6 +124,29 @@ export async function compareResearchGit(input: RpcInput<typeof researchGitCompa
       return { planId, commit: source.snapshot.commit, configFile: input.configFile, before, incoming, changes };
     });
   });
+}
+
+/**
+ * The same warning as in the editor, where the mode of a backup allows more than the primary one. The user picks provider and
+ * mode one by one, so a change is marked if any selection could end that way.
+ */
+async function markPermissiveBackups(paseo: Api, root: string, changes: GitChange[], before: ResearchTeam | null, incoming: ResearchTeam) {
+  const pairs = changes.filter(change => change.kind === "member" && change.status !== "removed").flatMap(change => {
+    const local = before?.members.find(member => member.id === change.key), next = incoming.members.find(member => member.id === change.key);
+    if (!next) return [];
+    const launches = [...local ? [local.launchSnapshot] : [], next.launchSnapshot];
+    if (change.field[0] === "backup" && next.backup) return [{ change, backup: next.backup.launch,
+      primaries: launches.flatMap(({ provider, model }) => launches.map(({ modeId }) => ({ provider, model, modeId }))) }];
+    // A backup that stays as it is can allow more only because the primary launch gets another provider or mode.
+    if (local?.backup && change.field[0] === "launchSnapshot" && ["provider", "modeId"].includes(change.field[1]!)) return [{ change, backup: local.backup.launch,
+      primaries: change.field[1] === "provider" ? launches.map(({ modeId }) => ({ ...next.launchSnapshot, modeId }))
+        : launches.map(({ provider, model }) => ({ provider, model, modeId: next.launchSnapshot.modeId })) }];
+    return [];
+  });
+  if (!pairs.length) return;
+  const providers = pairs.flatMap(({ backup, primaries }) => [backup.provider, ...primaries.map(primary => primary.provider)]);
+  const entries = providerCatalogEntries(await launchCatalog(paseo.providers, root, providers).catch(() => undefined));
+  for (const { change, backup, primaries } of pairs) change.allowsMore = primaries.some(primary => backupAllowsMore(entries, primary, backup));
 }
 
 async function writeTransaction(root: string, writes: { file: string; text: string; createOnly?: boolean }[]) {

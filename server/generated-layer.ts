@@ -32,7 +32,8 @@ const OpenCodeOptionsSchema = z.strictObject({ auto_accept: z.literal(false), pe
   bash: deny, task: deny, external_directory: deny, glob: deny, grep: deny, list: deny,
 }) });
 const grants = ResearchRoleSchema.required({ grants: true }).shape.grants;
-const member = MemberSchema.extend({ grants });
+/** Backup launches are for configured members only in this version (REQ-1e). */
+const member = MemberSchema.extend({ grants, backup: z.undefined({ error: "Generated members cannot have a backup launch in this version." }).optional() });
 const version = z.string().regex(/^\d+\.\d+\.\d+$/);
 const GeneratedMemberSchema = z.union([
   member.extend({

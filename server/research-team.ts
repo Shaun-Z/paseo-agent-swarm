@@ -300,7 +300,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const promotion = agent && generated && promotedSession(generated, workspace.id, member.id, agent);
       const fingerprintMatches = promotion
         ? promotion.item.oldFingerprint === agent.labels[CONFIG_LABEL] && promotion.item.newFingerprint === fingerprint &&
-          promotion.item.specConfigHash === generatedHash([member, effective.roles.find(role => role.id === member.roleId)])
+          // A promoted session starts without a backup launch, and adding one later changes nothing that the session runs with.
+          promotion.item.specConfigHash === generatedHash([{ ...member, backup: undefined }, effective.roles.find(role => role.id === member.roleId)])
         : inSync(agent && runtime?.members.find(entry => entry.id === member.id && entry.agentId === agent.id), agent?.labels[CONFIG_LABEL], fingerprint);
       const pending = !!agent && (orchestratorLabelMismatch || !fingerprint || !fingerprintMatches);
       const spawnParentMemberId = generated?.launch.get(member.id)?.parent?.memberId;
@@ -375,14 +376,16 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   const generated = effectiveGenerated(team, approval && !restoring
     ? [...approved, { key: generatedKey(approval), intent: approval, status: "applying", removed: [], sessions: new Map() }] : approved);
   team = generated.team;
-  const snapshot = await launchCatalog(paseo.providers, root, team.members.map(member => member.launchSnapshot.provider));
+  const snapshot = await launchCatalog(paseo.providers, root, team.members.flatMap(member => [member.launchSnapshot.provider, ...member.backup ? [member.backup.launch.provider] : []]));
   const problems = validateResearch(team, providerCatalogEntries(snapshot));
   if (problems.length) throw new Error(problems.join("\n"));
-  const featureErrors = await Promise.all(team.members.map(async member => {
-    const { provider, model, modeId, thinkingOptionId, featureValues } = member.launchSnapshot;
+  // The backup launch is checked with the same code as the primary one.
+  const featureErrors = await Promise.all(team.members.flatMap(member => [[member.id, member.launchSnapshot] as const,
+    ...member.backup ? [[`${member.id} (backup)`, member.backup.launch] as const] : []]).map(async ([name, launch]) => {
+    const { provider, model, modeId, thinkingOptionId, featureValues } = launch;
     if (!featureValues || !Object.keys(featureValues).length) return null;
     const result = await paseo.providers.listFeatures({ provider: `${provider}/${model}`, modeId, thinkingOptionId, featureValues, cwd: project.root });
-    return result.error ? `${member.id}: ${result.error}` : null;
+    return result.error ? `${name}: ${result.error}` : null;
   }));
   const invalidFeatures = featureErrors.filter(Boolean);
   if (invalidFeatures.length) throw new Error(invalidFeatures.join("\n"));

@@ -11,6 +11,7 @@ import { researchStewardApproveRpc, researchStewardDiscardRpc, researchStewardEd
 import { drafterPreferences } from "../shared/swarm-draft";
 import { messages } from "./i18n";
 import { InfoTip } from "./InfoTip";
+import { backupConditionText } from "./backup-text";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
 import { TeamAction, type TeamColors } from "./TeamControls";
 import { invalidateTeamQueries } from "./team-cache";
@@ -84,7 +85,9 @@ function ChangeReview({ workspaceId, change, colors: c, onApplied }: { workspace
     {change.outline.length > 0 && <View style={{ gap: 3 }}>
       {change.outline.map((entry, index) => <Text key={index} style={{ fontSize: 12,
         color: entry.kind === "added" ? c.statusSuccess : entry.kind === "removed" ? c.statusDanger : c.statusWarning }}>
-        {`${t(`steward.${entry.kind}`)} · ${t(`steward.${entry.subject}`)} ${entry.id}${entry.detail ? ` — ${entry.detail}` : ""}`}</Text>)}
+        {`${t(`steward.${entry.kind}`)} · ${t(`steward.${entry.subject}`)} ${entry.id}${entry.detail ? ` — ${entry.detail}` : ""}`}
+        {entry.backup && `\n${backupConditionText(entry.backup, t)}`}
+        {entry.allowsMore && <Text style={{ color: c.statusWarning }}>{`\n${t("backup.allowsMore")}`}</Text>}</Text>)}
     </View>}
     {section("definition", t("steward.definition", { file: change.file }), change.currentDefinitionText, definitionText, setDefinitionText)}
     {files.map((file, index) => section(`file:${file.path}`, file.path, change.files.find(entry => entry.path === file.path)?.current ?? null, file.text,

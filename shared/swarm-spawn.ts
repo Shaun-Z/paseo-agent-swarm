@@ -13,6 +13,8 @@ export const SpawnMemberInputSchema = z.strictObject({
   name: text.optional(),
   role: z.strictObject({ id: ResearchIdSchema, name: text, promptBody: text.max(64_000), grants: SwarmGrantsSchema }),
   launchSnapshot: LaunchSchema,
+  /** Backup launches are for configured members only in this version (REQ-1e). */
+  backup: z.undefined({ error: "Generated members cannot have a backup launch in this version." }).optional(),
 });
 export type SpawnMemberInput = z.infer<typeof SpawnMemberInputSchema>;
 export const SpawnParentSchema = z.strictObject({

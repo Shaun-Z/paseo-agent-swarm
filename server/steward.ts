@@ -10,6 +10,7 @@ import { MAX_STEWARD_FILE_BYTES, STEWARD_OF_KEY, ProposeChangeInputSchema, STEWA
   StewardDraftRecordSchema, stewardChangeFile, stewardDraftFile, type researchStewardApproveRpc, type researchStewardDiscardRpc, type researchStewardEditRpc,
   type researchStewardReadRpc, type researchStewardStartRpc, type researchStewardStopRpc, type StewardChangeRecord, type StewardChangeView } from "../shared/steward";
 import { isAgyProvider, withContinuousDefaults } from "../shared/continuous-launch";
+import { backupAllowsMore } from "../shared/member-backup";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { proposalSecretIssues, utf8Bytes } from "../shared/swarm-proposal";
 import { swarmPackageDirectory } from "../shared/swarm-paths";
@@ -225,7 +226,11 @@ async function checkChange(paseo: Api, root: string, own: Own, change: Pick<Stew
     if (await projectImportText(root, promptLocation(own.file, path)) === null) issues.push(`${path}: missing; include its text in the change.`);
   }
   const catalog = await launchCatalog(paseo.providers, root).catch(() => undefined);
-  if (catalog) for (const member of team.members) for (const field of draftLaunchIssues(member.launchSnapshot, catalog)) issues.push(`${member.id}: ${field} is not available on this host.`);
+  if (catalog) for (const member of team.members) {
+    for (const field of draftLaunchIssues(member.launchSnapshot, catalog)) issues.push(`${member.id}: ${field} is not available on this host.`);
+    // The backup launch is checked with the same code as the primary one.
+    if (member.backup) for (const field of draftLaunchIssues(member.backup.launch, catalog)) issues.push(`${member.id} (backup): ${field} is not available on this host.`);
+  }
   return { team, issues };
 }
 
@@ -242,7 +247,8 @@ async function isStale(root: string, own: Own, change: StewardChangeRecord) {
   return now.definition !== change.base.definition || change.files.some(file => (change.base.files[file.path] ?? null) !== (now.files[file.path] ?? null));
 }
 
-function outline(current: ResearchTeam, next: Record<string, unknown>): StewardChangeView["outline"] {
+type CatalogEntries = ReturnType<typeof providerCatalogEntries>;
+function outline(current: ResearchTeam, next: Record<string, unknown>, entries: CatalogEntries = []): StewardChangeView["outline"] {
   const parsed = PackageResearchTeamSchema.safeParse(next);
   if (!parsed.success) return [];
   const team = parsed.data, result: StewardChangeView["outline"] = [];
@@ -250,10 +256,19 @@ function outline(current: ResearchTeam, next: Record<string, unknown>): StewardC
   for (const member of team.members) {
     const before = current.members.find(entry => entry.id === member.id);
     if (!before) result.push({ kind: "added", subject: "member", id: member.id, detail: `${member.roleId} · ${launch(member.launchSnapshot)}` });
-    else if (canonical(before) !== canonical(member)) result.push({ kind: "changed", subject: "member", id: member.id,
+    else if (canonical({ ...before, backup: undefined }) !== canonical({ ...member, backup: undefined })) result.push({ kind: "changed", subject: "member", id: member.id,
       detail: before.roleId !== member.roleId ? `${before.roleId} → ${member.roleId}` : canonical(before.launchSnapshot) !== canonical(member.launchSnapshot) ? `${launch(before.launchSnapshot)} → ${launch(member.launchSnapshot)}` : undefined });
   }
   for (const member of current.members) if (!team.members.some(entry => entry.id === member.id)) result.push({ kind: "removed", subject: "member", id: member.id });
+  // A backup launch gets its own line, so that a permission the backup adds is never hidden in a member change.
+  for (const member of team.members) {
+    const before = current.members.find(entry => entry.id === member.id)?.backup;
+    if (canonical(before) === canonical(member.backup)) continue;
+    result.push(member.backup
+      ? { kind: before ? "changed" : "added", subject: "backup", id: member.id, detail: launch(member.backup.launch), backup: member.backup,
+        allowsMore: backupAllowsMore(entries, member.launchSnapshot, member.backup.launch) }
+      : { kind: "removed", subject: "backup", id: member.id });
+  }
   for (const role of team.roles) {
     const before = current.roles.find(entry => entry.id === role.id);
     if (!before) result.push({ kind: "added", subject: "role", id: role.id, detail: role.name });
@@ -311,11 +326,17 @@ export function createStewardTools(scope: Scope): AgentToolDefinition[] {
             // New agy launches start unattended-capable; unchanged members keep their saved values.
             const members = Array.isArray(definition.members) ? definition.members : [];
             definition.members = await Promise.all(members.map(async (member: unknown) => {
-              const parsed = z.object({ id: z.string(), launchSnapshot: LaunchSchema }).loose().safeParse(member);
+              const parsed = z.object({ id: z.string(), launchSnapshot: LaunchSchema, backup: z.object({ launch: LaunchSchema }).loose().optional() }).loose().safeParse(member);
               if (!parsed.success) return member;
               const saved = own.team.members.find(entry => entry.id === parsed.data.id);
-              if (saved && saved.launchSnapshot.provider === parsed.data.launchSnapshot.provider) return member;
-              return { ...parsed.data, launchSnapshot: await continuousLaunch(scope.paseo, root, parsed.data.launchSnapshot) };
+              const { backup } = parsed.data;
+              // A new backup launch, or one with another provider, gets the same agy defaults as a primary launch.
+              const filledBackup = backup && saved?.backup?.launch.provider !== backup.launch.provider
+                ? { ...backup, launch: await continuousLaunch(scope.paseo, root, backup.launch) } : backup;
+              const primary = saved && saved.launchSnapshot.provider === parsed.data.launchSnapshot.provider
+                ? parsed.data.launchSnapshot : await continuousLaunch(scope.paseo, root, parsed.data.launchSnapshot);
+              if (primary === parsed.data.launchSnapshot && filledBackup === backup) return member;
+              return { ...parsed.data, launchSnapshot: primary, ...(filledBackup ? { backup: filledBackup } : {}) };
             }));
             const check = await checkChange(scope.paseo, root, own, { definition, files: input.files });
             const blocking = check.issues.filter(issue => !/is not available on this host\.$/.test(issue));
@@ -346,6 +367,14 @@ async function ownOf(workspaceId: string, paseo: Api, project: Awaited<ReturnTyp
   return { context, own: context.own };
 }
 
+/** Modes of the providers that a proposal's backups and their members use; empty when the host cannot say. */
+async function backupCatalog(paseo: Api, root: string, definition: Record<string, unknown>): Promise<CatalogEntries> {
+  const team = PackageResearchTeamSchema.safeParse(definition);
+  const providers = team.success ? team.data.members.flatMap(member => member.backup ? [member.launchSnapshot.provider, member.backup.launch.provider] : []) : [];
+  if (!providers.length) return [];
+  return providerCatalogEntries(await launchCatalog(paseo.providers, root, providers).catch(() => undefined));
+}
+
 export async function readSteward({ workspaceId }: RpcInput<typeof researchStewardReadRpc>, { paseo }: PluginHandlerContext): Promise<RpcOutput<typeof researchStewardReadRpc>> {
   const { project, root } = await savedContext(workspaceId, paseo);
   const { own } = await ownOf(workspaceId, paseo, project);
@@ -365,7 +394,7 @@ export async function readSteward({ workspaceId }: RpcInput<typeof researchStewa
     revision: change.revision, editedBy: change.editedBy, updatedAt: change.updatedAt, summary: change.summary, ...(change.rationale ? { rationale: change.rationale } : {}),
     file: own.file, definitionText, currentDefinitionText: source,
     files: await Promise.all(change.files.map(async file => ({ path: file.path, text: file.text, current: await projectImportText(root, promptLocation(own.file, file.path)).catch(() => null) }))),
-    outline: [...outline(own.team, change.definition), ...change.files.map(file => ({ kind: "changed" as const, subject: "file" as const, id: file.path }))],
+    outline: [...outline(own.team, change.definition, await backupCatalog(paseo, root, change.definition)), ...change.files.map(file => ({ kind: "changed" as const, subject: "file" as const, id: file.path }))],
     issues: check.issues, stale: await isStale(root, own, change),
   } };
 }

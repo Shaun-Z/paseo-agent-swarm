@@ -58,6 +58,7 @@ const unguardedRpcs: Record<string, string> = {
   "research.steward.change.discard": STEWARD,
   "research.live-sync": "records a setting that the session already has; it creates nothing",
   "research.member.release": "changes only the plugin's own record of a stopped member, never a definition or a session; a protected swarm is refused",
+  "research.backup.quota": "only reads Paseo's usage list for the backup editor, never a definition, a swarm file or a session",
   "research.continue.set": "changes only the plugin's own switch on this host, never a definition or a session; every \"continue\" checks the fence itself (member-continue.test.ts, session-continue.test.ts)",
   "research.hint.dismiss": "changes only display preferences",
   "research.model-guide.review": "changes the Project model guide, not a swarm",

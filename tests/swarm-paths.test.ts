@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
-import { createTeamEditorDraft, renameEditorTeam } from "../client/team-editor-draft";
+import { createTeamEditorDraft, renameEditorTeam, serializeTeamEditorDraft } from "../client/team-editor-draft";
 import { fetchGitSnapshot, gitConfigFiles, promptImportPath, readGitSnapshot } from "../server/git-source";
 import { cleanupGitImports, compareResearchGit, fetchResearchGit, importResearchGit } from "../server/git-team";
 import { applyResearch, exportResearch, loadResearch, readResearch, resetResearchMember } from "../server/research-team";
@@ -600,7 +600,7 @@ describe("TASK-010 4. Guards and features across both roots", () => {
         ...renamed,
         commonPromptFiles: [`${SWARM_STORAGE}/raspi-team/prompts/common.md`],
         roles: renamed.roles.map(({ rowKey: _r, promptSources: _p, ...role }) => role),
-        members: renamed.members.map(({ rowKey: _r, roleRowKey: _rk, profileBinding: _b, saved: _s, ...member }) => member),
+        members: serializeTeamEditorDraft(renamed).team.members,
       },
       bindings: {},
     }, f.ctx);

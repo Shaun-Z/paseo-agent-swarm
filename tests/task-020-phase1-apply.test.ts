@@ -887,6 +887,24 @@ describe("TASK-042 promotion", () => {
     expect(h.f.agents.find(candidate => candidate.labels[MEMBER_LABEL] === "child-2" && !candidate.archivedAt)).toBeTruthy();
   });
 
+  it("keeps a promoted member in sync when only its backup launch changes (REQ-1e)", async () => {
+    const h = await setupPhase1Harness();
+    await createGeneratedMembers(h);
+    const request = promotionRequest("wks", [{ memberId: "rev-1" }]);
+    const preview = await previewMemberPromotion(request, h.ctx);
+    await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
+    const before = await readResearch({ workspaceId: "wks" }, h.ctx), creates = h.f.creates.length;
+    const state = before.members.find(member => member.id === "rev-1")!;
+    expect(state.pending).toBe(false);
+    const team = { ...before.team!, members: before.team!.members.map(member => member.id === "rev-1"
+      ? { ...member, backup: { launch: { ...member.launchSnapshot, modeId: "plan" } } } : member) };
+    await applyResearch({ workspaceId: "wks", team: team as typeof h.team, bindings: {} }, h.ctx);
+    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+    expect(after.team!.members.find(member => member.id === "rev-1")!.backup).toBeDefined();
+    expect(after.members.find(member => member.id === "rev-1")).toMatchObject({ agentId: state.agentId, pending: false });
+    expect(h.f.creates).toHaveLength(creates);
+  });
+
   it("archives the promoted session on reset and reuses its replacement on the next Apply", async () => {
     const h = await setupPhase1Harness();
     await createGeneratedMembers(h);

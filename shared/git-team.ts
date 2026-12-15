@@ -4,6 +4,8 @@ import { canonical, ResearchTeamSchema, type ResearchTeam } from "./research-tea
 export const GitChangeSchema = z.object({
   id: z.string(), kind: z.enum(["team", "role", "member", "prompt", "record"]), key: z.string(), field: z.array(z.string()),
   status: z.enum(["added", "changed", "removed"]), before: z.string().nullable(), after: z.string().nullable(),
+  /** With this change the mode of the member's backup can allow more than its primary mode. */
+  allowsMore: z.boolean().optional(),
 });
 export type GitChange = z.infer<typeof GitChangeSchema>;
 const json = (value: unknown) => value === undefined ? null : JSON.stringify(value, null, 2);
@@ -20,7 +22,13 @@ export function gitTeamChanges(before: ResearchTeam | null, incoming: ResearchTe
   for (const [kind, key] of [["role", "roles"], ["member", "members"]] as const) {
     for (const entry of incoming[key]) {
       const old = before?.[key].find(item => item.id === entry.id);
-      if (!old) { changes.push(gitChange(kind, entry.id, undefined, entry)); continue; }
+      if (!old) {
+        // A new member's backup launch is a choice of its own (REQ-1e).
+        const { backup, ...member } = entry as ResearchTeam["members"][number];
+        changes.push(gitChange(kind, entry.id, undefined, kind === "member" ? member : entry));
+        if (kind === "member" && backup) changes.push(gitChange(kind, entry.id, undefined, backup, ["backup"]));
+        continue;
+      }
       if (kind === "role") {
         const a = old as ResearchTeam["roles"][number], b = entry as typeof a;
         for (const field of ["name", "promptFiles"] as const) changes.push(gitChange(kind, entry.id, a[field], b[field], [field]));
@@ -28,11 +36,23 @@ export function gitTeamChanges(before: ResearchTeam | null, incoming: ResearchTe
         const a = old as ResearchTeam["members"][number], b = entry as typeof a;
         for (const field of ["name", "roleId", "color"] as const) changes.push(gitChange(kind, entry.id, a[field], b[field], [field]));
         for (const field of ["provider", "model", "modeId", "thinkingOptionId", "featureValues"] as const) changes.push(gitChange(kind, entry.id, a.launchSnapshot[field], b.launchSnapshot[field], ["launchSnapshot", field]));
+        changes.push(gitChange(kind, entry.id, a.backup, b.backup, ["backup"]));
       }
     }
     for (const entry of before?.[key] ?? []) if (!incoming[key].some(item => item.id === entry.id)) changes.push(gitChange(kind, entry.id, entry, undefined));
   }
   return changes.filter((change): change is GitChange => change !== null);
+}
+
+/** Select or clear one change. The backup of a new member cannot come without the member, so both follow each other. */
+export function toggleGitChange(changes: readonly GitChange[], selected: readonly string[], id: string): string[] {
+  const change = changes.find(entry => entry.id === id);
+  if (!change) return [...selected];
+  const ofMember = changes.filter(entry => entry.kind === "member" && change.kind === "member" && entry.key === change.key);
+  const added = ofMember.find(entry => !entry.field.length && entry.status === "added");
+  if (!selected.includes(id)) return [...new Set([...selected, ...added ? [added.id] : [], id])];
+  const cleared = new Set(added?.id === id ? ofMember.map(entry => entry.id) : [id]);
+  return selected.filter(entry => !cleared.has(entry));
 }
 
 /** Pure preview of the exact selection. Structural validation is shared with the import writer. */
