@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { failureDue, quotaDue, type UsedWindow } from "../shared/backup-decision";
+import { failureDue, quotaDue, windowsWithQuota, type UsedWindow } from "../shared/backup-decision";
 import { OUTAGE_REASONS } from "../shared/member-outage";
 
 const minute = 60_000, hour = 60 * minute, now = Date.parse("2026-12-14T12:00:00Z");
@@ -35,7 +35,7 @@ describe("the remaining quota", () => {
   const five = (remainingPct: number, hours = 3): Window => ({ id: "five", remainingPct, resetsAt: at(hours), durationSeconds: 18_000 });
   const week = (remainingPct: number, hours = 90): Window => ({ id: "week", remainingPct, resetsAt: at(hours), durationSeconds: 604_800 });
   const judge = (windows: Window[], { used = [], returned = false, time = now, quota = { remainingAtMost: 10 }, provider = "claude", usage = {} }:
-    { used?: UsedWindow[]; returned?: boolean; time?: number; quota?: { remainingAtMost: number; resetsLaterThan?: string }; provider?: string; usage?: object } = {}) =>
+    { used?: UsedWindow[]; returned?: boolean | string[]; time?: number; quota?: { remainingAtMost: number; resetsLaterThan?: string }; provider?: string; usage?: object } = {}) =>
     quotaDue({ fetchedAt: new Date(time).toISOString(), providers: [{ providerId: "claude", status: "available", windows }], ...usage }, provider, quota, used, returned, time);
 
   it("switches at the threshold and under it, not above", () => {
@@ -89,6 +89,31 @@ describe("the remaining quota", () => {
     expect(back).toEqual({ used: [{ provider: "claude", window: "five", resetsAt: now + 3 * hour }] });
     // Another window that gets low later is a new cause.
     expect(judge([five(8), week(10)], { used: back.used })?.due).toMatchObject({ percentLeft: 10 });
+  });
+  it("switches once more when a window that was only low is empty, and not again before it has recovered", () => {
+    const low = judge([five(90), week(8)])!.used;
+    expect(judge([five(90), week(1)], { used: low })).toEqual({ used: low });
+    const empty = judge([five(90), week(0)], { used: low })!;
+    expect(empty).toEqual({ due: { percentLeft: 0, resetsAt: now + 90 * hour }, used: [{ provider: "claude", window: "week", resetsAt: now + 90 * hour, empty: true }] });
+    expect(judge([five(90), week(0)], { used: empty.used })).toEqual({ used: empty.used });
+    // A little more than nothing is no recovery.
+    expect(judge([five(90), week(2)], { used: empty.used })).toEqual({ used: empty.used });
+    expect(judge([five(90), week(0)], { used: empty.used })?.due).toBeUndefined();
+    const free = judge([five(90), week(60)], { used: empty.used })!.used;
+    expect(judge([five(90), week(8)], { used: free })?.due).toBeDefined();
+  });
+  it("takes an empty window at the return as the user's choice, but not one that had something left then", () => {
+    const empty = { provider: "claude", window: "week", resetsAt: now + 90 * hour, empty: true };
+    expect(judge([five(90), week(0)], { returned: true })).toEqual({ used: [empty] });
+    expect(judge([five(90), week(0)], { returned: ["five"] })).toEqual({ used: [empty] });
+    expect(judge([five(90), week(0)], { returned: ["five", "week"] })).toMatchObject({ due: { percentLeft: 0 }, used: [empty] });
+    expect(judge([five(90), week(3)], { returned: ["five", "week"] })).toEqual({ used: [{ provider: "claude", window: "week", resetsAt: now + 90 * hour }] });
+  });
+  it("says which windows have something left, only from a fresh reading", () => {
+    const at = (fetched: number) => ({ fetchedAt: new Date(fetched).toISOString(), providers: [{ providerId: "claude", status: "available", windows: [five(0), week(1), { id: "unknown" }] }] });
+    expect(windowsWithQuota(at(now), "claude", now)).toEqual(["week"]);
+    expect(windowsWithQuota(at(now - hour), "claude", now)).toBeUndefined();
+    expect(windowsWithQuota(at(now), "codex", now)).toBeUndefined();
   });
   it("keeps two windows of the same length apart", () => {
     const { used } = judge([week(5), { ...week(50), id: "week-opus" }])!;

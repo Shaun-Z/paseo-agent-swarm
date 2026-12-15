@@ -3,6 +3,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
+import { windowsWithQuota } from "../shared/backup-decision";
 import { BACKUP_DEFAULT_QUOTA, lowQuota } from "../shared/member-backup";
 import { CONTINUE_ID, RESET_MARGIN_MS } from "../shared/member-outage";
 import { canonical, MEMBER_LABEL, TEAM_LABEL, type Member, type ResearchTeam } from "../shared/research-team";
@@ -149,7 +150,10 @@ export async function moveMember({ workspaceId, memberId, to, agentId, launch: s
     const free = await sessionFree(paseo, scope, memberId, agentId);
     if (free !== "free") return refused(free);
     // This can take seconds. What is asked after it is still true when the move begins.
-    const trouble = confirmed ? undefined : await targetTrouble(scope, member, to, launch.provider, async () => automatic?.usage ?? await readUsage(paseo));
+    let usage = automatic?.usage;
+    const read = async () => usage ??= await readUsage(paseo);
+    const trouble = confirmed ? undefined : await targetTrouble(scope, member, to, launch.provider, read);
+    const withQuota = !trouble && to === "primary" && bound.entry.appliedBackup?.when?.quota && await read() ? windowsWithQuota(usage!, launch.provider, Date.now()) : undefined;
 
     const target = { ...member, launchSnapshot: launch };
     const team = { ...own.team, members: own.team.members.map(entry => entry === member ? target : entry) };
@@ -161,7 +165,7 @@ export async function moveMember({ workspaceId, memberId, to, agentId, launch: s
     const readyAt = outage && (outage.resetAt !== undefined ? outage.resetAt + RESET_MARGIN_MS : outage.nextTryAt);
     const move: MemberMove = { id: randomUUID(), memberId, to, at: Date.now(), from, session: randomUUID(), launch, fingerprint: prompt.fingerprint,
       ...await writeMoveHandoff(scope, paseo, bound, memberId, agentId, from.provider),
-      ...(outage && { cause: { reason: outage.reason, ...(readyAt !== undefined && { readyAt }) } }), ...(automatic && { automatic: { cause: automatic.cause, ...(automatic.quota && { quota: automatic.quota }) } }) };
+      ...(outage && { cause: { reason: outage.reason, ...(readyAt !== undefined && { readyAt }) } }), ...(automatic && { automatic: { cause: automatic.cause, ...(automatic.quota && { quota: automatic.quota }) } }), ...(withQuota && { withQuota }) };
     await changeMoves(scope, book => { book.open.push(move); });
     try {
       const handle = await paseo.workspaces.ref(workspaceId).agents.create({ ...memberSession(team, target, prompt, movePrompt(move.handoff)),
@@ -259,7 +263,7 @@ async function moveMessages(scope: QueueScope, move: MemberMove) {
     const used = automatic?.quota?.used ?? book.windows.find(entry => entry.memberId === memberId)?.used ?? [];
     // Whatever is low when the user brings the member back does not move it away again. Without a condition nobody would look at it.
     const returned = to === "primary" && !!(await boundMember(scope, memberId))?.entry.appliedBackup?.when?.quota;
-    book.windows = [...book.windows.filter(entry => entry.memberId !== memberId), ...(returned || used.length ? [{ memberId, used, ...(returned && { returned }) }] : [])];
+    book.windows = [...book.windows.filter(entry => entry.memberId !== memberId), ...(returned || used.length ? [{ memberId, used, ...(returned && { returned, ...(move.withQuota && { withQuota: move.withQuota }) }) }] : [])];
   }
   book.open = book.open.map(entry => entry.id === move.id ? { ...entry, moved: true } : entry);
   if (automatic) {

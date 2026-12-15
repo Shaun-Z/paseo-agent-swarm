@@ -8,7 +8,7 @@ import { projectFileInfo, writeProjectFile } from "./project-files";
 import type { QueueScope } from "./provider-queue";
 import { readResearchRuntime, type RuntimeMember } from "./team-runtime";
 
-const UsedWindowSchema = z.object({ provider: z.string(), window: z.string(), resetsAt: z.number().optional() });
+const UsedWindowSchema = z.object({ provider: z.string(), window: z.string(), resetsAt: z.number().optional(), empty: z.boolean().optional() });
 
 /**
  * One move of a member between its primary and its backup launch. The runtime file says whether it is committed: it is as soon as
@@ -29,6 +29,8 @@ const MoveSchema = z.object({
   /** The plugin started this move by itself, for this cause. With `quota`, the primary still worked: these windows are used up by the move. */
   automatic: z.object({ cause: z.string(), announced: z.boolean().optional(),
     quota: z.object({ percentLeft: z.number(), resetsAt: z.number().optional(), label: z.string().optional(), used: z.array(UsedWindowSchema) }).optional() }).optional(),
+  /** On the way back: the primary's windows that had something left. Undefined: that could not be read. */
+  withQuota: z.array(z.string()).optional(),
   /** The waiting messages name the new session. */
   moved: z.boolean().optional(),
   /** "Continue" was tried. It is saved before the call, so it can be lost but never repeated. */
@@ -67,8 +69,9 @@ const BookSchema = z.object({
   /** Every committed move, so that an approval that names an earlier session still finds the member. Only `commitMove` adds to it. */
   steps: z.array(z.object({ memberId: z.string(), from: z.string(), to: z.string() })),
   causes: z.array(CauseSchema).default([]),
-  /** Quota windows that cannot switch a member again before they recover. `returned`: it came back, and no reading has been looked at since. */
-  windows: z.array(z.object({ memberId: z.string(), returned: z.boolean().optional(), used: z.array(UsedWindowSchema) })).default([]),
+  /** Quota windows that cannot switch a member again before they recover. `returned`: it came back, and no reading has been looked at since.
+   * `withQuota`: the windows that had something left then. */
+  windows: z.array(z.object({ memberId: z.string(), returned: z.boolean().optional(), withQuota: z.array(z.string()).optional(), used: z.array(UsedWindowSchema) })).default([]),
   /** Sessions that got "continue" a moment ago. Paseo may not show the turn yet. */
   started: z.array(z.object({ agentId: z.string(), at: z.number() })),
 });

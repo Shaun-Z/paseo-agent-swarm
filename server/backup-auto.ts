@@ -233,14 +233,15 @@ async function lookAtQuota(scope: QueueScope, paseo: Api, own: Own, turn: Sessio
   const switched = Math.max(...causes.map(({ at }) => at ?? -Infinity)), answer = usageAfter(paseo, Math.max(turn.at, switched + 1));
   if (typeof answer === "number") return answer;
   const usage = await answer;
-  const decision = usage && quotaDue(usage, provider, quota, before, !!saved?.returned, Date.now());
+  const decision = usage && quotaDue(usage, provider, quota, before, saved?.returned ? saved.withQuota ?? true : false, Date.now());
   if (!decision) return;
   const keep = (used: typeof before) => changeMoves(scope, book => {
     book.windows = [...book.windows.filter(entry => entry.memberId !== memberId), ...(used.length ? [{ memberId, used }] : [])];
     if (!decision.due) book.causes = book.causes.filter(entry => entry.memberId !== memberId || !entry.cause.startsWith(QUOTA) || entry.used);
   });
-  // The windows of a switch count as used only when it happens. The ones that have recovered are free at once.
-  const used = decision.due ? before.filter(entry => isIn(decision.used, entry)) : decision.used;
+  // The windows of a switch count as used only when it happens, and an empty one as used while it was low. The ones that have recovered are free at once.
+  const used = decision.due ? before.filter(entry => isIn(decision.used, entry) ||
+    (!entry.empty && decision.used.some(now => now.empty && now.provider === entry.provider && now.window === entry.window))) : decision.used;
   if (saved?.returned || canonical(used) !== canonical(before) || (open && !decision.due)) await keep(used);
   if (!decision.due) return;
   // One name for as long as the quota stays low, so that each thing is said once.

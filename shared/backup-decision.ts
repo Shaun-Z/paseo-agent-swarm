@@ -17,18 +17,28 @@ export function failureDue({ reason, since, resetAt }: Pick<Outage, "reason" | "
   return now - since >= ms ? "due" : since + ms;
 }
 
-/** A window that may not switch this member again before it has recovered. `window` is Paseo's ID for it, which only its provider gives a meaning. */
-export type UsedWindow = { provider: string; window: string; resetsAt?: number };
+/**
+ * A window that may not switch this member again before it has recovered. `window` is Paseo's ID for it, which only its provider gives a meaning.
+ * Without `empty`, it had something left then, and it switches once more when nothing is left: a provider can go on with paid credits without an error.
+ */
+export type UsedWindow = { provider: string; window: string; resetsAt?: number; empty?: boolean };
 type Usage = { fetchedAt?: string | null; providers: readonly { providerId: string; status: string; windows?: readonly (QuotaWindow & { id: string; label?: string })[] | null }[] };
 /** `percentLeft`, `resetsAt` and `label` are of the window to name to the user. */
 export type QuotaDecision = { due?: { percentLeft: number; resetsAt?: number; label?: string }; used: UsedWindow[] };
 
+/** The windows of this account with something left. Undefined: there is no fresh reading. */
+export function windowsWithQuota(usage: Usage, provider: string, now: number): string[] | undefined {
+  if (!(now - (usage.fetchedAt ? Date.parse(usage.fetchedAt) : NaN) <= QUOTA_FRESH_MS)) return;
+  return (quotaWindows(usage, provider) as (QuotaWindow & { id: string })[] | undefined)?.filter(window => (window.remainingPct ?? 100 - window.usedPct!) > 0).map(({ id }) => id);
+}
+
 /**
  * What a reading of the primary's account means. `used` is the list to keep, whatever happens. `returned`: the member came back since the
- * last reading, so whatever is low now is the state that the user came back to.
+ * last reading, so whatever is low now is the state that the user came back to. A list names the windows that had something left when it
+ * came back: one of them that is empty now has become empty since, and that is no state that the user came back to.
  * Undefined: there is no fresh reading of exactly this account. The condition does nothing then, and the caller keeps its list.
  */
-export function quotaDue(usage: Usage, provider: string, quota: NonNullable<BackupWhen["quota"]>, used: readonly UsedWindow[], returned: boolean, now: number): QuotaDecision | undefined {
+export function quotaDue(usage: Usage, provider: string, quota: NonNullable<BackupWhen["quota"]>, used: readonly UsedWindow[], returned: boolean | readonly string[], now: number): QuotaDecision | undefined {
   const read = usage.fetchedAt ? Date.parse(usage.fetchedAt) : NaN;
   const windows = now - read <= QUOTA_FRESH_MS ? quotaWindows(usage, provider) as (QuotaWindow & { id: string; label?: string })[] | undefined : undefined;
   if (!windows) return;
@@ -42,10 +52,13 @@ export function quotaDue(usage: Usage, provider: string, quota: NonNullable<Back
     return { window: window.id, label: window.label, left, resetsAt, low, met: low && (later === undefined || (resetsAt !== undefined && resetsAt - now > later)) };
   });
   const kept = used.filter(entry => !(entry.resetsAt !== undefined && entry.resetsAt <= now) && !found.some(({ window, low }) => entry.provider === provider && window === entry.window && !low));
-  const met = found.filter(entry => entry.met), fresh = met.filter(({ window }) => !kept.some(entry => entry.provider === provider && entry.window === window));
-  const mark = (entries: typeof met) => [...kept, ...entries.map(({ window, resetsAt }) => ({ provider, window, ...(resetsAt !== undefined && { resetsAt }) }))];
-  if (returned || !fresh.length) return { used: returned ? mark(fresh) : kept };
-  const [lowest] = [...fresh].sort((a, b) => a.left - b.left);
+  const met = found.filter(entry => entry.met);
+  const fresh = met.filter(({ window, left }) => !kept.some(entry => entry.provider === provider && entry.window === window && (left > 0 || entry.empty)));
   // Every low window is used up by one switch. Otherwise the weekly one would switch again after the return for the 5-hour one.
-  return { used: mark(fresh), due: { percentLeft: Math.max(0, lowest!.left), ...(lowest!.resetsAt !== undefined && { resetsAt: lowest!.resetsAt }), ...(lowest!.label && { label: lowest!.label }) } };
+  const marked = [...kept.filter(entry => entry.provider !== provider || !fresh.some(({ window }) => window === entry.window)),
+    ...fresh.map(({ window, resetsAt, left }) => ({ provider, window, ...(resetsAt !== undefined && { resetsAt }), ...(left <= 0 && { empty: true }) }))];
+  const spent = Array.isArray(returned) && fresh.some(({ window, left }) => left <= 0 && returned.includes(window));
+  if (!fresh.length || (returned && !spent)) return { used: marked };
+  const [lowest] = [...fresh].sort((a, b) => a.left - b.left);
+  return { used: marked, due: { percentLeft: Math.max(0, lowest!.left), ...(lowest!.resetsAt !== undefined && { resetsAt: lowest!.resetsAt }), ...(lowest!.label && { label: lowest!.label }) } };
 }

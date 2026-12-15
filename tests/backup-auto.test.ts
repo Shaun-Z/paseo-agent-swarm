@@ -1068,6 +1068,56 @@ describe("the automatic switch for little remaining quota (REQ-1e)", () => {
     }
   });
 
+  it("switches once more when the week is empty after the return, and names the weekly reset", async () => {
+    const t = await ready();
+    expect(await turn(t, { five: [90, 3], week: [8, 90] })).toBe(true);
+    t.left({ five: [90, 3], week: [8, 90] });
+    await t.back();
+    expect(await turn(t, { five: [90, 3], week: [4, 90] })).toBe(false);
+    expect(await turn(t, { five: [90, 3], week: [0, 90] })).toBe(true);
+    expect(t.told.at(-1)).toContain("0% of its quota left (week limit)");
+    expect(t.sends.filter(({ agentId }) => agentId === t.creates.at(-1))).toEqual([]);
+    t.left({ five: [90, 3], week: [0, 90] });
+    await t.back();
+    for (let step = 0; step < 3; step++) expect(await turn(t, { five: [90, 3], week: [0, 90] })).toBe(false);
+  });
+
+  it("switches when the first turn after the return uses up the rest, but not after a return at 0%", async () => {
+    for (const [left, moved] of [[3, true], [0, false]] as const) {
+      const t = await ready();
+      await turn(t, { week: [8, 90] });
+      t.left({ week: [left, 90] });
+      await t.back();
+      expect(await turn(t, { week: [0, 90] })).toBe(moved);
+    }
+  });
+
+  it("takes the first reading after the return as the state of the return if the quota could not be read then", async () => {
+    const t = await ready();
+    await turn(t, { week: [8, 90] });
+    t.usage.value = undefined;
+    expect(await t.back()).toMatchObject({ status: "moved" });
+    expect((await t.moves()).windows).toEqual([expect.not.objectContaining({ withQuota: expect.anything() })]);
+    expect(await turn(t, { week: [0, 90] })).toBe(false);
+    expect(await turn(t, { week: [0, 90] })).toBe(false);
+  });
+
+  it("keeps the used window if the member is busy when the week gets empty, and reads records without the new fields", async () => {
+    const t = await ready();
+    await turn(t, { week: [8, 90] });
+    t.left({ week: [8, 90] });
+    await t.back();
+    await turn(t, { week: [8, 90] });
+    const before = (await t.moves()).windows;
+    expect(before).toEqual([{ memberId: "coder-a", used: [expect.not.objectContaining({ empty: expect.anything() })] }]);
+    const { agentId } = await t.bound();
+    t.later(2 * minute); t.left({ week: [0, 90] });
+    await t.done(); t.agent(agentId).status = "running"; await t.look();
+    expect([await t.moved(), (await t.moves()).windows]).toEqual([false, before]);
+    t.agent(agentId).status = "idle"; t.later(minute); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
   it("switches a member that came back with enough quota when that runs low later", async () => {
     const t = await ready();
     await moveMember({ workspaceId: "wks", memberId: "coder-a", to: "backup", agentId: t.old, launch: t.team.members.find(({ id }) => id === "coder-a")!.backup!.launch, confirmed: true }, t.f.ctx);
