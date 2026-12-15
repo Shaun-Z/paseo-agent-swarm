@@ -141,6 +141,16 @@ describe("the record", () => {
   });
 });
 
+describe("texts for a lost program and a refused key", () => {
+  it("knows Paseo's text for the end of Codex's program, only at the start of the error", () => {
+    for (const message of ["Codex app-server exited with code null and signal SIGKILL", "Codex app-server exited with code 1 and signal null\nthread main panicked",
+      "Codex app-server exited", "Codex app-server exited\nlast words"]) expect(outageReason("codex", { message }), message).toBe("runtime_lost");
+    for (const message of ["I saw: Codex app-server exited with code 1 and signal null", "Codex app-server exited with code 1 and signal null, says the log",
+      "Codex app-server exited early", "Failed.\nCodex app-server exited"]) expect(outageReason("codex", { message }), message).toBe("unknown");
+    expect(outageReason("claude", { message: "Codex app-server exited" })).toBe("unknown");
+  });
+});
+
 describe("a provider with its own name", () => {
   const settings = { sameAs: { "claude-work": "claude", claude: "codex", antigravity: "claude", "my-codex": "codex" } } as const;
   it("has the errors of the provider that the user chose, and a known ID always means itself", () => {

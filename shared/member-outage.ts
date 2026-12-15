@@ -92,6 +92,8 @@ const texts: Record<string, readonly Rule[]> = {
     [/^We['’]re currently experiencing high demand\b/, "overloaded"],
     [/^stream disconnected before completion: /, "network"],
     [/^Your access token could not be refreshed\b/, "signed_out"],
+    // Paseo's text for the end of Codex's program. What the program printed last can follow on the next line.
+    [/^Codex app-server exited(?: with code (?:null|-?\d+) and signal (?:null|[A-Z0-9]+))?(?:\n|$)/, "runtime_lost"],
   ],
   opencode: [
     // Seen.
