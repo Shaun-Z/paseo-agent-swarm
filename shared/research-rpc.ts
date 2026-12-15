@@ -40,6 +40,8 @@ export const MemberStateSchema = z.object({
   liveUpdate: LiveUpdateSchema.optional(),
   /** Present while the member cannot work after a failed turn. */
   outage: OutageViewSchema.optional(),
+  /** Present while the member works on its backup launch. */
+  onBackup: z.object({ since: z.iso.datetime() }).optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(ModelGuideViewSchema),

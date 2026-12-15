@@ -2,7 +2,7 @@ import { readFile } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import { existingRuntimeFile } from "./swarm-paths";
-import { LaunchSchema } from "../shared/research-team";
+import { LaunchSchema, type Member } from "../shared/research-team";
 import { LiveSettingsSchema } from "../shared/research-rpc";
 
 export const RuntimeSchema = z.object({
@@ -23,9 +23,25 @@ export const RuntimeSchema = z.object({
 function RuntimeMemberSchema() {
   return z.object({ id: z.string(), agentId: z.string(), fingerprint: z.string(),
     appliedPrompt: z.string().optional(), pendingFingerprint: z.string().optional(), reloadPending: z.boolean().optional(),
-    appliedLaunch: LaunchSchema.optional().catch(undefined), pendingSettings: LiveSettingsSchema.optional().catch(undefined) });
+    appliedLaunch: LaunchSchema.optional().catch(undefined), pendingSettings: LiveSettingsSchema.optional().catch(undefined),
+    /** The member works on its backup launch since this time (REQ-1e). Damaged, it makes the runtime unreadable, so the
+     * panel shows an error instead of the wrong launch; the next Apply rebuilds the runtime on the saved launch. */
+    onBackup: z.object({ since: z.iso.datetime() }).optional() });
 }
 export type RuntimeMember = z.infer<ReturnType<typeof RuntimeMemberSchema>>;
+type BackupState = { members: readonly Pick<RuntimeMember, "id" | "onBackup">[] } | null | undefined;
+/** Whether the member works on its backup. A backup that was removed from the definition cannot be active. */
+export const onBackup = (member: Member, runtime: BackupState) =>
+  member.backup && runtime?.members.find(entry => entry.id === member.id)?.onBackup;
+/**
+ * The launch that the member's session has to run with now: its backup while it works on that, otherwise its saved launch.
+ * Everything that compares a launch with a session uses this. Whatever edits or shows the definition uses the saved launch.
+ */
+export const activeLaunch = (member: Member, runtime: BackupState): Member["launchSnapshot"] =>
+  onBackup(member, runtime) ? member.backup!.launch : member.launchSnapshot;
+/** The team with every member's active launch. Never write it to the definition. */
+export const withActiveLaunches = <T extends { members: Member[] }>(team: T, runtime: BackupState): T =>
+  ({ ...team, members: team.members.map(member => ({ ...member, launchSnapshot: activeLaunch(member, runtime) })) });
 export async function readResearchRuntime(root: string, teamId: string) {
   const file = await existingRuntimeFile(root, teamId);
   return file ? readResearchRuntimeFile(root, file) : null;
