@@ -78,11 +78,27 @@
   }
 
   // Controls that a finger has to hit.
-  const controls = [...document.querySelectorAll("button, a, input, textarea, select, [role=button], [role=link], [role=switch], [role=checkbox], [role=tab], [role=menuitem]")].filter(visible);
+  const controls = [...document.querySelectorAll("button, a, input, textarea, select, [role=button], [role=link], [role=switch], [role=checkbox], [role=tab], [role=menuitem], [role=menuitemradio]")].filter(visible);
+  for (const control of controls) {
+    const rect = control.getBoundingClientRect();
+    if ((rect.right > innerWidth + 1 || rect.left < -1) && !parents(control).some(at => scrolls(css(at).overflowX) && at.scrollWidth > at.clientWidth)) add("outside", control, rect, "the control runs out of the window");
+  }
   if (innerWidth <= 400) for (const control of controls) {
     const rect = control.getBoundingClientRect();
     if (parents(control).slice(1).some(at => at.matches("button, [role=button], [role=switch], [role=link]"))) continue;
     if (rect.width < 31.5 || rect.height < 31.5) add("target", control, rect, `${Math.round(rect.width)}×${Math.round(rect.height)}`);
+  }
+
+  // The word of a button, a tab or a badge in more than one line. A row of a list may wrap; its text starts at the left.
+  for (const { holder } of texts) {
+    const tag = parents(holder).slice(1, 3).find(at => at.matches("button, [role=button], [role=tab]") ? css(at).justifyContent === "center"
+      : parseFloat(css(at).borderTopLeftRadius) >= 12 && css(at).flexDirection === "row" && at.offsetWidth < 320 && at.offsetHeight < 64);
+    if (!tag) continue;
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    const tops = [...range.getClientRects()].filter(rect => rect.width > 1).map(rect => rect.top).sort((a, b) => a - b);
+    const lines = tops.filter((top, index) => !index || top - tops[index - 1] > 8).length;
+    if (lines > 1) add("wrapped", holder, range.getBoundingClientRect(), `${lines} lines`);
   }
 
   // Turned thin boxes are the lines of the graph.
@@ -119,13 +135,16 @@
 
   // Open tips, menus and dialogs. A tip lets clicks through, so it takes part in the test only for this moment.
   // An open menu of the host covers the whole window with a backdrop, so only the menu itself is tested then.
-  const menus = [...document.querySelectorAll("[data-menusurface], [data-menu-surface]")].filter(visible);
+  const menus = [...document.querySelectorAll("[data-menusurface], [data-menu-surface], [role=menu]")].filter(visible);
+  const dialogs = [...document.querySelectorAll("[role=dialog], [aria-modal=true]")].filter(visible);
   const layers = menus.length ? menus : [...document.querySelectorAll("*")].filter(element => {
     if (!visible(element) || element.id === "overlay-root") return false;
     const style = css(element);
     return element.matches("[role=dialog], [role=menu], [role=listbox], [role=tooltip], [aria-modal=true]")
       || ["absolute", "fixed"].includes(style.position) && Number(style.zIndex) >= 30 && element.textContent.trim() && color(style.backgroundColor)[3] > 0;
   });
+  const rowHeight = innerWidth < 600 ? 44 : 36;
+  for (const menu of menus) for (const row of menu.querySelectorAll("[role=menuitem], [role=menuitemradio]")) if (row.offsetHeight < rowHeight - 0.5) add("menu-row", row, row.getBoundingClientRect(), `${row.offsetHeight} high, ${rowHeight} wanted`);
   const restore = [];
   for (const layer of layers) for (const element of [layer, ...layer.querySelectorAll("*")]) { restore.push([element, element.style.pointerEvents]); element.style.setProperty("pointer-events", "auto", "important"); }
   for (const layer of layers) {
@@ -143,13 +162,18 @@
   const items = [...texts.map(({ holder, rect }) => ({ element: holder, rect: seen(holder, rect) })),
     ...controls.map(element => ({ element, rect: seen(element, element.getBoundingClientRect()) }))]
     .filter(({ element, rect }) => rect.right - rect.left > 2 && rect.bottom - rect.top > 2 && !(menus.length && rect.right - rect.left >= innerWidth && rect.bottom - rect.top >= innerHeight));
-  const layerOf = element => layers.find(layer => layer.contains(element)) ?? null;
+  // What lies in a dialog, a sheet or a menu covers the page on purpose.
+  const surface = document.querySelector("[data-testid=bench-surface]");
+  const layerOf = element => layers.find(layer => layer.contains(element)) ?? dialogs.find(dialog => dialog.contains(element)) ?? (surface?.contains(element) ? surface : null);
   for (const item of items) item.layer = layerOf(item.element);
   items.sort((a, b) => a.rect.top - b.rect.top);
   for (let i = 0; i < items.length; i++) for (let k = i + 1; k < items.length && items[k].rect.top < items[i].rect.bottom - 2; k++) {
     const [a, b] = [items[i], items[k]], both = cross(a.rect, b.rect);
     if (a.layer !== b.layer || both.right - both.left <= 2 || both.bottom - both.top <= 2) continue;
     if (a.element === b.element || a.element.contains(b.element) || b.element.contains(a.element)) continue;
+    // A small control in the corner of a large one, for example "..." on a card. The texts of the large one are compared on their own.
+    const within = (small, large) => controls.includes(small.element) && controls.includes(large.element) && small.rect.left >= large.rect.left && small.rect.right <= large.rect.right && small.rect.top >= large.rect.top && small.rect.bottom <= large.rect.bottom;
+    if ((within(a, b) || within(b, a)) && a.element.offsetWidth * a.element.offsetHeight !== b.element.offsetWidth * b.element.offsetHeight) continue;
     // A transparent control that lies over its own row on purpose is named, so that the reader can decide.
     const empty = [a, b].find(item => !item.element.textContent.trim() && item.element.tagName !== "INPUT" && item.element.tagName !== "TEXTAREA");
     // A control behind its content is how a canvas takes a press on its background.

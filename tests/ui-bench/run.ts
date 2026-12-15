@@ -59,6 +59,9 @@ const settled = `new Promise(done => { let timer; const end = () => { watch.disc
 /** Scrolls like a person: a box that only cuts its content, such as the graph, stays where it is. */
 const show = `element => { element.scrollIntoView({ block: "center", inline: "nearest" });
   for (let at = element.parentElement; at; at = at.parentElement) { const { overflowX, overflowY } = getComputedStyle(at); if (overflowY === "hidden" || overflowY === "clip") at.scrollTop = 0; if (overflowX === "hidden" || overflowX === "clip") at.scrollLeft = 0; } }`;
+/** A letter that no font has is blank or a box. Then some of these letters look the same, or like a space. */
+const noKorean = `(() => { const draw = letter => { const pen = Object.assign(document.createElement("canvas"), { width: 40, height: 40 }).getContext("2d"); pen.font = "30px system-ui"; pen.fillText(letter, 2, 32); return pen.canvas.toDataURL(); };
+  const letters = [..." 스웜에이전트들확"]; return new Set(letters.map(draw)).size < letters.length; })()`;
 /** How much the longest list still hides below its window. */
 const hidden = `Math.max(0, ...[...document.querySelectorAll("*")].filter(e => ["auto", "scroll"].includes(getComputedStyle(e).overflowY)
   && e.clientHeight > 150 && e.clientWidth > innerWidth / 3).map(e => e.scrollHeight - e.clientHeight))`;
@@ -78,7 +81,21 @@ async function take(page: Page, site: string, messages: string[], picture: Pictu
   }
   await page.evaluate("benchPage.start()");
   await page.evaluate(settled);
-  for (const step of await page.evaluate<Array<{ click?: string; label?: string; values?: object; nth?: number; starts?: boolean; hover?: boolean; type?: string }>>("benchPage.steps()")) {
+  for (const step of await page.evaluate<Array<{ click?: string; label?: string; values?: object; nth?: number; starts?: boolean; hover?: boolean; type?: string; key?: string; focus?: string; menu?: boolean; there?: string }>>("benchPage.steps()")) {
+    const after = async () => {
+      await page.evaluate(settled);
+      const now = await page.evaluate<{ focus: string; menu: boolean; there: string[] }>(`({ focus: document.activeElement?.getAttribute("aria-label") ?? "", menu: !!document.querySelector("[role=menu]"), there: [...document.querySelectorAll("[aria-label]")].map(e => e.getAttribute("aria-label")) })`);
+      if (step.there !== undefined && !now.there.includes(step.there)) problems.push(`After ${step.key ?? step.label ?? step.click}: "${step.there}" is gone`);
+      for (const wanted of ["focus", "menu"] as const) if (step[wanted] !== undefined && step[wanted] !== now[wanted]) problems.push(`After ${step.key ?? step.label ?? step.click}: ${wanted} is "${now[wanted]}", wanted "${step[wanted]}"`);
+    };
+    if (step.key) {
+      const code = { Enter: 13, Escape: 27, Tab: 9, " ": 32, ArrowDown: 40, ArrowUp: 38, Home: 36, End: 35 }[step.key] ?? 0;
+      const text = step.key === "Enter" ? "\r" : step.key.length === 1 ? step.key : undefined;
+      await page.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", key: step.key, code: step.key === " " ? "Space" : step.key, windowsVirtualKeyCode: code, ...(text && { text }) });
+      await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: step.key, code: step.key === " " ? "Space" : step.key, windowsVirtualKeyCode: code });
+      await after();
+      continue;
+    }
     const find = () => page.evaluate<{ x: number; y: number } | null>(`(() => {
       const step = ${JSON.stringify(step)}, wanted = step.label ?? benchPage.translate(step.click, Object.fromEntries(Object.entries(step.values ?? {}).map(([key, value]) => [key, String(value).startsWith("@") ? benchPage.translate(value.slice(1)) : value])));
       const hits = [...document.querySelectorAll("[aria-label], [role], button, input, a, div, span")].filter(e => e.getBoundingClientRect().width > 0
@@ -101,7 +118,7 @@ async function take(page: Page, site: string, messages: string[], picture: Pictu
       await new Promise(done => setTimeout(done, 60));
     }
     if (step.type) await page.send("Input.insertText", { text: step.type });
-    await page.evaluate(settled);
+    await after();
   }
   if (!picture.window) for (let round = 0; round < 3; round++) {
     const more = await page.evaluate<number>(hidden);
@@ -111,6 +128,7 @@ async function take(page: Page, site: string, messages: string[], picture: Pictu
     await page.evaluate(settled);
   }
   problems.push(...await page.evaluate<string[]>("benchPage.problems()"), ...messages.filter(text => !/^Failed to load resource|useNativeDriver|findDOMNode/.test(text)));
+  if (picture.language === "ko" && await page.evaluate<boolean>(noKorean)) problems.push("No font has Korean letters, so the picture lacks them. Set UI_BENCH_FONTS, see README.md.");
   const { data } = await page.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
   // After the picture, because the test of the open layers touches the page.
   const faults = await page.evaluate<Fault[]>(readFileSync(join(here, "checks.js"), "utf8"));
@@ -173,22 +191,36 @@ const surfaces = option("surface")?.split(",");
 const wanted = pictures.filter(picture => (!only || only.some(text => picture.name.includes(text))) && (!surfaces || surfaces.includes(picture.surface)));
 if (!wanted.length) throw new Error("No picture has such a name.");
 mkdirSync(out, { recursive: true });
-process.env.FONTCONFIG_FILE = join(here, "fonts.conf");
 const folder = mkdtempSync(join(tmpdir(), "ui-bench-site-"));
 try {
   const version = await writeSite(folder);
   console.log(`Paseo ${version}, ${wanted.length} pictures → ${out}`);
-  const { page, messages, close } = await openBrowser();
+  const base = join(here, "fonts.conf"), extra = process.env.UI_BENCH_FONTS;
+  process.env.FONTCONFIG_FILE = base;
+  // Korean has a browser of its own, so that its font does not change the Chinese and Japanese pictures.
+  const korean = join(folder, "fonts-ko.conf");
+  writeFileSync(korean, `<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><include>${base}</include>${extra ? `<dir>${resolve(extra)}</dir>` : ""}
+    <selectfont><rejectfont>${["JP", "SC", "TC", "HK"].flatMap(face => [`Noto Sans CJK ${face}`, `Noto Sans Mono CJK ${face}`]).map(face => `<pattern><patelt name="family"><string>${face}</string></patelt></pattern>`).join("")}</rejectfont></selectfont></fontconfig>`);
+  let { page, messages, close } = await openBrowser();
   if (option("sheets-from")) { // Only the sheets, from pictures that exist.
     const kept = option("sheets-from")!.split(",").flatMap(file => JSON.parse(readFileSync(file, "utf8")) as Result[]);
     try { await sheets(page, kept.filter(result => result.height)); } finally { await close(); }
   } else {
   const results: Result[] = [];
   try {
+    const prepare = async () => {
     await page.send("Emulation.setTimezoneOverride", { timezoneId: "Europe/Berlin" });
     await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => { const Real = Date, shift = Real.UTC(2026, 11, 15, 9, 30) - Real.now();
       globalThis.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(Real.now() + shift); } static now() { return Real.now() + shift; } }; })()` });
-    for (const picture of wanted) {
+    };
+    await prepare();
+    for (const picture of [...wanted].sort((a, b) => Number(a.language === "ko") - Number(b.language === "ko"))) {
+      if (picture.language === "ko" && process.env.FONTCONFIG_FILE !== korean) {
+        await close();
+        process.env.FONTCONFIG_FILE = korean;
+        ({ page, messages, close } = await openBrowser());
+        await prepare();
+      }
       const { png, result } = await take(page, pathToFileURL(join(folder, "index.html")).href, messages, picture).catch((error: Error) => ({ png: undefined, result: { name: picture.name, picture, height: 0, problems: [error.message], faults: [] } }));
       if (png) writeFileSync(join(out, `${picture.name}.png`), png);
       results.push(result);

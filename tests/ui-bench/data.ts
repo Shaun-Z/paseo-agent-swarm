@@ -157,6 +157,12 @@ export function paseo(options: { agents?: ReturnType<typeof agents>; timeline?: 
   };
 }
 
+/** Twelve projects, the first ones with a swarm, and names that need much room. */
+export const manyProjects = (swarms = 5): Projects => ["storefront", "billing-api", "handbook", "mobile-app", "warehouse-forecasting-and-replenishment", "search", "identity", "partner-portal", "analytics", "design-system", "support-tools", "infrastructure"].map((name, index) => ({
+  id: `proj-${index}`, name, root: `/home/dev/projects/${index % 3 ? "" : "services/internal/europe/"}${name}`, errors: [], workspaces: [{ id: index ? `w${index}` : "wks_bench", title: "Main" }],
+  teams: index >= swarms ? [] : [{ file: `.agents/swarms/${name}.yaml`, goal: index === 1 ? "" : "Keep the old flow until the error rate is proven lower, and write down every decision so that the next release can be planned without asking again who decided what.",
+    orchestratorWorkspace: index === 4 ? "Quarterly forecasting, replenishment and supplier communication overhaul" : `Release ${index + 1}`, workspaceId: index ? `w${index}` : "wks_bench", roles: 4, members: 4 + index }],
+}));
 export function projects(kind: "several" | "warning" = "several"): Projects {
   const swarm = (file: string, goal: string, title: string, workspaceId: string | null, members: number) => ({ file: `.agents/swarms/${file}.yaml`, goal, orchestratorWorkspace: title, workspaceId, roles: Math.min(members, 5), members });
   return [

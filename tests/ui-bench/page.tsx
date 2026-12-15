@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Component, type ComponentType, type ReactNode } from "react";
 import { View } from "react-native";
 import contribute from "../../index.client";
-import { ModalProbe, PanelProbe } from "./probe";
+import { KitDialogProbe, KitProbe, ModalProbe, PanelProbe } from "./probe";
 import { callRpc } from "./sdk-client";
 import { scenes, type Surface } from "./scenes";
 import { bench } from "./state";
@@ -61,7 +61,8 @@ export async function start() {
     workspaceId: "wks_bench", navigation: { openAgent() {}, openWorkspace() {}, openPanel() {}, openSettings() {} }, openAgent() {}, openScreen() {}, openWorkspace() {}, close() {},
   };
   const surface: Surface = scene.surface;
-  let Shown = surface === "probe:panel" ? PanelProbe as unknown as Panel["Component"] : surface === "probe:modal" ? ModalProbe as unknown as Panel["Component"] : panels.get(surface)?.Component;
+  const probes: Partial<Record<Surface, unknown>> = { "probe:panel": PanelProbe, "probe:modal": ModalProbe, "probe:kit": KitProbe, "probe:kit-dialog": KitDialogProbe };
+  let Shown = (probes[surface] as Panel["Component"] | undefined) ?? panels.get(surface)?.Component;
   if (surface === "popover") {
     for (let wait = 0; wait < 50 && !buttons.length; wait++) await new Promise(done => setTimeout(done, 20));
     Shown = buttons[0]?.button.behavior.Content;
@@ -83,7 +84,7 @@ export async function start() {
   host.createRoot(host.root).render(
     <QueryClientProvider client={queries}><I18n><SafeArea><Gestures style={{ flex: 1 }}><Actions><Viewport><Toast><Portal><Sheets>
       <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surfaceWorkspace }}>
-        <View style={frame as object}><Fault>
+        <View style={frame as object} testID="bench-surface"><Fault>
           <Translations runtime={{}}><PaseoApi paseo={bench.paseo}><Rpc invoke={() => undefined} subscribe={() => undefined}><Shown {...props} /></Rpc></PaseoApi></Translations>
         </Fault></View>
       </View>
