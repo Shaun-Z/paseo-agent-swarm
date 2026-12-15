@@ -4,7 +4,8 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { openMap } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import type { SessionSettings } from "../shared/member-settings";
 import { memberSessionStatus, memberStatusLabel, memberStatusTone } from "../shared/member-status";
@@ -157,10 +158,11 @@ describe("TASK-063 attention split by reason", () => {
     ]);
 
     renderClient(<StatefulGraph data={data} />);
+    await openMap();
 
-    // Header "need attention" counts error, question, and attention (= 3), NOT unread!
-    expect(await screen.findByText(/3 need attention/)).toBeDefined();
-    expect(screen.getByText(/1 working/)).toBeDefined();
+    // The header counts error, question, and attention (= 3), NOT unread!
+    expect(await screen.findByText("3 need you")).toBeDefined();
+    expect(screen.getByText(/1 of 5 members are working/)).toBeDefined();
 
     // Constellation ring colors:
     // error -> statusDanger (rgb(204, 0, 0))
@@ -199,16 +201,15 @@ describe("TASK-063 English plurals", () => {
       { id: "lead", agentId: "a1", status: "question", pending: true },
     ])} />);
 
-    expect(await screen.findByText(/1 member/)).toBeDefined();
-    expect(screen.getByText(/1 needs attention/)).toBeDefined();
-    expect(screen.getByText(/1 pending update/)).toBeDefined();
-    expect(screen.queryByText(/1 pending updates/)).toBeNull();
+    expect(await screen.findByText(/0 of 1 member is working/)).toBeDefined();
+    expect(screen.getByText("1 needs you")).toBeDefined();
+    expect(screen.getAllByText("Changes wait for Apply")).toHaveLength(1);
     oneView.unmount();
 
     const oneWorkView = renderClient(<StatefulGraph data={makeState(oneSpec, [
       { id: "lead", agentId: "a1", status: "running" },
     ])} />);
-    expect(await screen.findByText(/1 working/)).toBeDefined();
+    expect(await screen.findByText(/1 of 1 member is working/)).toBeDefined();
     oneWorkView.unmount();
 
     const twoSpecs: MemberSpec[] = [
@@ -220,16 +221,16 @@ describe("TASK-063 English plurals", () => {
       { id: "tester", agentId: "a2", status: "error", pending: true },
     ])} />);
 
-    expect(await screen.findByText(/2 members/)).toBeDefined();
-    expect(screen.getByText(/2 need attention/)).toBeDefined();
-    expect(screen.getByText(/2 pending updates/)).toBeDefined();
+    expect(await screen.findByText(/0 of 2 members are working/)).toBeDefined();
+    expect(screen.getByText("2 need you")).toBeDefined();
+    expect(screen.getAllByText("Changes wait for Apply")).toHaveLength(2);
     twoAttnView.unmount();
 
     renderClient(<StatefulGraph data={makeState(twoSpecs, [
       { id: "lead", agentId: "a1", status: "running" },
       { id: "tester", agentId: "a2", status: "running" },
     ])} />);
-    expect(await screen.findByText(/2 working/)).toBeDefined();
+    expect(await screen.findByText(/2 of 2 members are working/)).toBeDefined();
   });
 
   it("keeps plural keys in sync across en, ko, ja, and zh", () => {
@@ -273,6 +274,7 @@ describe("TASK-063 session-vs-saved thinking & model display", () => {
     ]);
 
     renderClient(<StatefulGraph data={data} />);
+    await openMap();
 
     fireEvent.click(await screen.findByTestId("constellation-node-m-diff"));
     const diffCard = textOf(screen.getByTestId("constellation-info-card"));

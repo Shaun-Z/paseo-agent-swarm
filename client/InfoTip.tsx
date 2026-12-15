@@ -51,15 +51,18 @@ export function InfoTip({ label, text, colors }: { label: string; text: string; 
   return <View ref={ref} collapsable={false} onPointerDown={keepTap} onTouchStart={keepTap}
     style={{ position: "relative", alignSelf: "center", flexShrink: 0, zIndex: !host && visible ? 30 : 0 }}>
     <Pressable accessibilityRole="button" accessibilityLabel={t("info.more", { label })} accessibilityHint={text}
-      accessibilityState={{ expanded: visible }} hitSlop={5}
+      accessibilityState={{ expanded: visible }} hitSlop={4}
       onHoverIn={() => { hovered.current = true; open(false); }}
       onHoverOut={() => { hovered.current = false; endTransient(); }}
       onFocus={() => { focused.current = true; open(false); }}
       onBlur={() => { focused.current = false; endTransient(); }}
       onPress={() => { if (tip?.tapped) close(); else open(true); }}
-      style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", borderRadius: 12,
+      // It takes the room of 24 px, and a finger can hit 32.
+      style={{ width: 32, height: 32, margin: -4, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", borderRadius: 12,
         backgroundColor: visible ? colors.surface2 : "transparent" }}>
-      <Icon name="Info" size={16} color={visible ? colors.accent : colors.foregroundMuted} />
+        <Icon name="Info" size={16} color={visible ? colors.accent : colors.foregroundMuted} />
+      </View>
     </Pressable>
     {!host && visible && <InfoTipBubble text={text} colors={colors}
       style={{ left, width: tipWidth, ...(above ? { bottom: 28 } : { top: 28 }) }} />}

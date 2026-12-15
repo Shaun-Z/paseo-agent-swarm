@@ -4,7 +4,8 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { chooseMapRange, openMap } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import type { StructuredFeedMessage } from "../shared/team-feed";
 import { en, ja, ko, zh } from "../shared/messages";
@@ -183,6 +184,7 @@ describe("TASK-060 interactive constellation Overview", () => {
     setupFeed([]);
 
     const view = renderClient(<StatefulGraph data={makeState()} />);
+    await openMap();
 
     const leadNode = await screen.findByTestId("constellation-node-lead");
     const testerNode = screen.getByTestId("constellation-node-tester");
@@ -273,6 +275,7 @@ describe("TASK-060 interactive constellation Overview", () => {
         { id: "gen-child", agentId: "agent-gen-child", status: "idle", spawnParentMemberId: "tester" },
       ],
     })} />);
+    await openMap();
 
     const freshEdge = await screen.findByTestId("constellation-communication-lead-tester");
     const olderEdge = screen.getByTestId("constellation-communication-reviewer-tester");
@@ -287,7 +290,7 @@ describe("TASK-060 interactive constellation Overview", () => {
     expect(screen.queryByTestId("constellation-communication-gen-terminated-lead")).toBeNull();
 
     // Switching to 1h hides the 20h-old communication edge while keeping the spawn link
-    fireEvent.click(screen.getByRole("button", { name: /^1h$/i }));
+    chooseMapRange("1h");
     expect(screen.queryByTestId("constellation-communication-reviewer-tester")).toBeNull();
     expect(screen.getByTestId("constellation-spawn-tester-gen-child")).toBeDefined();
   });
@@ -312,6 +315,7 @@ describe("TASK-060 interactive constellation Overview", () => {
         { id: "gen-child", agentId: "agent-gen-child", status: "idle", spawnParentMemberId: "tester" },
       ],
     })} />);
+    await openMap();
 
     // Viewport and Fit button render and handle clicks without throwing
     expect(await screen.findByTestId("constellation-viewport")).toBeDefined();
@@ -349,6 +353,7 @@ describe("TASK-060 interactive constellation Overview", () => {
     ]);
 
     renderClient(<StatefulGraph navigation={{ openAgent }} data={makeState()} />);
+    await openMap();
 
     // Lead node info card shows live model, working status, and latest request
     fireEvent.click(await screen.findByTestId("constellation-node-lead"));
@@ -360,6 +365,7 @@ describe("TASK-060 interactive constellation Overview", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
     expect(openAgent).toHaveBeenCalledWith({ agentId: "agent-lead-cur" });
+    await openMap();
 
     // Reviewer has agentId: null -> Open chat disabled and saved launchSnapshot model shown
     fireEvent.click(screen.getByTestId("constellation-node-reviewer"));

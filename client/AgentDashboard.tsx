@@ -1,4 +1,8 @@
-import { ResearchGraph, useResearch } from "./ResearchTeam";
+import { SwarmDashboard } from "./dashboard/SwarmDashboard";
+import { Button } from "./kit/controls";
+import { EmptyState, Notice, Page } from "./kit/layout";
+import { KitProvider } from "./kit/theme";
+import { useResearch } from "./ResearchTeam";
 import { currentLiveUpdates, PendingLiveSync } from "./LiveSettingsSync";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
@@ -1178,26 +1182,23 @@ function AnimationAnchor({ value }: { value: Animated.Value }) {
   );
 }
 
-type AgentDashboardProps = PluginWorkspacePanelProps & { openConfiguration?(): void };
+type AgentDashboardProps = PluginWorkspacePanelProps & { openConfiguration?(): void; openShadow?(): void };
 export function AgentDashboard(props: AgentDashboardProps) {
-  return <InfoTipHost><AgentDashboardContent {...props} /></InfoTipHost>;
-}
-function AgentDashboardContent(props: AgentDashboardProps) {
-  const { t } = useTranslation(messages);
   const query = useResearch({ workspaceId: props.workspaceId });
   if (query.data?.team) return <>
     <PendingLiveSync workspaceId={props.workspaceId} updates={currentLiveUpdates(query)} />
-    <ResearchGraph {...props} data={query.data} />
+    <SwarmDashboard {...props} data={query.data} />
   </>;
-  const c = props.theme.colors;
-  return <View style={{ flex: 1, padding: props.layout.compact ? 16 : 24, gap: 12, backgroundColor: c.surface0 }}>
-    <Text style={{ color: c.foreground, fontSize: 18, fontWeight: "700" }}>{t("research.ui.activity")}</Text>
-    {query.isLoading ? <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text> : query.error ? <Text style={{ color: c.statusDanger }}>{String(query.error)}</Text> : <>
-      {query.data?.errors.map(error => <Text key={error} style={{ color: c.statusDanger }}>{error}</Text>)}
-      <Text style={{ color: c.foregroundMuted }}>{t("research.noTeam")}</Text>
-      {props.openConfiguration && <Pressable accessibilityRole="button" onPress={props.openConfiguration} style={{ alignSelf: "flex-start", padding: 8, borderWidth: 1, borderColor: c.border, borderRadius: 6 }}><Text style={{ color: c.accent }}>{t("research.create")}</Text></Pressable>}
+  return <KitProvider colors={props.theme.colors} compact={props.layout.compact}><InfoTipHost><NoSwarm query={query} create={props.openConfiguration} /></InfoTipHost></KitProvider>;
+}
+function NoSwarm({ query, create }: { query: ReturnType<typeof useResearch>; create?(): void }) {
+  const { t } = useTranslation(messages);
+  return <Page title={t("research.ui.activity")}>
+    {query.isLoading ? <Notice tone="info" text={t("loading")} /> : query.error ? <Notice tone="danger" text={String(query.error)} /> : <>
+      {query.data?.errors.map(error => <Notice key={error} tone="danger" text={error} />)}
+      <EmptyState title={t("overview.noSwarm")} text={t("overview.noSwarmHint")} action={create && <Button kind="primary" label={t("research.setup.createConfiguration")} onPress={create} />} />
     </>}
-  </View>;
+  </Page>;
 }
 /** Shared dashboard data: queries, subscriptions, animations and the archive mutation. Use once per screen or panel. */
 export function useDashboardData(showClosed: boolean) {

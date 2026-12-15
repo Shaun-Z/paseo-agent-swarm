@@ -5,8 +5,8 @@ import { AccessibilityInfo, PanResponder, Platform, type PanResponderCallbacks, 
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { MemberConstellation } from "../client/MemberConstellation";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { chooseMapRange, closeMap, MapUnderTest, openMap } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import { deriveConstellation } from "../shared/constellation";
 import { buildMemberVisuals } from "../shared/member-identity";
@@ -215,8 +215,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("TASK-064 responder policy, long-press timers, tap, and scroll lock", () => {
-  it("enforces embedded touch responder policy: 1-finger unclaimed even after >= 350ms (tap selects), 2-finger pan/pinch claims, and mouse/pen/wheel stay unchanged", async () => {
+describe("TASK-064 responder policy, tap, wheel and pinch on the map", () => {
+  it("drags with the mouse and the pen, zooms with the wheel and two fingers, and selects with a tap", async () => {
     vi.useFakeTimers();
     vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(true);
     vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({ remove: () => {} } as never);
@@ -230,17 +230,15 @@ describe("TASK-064 responder policy, long-press timers, tap, and scroll lock", (
 
     const { graph, nodes } = setupStandaloneConstellation();
     const onSelect = vi.fn();
-    const onScrollLock = vi.fn();
 
     renderClient(
-      <MemberConstellation
+      <MapUnderTest
         graph={graph}
         nodes={nodes}
         nativeSubagents={new Map()}
         lead="lead"
         selected={null}
         onSelect={onSelect}
-        onScrollLock={onScrollLock}
         colors={colors}
         rangeWindow={null}
         now={NOW}
@@ -255,9 +253,7 @@ describe("TASK-064 responder policy, long-press timers, tap, and scroll lock", (
       triggerViewportLayout(viewport, 640, 390);
     });
 
-    expect(styleProp(viewport, "touchAction")).toBe("pan-y");
-    // Before first touch on web, graphHint shows and touchHint does not
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
+    expect(styleProp(viewport, "touchAction")).toBe("none");
     expect(screen.getByText(en.research.ui.graphHint)).toBeDefined();
 
     const cb = capturedCallbacks!;
@@ -268,35 +264,29 @@ describe("TASK-064 responder policy, long-press timers, tap, and scroll lock", (
     // 1) Web mouse drag (> 5px) still claims immediately even if RN-web includes an emulated single touch
     act(() => {
       const startClaim = cb.onStartShouldSetPanResponderCapture?.(mouseEvent(testerPt, true), {} as never);
-      expect(startClaim).toBe(false);
+      expect(startClaim).toBe(true);
     });
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
+    const testerBefore = parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")));
     act(() => {
       expect(cb.onMoveShouldSetPanResponder?.(mouseEvent({ x: testerPt.x + 12, y: testerPt.y + 8 }, true), {} as never)).toBe(true);
       cb.onPanResponderGrant?.(mouseEvent({ x: testerPt.x + 12, y: testerPt.y + 8 }, true), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(true);
+    expect(parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")))).not.toEqual(testerBefore);
     act(() => {
       cb.onPanResponderRelease?.(mouseEvent({ x: testerPt.x + 12, y: testerPt.y + 8 }, true), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
-    onScrollLock.mockClear();
 
-    // Web pen input also retains immediate drag (non-touch) without revealing touchHint
+    // Web pen input also drags at once
     act(() => {
       const penStart = { nativeEvent: { type: "pointerdown", pointerType: "pen", pageX: testerPt.x, pageY: testerPt.y, touches: [] } } as never;
       const penMove = { nativeEvent: { type: "pointermove", pointerType: "pen", pageX: testerPt.x + 14, pageY: testerPt.y, touches: [] } } as never;
-      expect(cb.onStartShouldSetPanResponderCapture?.(penStart, {} as never)).toBe(false);
+      expect(cb.onStartShouldSetPanResponderCapture?.(penStart, {} as never)).toBe(true);
       expect(cb.onMoveShouldSetPanResponder?.(penMove, {} as never)).toBe(true);
       cb.onPanResponderGrant?.(penMove, {} as never);
-      expect(onScrollLock).toHaveBeenLastCalledWith(true);
       cb.onPanResponderRelease?.(penMove, {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
-    onScrollLock.mockClear();
 
-    // Mouse wheel still calls preventDefault and zooms camera without locking scroll
+    // Mouse wheel still calls preventDefault and zooms camera
     const cameraEl = wrapperOf(wrapperOf(screen.getByTestId("constellation-node-tester")));
     const scaleBeforeWheel = parseCamera(cameraEl).scale;
     const wheelPrevent = vi.fn();
@@ -312,71 +302,20 @@ describe("TASK-064 responder policy, long-press timers, tap, and scroll lock", (
     });
     expect(wheelPrevent).toHaveBeenCalledTimes(1);
     expect(parseCamera(cameraEl).scale).toBeGreaterThan(scaleBeforeWheel);
-    expect(onScrollLock).not.toHaveBeenCalled();
 
-    // 2) Embedded 1-finger touch swipe (< 350ms) stays unclaimed, reveals touchHint, and cancels pending hold timer
-    const leadPt = nodeScreenCenter("lead");
-    act(() => {
-      const startClaim = cb.onStartShouldSetPanResponderCapture?.(touchEvent([leadPt], "touchstart"), {} as never);
-      expect(startClaim).toBe(false);
+    // 2) A quick tap selects the member under it, and a tap on the background clears the selection
+    const tap = (at: { x: number; y: number }) => act(() => {
+      expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent([at], "touchstart"), {} as never)).toBe(true);
+      cb.onPanResponderGrant?.(touchEvent([at], "touchstart"), {} as never);
+      expect(cb.onMoveShouldSetPanResponder?.(touchEvent([{ x: at.x + 2, y: at.y + 1 }], "touchmove"), {} as never)).toBe(false);
+      cb.onPanResponderRelease?.(touchEvent([at], "touchend"), {} as never);
     });
-    expect(screen.getByText(en.research.constellation.touchHint)).toBeDefined();
-    expect(onScrollLock).not.toHaveBeenCalled();
-
-    act(() => {
-      vi.advanceTimersByTime(120);
-      expect(cb.onMoveShouldSetPanResponder?.(touchEvent([{ x: leadPt.x + 18, y: leadPt.y + 4 }], "touchmove"), {} as never)).toBe(false);
-      expect(cb.onMoveShouldSetPanResponderCapture?.(touchEvent([{ x: leadPt.x + 25, y: leadPt.y + 4 }], "touchmove"), {} as never)).toBe(false);
-      // Even advancing well past 350ms after swipe cancels hold -> never arms drag or locks scroll
-      vi.advanceTimersByTime(400);
-    });
-    expect(screen.queryByTestId("constellation-armed-lead")).toBeNull();
-    expect(onScrollLock).not.toHaveBeenCalled();
-    act(() => {
-      fireEvent.touchEnd(viewport, { changedTouches: [{ identifier: 1, pageX: leadPt.x + 25, pageY: leadPt.y + 4 }] });
-    });
-
-    // 3) Quick tap under threshold selects member without locking scroll, and background tap clears selection
-    act(() => {
-      expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent([testerPt], "touchstart"), {} as never)).toBe(false);
-      vi.advanceTimersByTime(80);
-      expect(cb.onMoveShouldSetPanResponder?.(touchEvent([{ x: testerPt.x + 2, y: testerPt.y + 1 }], "touchmove"), {} as never)).toBe(false);
-      fireEvent.touchStart(viewport, { touches: [{ identifier: 1, pageX: testerPt.x, pageY: testerPt.y }], changedTouches: [{ identifier: 1, pageX: testerPt.x, pageY: testerPt.y }] });
-      fireEvent.touchEnd(viewport, { touches: [], changedTouches: [{ identifier: 1, pageX: testerPt.x, pageY: testerPt.y }] });
-      fireEvent.click(screen.getByTestId("constellation-node-tester"));
-    });
+    tap(nodeScreenCenter("tester"));
     expect(onSelect).toHaveBeenLastCalledWith("tester");
-    act(() => {
-      fireEvent.click(screen.getByTestId("constellation-background"));
-    });
+    tap({ x: 2, y: 2 });
     expect(onSelect).toHaveBeenLastCalledWith(null);
-    expect(onScrollLock).not.toHaveBeenCalled();
 
-    // 4) Holding a finger on a node for >= 350ms and moving > 5px still stays unclaimed (no long-press drag, no armed ring, no scroll lock, hint stays shown)
-    const currentTesterPt = nodeScreenCenter("tester");
-    const testerWrapper = wrapperOf(screen.getByTestId("constellation-node-tester"));
-    const worldBeforeHold = parseNodeWorld(testerWrapper);
-    act(() => {
-      expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent([currentTesterPt], "touchstart"), {} as never)).toBe(false);
-      vi.advanceTimersByTime(400);
-    });
-    expect(screen.queryByTestId(/^constellation-armed-/)).toBeNull();
-    expect(onScrollLock).not.toHaveBeenCalled();
-
-    const dragTarget = { x: currentTesterPt.x + 40, y: currentTesterPt.y + 30 };
-    act(() => {
-      expect(cb.onMoveShouldSetPanResponder?.(touchEvent([dragTarget], "touchmove"), {} as never)).toBe(false);
-      expect(cb.onMoveShouldSetPanResponderCapture?.(touchEvent([dragTarget], "touchmove"), {} as never)).toBe(false);
-    });
-    expect(onScrollLock).not.toHaveBeenCalled();
-    expect(parseNodeWorld(testerWrapper)).toEqual(worldBeforeHold);
-    expect(screen.getByText(en.research.constellation.touchHint)).toBeDefined();
-    act(() => {
-      fireEvent.touchStart(viewport, { touches: [{ identifier: 1, pageX: dragTarget.x, pageY: dragTarget.y }], changedTouches: [{ identifier: 1, pageX: dragTarget.x, pageY: dragTarget.y }] });
-      fireEvent.touchEnd(viewport, { touches: [], changedTouches: [{ identifier: 1, pageX: dragTarget.x, pageY: dragTarget.y }] });
-    });
-
-    // 5) Two-finger pan and pinch claims immediately, locks scroll, zooms/pans camera, dismisses touchHint, and releases lock
+    // 3) Two fingers zoom and move the view at once
     const twoA = [
       { x: 120, y: 150 },
       { x: 220, y: 150 },
@@ -391,87 +330,15 @@ describe("TASK-064 responder policy, long-press timers, tap, and scroll lock", (
       cb.onPanResponderGrant?.(touchEvent(twoA, "touchstart"), {} as never);
       cb.onPanResponderMove?.(touchEvent(twoB, "touchmove"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(true);
     expect(parseCamera(cameraEl).scale).not.toBeCloseTo(camBeforePinch.scale, 3);
     act(() => {
       cb.onPanResponderRelease?.(touchEvent(twoB, "touchend"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
-  });
-
-  it("applies the embedded touch policy and shows touchHint immediately on native iOS", async () => {
-    vi.useFakeTimers();
-    Object.defineProperty(Platform, "OS", { value: "ios", configurable: true });
-    if (domProto) {
-      domProto.measure = (cb: (x: number, y: number, w: number, h: number, px: number, py: number) => void) => cb(0, 0, 640, 390, 0, 0);
-      domProto.setNativeProps = () => {};
-    }
-
-    vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(true);
-    vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({ remove: () => {} } as never);
-
-    let capturedCallbacks: PanResponderCallbacks | null = null;
-    const realCreate = PanResponder.create.bind(PanResponder);
-    vi.spyOn(PanResponder, "create").mockImplementation((config: PanResponderCallbacks): PanResponderInstance => {
-      capturedCallbacks = config;
-      return realCreate(config);
-    });
-
-    const { graph, nodes } = setupStandaloneConstellation();
-    const onScrollLock = vi.fn();
-
-    renderClient(
-      <MemberConstellation
-        graph={graph}
-        nodes={nodes}
-        nativeSubagents={new Map()}
-        lead="lead"
-        selected={null}
-        onSelect={() => {}}
-        onScrollLock={onScrollLock}
-        colors={colors}
-        rangeWindow={null}
-        now={NOW}
-      />,
-    );
-
-    await act(async () => {
-      await Promise.resolve();
-    });
-    act(() => {
-      triggerViewportLayout(screen.getByTestId("constellation-viewport"), 640, 390);
-    });
-
-    // Native embedded shows touchHint immediately without waiting for touch event
-    expect(screen.getByText(en.research.constellation.touchHint)).toBeDefined();
-
-    // Native 1-finger move (without pointerType/type touch fields) stays unclaimed
-    const cb = capturedCallbacks!;
-    const pt = { x: 100, y: 100 };
-    act(() => {
-      expect(cb.onStartShouldSetPanResponderCapture?.({ nativeEvent: { pageX: pt.x, pageY: pt.y, touches: [{ pageX: pt.x, pageY: pt.y }] } } as never, {} as never)).toBe(false);
-      expect(cb.onMoveShouldSetPanResponder?.({ nativeEvent: { pageX: pt.x + 20, pageY: pt.y, touches: [{ pageX: pt.x + 20, pageY: pt.y }] } } as never, {} as never)).toBe(false);
-    });
-    expect(onScrollLock).not.toHaveBeenCalled();
-
-    // Native 2-finger pinch dismisses touchHint after zoom movement
-    const twoA = [{ x: 100, y: 120 }, { x: 200, y: 120 }];
-    const twoB = [{ x: 80, y: 140 }, { x: 260, y: 140 }];
-    act(() => {
-      expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent(twoA, "touchstart"), {} as never)).toBe(true);
-      cb.onPanResponderGrant?.(touchEvent(twoA, "touchstart"), {} as never);
-      cb.onPanResponderMove?.(touchEvent(twoB, "touchmove"), {} as never);
-      cb.onPanResponderRelease?.(touchEvent(twoB, "touchend"), {} as never);
-    });
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
-    expect(onScrollLock).toHaveBeenNthCalledWith(1, true);
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
   });
 });
 
-describe("TASK-064 Expand button and SDK Modal state continuity", () => {
-  it("opens the SDK Modal via Expand without re-settling, supports full 1-finger gestures inside Modal, and restores positions, selection, range, and fitted camera on close", async () => {
+describe("TASK-064 map window state continuity", () => {
+  it("is mounted only while it is open, supports full 1-finger gestures, and opens again with the same positions, selection and range", async () => {
     vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(true);
     vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({ remove: () => {} } as never);
 
@@ -510,60 +377,27 @@ describe("TASK-064 Expand button and SDK Modal state continuity", () => {
       await Promise.resolve();
     });
 
-    const embeddedViewport = screen.getByTestId("constellation-viewport");
-    act(() => {
-      triggerViewportLayout(embeddedViewport, 420, 390);
-    });
-    expect(styleProp(embeddedViewport, "touchAction")).toBe("pan-y");
-
-    // Touch embedded view so touchHint appears, select "lead", change range to "24h"
-    const cb = capturedCallbacks!;
-    act(() => {
-      cb.onStartShouldSetPanResponderCapture?.(touchEvent([{ x: 10, y: 10 }], "touchstart"), {} as never);
-    });
-    expect(screen.getByText(en.research.constellation.touchHint)).toBeDefined();
-
-    fireEvent.click(screen.getByTestId("constellation-node-lead"));
-    expect(textOf(screen.getByTestId("constellation-info-card"))).toContain("Anchor");
-    fireEvent.click(screen.getByRole("button", { name: en.research.messageRange["24h"] }));
-    expect(styleProp(screen.getByRole("button", { name: en.research.messageRange["24h"] }), "borderTopColor")).toBe("rgb(51, 102, 255)");
-
-    const embeddedLeadWorld = parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-lead")));
-    const embeddedTesterWorld = parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")));
-    const cameraBeforeExpand = parseCamera(wrapperOf(wrapperOf(screen.getByTestId("constellation-node-lead"))));
-    rafSpy.mockClear();
-
-    // Expand button sits beside Fit with translated accessible name; does not toggle when open
-    const expandButton = screen.getByRole("button", { name: en.research.constellation.expand });
-    expect(attrOf(expandButton, "aria-label")).toBe(en.research.constellation.expand);
-    fireEvent.click(expandButton);
-
-    // Modal opens cleanly, hides Expand button, keeps range and selection, starts no settle rAF
-    const dialog = await screen.findByRole("dialog", { name: en.research.graph });
-    expect(dialog).toBeDefined();
-    expect(screen.queryByRole("button", { name: en.research.constellation.expand })).toBeNull();
-    expect(rafSpy).not.toHaveBeenCalled();
-
-    const modalViewport = screen.getByTestId("constellation-viewport");
+    // The map is not there before it is opened
+    expect(screen.queryByTestId("constellation-viewport")).toBeNull();
+    const modalViewport = await openMap();
+    await act(async () => { await Promise.resolve(); });
+    expect(await screen.findByRole("dialog", { name: en.research.graph })).toBeDefined();
     expect(styleProp(modalViewport, "touchAction")).toBe("none");
     act(() => {
       triggerViewportLayout(modalViewport, 960, 700);
     });
-    // Modal preserves world positions & zoom (adjusting center for larger viewport)
-    expect(parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-lead")))).toEqual(embeddedLeadWorld);
-    expect(parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")))).toEqual(embeddedTesterWorld);
-    const modalCamera = parseCamera(wrapperOf(wrapperOf(screen.getByTestId("constellation-node-lead"))));
-    expect(modalCamera.scale).toBeCloseTo(cameraBeforeExpand.scale, 5);
-    expect(modalCamera.x).toBeCloseTo(cameraBeforeExpand.x + (960 - 420) / 2, 3);
-    expect(modalCamera.y).toBeCloseTo(cameraBeforeExpand.y + (700 - 390) / 2, 3);
-    expect(styleProp(screen.getByRole("button", { name: en.research.messageRange["24h"] }), "borderTopColor")).toBe("rgb(51, 102, 255)");
+    const cb = capturedCallbacks!;
+    fireEvent.click(screen.getByTestId("constellation-node-lead"));
     expect(textOf(screen.getByTestId("constellation-info-card"))).toContain("Anchor");
+    chooseMapRange("24h");
+    expect(attrOf(screen.getByRole("tab", { name: en.research.messageRange["24h"] }), "aria-selected")).toBe("true");
+    const testerWorld = parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")));
 
     // Change range inside the Modal -> preserved on close
-    fireEvent.click(screen.getByRole("button", { name: en.research.messageRange["1h"] }));
-    expect(styleProp(screen.getByRole("button", { name: en.research.messageRange["1h"] }), "borderTopColor")).toBe("rgb(51, 102, 255)");
+    chooseMapRange("1h");
+    expect(attrOf(screen.getByRole("tab", { name: en.research.messageRange["1h"] }), "aria-selected")).toBe("true");
 
-    // Inside the modal, full 1-finger drag works immediately without 350ms hold
+    // Inside the modal, full 1-finger drag works immediately
     const modalTesterPt = nodeScreenCenter("tester");
     act(() => {
       expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent([modalTesterPt], "touchstart"), {} as never)).toBe(true);
@@ -572,7 +406,7 @@ describe("TASK-064 Expand button and SDK Modal state continuity", () => {
       cb.onPanResponderRelease?.(touchEvent([{ x: modalTesterPt.x + 48, y: modalTesterPt.y + 32 }], "touchend"), {} as never);
     });
     const movedTesterWorld = parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")));
-    expect(movedTesterWorld).not.toEqual(embeddedTesterWorld);
+    expect(movedTesterWorld).not.toEqual(testerWorld);
 
     // Quick tap inside modal selects another node via geometric release
     const modalReviewerPt = nodeScreenCenter("reviewer");
@@ -583,35 +417,32 @@ describe("TASK-064 Expand button and SDK Modal state continuity", () => {
     });
     expect(textOf(screen.getByTestId("constellation-info-card"))).toContain("Reviewer");
 
-    // Close Modal via core Modal close control
+    // Close it: nothing of it stays mounted
+    const places = () => team.members.map(member => parseNodeWorld(wrapperOf(screen.getByTestId(`constellation-node-${member.id}`))));
+    const placesBeforeClose = places();
     rafSpy.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: en.research.constellation.close }));
+    await closeMap();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(rafSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("constellation-viewport")).toBeNull();
 
-    const restoredViewport = screen.getByTestId("constellation-viewport");
+    // Open it again: dragged positions, selection and range are as before, and nothing settles anew
+    const again = await openMap();
+    await act(async () => { await Promise.resolve(); });
     act(() => {
-      triggerViewportLayout(restoredViewport, 420, 390);
+      triggerViewportLayout(again, 420, 390);
     });
     expect(rafSpy).not.toHaveBeenCalled();
-    expect(styleProp(restoredViewport, "touchAction")).toBe("pan-y");
-    // Dragged position, updated selection, and range survive Modal close, while touchHint stays dismissed
-    expect(parseNodeWorld(wrapperOf(screen.getByTestId("constellation-node-tester")))).toEqual(movedTesterWorld);
+    expect(places()).toEqual(placesBeforeClose);
     expect(textOf(screen.getByTestId("constellation-info-card"))).toContain("Reviewer");
-    expect(styleProp(screen.getByRole("button", { name: en.research.messageRange["1h"] }), "borderTopColor")).toBe("rgb(51, 102, 255)");
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
-    // Restoring embedded viewport fits the camera cleanly to 420x390 instead of keeping modal scale/offset
-    const restoredCamera = parseCamera(wrapperOf(wrapperOf(screen.getByTestId("constellation-node-lead"))));
-    expect(restoredCamera).not.toEqual(modalCamera);
+    expect(attrOf(screen.getByRole("tab", { name: en.research.messageRange["1h"] }), "aria-selected")).toBe("true");
     expect(mockRpc).not.toHaveBeenCalledWith("research.apply", expect.anything());
   });
 });
 
 describe("TASK-064 constellation i18n coverage", () => {
-  it("provides distinct translated Expand and touchHint strings across en, ko, ja, and zh", () => {
+  it("provides distinct translated strings to open and close the map across en, ko, ja, and zh", () => {
     const entries = [en, ko, ja, zh];
-    for (const key of ["expand", "expandHint", "touchHint"] as const) {
-      const values = entries.map(locale => locale.research.constellation[key]);
+    for (const values of [entries.map(locale => locale.overview.openMap), entries.map(locale => locale.research.constellation.close)]) {
       for (const value of values) {
         expect(typeof value).toBe("string");
         expect(value.trim().length).toBeGreaterThan(0);

@@ -64,6 +64,8 @@ export type Point = { x: number; y: number };
 export type Camera = Point & { scale: number };
 export type ForcePin = Point & { id: string };
 export const SETTLED_ENERGY = 0.003;
+/** A name takes up to two lines of this width below its node. Satellites show theirs only on demand. */
+export const LABEL = { width: 112, height: 36, gap: 4 };
 
 type Body = Point & { id: string; vx: number; vy: number; anchor?: Point; parentId?: string };
 const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -146,6 +148,21 @@ export class ForceLayout {
         fy[i] += y;
         fx[j] -= x;
         fy[j] -= y;
+
+        // A name must not lie on another member or on its name. The shorter way out of the overlap is taken.
+        const wide = (a.parentId ? radii[i] : LABEL.width / 2) + (b.parentId ? radii[j] : LABEL.width / 2) + 4 - Math.abs(dx);
+        const above = dy < 0 ? i : j, below = dy < 0 ? j : i;
+        const high = radii[above] + (bodies[above].parentId ? 0 : LABEL.gap + LABEL.height) + radii[below] + 14 - Math.abs(dy);
+        if (wide <= 0 || high <= 0) continue;
+        if (wide < high) {
+          const push = Math.sign(dx || 1) * wide * 0.4;
+          fx[i] += push;
+          fx[j] -= push;
+        } else {
+          const push = Math.sign(dy || 1) * high * 0.4;
+          fy[i] += push;
+          fy[j] -= push;
+        }
       }
     }
     for (const { from, to, length, stiffness } of this.springs) {

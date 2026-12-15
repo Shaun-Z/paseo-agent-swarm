@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
 import { AutomaticContinue } from "../client/AutomaticContinue";
-import { MemberOutages } from "../client/MemberOutages";
+import { ShowNeedsYou } from "./helpers/dashboard";
 import { useTeamFeedMessages } from "../client/TeamFeedPanel";
 import { en, ja, ko, zh } from "../shared/messages";
 import { memberStatusLabel, memberStatusTone } from "../shared/member-status";
@@ -13,13 +13,12 @@ import { teamFixture } from "./fixtures/research";
 
 const colors = { statusWarning: "#a60", statusDanger: "#c00", foregroundMuted: "#888", foreground: "#000", border: "#ccc", accent: "#00c" } as never;
 const member = (id: string, outage?: object) => ({ id, agentId: `${id}-agent`, status: "idle", pending: false, error: null, sessionSettings: null, settingsChanged: false, outage }) as never;
-const show = (members: never[], unreadable?: string) =>
-  renderClient(<MemberOutages workspaceId="wks" members={members} nameOf={id => id.toUpperCase()} unreadable={unreadable} colors={colors} />);
-const text = () => (screen.getByTestId("member-outages") as unknown as { textContent: string }).textContent;
+const show = (states: never[]) => renderClient(<ShowNeedsYou states={states} />);
+const text = () => (screen.getByTestId("needs-you") as unknown as { textContent: string }).textContent;
 
 it("shows nothing while all members work", () => {
   show([member("a")]);
-  expect(screen.queryByTestId("member-outages")).toBeNull();
+  expect(screen.queryByTestId("needs-you")).toBeNull();
 });
 
 it("names the member, the reason and the time, and can release it", async () => {
@@ -54,10 +53,9 @@ it("says how many messages wait, and offers no click on a last known state", () 
   expect(screen.getAllByText(en.outage.tryAgain)).toHaveLength(1);
 });
 
-it("says what to do without a time, and names a damaged file", () => {
-  show([member("a", { state: "unavailable", reason: "signed_out", forMs: 0 })], "/home/x/file.json");
+it("says what to do without a time", () => {
+  show([member("a", { state: "unavailable", reason: "signed_out", forMs: 0 })]);
   expect(text()).toContain(en.outage.signIn);
-  expect(text()).toContain("/home/x/file.json");
 });
 
 it("has a text for each reason in four languages, and its own status", () => {

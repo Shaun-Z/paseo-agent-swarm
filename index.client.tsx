@@ -26,6 +26,7 @@ export default function contribute(client: PluginClientContext) {
         <AgentDashboard
           {...props}
           openConfiguration={() => client.openPanel("team", { workspaceId: props.workspaceId })}
+          openShadow={() => client.openPanel("swarm-shadow", { workspaceId: props.workspaceId })}
         />
       </KernelPanelLink.Provider>
     ),

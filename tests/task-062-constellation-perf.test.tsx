@@ -5,8 +5,8 @@ import { AccessibilityInfo } from "react-native";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { MemberConstellation } from "../client/MemberConstellation";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { MapUnderTest, openMap } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import { deriveConstellation } from "../shared/constellation";
 import { buildMemberVisuals } from "../shared/member-identity";
@@ -158,14 +158,13 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
 
     const view = renderClient(
       <Profiler id="constellation" onRender={() => { constellationCommits++; }}>
-        <MemberConstellation
+        <MapUnderTest
           graph={graph}
           nodes={nodes}
           nativeSubagents={new Map()}
           lead="lead"
           selected={null}
           onSelect={onSelect}
-          onScrollLock={() => {}}
           colors={colors}
           rangeWindow={null}
           now={NOW}
@@ -202,14 +201,13 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
     ];
     view.rerender(
       <Profiler id="constellation" onRender={() => { constellationCommits++; }}>
-        <MemberConstellation
+        <MapUnderTest
           graph={expandedGraph}
           nodes={expandedNodes}
           nativeSubagents={new Map()}
           lead="lead"
           selected={null}
           onSelect={onSelect}
-          onScrollLock={() => {}}
           colors={colors}
           rangeWindow={null}
           now={NOW}
@@ -235,18 +233,30 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
 
     // Drag sequence over multiple frames (pan/move + release) must also incur 0 per-frame React commits
     const commitsBeforeDrag = constellationCommits;
-    const win = (viewport as unknown as { ownerDocument: { defaultView: Parameters<typeof fireEvent.mouseMove>[0] } }).ownerDocument.defaultView;
+    // The responder listens on the document, so the moves and the release go through the viewport.
+    const numbers = (el: unknown) => (transformOf(el).match(/-?[\d.]+(?:e-?\d+)?/g) ?? []).map(Number);
+    const testerWrapper = wrapperOf(screen.getByTestId("constellation-node-tester"));
+    const [cameraX, cameraY, zoom] = numbers(wrapperOf(testerWrapper)), [nodeX, nodeY] = numbers(testerWrapper);
+    const at = (step: number) => {
+      const x = cameraX! + nodeX! * zoom! + step * 15, y = cameraY! + nodeY! * zoom! + step * 10;
+      return { button: 0, buttons: 1, pageX: x, pageY: y, clientX: x, clientY: y };
+    };
     act(() => {
-      fireEvent.mouseDown(viewport, { button: 0, pageX: 100, pageY: 100, clientX: 100, clientY: 100 });
+      fireEvent.mouseDown(viewport, at(0));
       for (let step = 1; step <= 5; step++) {
-        fireEvent.mouseMove(win, { button: 0, pageX: 100 + step * 15, pageY: 100 + step * 10, clientX: 100 + step * 15, clientY: 100 + step * 10 });
+        fireEvent.mouseMove(viewport, at(step));
         if (rafQueue.length > 0) rafQueue.shift()!();
       }
-      fireEvent.mouseUp(win, { button: 0, pageX: 175, pageY: 150, clientX: 175, clientY: 150 });
+      fireEvent.mouseUp(viewport, { ...at(5), buttons: 0 });
     });
+    expect(numbers(testerWrapper)[0]).toBeGreaterThan(nodeX! + 30);
     expect(constellationCommits).toBe(commitsBeforeDrag);
 
-    // Pressable taps select the right nodes after positions have changed
+    // Pressable taps select the right nodes after positions have changed.
+    // The full window ignores the click that belongs to the drag; the keyboard works again shortly after it.
+    fireEvent.click(screen.getByTestId("constellation-node-sat-1"));
+    expect(onSelect).not.toHaveBeenCalled();
+    await act(() => new Promise(resolve => setTimeout(resolve, 450)));
     fireEvent.click(screen.getByTestId("constellation-node-sat-1"));
     expect(onSelect).toHaveBeenLastCalledWith("sat-1");
     fireEvent.click(screen.getByTestId("constellation-node-tester"));
@@ -296,6 +306,7 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
     }
 
     renderClient(<Harness />);
+    await openMap();
     const satNode = await screen.findByTestId("constellation-node-sat-1");
     const viewport = screen.getByTestId("constellation-viewport");
 
@@ -347,14 +358,13 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
     let commits = 0;
     const view = renderClient(
       <Profiler id="constellation-rm" onRender={() => { commits++; }}>
-        <MemberConstellation
+        <MapUnderTest
           graph={graph}
           nodes={nodes}
           nativeSubagents={new Map()}
           lead="lead"
           selected={null}
           onSelect={() => {}}
-          onScrollLock={() => {}}
           colors={colors}
           rangeWindow={null}
           now={NOW}
@@ -390,14 +400,13 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
     ];
     view.rerender(
       <Profiler id="constellation-rm" onRender={() => { commits++; }}>
-        <MemberConstellation
+        <MapUnderTest
           graph={nextGraph}
           nodes={nextNodes}
           nativeSubagents={new Map()}
           lead="lead"
           selected={null}
           onSelect={() => {}}
-          onScrollLock={() => {}}
           colors={colors}
           rangeWindow={null}
           now={NOW}

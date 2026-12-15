@@ -4,7 +4,8 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { chooseRange, closeMap, inMessages, openMap, openMember } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import type { StructuredFeedMessage } from "../shared/team-feed";
 import { en, ja, ko, zh } from "../shared/messages";
@@ -207,11 +208,13 @@ describe("TASK-059 Overview merged team ledger & range", () => {
       },
     })} />);
 
+    // The card of a member names the newest message to it, so a summary can be there twice.
+    expect(await screen.findAllByText("Archived session handoff summary")).toHaveLength(2);
+    expect(screen.getAllByText("Generated helper task summary")).toHaveLength(2);
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-reviewer-tester")).toBeDefined();
     expect(screen.getByTestId("constellation-communication-gen-helper-lead")).toBeDefined();
     expect(screen.getByTestId("constellation-node-gen-helper")).toBeDefined();
-    expect(screen.getByText("Archived session handoff summary")).toBeDefined();
-    expect(screen.getByText("Generated helper task summary")).toBeDefined();
     expect(screen.queryByText(/No recorded member messages/)).toBeNull();
   });
 
@@ -247,9 +250,11 @@ describe("TASK-059 Overview merged team ledger & range", () => {
 
     renderClient(<StatefulGraph data={makeState()} />);
 
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
-    expect(screen.getAllByText("Same message summary")).toHaveLength(1);
-    fireEvent.click(screen.getByText("Same message summary"));
+    await closeMap();
+    expect(inMessages().getAllByText("Same message summary")).toHaveLength(1);
+    fireEvent.click(inMessages().getByText("Same message summary"));
     expect(await screen.findByRole("button", { name: "All (1)" })).toBeDefined();
   });
 
@@ -297,47 +302,55 @@ describe("TASK-059 Overview merged team ledger & range", () => {
 
   it("defaults to 24h, includes future and exact 24h boundary, and excludes older/null messages", async () => {
     renderBoundaryFixture();
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
-    expect(screen.getByText("msg-future")).toBeDefined();
-    expect(screen.getByText("msg-24h-edge")).toBeDefined();
-    expect(screen.queryByText("msg-24h-out")).toBeNull();
-    expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
-    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    await closeMap();
+    expect(inMessages().getByText("msg-future")).toBeDefined();
+    expect(inMessages().getByText("msg-24h-edge")).toBeDefined();
+    expect(inMessages().queryByText("msg-24h-out")).toBeNull();
+    expect(inMessages().queryByText("Null timestamp timeline message")).toBeNull();
+    await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
     expect(await screen.findByRole("button", { name: "All (4)" })).toBeDefined();
   });
 
   it("enforces inclusive 1h boundary, includes future timestamps, and excludes 1h+1ms and null timestamps", async () => {
     renderBoundaryFixture();
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: /^1h$/i }));
-    expect(await screen.findByText("msg-1h-edge")).toBeDefined();
-    expect(screen.queryByText("msg-1h-out")).toBeNull();
-    expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
-    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    await closeMap();
+    await chooseRange("1h");
+    expect(await inMessages().findByText("msg-1h-edge")).toBeDefined();
+    expect(inMessages().queryByText("msg-1h-out")).toBeNull();
+    expect(inMessages().queryByText("Null timestamp timeline message")).toBeNull();
+    await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
     expect(await screen.findByRole("button", { name: "All (2)" })).toBeDefined();
   });
 
   it("enforces inclusive 7d boundary, excludes 7d+1ms/null timestamps, and caps Recent at newest 5", async () => {
     renderBoundaryFixture();
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: /^7d$/i }));
-    expect(await screen.findByText("msg-24h-out")).toBeDefined();
-    expect(screen.getByText("msg-future")).toBeDefined();
-    expect(screen.queryByText("msg-7d-edge")).toBeNull();
-    expect(screen.queryByText("msg-7d-out")).toBeNull();
+    await closeMap();
+    await chooseRange("7d");
+    expect(await inMessages().findByText("msg-24h-out")).toBeDefined();
+    expect(inMessages().getByText("msg-future")).toBeDefined();
+    expect(inMessages().queryByText("msg-7d-edge")).toBeNull();
+    expect(inMessages().queryByText("msg-7d-out")).toBeNull();
     expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
-    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
     expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
   });
 
   it("includes older, future, and undated messages in All", async () => {
     renderBoundaryFixture();
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: /^All$/i }));
-    fireEvent.click(screen.getByTestId("constellation-node-lead"));
+    await closeMap();
+    await chooseRange("all");
+    await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
     expect(await screen.findByRole("button", { name: "All (8)" })).toBeDefined();
   });
@@ -364,12 +377,12 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     const view = renderClient(<StatefulGraph initialTabState={legacyTabState} data={makeState()} onTabStateChange={onTabStateChange} />);
 
     // Legacy state loads as default 24h (only 1 message)
-    expect(await screen.findByText("Recent msg")).toBeDefined();
-    expect(screen.queryByText("Older msg")).toBeNull();
+    expect(await inMessages().findByText("Recent msg")).toBeDefined();
+    expect(inMessages().queryByText("Older msg")).toBeNull();
 
     // Switch to 7d and verify persisted in tab state
-    fireEvent.click(screen.getByRole("button", { name: /^7d$/i }));
-    expect(await screen.findByText("Older msg")).toBeDefined();
+    await chooseRange("7d");
+    expect(await inMessages().findByText("Older msg")).toBeDefined();
     expect(onTabStateChange).toHaveBeenCalled();
     const lastSaved = onTabStateChange.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     expect(lastSaved?.timeRange).toBe("7d");
@@ -377,7 +390,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
 
     // Remount with saved tab state -> stays on 7d (2 messages)
     renderClient(<StatefulGraph initialTabState={lastSaved} data={makeState()} />);
-    expect(await screen.findByText("Older msg")).toBeDefined();
+    expect(await inMessages().findByText("Older msg")).toBeDefined();
   });
 
   it("shows an empty-range hint with one-tap Show all when only older messages exist, and no Show all when empty everywhere", async () => {
@@ -395,8 +408,10 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     const showAllBtn = await screen.findByRole("button", { name: /show all/i });
     fireEvent.click(showAllBtn);
 
+    await openMap();
     expect(await screen.findByTestId("constellation-communication-lead-tester")).toBeDefined();
-    expect(screen.getByText("Three days old message")).toBeDefined();
+    await closeMap();
+    expect(inMessages().getByText("Three days old message")).toBeDefined();
     first.unmount();
 
     // Completely empty team -> no Show all hint
@@ -430,7 +445,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     const onTabStateChange = vi.fn();
     const view = renderClient(<StatefulGraph data={makeState()} onTabStateChange={onTabStateChange} />);
 
-    const recentPairItem = await screen.findByText("In-range one");
+    const recentPairItem = await inMessages().findByText("In-range one");
     fireEvent.click(recentPairItem);
 
     // Feed shows the 2 in-range messages for Anchor -> Tester (not the 3 older ones, not the other pair)
@@ -450,16 +465,16 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     expect(screen.queryByText("Other pair msg")).toBeNull();
 
     // Returning to Overview still uses 24h
-    fireEvent.click(screen.getByRole("button", { name: "Overview" }));
-    expect(await screen.findByText("In-range one")).toBeDefined();
-    expect(screen.queryByText("Old three")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(await inMessages().findByText("In-range one")).toBeDefined();
+    expect(inMessages().queryByText("Old three")).toBeNull();
     expect((onTabStateChange.mock.calls.at(-1)?.[0] as Record<string, unknown>)?.timeRange).toBe("24h");
     view.unmount();
 
     // Direct switch to Team feed without clicking a pair/node does not inherit Overview's 24h range
     renderClient(<StatefulGraph data={makeState()} />);
-    await screen.findByText("In-range one");
-    fireEvent.click(screen.getByRole("button", { name: "Swarm feed" }));
+    await inMessages().findByText("In-range one");
+    fireEvent.click(screen.getByRole("tab", { name: "Swarm feed" }));
     expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
     expect(screen.getByText("Old three")).toBeDefined();
     expect(screen.getByText("Other pair msg")).toBeDefined();
@@ -480,13 +495,13 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     expect(rpc.getFeedCalls()).toBe(1);
 
     // Switching Overview -> Feed -> Overview reuses the same ledger query without extra fetches
-    fireEvent.click(screen.getByRole("button", { name: "Swarm feed" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Swarm feed" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
     expect(rpc.getFeedCalls()).toBe(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });

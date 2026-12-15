@@ -3,28 +3,31 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
-import { launchInUse, MemberBackups } from "../client/MemberBackups";
+import { ShowNeedsYou } from "./helpers/dashboard";
+import { launchInUse } from "../client/MemberBackups";
 import { useTeamFeedMessages } from "../client/TeamFeedPanel";
 import { en, ja, ko, zh } from "../shared/messages";
 import { BACKUP_MOVE_REFUSALS } from "../shared/research-rpc";
 import { teamFixture } from "./fixtures/research";
 
-const colors = { statusWarning: "#a60", statusDanger: "#c00", foregroundMuted: "#888", foreground: "#000", border: "#ccc", accent: "#00c" } as never;
 const [first] = teamFixture().members;
 const launchSnapshot = { provider: "claude", model: "opus", modeId: "plan" };
 const member = (id: string, backup = true) => ({ ...first!, id, launchSnapshot, ...(backup && { backup: { launch: { ...launchSnapshot, provider: "opencode", model: "flash" } } }) });
 const out = { state: "unavailable", reason: "usage_limit", forMs: 0 };
 const show = (id: string, state: object, { kernel = false, backup = true, when }: { kernel?: boolean; backup?: boolean; when?: object } = {}) =>
-  renderClient(<MemberBackups workspaceId="wks" members={[when ? { ...member(id), backup: { ...member(id).backup!, when } } : member(id, backup)] as never} nameOf={value => value.toUpperCase()} kernel={kernel} colors={colors}
-    states={new Map([[id, { id, agentId: `${id}-agent`, status: "idle", pending: false, error: null, sessionSettings: null, settingsChanged: false, ...state } as never]])} />);
-const text = () => (screen.getByTestId("member-backups") as unknown as { textContent: string }).textContent;
+  renderClient(<ShowNeedsYou members={[when ? { ...member(id), backup: { ...member(id).backup!, when } } : member(id, backup)] as never} kernel={kernel}
+    states={[{ id, agentId: `${id}-agent`, status: "idle", pending: false, error: null, sessionSettings: null, settingsChanged: false, ...state } as never]} />);
+// A member that can go on shows its backup in the member dialog, not in "Needs you".
+const text = () => ((screen.queryByTestId("needs-you") ?? screen.getByTestId("member-backup-a")) as unknown as { textContent: string }).textContent;
 beforeEach(() => { mockRpc.mockReset(); });
 
 it("shows nothing for a member that works on its primary, or has no backup", () => {
-  show("a", {});
-  expect(screen.queryByTestId("member-backups")).toBeNull();
-  show("b", { outage: out }, { backup: false });
-  expect(screen.queryByTestId("member-backups")).toBeNull();
+  const { unmount } = show("a", {});
+  expect(screen.queryByTestId("needs-you")).toBeNull();
+  unmount();
+  show("a", { outage: out }, { backup: false });
+  expect(text()).not.toContain("Backup");
+  expect(screen.queryByText(en.backup.switch)).toBeNull();
 });
 
 it("moves a stopped member with the session that the user sees", async () => {

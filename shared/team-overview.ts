@@ -21,6 +21,27 @@ export function inOverviewWindow(timestamp: FeedMessage["timestamp"], window: Re
 
 export type Communication = { from: string; to: string; latestTimestamp: number | null };
 
+/** The newest message to each member in the loaded history, whatever the chosen time is. */
+export function latestMessages(messages: readonly FeedMessage[]) {
+  const latest = new Map<string, FeedMessage & { to: string }>();
+  for (const message of messages) {
+    if (isDirectedMessage(message) && (message.timestamp ?? -Infinity) >= (latest.get(message.to)?.timestamp ?? -Infinity)) latest.set(message.to, message);
+  }
+  return latest;
+}
+
+/** How many messages the given members sent to each other, and how many of them took part. */
+export function countExchange(messages: readonly FeedMessage[], window: ReturnType<typeof overviewWindow>, members: ReadonlySet<string>) {
+  const involved = new Set<string>();
+  let count = 0;
+  for (const message of messages) {
+    if (!isDirectedMessage(message) || !inOverviewWindow(message.timestamp, window) || !members.has(message.from) || !members.has(message.to)) continue;
+    count++;
+    involved.add(message.from).add(message.to);
+  }
+  return { messages: count, members: involved.size };
+}
+
 export function summarizeOverview(messages: readonly FeedMessage[], window: ReturnType<typeof overviewWindow>) {
   const edges = new Map<string, Communication>();
   const recent: (FeedMessage & { to: string })[] = [];

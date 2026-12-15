@@ -1,7 +1,7 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Text, View } from "react-native";
+import { Text, type TextStyle, View } from "react-native";
 import type { researchReadRpc } from "../shared/research-rpc";
 import { isDefaultThinking, sessionThinking, thinkingDiffers, type SessionSettings } from "../shared/member-settings";
 import type { Member } from "../shared/research-team";
@@ -10,8 +10,8 @@ import { messages } from "./i18n";
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type MemberState = RpcOutput<typeof researchReadRpc>["members"][number];
 type LaunchSnapshot = Member["launchSnapshot"];
-export function SettingsLine({ settings, saved = false, launchSnapshot, colors }: {
-  settings: SessionSettings | LaunchSnapshot; saved?: boolean; launchSnapshot?: LaunchSnapshot; colors: Colors;
+export function SettingsLine({ settings, saved = false, launchSnapshot, colors, style }: {
+  settings: SessionSettings | LaunchSnapshot; saved?: boolean; launchSnapshot?: LaunchSnapshot; colors: Colors; style?: TextStyle;
 }) {
   const { t } = useTranslation(messages);
   const thinking = "effectiveThinkingOptionId" in settings ? sessionThinking(settings) : settings.thinkingOptionId ?? null;
@@ -20,7 +20,7 @@ export function SettingsLine({ settings, saved = false, launchSnapshot, colors }
   const thinkingChanged = launchSnapshot && !isDefaultThinking(settings.thinkingOptionId) && thinking !== launchSnapshot.thinkingOptionId
     && thinkingDiffers(launchSnapshot.thinkingOptionId, settings.thinkingOptionId, thinking);
   const savedValue = (value: string) => ` ${t("research.ui.savedValue", { value })}`;
-  return <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+  return <Text style={style ?? { color: colors.foregroundMuted, fontSize: 12 }}>
     {t(saved ? "research.ui.savedSettings" : "research.ui.sessionSettings")}: {settings.provider} / {settings.model ?? missing}
     {modelChanged && savedValue(`${launchSnapshot.provider} / ${launchSnapshot.model}`)}
     {settings.modeId ? ` · ${settings.modeId}` : ""} · {t("research.ui.thinkingLevel")}: {thinking ?? missing}

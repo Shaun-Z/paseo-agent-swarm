@@ -28,7 +28,8 @@ export function Section({ title, count, action, children }: { title: string; cou
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.xs }}>
       <Text accessibilityRole="header" style={{ ...type.smallStrong, flexShrink: 1, color: colors.muted }}>{title}</Text>
       {count !== undefined && <Text style={{ ...type.small, color: colors.muted }}>{count}</Text>}
-      {action && <View style={{ marginLeft: "auto" }}>{action}</View>}
+      {/* A button is taller than the title. Without the margin the titles of two sections side by side do not line up. */}
+      {action && <View style={{ marginLeft: "auto", marginVertical: -space.sm }}>{action}</View>}
     </View>
     {children}
   </View>;

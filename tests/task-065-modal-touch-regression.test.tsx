@@ -5,8 +5,8 @@ import { AccessibilityInfo, PanResponder, Platform, type PanResponderCallbacks, 
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { MemberConstellation } from "../client/MemberConstellation";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { closeMap, MapUnderTest, openMap } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import { deriveConstellation } from "../shared/constellation";
 import { buildMemberVisuals } from "../shared/member-identity";
@@ -133,7 +133,7 @@ afterEach(() => {
 
 // Verifies plugin responder capture, coordinate mapping in a translated container, and movement delivery
 // under RN Web / jsdom (does NOT certify native phone Gorhom sheet recognizer ownership).
-describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and embedded touch parity", () => {
+describe("TASK-065 modal 1-finger drag, translated container mapping and pinch", () => {
   it("claims 1-finger node drag, background pan, and pinch inside an expanded translated modal on web touch", async () => {
     vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(true);
     vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({ remove: () => {} } as never);
@@ -146,22 +146,18 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     });
 
     const { graph, nodes } = setupConstellation();
-    const onScrollLock = vi.fn();
 
     renderClient(
-      <MemberConstellation
+      <MapUnderTest
         graph={graph}
         nodes={nodes}
         nativeSubagents={new Map()}
         lead="lead"
         selected={null}
         onSelect={() => {}}
-        onScrollLock={onScrollLock}
         colors={colors}
         rangeWindow={null}
         now={NOW}
-        expanded
-        onExpandedChange={() => {}}
       />,
     );
 
@@ -194,7 +190,6 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
       cb.onPanResponderGrant?.(touchEvent([leadPage], "touchstart"), {} as never);
       cb.onPanResponderMove?.(touchEvent([{ x: leadPage.x + dragDelta.x, y: leadPage.y + dragDelta.y }], "touchmove"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(true);
 
     const leadAfter = parseNodeWorld(leadWrapper);
     expect(leadAfter.x - leadBefore.x).toBeCloseTo(dragDelta.x / camBeforeNodeDrag.scale, 1);
@@ -204,7 +199,6 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     act(() => {
       cb.onPanResponderRelease?.(touchEvent([{ x: leadPage.x + dragDelta.x, y: leadPage.y + dragDelta.y }], "touchend"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
 
     // 2) 1-finger drag on empty background claims responder and pans camera without moving node world positions
     const emptyBgPage = { x: origin.x + 8, y: origin.y + 8 };
@@ -217,7 +211,6 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
       cb.onPanResponderGrant?.(touchEvent([emptyBgPage], "touchstart"), {} as never);
       cb.onPanResponderMove?.(touchEvent([{ x: emptyBgPage.x + panDelta.x, y: emptyBgPage.y + panDelta.y }], "touchmove"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(true);
 
     const camAfterPan = parseCamera(cameraEl);
     expect(camAfterPan.x).toBeCloseTo(camBeforePan.x + panDelta.x, 3);
@@ -227,7 +220,6 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     act(() => {
       cb.onPanResponderRelease?.(touchEvent([{ x: emptyBgPage.x + panDelta.x, y: emptyBgPage.y + panDelta.y }], "touchend"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
 
     // 3) 2-finger pinch inside expanded modal updates camera zoom cleanly
     const scaleBeforePinch = parseCamera(cameraEl).scale;
@@ -240,10 +232,9 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
       cb.onPanResponderRelease?.(touchEvent(pinchEnd, "touchend"), {} as never);
     });
     expect(parseCamera(cameraEl).scale).toBeGreaterThan(scaleBeforePinch);
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
   });
 
-  it("maps native measure(x, y) container translation inside expanded modal and keeps embedded 1-finger unclaimed vs 2-finger claimed", async () => {
+  it("maps native measure(x, y) container translation inside the map", async () => {
     vi.useFakeTimers();
     Object.defineProperty(Platform, "OS", { value: "ios", configurable: true });
     const nativeOrigin = { x: 24, y: 140 };
@@ -267,79 +258,25 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     });
 
     const { graph, nodes } = setupConstellation();
-    const onScrollLock = vi.fn();
 
-    const view = renderClient(
-      <MemberConstellation
+    renderClient(
+      <MapUnderTest
         graph={graph}
         nodes={nodes}
         nativeSubagents={new Map()}
         lead="lead"
         selected={null}
         onSelect={() => {}}
-        onScrollLock={onScrollLock}
         colors={colors}
         rangeWindow={null}
         now={NOW}
-        expanded={false}
-        onExpandedChange={() => {}}
       />,
     );
 
     await act(async () => {
       await Promise.resolve();
     });
-    act(() => {
-      setViewportGeometry(screen.getByTestId("constellation-viewport"), { left: 0, top: 0, width: 344, height: 390 });
-    });
-
     const cb = capturedCallbacks!;
-    // Updated shortened touchHint is shown on native embedded view without long-press wording
-    expect(screen.getByText(en.research.constellation.touchHint)).toBeDefined();
-    expect(en.research.constellation.touchHint.toLowerCase()).not.toContain("long-press");
-
-    // Embedded: 1-finger touch is unclaimed on start and move even past 350ms
-    const testerEmbeddedPt = nodePagePoint("tester", { x: 0, y: 0 });
-    act(() => {
-      expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent([testerEmbeddedPt], "touchstart"), {} as never)).toBe(false);
-      vi.advanceTimersByTime(450);
-      expect(cb.onMoveShouldSetPanResponder?.(touchEvent([{ x: testerEmbeddedPt.x + 25, y: testerEmbeddedPt.y }], "touchmove"), {} as never)).toBe(false);
-      expect(cb.onMoveShouldSetPanResponderCapture?.(touchEvent([{ x: testerEmbeddedPt.x + 25, y: testerEmbeddedPt.y }], "touchmove"), {} as never)).toBe(false);
-    });
-    expect(screen.queryByTestId(/^constellation-armed-/)).toBeNull();
-    expect(onScrollLock).not.toHaveBeenCalled();
-
-    // Embedded: 2-finger touch claims on start and on move
-    const twoStart = [{ x: 100, y: 120 }, { x: 200, y: 120 }];
-    const twoMove = [{ x: 90, y: 140 }, { x: 240, y: 140 }];
-    act(() => {
-      expect(cb.onStartShouldSetPanResponderCapture?.(touchEvent(twoStart, "touchstart"), {} as never)).toBe(true);
-      expect(cb.onMoveShouldSetPanResponder?.(touchEvent(twoMove, "touchmove"), {} as never)).toBe(true);
-      cb.onPanResponderGrant?.(touchEvent(twoStart, "touchstart"), {} as never);
-      cb.onPanResponderMove?.(touchEvent(twoMove, "touchmove"), {} as never);
-      cb.onPanResponderRelease?.(touchEvent(twoMove, "touchend"), {} as never);
-    });
-    expect(onScrollLock).toHaveBeenNthCalledWith(1, true);
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
-    expect(screen.queryByText(en.research.constellation.touchHint)).toBeNull();
-
-    // Switch to expanded modal on native with translated measure origin (24, 140)
-    view.rerender(
-      <MemberConstellation
-        graph={graph}
-        nodes={nodes}
-        nativeSubagents={new Map()}
-        lead="lead"
-        selected={null}
-        onSelect={() => {}}
-        onScrollLock={onScrollLock}
-        colors={colors}
-        rangeWindow={null}
-        now={NOW}
-        expanded
-        onExpandedChange={() => {}}
-      />,
-    );
     const modalViewport = screen.getByTestId("constellation-viewport") as unknown as {
       measure?: (cb: (x: number, y: number, w: number, h: number, px: number, py: number) => void) => void;
     };
@@ -375,7 +312,6 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     act(() => {
       cb.onPanResponderRelease?.(touchEvent([{ x: leadPage.x + 30, y: leadPage.y + 18 }], "touchend"), {} as never);
     });
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
 
     // Background pan inside native expanded modal translates camera
     const nativeBg = { x: nativeOrigin.x + 8, y: nativeOrigin.y + 8 };
@@ -389,7 +325,6 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     const camAfterNativePan = parseCamera(camEl);
     expect(camAfterNativePan.x).toBeCloseTo(camBeforeNativePan.x + 25, 3);
     expect(camAfterNativePan.y).toBeCloseTo(camBeforeNativePan.y + 15, 3);
-    expect(onScrollLock).toHaveBeenLastCalledWith(false);
   });
 
   it("opens full-screen core Modal overlay with theme surface and closes via Close button, Escape on web, and onRequestClose on Android", async () => {
@@ -465,12 +400,8 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     await act(async () => {
       await Promise.resolve();
     });
-    act(() => {
-      setViewportGeometry(screen.getByTestId("constellation-viewport"), { left: 0, top: 0, width: 360, height: 390 });
-    });
-
     // Open overlay -> renders full-viewport dialog with theme surface0 background and Close button
-    fireEvent.click(screen.getByRole("button", { name: en.research.constellation.expand }));
+    await openMap();
     const dialog = await screen.findByRole("dialog", { name: en.research.graph }) as unknown as {
       firstElementChild: { firstElementChild: { style: Record<string, string> } };
       ownerDocument: {
@@ -492,9 +423,9 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     expect(screen.queryByRole("dialog")).toBeNull();
 
     // 2) Reopen and close via translated X button
-    fireEvent.click(screen.getByRole("button", { name: en.research.constellation.expand }));
+    await openMap();
     expect(await screen.findByRole("dialog", { name: en.research.graph })).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: en.research.constellation.close }));
+    await closeMap();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -504,22 +435,20 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
     vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(true);
     vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({ remove: () => {} } as never);
 
-    const onExpandedChange = vi.fn();
+    const onClose = vi.fn();
     const { graph, nodes } = setupConstellation();
     renderClient(
-      <MemberConstellation
+      <MapUnderTest
         graph={graph}
         nodes={nodes}
         nativeSubagents={new Map()}
         lead="lead"
         selected={null}
         onSelect={() => {}}
-        onScrollLock={() => {}}
         colors={colors}
         rangeWindow={null}
         now={NOW}
-        expanded
-        onExpandedChange={onExpandedChange}
+        onClose={onClose}
       />,
     );
     await act(async () => {
@@ -529,13 +458,11 @@ describe("TASK-065 modal 1-finger drag, translated container mapping, pinch, and
       ownerDocument: Parameters<typeof fireEvent.keyUp>[0];
     };
     fireEvent.keyUp(androidDialog.ownerDocument, { key: "Escape" });
-    expect(onExpandedChange).toHaveBeenCalledWith(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps updated Expand, Close, and embedded touchHint translations distinct across en, ko, ja, and zh", () => {
-    expect(en.research.constellation.touchHint).toBe("Two fingers to move · Expand to drag members");
-    for (const key of ["expand", "expandHint", "close", "touchHint"] as const) {
-      const values = [en, ko, ja, zh].map(locale => locale.research.constellation[key]);
+  it("keeps the texts that open and close the map distinct across en, ko, ja, and zh", () => {
+    for (const values of [[en, ko, ja, zh].map(locale => locale.overview.openMap), [en, ko, ja, zh].map(locale => locale.research.constellation.close)]) {
       for (const value of values) {
         expect(typeof value).toBe("string");
         expect(value.trim().length).toBeGreaterThan(0);

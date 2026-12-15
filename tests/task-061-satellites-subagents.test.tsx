@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
-import { ResearchGraph } from "../client/ResearchTeam";
+import { chooseMapRange, openMap } from "./helpers/dashboard";
+import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
 import type { TeamColors } from "../client/TeamControls";
 import { deriveConstellation, ForceLayout, nodeRadius, SETTLED_ENERGY } from "../shared/constellation";
 import type { StructuredFeedMessage } from "../shared/team-feed";
@@ -273,6 +274,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
         { id: "sat-1", agentId: "agent-sat-1", status: "idle", spawnParentMemberId: "tester" },
       ],
     })} />);
+    await openMap();
 
     const specNode = await screen.findByTestId("constellation-node-reviewer");
     const satNode = screen.getByTestId("constellation-node-sat-1");
@@ -316,6 +318,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
         { id: "gen-free", agentId: "agent-gen-free", status: "idle" },
       ],
     })} />);
+    await openMap();
 
     const specNode = await screen.findByTestId("constellation-node-reviewer");
     const freeNode = screen.getByTestId("constellation-node-gen-free");
@@ -342,6 +345,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
     setupFeed([]);
 
     const view = renderClient(<StatefulGraph data={makeState()} />);
+    await openMap();
 
     // 6 subagents -> 6 dots and NO +N chip
     expect(await screen.findAllByTestId(/^constellation-subagent-lead-/)).toHaveLength(6);
@@ -391,6 +395,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
     mockPaseo.mockReturnValue(h20.paseo);
     setupFeed([]);
     const v20 = renderClient(<StatefulGraph data={makeState()} />);
+    await openMap();
     fireEvent.click(await screen.findByTestId("constellation-node-lead"));
     const list20 = screen.getByTestId("constellation-native-list");
     expect(textOf(list20)).toContain("Row 1");
@@ -406,6 +411,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
     mockPaseo.mockReturnValue(h21.paseo);
     setupFeed([]);
     renderClient(<StatefulGraph data={makeState()} />);
+    await openMap();
 
     fireEvent.click(await screen.findByTestId("constellation-node-lead"));
     const list21 = textOf(screen.getByTestId("constellation-native-list"));
@@ -439,6 +445,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
         "agent-lead-archived": "lead",
       },
     })} />);
+    await openMap();
 
     // Default 24h: run-old, fin-1h-in, fin-1h-out, arch-stale-run (2h old, treated finished) -> 4 dots; fin-24h-out excluded
     expect(await screen.findAllByTestId(/^constellation-subagent-lead-/)).toHaveLength(4);
@@ -447,11 +454,11 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
     expect(textOf(screen.getByTestId("constellation-native-list"))).toContain("Finished");
 
     // Switch to 1h: run-old (active running) + fin-1h-in (exact 1h edge) -> 2 dots; arch-stale-run (2h old) disappears!
-    fireEvent.click(screen.getByRole("button", { name: /^1h$/i }));
+    chooseMapRange("1h");
     expect(screen.getAllByTestId(/^constellation-subagent-lead-/)).toHaveLength(2);
 
     // Switch to All: all 5 show
-    fireEvent.click(screen.getByRole("button", { name: /^All$/i }));
+    chooseMapRange("all");
     expect(screen.getAllByTestId(/^constellation-subagent-lead-/)).toHaveLength(5);
   });
 
@@ -463,6 +470,7 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
     const rpc = setupFeed([]);
 
     const view = renderClient(<StatefulGraph data={makeState()} />);
+    await openMap();
     const leadBefore = styleOf(await screen.findByTestId("constellation-node-lead")).transform;
     const testerBefore = styleOf(screen.getByTestId("constellation-node-tester")).transform;
 
@@ -533,8 +541,10 @@ describe("TASK-061 satellites and native subagent dots (render)", () => {
     mockPaseo.mockReturnValue(h.paseo);
     setupFeed([]);
     renderClient(<StatefulGraph data={makeState()} />);
-    expect(await screen.findByText(/Swarm-spawned members/)).toBeDefined();
-    expect(screen.getByText(/Native subagents/)).toBeDefined();
-    expect(screen.getByText(/Messages/)).toBeDefined();
+    await openMap();
+    const map = within(await screen.findByRole("dialog", { name: en.research.graph }));
+    expect(await map.findByText(/Swarm-spawned members/)).toBeDefined();
+    expect(map.getByText(/Native subagents/)).toBeDefined();
+    expect(map.getByText(/Messages/)).toBeDefined();
   });
 });
