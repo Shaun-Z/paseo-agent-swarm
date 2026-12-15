@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyResearch, exportResearch, loadResearch, readResearch } from "../../server/research-team";
+import { applyResearch, exportResearch, loadResearch, readResearch, resetResearchMember } from "../../server/research-team";
 import { consumeShadow, prepareShadow, recoverShadow, shadowDiagnostics, shadowStages, shadowState } from "../../server/shadow/operator";
 import { policyProjection } from "../../server/shadow/policy";
 import { shadowRuntime, startShadowRuntime } from "../../server/shadow/runtime";
@@ -131,6 +131,7 @@ describe.skipIf(process.platform !== "linux")("shadow Operator RPCs and fake pro
     const paths = shadowRuntime(context.paseo)!.control.paths;
     const team = teamFixture();
     team.concurrency = { perProvider: { test: 1 } };
+    team.members.find(member => member.id === "coder-b")!.backup = { launch: { provider: "test", model: "alternative" } } as never;
     const candidate = policyProjection(team);
     await applyResearch({ workspaceId: "wks", team, bindings: {} }, context);
     const receipt = (command: string) => `${command.match(/'(\{"operationId".*?\})'/)![1]}\n`;
@@ -257,6 +258,21 @@ describe.skipIf(process.platform !== "linux")("shadow Operator RPCs and fake pro
     expect(observations().filter(row => row.fact === "occupancy" && row.capture.ordinal < statusStage.capture.ordinal).map(row => row.data))
       .toEqual(expect.arrayContaining([expect.objectContaining({ member_id: "lead", state: "running" }),
         expect.objectContaining({ member_id: "coder-a", state: "initializing" })]));
+    // The kernel does not know the backup launch, so the provider counts of this status cannot be compared.
+    const runtimePath = join(fixture.root, ".agents/.runtime/paseo-agent-swarm", `${team.id}.json`), savedRuntime = await readFile(runtimePath, "utf8");
+    const onBackup = JSON.parse(savedRuntime) as { members: { id: string; onBackup?: object }[] };
+    onBackup.members.find(member => member.id === "coder-b")!.onBackup = { since: new Date().toISOString() };
+    await writeFile(runtimePath, JSON.stringify(onBackup));
+    await readResearch({ workspaceId: "wks" }, context);
+    await vi.waitFor(() => expect(observations().filter(row => row.operation === "status")).toHaveLength(2), { timeout: 5000 });
+    const { data: backupStatus } = observations().filter(row => row.operation === "status")[1]!;
+    expect(backupStatus).toMatchObject({ unavailable: ["member_on_backup", "provider_counts"] });
+    expect(backupStatus).not.toHaveProperty("provider_counts");
+    // Reset starts the backup again, and Shadow hears of the provider that really runs.
+    const { agentId: resetId } = await resetResearchMember({ workspaceId: "wks", memberId: "coder-b" }, context);
+    await vi.waitFor(() => expect(observations().filter(row => row.fact === "session_bound").map(row => row.data))
+      .toContainEqual(expect.objectContaining({ member_id: "coder-b", agent_ref: resetId, provider: "test" })), { timeout: 5000 });
+    await writeFile(runtimePath, savedRuntime);
     fixture.agents.find(agent => agent.labels[MEMBER_LABEL] === "lead")!.status = "idle";
     fixture.agents.find(agent => agent.labels[MEMBER_LABEL] === "coder-a")!.status = "idle";
     const view = await approve({ action: "diagnostics", workspaceId: "wks" }, 7);

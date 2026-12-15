@@ -2,7 +2,7 @@ import { readFile } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import { existingRuntimeFile } from "./swarm-paths";
-import { LaunchSchema, type Member } from "../shared/research-team";
+import { LaunchSchema, type Member, type ResearchTeam } from "../shared/research-team";
 import { LiveSettingsSchema } from "../shared/research-rpc";
 
 export const RuntimeSchema = z.object({
@@ -42,6 +42,16 @@ export const activeLaunch = (member: Member, runtime: BackupState): Member["laun
 /** The team with every member's active launch. Never write it to the definition. */
 export const withActiveLaunches = <T extends { members: Member[] }>(team: T, runtime: BackupState): T =>
   ({ ...team, members: team.members.map(member => ({ ...member, launchSnapshot: activeLaunch(member, runtime) })) });
+/**
+ * For Shadow: the kernel knows only the saved launches. So it cannot judge messages to these members, nor the slots of these providers,
+ * and a stage that depends on them says `member_on_backup` instead of a match or a difference.
+ */
+export function backupsInUse({ members }: Pick<ResearchTeam, "members">, runtime: BackupState) {
+  const moved = members.filter(member => onBackup(member, runtime));
+  return { members: new Set(moved.map(({ id }) => id)),
+    providers: new Set(moved.flatMap(({ launchSnapshot, backup }) => [launchSnapshot.provider, backup!.launch.provider])) };
+}
+export const ON_BACKUP = "member_on_backup";
 export async function readResearchRuntime(root: string, teamId: string) {
   const file = await existingRuntimeFile(root, teamId);
   return file ? readResearchRuntimeFile(root, file) : null;

@@ -50,13 +50,14 @@ it.skipIf(process.platform !== "linux")("records the real drain's cap partition 
       message: { seq, deliveryId: `teammsg:team:${seq}:00000000`, threadId: "thread", fromMemberId: "sender", toMemberId: member,
         fromAgentId: "sender-session", toAgentId: `${member}-session`, summary: "Fixture", body: "Fixture", timestamp: now },
     });
-    async function runPass(items: QueueItem[], target: NonNullable<QueueSession["state"]>, peer: NonNullable<QueueSession["state"]>, cap: number) {
+    async function runPass(items: QueueItem[], target: NonNullable<QueueSession["state"]>, peer: NonNullable<QueueSession["state"]>, cap: number,
+      onBackup?: { members: Set<string>; providers: Set<string> }) {
       const start = wire.length;
       const send = vi.fn(async () => {});
       await drainMessageOutbox({ items, save: async () => {} }, { perProvider: { test: cap } }, {
         sessions: new Map([["target-session", makeSession("target", target)], ["peer-session", makeSession("peer", peer)]]),
         capture: operation => queue.attempt(row, operation), occupancy: data => queue.fact(row, "occupancy", data),
-        authorized: async () => true, send, settled: async () => undefined,
+        authorized: async () => true, send, settled: async () => undefined, onBackup,
       }, () => now);
       const last = items.at(-1)!;
       const finalStage = last.status === "delivered" ? "outcome" : "drain";
@@ -112,6 +113,15 @@ it.skipIf(process.platform !== "linux")("records the real drain's cap partition 
     expect(second).toMatchObject({ native: { outcome: "allow" }, data: { position: 1, prior_state: "queued", running: 1, reserved: 0, cap: 1 } });
     expect(second?.data).not.toHaveProperty("unavailable");
     expect(bypass.send).toHaveBeenCalledExactlyOnceWith(running);
+
+    // The kernel knows only the saved launch, so the report has to name the cause instead of a match.
+    for (const [seq, onBackup, named] of [[11, { members: new Set(["target"]), providers: new Set(["other"]) }, true],
+      [12, { members: new Set(["peer"]), providers: new Set(["test", "other"]) }, true], [13, { members: new Set(["peer"]), providers: new Set(["other"]) }, false]] as const) {
+      const { captured, send } = await runPass([itemFor(seq)], "idle", "idle", 1, onBackup);
+      const data = captured.find(frame => frame.stage === "drain")!.data as Record<string, unknown>;
+      expect(data.unavailable).toEqual(named ? ["member_on_backup"] : undefined);
+      expect(send).toHaveBeenCalledOnce();
+    }
   } finally {
     await queue.close();
     kernel.close();

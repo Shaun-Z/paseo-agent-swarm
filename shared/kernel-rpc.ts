@@ -26,7 +26,7 @@ export const switchRefusals = [
   "kernel_unavailable", "unsupported_version", "node_mismatch",
   "enrolment_missing", "fence_untrusted", "kernel_home_changed", "transition_in_progress", "authority_changed", "pending_effect", "stop_unfinished",
   "placement_unverified", "placement_changed", "placement_claimed", "native_unverified",
-  "member_without_session", "member_without_parent", "spawn_unfinished", "too_many_members", "update_pending", "settings_changed",
+  "member_without_session", "member_on_backup", "member_without_parent", "spawn_unfinished", "too_many_members", "update_pending", "settings_changed",
   "spawn_policy_limit", "spawn_policy_outdated", "definition_changed",
   "message_numbers_unreadable", "message_numbers_exhausted",
   "baseline_missing", "comparison_missing", "comparison_unconfirmed", "comparison_differs", "comparison_incomplete",

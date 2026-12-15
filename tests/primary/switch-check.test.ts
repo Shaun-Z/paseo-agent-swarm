@@ -15,14 +15,15 @@ import { behaviourDifferences, type SwitchReason } from "../../shared/kernel-rpc
 import { StopClicks } from "../../server/primary/stop-click";
 import { memberTurns, recordTurn, releaseMember } from "../../server/member-outage";
 import { checkDigest } from "../../server/primary/panel";
+import { openMoves } from "../../server/member-moves";
 import { openMessageOutbox } from "../../server/provider-queue";
 import { saveConfirmation, type Confirmation } from "../../server/shadow/confirmation";
 import { ControlStore, type Enrolment } from "../../server/shadow/control-store";
 import { shadowPaths } from "../../server/shadow/paths";
 import { projectSpawnPolicy } from "../../server/shadow/policy";
-import { MEMBER_LABEL, ResearchTeamSchema, TEAM_LABEL } from "../../shared/research-team";
+import { MEMBER_LABEL, ResearchTeamSchema, TEAM_LABEL, type ResearchTeam } from "../../shared/research-team";
 import { GENERATED_LABEL } from "../../server/generated-layer";
-import { parseTeamConfig } from "../../server/team-config";
+import { parseTeamConfig, serializeTeamConfig } from "../../server/team-config";
 import { nativeMessaging } from "./native-fixture";
 
 /** Generated members that the approval records name. Their parents cannot be verified. */
@@ -58,6 +59,7 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 });
 
+const other = { provider: "other", model: "alternative" };
 /** A Swarm that could switch now: applied, enrolled, with a confirmed window and a kernel that agrees. */
 async function ready() {
   const x = await nativeMessaging();
@@ -132,6 +134,19 @@ async function ready() {
     await editRuntime(saved => { saved.members.push(...members.map(({ id }) => ({ id, agentId: `agent-${id}`, fingerprint: "f" }))); });
     for (const { id } of members) x.f.addAgent({ id: `agent-${id}`, workspaceId: "wks" });
   };
+  /** Change coder-b in the saved definition. The kernel's policy follows, as after a new baseline. */
+  const redefine = async (change: (member: ResearchTeam["members"][number]) => void) => {
+    const team = ResearchTeamSchema.parse(parseTeamConfig(x.row.definition, text)) as ResearchTeam;
+    change(team.members.find(member => member.id === "coder-b")!);
+    const next = serializeTeamConfig(x.row.definition, team);
+    await writeFile(definition, next);
+    kernel.digest = contentDigest(next);
+  };
+  /** coder-b runs `other`, and its runtime row says that this is its backup. */
+  const onBackup = () => {
+    Object.assign(x.agent("coder-b"), other);
+    return editRuntime(saved => { saved.members.find(member => member.id === "coder-b")!.onBackup = { since: "2026-12-14T02:00:00.000Z" }; });
+  };
   const spawn = (status: "applying" | "failed" | "approved") => {
     generated.spawns = [{ status, memberId: "helper", agentId: "agent-helper" }];
     x.f.addAgent({ id: "agent-helper", workspaceId: "wks",
@@ -147,7 +162,7 @@ async function ready() {
   const check = () => runtime["runCheck"]("wks", paseo);
   const reasons = async () => (await check()).reasons;
   const start = (digest: string) => runtime.start({ to: "kernel", workspaceId: "wks", digest, confirmed: [...behaviourDifferences], endBackgroundWork: true }, paseo);
-  return { ...x, enrolmentKey: row.key, home, paths, values, storage, kernel, ports, runtime, fence, makeFence, edit, editRuntime, generate, spawn, definition, text, check, reasons, start, confirm, savedRow };
+  return { ...x, enrolmentKey: row.key, home, paths, values, storage, kernel, ports, runtime, fence, makeFence, edit, editRuntime, redefine, onBackup, generate, spawn, definition, text, check, reasons, start, confirm, savedRow };
 }
 type Fixture = Awaited<ReturnType<typeof ready>>;
 
@@ -198,6 +213,17 @@ const cases: [string, (x: Fixture) => unknown, object[]][] = [
   ["an unreadable runtime binding", x => x.editRuntime(saved => { saved.workspaceId = 5 as never; }), [{ reason: "placement_unverified" }]],
   ["an archived session", x => { x.agent("coder-a").archivedAt = "now"; }, [{ reason: "member_without_session", members: ["coder-a"] }]],
   ["an update that waits", x => x.editRuntime(saved => { saved.members[0]!.reloadPending = true; }), [{ reason: "update_pending", members: ["lead"] }]],
+  // Its session differs from the saved launch, but the text has to name the cause and nothing else.
+  ["a member on its backup", async x => { await x.redefine(member => { member.backup = { launch: other }; }); await x.onBackup(); },
+    [{ reason: "member_on_backup", members: ["coder-b"] }]],
+  // Load can remove the backup without Apply. Nothing can be switched back then, so the reason is the one that names Apply.
+  ["a session on a backup that the definition no longer has", x => x.onBackup(), [{ reason: "settings_changed", members: ["coder-b"] }]],
+  ["a member whose move has not finished", async x => {
+    const book = await openMoves({ root: x.f.root, projectId: "prj_1", workspaceId: "wks", teamId: x.team.id });
+    book.open.push({ id: randomUUID(), memberId: "coder-a", to: "backup", at: 1, from: { agentId: x.agent("coder-a").id, provider: "test", lastInput: 0 },
+      session: randomUUID(), launch: { provider: "other", model: "m" } as never, fingerprint: "f", handoff: "h", queued: [] });
+    await book.save();
+  }, [{ reason: "member_on_backup", members: ["coder-a"] }]],
   ["a model changed by hand", x => { x.agent("coder-b").model = "alternative"; }, [{ reason: "settings_changed", members: ["coder-b"] }]],
   ["a generated member without its parent", x => x.generate([{ id: "helper", depth: 1 }]), [{ reason: "member_without_parent", members: ["helper"] }]],
   ["a spawn that stopped halfway", x => x.spawn("applying"), [{ reason: "spawn_unfinished", members: ["helper"] }]],
@@ -227,6 +253,13 @@ it.each(cases)("names one reason for %s", async (_label, prepare, expected) => {
   const { digest } = await x.runtime.check("wks", x.f.ctx.paseo), files = await readdir(x.paths.control);
   expect(await x.start(digest)).toEqual({ state: "refused", reason: (expected[0] as SwitchReason).reason });
   expect(await readdir(x.paths.control)).toEqual(files);
+});
+
+it("does not count a backup that became the saved launch", async () => {
+  const x = await ready();
+  await x.onBackup();
+  await x.redefine(member => { member.launchSnapshot = { ...member.launchSnapshot, ...other }; });
+  expect(await x.reasons()).toEqual([]);
 });
 
 it("draws the panel of a Swarm that could switch without asking the kernel", async () => {

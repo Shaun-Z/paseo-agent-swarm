@@ -17,6 +17,7 @@ import { teamFeedFile } from "../shared/team-storage";
 import { allPages } from "./pagination";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { exclusive, readResearchRuntime, researchContext, withProjectWriteLock } from "./research-team";
+import { backupsInUse, ON_BACKUP } from "./team-runtime";
 import { projectOf, projectTeamWorkspaces, resolveProjectTeam, teamFileErrors } from "./team-directory";
 import { resolveTeamStorageRoot } from "./swarm-paths";
 import { outageView } from "../shared/member-outage";
@@ -417,6 +418,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
           recipient_occupancy: targetAgent.attentionReason === "permission" ? "awaiting_permission" :
             targetAgent.status === "running" ? "running" : targetAgent.status === "initializing" ? "initializing" : "idle",
           sender_binding: "unchecked", recipient_binding: "unchecked", label_routing: false,
+          ...(backupsInUse(own.team, await readResearchRuntime(root, params.teamId).catch(() => null)).members.has(input.toMemberId) && { unavailable: [ON_BACKUP] }),
         };
         let bindingNotice = "";
         let queued = capped;
@@ -777,6 +779,7 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
   }
   await drainMessageOutbox(outbox, own.team.concurrency, {
     ...nativeDelivery(scope, paseo, effective, () => assertNativeOwned(paseo, scope), capture),
+    ...(capture && { onBackup: backupsInUse(own.team, await readResearchRuntime(scope.root, scope.teamId).catch(() => null)) }),
     out: gate?.out, claiming: gate?.claiming, sessions,
     // During a move, the sessions in these messages are about to change. "Continue" comes first.
     held: (item, recipient) => !!moves?.open.some(move => move.memberId === item.message.toMemberId || (!move.moved && move.memberId === item.message.fromMemberId)) ||
@@ -1070,9 +1073,10 @@ export async function teamConcurrencyStatus(scope: QueueScope, paseo: Api, effec
     for (const [agentRef, session] of sessions) observer.fact(scope, "occupancy", { member_id: session.memberId,
       agent_ref: agentRef, state: session.state, reserved: reserved.has(agentRef) });
     const caps = effective.team.concurrency?.perProvider;
+    const onBackup = backupsInUse(effective.team, await readResearchRuntime(scope.root, scope.teamId).catch(() => null)).members.size > 0;
     observe("outcome", "allow", { source: "available", providers: providers.length,
       project_ref: scope.projectId, workspace_ref: scope.workspaceId, placement: "matched",
-      ...(providers.length <= 32 ? { provider_counts: providers.map(row => ({ ...row, ...(caps && Object.hasOwn(caps, row.provider) && { cap: caps[row.provider] }) })) }
+      ...(onBackup ? { unavailable: [ON_BACKUP, "provider_counts"] } : providers.length <= 32 ? { provider_counts: providers.map(row => ({ ...row, ...(caps && Object.hasOwn(caps, row.provider) && { cap: caps[row.provider] }) })) }
         : { unavailable: ["provider_counts"] }) });
   }
   return { available: hooksAvailable, providers };

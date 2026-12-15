@@ -5,6 +5,7 @@ import type { ConcurrencyPolicy } from "../shared/concurrency-policy";
 import { StructuredFeedMessageSchema } from "../shared/team-feed";
 import { messageOutboxStore } from "./generated-layer";
 import { projectFileInfo, writeProjectFile } from "./project-files";
+import { ON_BACKUP, type backupsInUse } from "./team-runtime";
 import type { ObservationData, Outcome, Stage } from "./shadow/observer";
 
 type QueueObservation = (operation: "drain" | "expiry") => ((stage: Stage, outcome: Outcome, data: ObservationData) => void) | undefined;
@@ -169,6 +170,8 @@ type Delivery = {
   out?(item: QueueItem): boolean;
   /** The message may not go out now: the recipient cannot work, or another message tests whether it can. */
   held?(item: QueueItem, recipient: QueueSession): boolean;
+  /** Only for Shadow. */
+  onBackup?: ReturnType<typeof backupsInUse>;
   /** Runs before the message is claimed and sent. */
   claiming?(item: QueueItem): Promise<void>;
 };
@@ -215,7 +218,9 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
     const observe = startObservation(delivery.capture, "drain");
     let authorized: boolean | undefined;
     const lineage = observe && { delivery_ref: item.message.deliveryId, native_alias: item.message.seq };
-    const decision = observe && harmless((outcome: Outcome, claimed: boolean, block: string, unavailable: string[] = []) => {
+    const decision = observe && harmless((outcome: Outcome, claimed: boolean, block: string, missing: string[] = []) => {
+      // The kernel knows only the saved launch, so it would judge another provider's slots.
+      const unavailable = [...missing, ...(delivery.onBackup?.members.has(item.message.toMemberId) || delivery.onBackup?.providers.has(item.provider) ? [ON_BACKUP] : [])];
       const occupied = reserved.get(item.provider);
       let running = 0;
       for (const agentId of occupied ?? []) if (sessions.get(agentId)?.occupied && sessions.get(agentId)?.provider === item.provider) running++;

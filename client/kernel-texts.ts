@@ -27,7 +27,7 @@ const texts: Record<string, ReasonText> = {
   invalid_handback: "file_damaged", queue_unreadable: "file_damaged", delivery_unreadable: "file_damaged", kernel_stop_unreadable: "file_damaged",
 };
 /** These name members, limits or operations. Without a list, only a new check can fill them in. */
-const named = new Set<string>(["member_without_session", "member_without_parent", "spawn_unfinished", "too_many_members", "settings_changed",
+const named = new Set<string>(["member_without_session", "member_on_backup", "member_without_parent", "spawn_unfinished", "too_many_members", "settings_changed",
   "spawn_policy_limit", "comparison_differs", "comparison_incomplete"] satisfies ReasonText[]);
 
 /** A size as disks are sold, with at most one decimal. */

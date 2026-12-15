@@ -6,7 +6,9 @@ import { effectiveGenerated, generatedApprovalState } from "../generated-layer";
 import { generatedAgentsByReceipt } from "../generated-members";
 import { KernelClientError, type KernelV03Connection, type KernelV03Result } from "../kernel-client";
 import { isWaiting, openMessageOutbox } from "../provider-queue";
+import { openMoves } from "../member-moves";
 import { openOutages } from "../member-outage";
+import { backupsInUse } from "../team-runtime";
 import { readResearchRuntime, researchContext } from "../research-team";
 import { sessionsWithBackgroundWork } from "../session-sync";
 import { readConfirmation } from "../shadow/confirmation";
@@ -40,7 +42,7 @@ const known = (reason: unknown): reason is SwitchRefusal => switchRefusals.inclu
  */
 export const repeatedBy = {
   placement_unverified: "review", placement_changed: "review", placement_claimed: "review", native_unverified: "review",
-  member_without_session: "review", member_without_parent: "review", spawn_unfinished: "review", too_many_members: "review", update_pending: "review",
+  member_without_session: "review", member_on_backup: "review", member_without_parent: "review", spawn_unfinished: "review", too_many_members: "review", update_pending: "review",
   settings_changed: "review", spawn_policy_limit: "review", message_numbers_unreadable: "review", message_numbers_exhausted: "review",
   baseline_missing: "review", comparison_missing: "review", comparison_unconfirmed: "review", comparison_differs: "review",
   comparison_incomplete: "review",
@@ -112,6 +114,18 @@ async function generatedMembers(paseo: Api, { projectId, workspaceId, definition
     sessions: await sessionsWithBackgroundWork(paseo, runtime?.members ?? []) };
 }
 
+/**
+ * Members that the user can switch back. If Load or an edit has removed the backup from the definition, there is nothing to switch back
+ * to: then the comparison with the saved launch decides, and its text names Apply.
+ */
+async function membersOnBackup(paseo: Api, { projectId, workspaceId, teamId, definition }: Readonly<Enrolment>) {
+  const project = await projectOf(paseo, { projectId }), root = await realpath(project.root);
+  const { own } = await researchContext({ workspaceId }, paseo, { ...project, root });
+  if (!own || own.file !== definition) throw new Error("The saved Swarm does not match its enrolment.");
+  const { open } = await openMoves({ root, projectId, workspaceId, teamId });
+  return [...new Set([...backupsInUse(own.team, await readResearchRuntime(root, teamId)).members, ...open.map(({ memberId }) => memberId)])];
+}
+
 /** Everything that this host can tell without the kernel. Reads only, and takes no lock, so the answer can be out of date. */
 export async function checkNativeSide(reasons: SwitchReasons, paseo: Api, index: Readonly<ControlIndex>, row: Readonly<Enrolment>,
   { native, placement }: Pick<EnrolmentPorts, "native" | "placement">, paths: ShadowPaths): Promise<SwitchDetails> {
@@ -120,11 +134,14 @@ export async function checkNativeSide(reasons: SwitchReasons, paseo: Api, index:
   }, "placement_unverified");
   // In another Workspace, every member would look wrong. The placement is the one reason to repair.
   if (placed) await reasons.run(async () => {
+    // The kernel would take over the saved launch, but the session runs the backup. An open move counts too.
+    const moved = await membersOnBackup(paseo, row);
+    if (moved.length) reasons.add("member_on_backup", { members: moved });
     const members = await native.read(row);
     for (const [reason, found] of [
       ["update_pending", members.filter(member => member.pending)],
       ["member_without_session", members.filter(member => member.unbound)],
-      ["settings_changed", members.filter(member => !member.unbound && !member.pending && !member.matches)],
+      ["settings_changed", members.filter(member => !member.unbound && !member.pending && !member.matches && !moved.includes(member.memberId))],
     ] as const) if (found.length) reasons.add(reason, { members: found.map(member => member.memberId) });
   }, "native_unverified");
   let shown: Awaited<ReturnType<typeof generatedMembers>> | undefined;
