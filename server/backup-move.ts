@@ -214,7 +214,8 @@ function commitMove(scope: QueueScope, paseo: Api, definition: string, move: Mem
     if (bound?.entry.agentId !== move.from.agentId) return "changed";
     const { file, runtime, entry } = bound;
     const next: RuntimeMember = { id: entry.id, agentId: move.session, fingerprint: move.fingerprint, appliedLaunch: move.launch,
-      ...(move.to === "backup" && { onBackup: { since: new Date().toISOString() } }) };
+      ...(move.to === "backup" && { onBackup: { since: new Date().toISOString() } }),
+      ...(entry.appliedBackup && { appliedBackup: entry.appliedBackup }) };
     runtime.members = runtime.members.map(member => member === entry ? next : member);
     await atomic(join(scope.root, file), JSON.stringify(runtime, null, 2) + "\n");
     await moveMessages(scope, move);

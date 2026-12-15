@@ -35,9 +35,11 @@ function Small({ label, value, onChange, colors: c, placeholder }: { label: stri
 }
 
 /** The member's backup launch and when the plugin may switch to it (REQ-1e). Nothing switches in this version yet. */
-export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onChange, disabled }: {
+export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onChange, disabled, notApplied }: {
   value: DraftMemberBackup | undefined; primary: Launch; cwd: string; colors: Colors; issues: readonly BackupIssue[];
   onChange(next: DraftMemberBackup | undefined): void; disabled?: boolean;
+  /** The saved conditions do nothing yet. */
+  notApplied?: boolean;
 }) {
   const { t } = useTranslation(messages), paseo = usePaseo(), readQuota = useRpc(researchBackupQuotaRpc);
   // The same query as the launch editor's, so the catalog is fetched once.
@@ -89,6 +91,7 @@ export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onC
     <Choice label={t("backup.automatic")} checked={!!when} disabled={disabled} colors={c}
       change={() => setWhen(when ? undefined : { failure: { ...BACKUP_DEFAULT_FAILURE } })} />
     {!when && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.noAutomatic")}</Text>}
+    {when && notApplied && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("backup.notApplied")}</Text>}
     {when && <View style={{ gap: 8, paddingLeft: 12 }}>
       {BACKUP_FAILURE_KEYS.map(key => {
         const text = when.failure?.[key];

@@ -44,6 +44,8 @@ export const MemberStateSchema = z.object({
   onBackup: z.object({ since: z.iso.datetime(), reason: OutageReasonSchema.optional(), retryAfterMs: z.number().optional() }).optional(),
   /** A move has started and "continue" has not been sent yet. */
   moving: z.enum(["backup", "primary"]).optional(),
+  /** The definition has conditions for an automatic switch that the user has not applied. They do nothing. */
+  conditionsNotApplied: z.literal(true).optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(ModelGuideViewSchema),

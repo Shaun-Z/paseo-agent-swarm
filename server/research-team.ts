@@ -1,5 +1,5 @@
 import { teamForWorkspaceTitle } from "./team-workspaces";
-import { activeLaunch, onBackup, readResearchRuntime, readResearchRuntimeFile, withActiveLaunches } from "./team-runtime";
+import { activeLaunch, conditionsApplied, onBackup, readResearchRuntime, readResearchRuntimeFile, withActiveLaunches } from "./team-runtime";
 export { readResearchRuntime, readResearchRuntimeFile } from "./team-runtime";
 import { clearStoredCreateDraft } from "./create-draft-store";
 import { writeDraftPrompts } from "./draft-prompt-writes";
@@ -330,6 +330,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
         ...(backup ? { onBackup: { since: backup.since, ...(away && { reason: away.reason,
           ...(away.readyAt !== undefined && { retryAfterMs: Math.max(0, away.readyAt - Date.now()) }) }) } } : {}),
         ...(moving ? { moving } : {}),
+        ...(member.backup?.when && !conditionsApplied(member, runtime) ? { conditionsNotApplied: true as const } : {}),
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(activeLaunch(member, runtime), agent),
         error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}),
         ...(liveUpdate ? { liveUpdate } : {}),
@@ -345,7 +346,9 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
 }
 /** Apply using a context read under the caller's Project write lock. */
 export type AppliedPlacement = { member_id: string; agent_ref: string; provider: string; live: boolean };
-export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean;
+export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string;
+  /** The user has confirmed this definition. Reset, a restore and a spawn only use it, so they never put conditions into force. */
+  consent?: boolean; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean;
   observePlacement?: (members: AppliedPlacement[]) => void; observeDefinition?: (digest: string, previousDigest?: string) => void;
   /** Prompt text to compile with in place of the files on disk, keyed by definition path. */
   promptOverrides?: ReadonlyMap<string, Buffer>;
@@ -424,7 +427,11 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   // From here on every launch is the active one, so an Apply leaves a member on its backup. `spec` is what gets saved.
   team = withActiveLaunches(team, previous);
   let prompts = await compiled(root, team, file, sources, generated);
-  const backupState = (member: ResearchTeam["members"][number]) => { const state = onBackup(member, previous); return state ? { onBackup: state } : {}; };
+  const backupState = (member: ResearchTeam["members"][number]) => {
+    const state = onBackup(member, previous);
+    const applied = options.consent ? member.backup : previous?.members.find(entry => entry.id === member.id)?.appliedBackup;
+    return { ...(state && { onBackup: state }), ...(applied && { appliedBackup: applied }) };
+  };
   const staleSessions = new Set<string>();
   if (leadWorkspace) {
     const candidateWorkspaceId = leadWorkspace.id;
@@ -480,7 +487,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   const env = await ensureTeamStorage(project.root, team.id);
   const boundEntry = (member: ResearchTeam["members"][number], agent: { id: string; labels: Record<string, string> }): RuntimeMember => {
     // Its backup state comes from the definition being applied: a saved record outlives a backup that this Apply removes.
-    const { onBackup: _saved, ...entry } = previous?.members.find(entry => entry.id === member.id && entry.agentId === agent.id) ??
+    const { onBackup: _saved, appliedBackup: _applied, ...entry } = previous?.members.find(entry => entry.id === member.id && entry.agentId === agent.id) ??
       { id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" } as RuntimeMember;
     return { ...entry, ...backupState(member) };
   };
@@ -659,7 +666,9 @@ export async function applyResearch({ team: input, bindings, storageOriginId, pr
       const file = teamFileFor(validated, [], context.listing.names);
       await writeDraftPrompts(project.root, validated, promptWrites, [file, runtimeFile(team.id), ...context.listing.teams.map(entry => entry.file)]);
     }
-    const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin, seedModelGuide: true,
+    const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin,
+      // The operator confirms the saved file for the kernel. That dialog shows no conditions, so it does not put them into force.
+      consent: !approval, seedModelGuide: true,
       archiveStaleSessions: true, observePlacement: approval?.observePlacement, observeDefinition: approval?.observeDefinition });
     if (!approval && context.workspace) {
       const scope = { projectId: project.id, workspaceId: context.workspace.id, teamId: spec.id };

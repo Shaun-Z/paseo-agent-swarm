@@ -53,6 +53,17 @@ describe("backup launch editor (REQ-1e)", () => {
     expect(screen.getByText(translate("backup.noReading"))).toBeTruthy();
   });
 
+  it("says that conditions do nothing until they are applied, and nothing without conditions", async () => {
+    setup();
+    const editor = (value: DraftMemberBackup) => <MemberBackupEditor value={value} primary={primary} cwd="/project" colors={colors as never} issues={[]} onChange={() => {}} notApplied />;
+    const view = renderClient(editor(newDraftBackup()));
+    expect(await screen.findByText(translate("backup.notApplied"))).toBeTruthy();
+    view.unmount();
+    renderClient(editor({ launch: { provider: "other", model: "m" } }));
+    expect(await screen.findByText(translate("backup.noAutomatic"))).toBeTruthy();
+    expect(screen.queryByText(translate("backup.notApplied"))).toBeNull();
+  });
+
   it("warns when the backup's mode runs unattended and the primary's does not", async () => {
     setup();
     renderClient(<Harness seen={[]} initial={{ launch: { provider: "other", model: "m", modeId: "full" } }} />);

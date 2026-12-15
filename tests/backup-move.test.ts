@@ -2,6 +2,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { parse, stringify } from "yaml";
 import { lookAtMoves, moveMember, registerMoves, resumeMoves } from "../server/backup-move";
 import { hostFiles } from "../server/generated-layer";
 import { openMoves } from "../server/member-moves";
@@ -296,6 +297,26 @@ it("asks first if the backup's account is out or low, and goes on only with the 
   const v = await setup();
   v.usage.value = reading(11);
   expect(await v.move()).toMatchObject({ status: "moved" });
+});
+
+it("keeps the record of the applied backup through a move and the return", async () => {
+  const t = await setup();
+  expect((await t.bound()).appliedBackup).toEqual(backup);
+  await t.move();
+  expect(await t.bound()).toMatchObject({ onBackup: {}, appliedBackup: backup });
+  await t.move("primary");
+  expect((await t.bound()).appliedBackup).toEqual(backup);
+  // Also if the file has other conditions by then: the move does not confirm them.
+  const path = join(t.f.root, (await readResearch({ workspaceId: "wks" }, t.f.ctx)).file!), text = await readFile(path, "utf8");
+  const changed = parse(text) as { members: Array<{ id: string; backup?: object }> };
+  const member = changed.members.find(member => member.id === "coder-a")!;
+  member.backup = { ...member.backup, when: { failure: { usageLimitOver: "1m" } } };
+  await writeFile(path, stringify(changed));
+  for (const to of ["backup", "primary"] as const) {
+    expect(await t.move(to)).toMatchObject({ status: "moved" });
+    expect((await t.bound()).appliedBackup).toEqual(backup);
+    expect((await readResearch({ workspaceId: "wks" }, t.f.ctx)).members.find(member => member.id === "coder-a")).toMatchObject({ conditionsNotApplied: true });
+  }
 });
 
 it("starts only one move for two clicks at the same time", async () => {

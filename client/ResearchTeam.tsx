@@ -786,7 +786,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       {data.profiles.some(profile => profile.id === member.profileBinding && canonical(launchFromProfile(profile)) !== canonical(member.launchSnapshot)) && <Text style={{ color: c.accent, fontSize: 11 }}>{t("research.launch.customized")}</Text>}
       <MemberLaunchEditor key={member.rowKey} value={member.launchSnapshot} cwd={data.project.root} colors={c}
         description={t("research.launch.sessionHint")} onChange={launchSnapshot => changeDraft(current => updateEditorMember(current, member.rowKey, { launchSnapshot }))} />
-      <MemberBackupEditor value={member.backup} primary={member.launchSnapshot} cwd={data.project.root} colors={c} disabled={busy}
+      <MemberBackupEditor value={member.backup} primary={member.launchSnapshot} cwd={data.project.root} colors={c} disabled={busy} notApplied={memberState?.conditionsNotApplied}
         issues={parsed.error?.issues.flatMap(issue => issue.path[0] === "members" && issue.path[1] === memberIndex && issue.path[2] === "backup"
           ? [{ path: issue.path.slice(3), params: "params" in issue ? issue.params as Record<string, unknown> | undefined : undefined }] : []) ?? []}
         onChange={backup => changeDraft(current => updateEditorMember(current, member.rowKey, { backup }))} />

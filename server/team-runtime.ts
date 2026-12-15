@@ -2,7 +2,7 @@ import { readFile } from "./guarded-files";
 import { join } from "node:path";
 import { z } from "zod";
 import { existingRuntimeFile } from "./swarm-paths";
-import { LaunchSchema, type Member, type ResearchTeam } from "../shared/research-team";
+import { canonical, LaunchSchema, MemberBackupSchema, type Member, type ResearchTeam } from "../shared/research-team";
 import { LiveSettingsSchema } from "../shared/research-rpc";
 
 export const RuntimeSchema = z.object({
@@ -26,7 +26,9 @@ function RuntimeMemberSchema() {
     appliedLaunch: LaunchSchema.optional().catch(undefined), pendingSettings: LiveSettingsSchema.optional().catch(undefined),
     /** The member works on its backup launch since this time (REQ-1e). Damaged, it makes the runtime unreadable, so the
      * panel shows an error instead of the wrong launch; the next Apply rebuilds the runtime on the saved launch. */
-    onBackup: z.object({ since: z.iso.datetime() }).optional() });
+    onBackup: z.object({ since: z.iso.datetime() }).optional(),
+    /** The backup with its conditions as the user last applied it. Damaged or absent, no condition acts until the next Apply. */
+    appliedBackup: MemberBackupSchema.optional().catch(undefined) });
 }
 export type RuntimeMember = z.infer<ReturnType<typeof RuntimeMemberSchema>>;
 type BackupState = { members: readonly Pick<RuntimeMember, "id" | "onBackup">[] } | null | undefined;
@@ -42,6 +44,15 @@ export const activeLaunch = (member: Member, runtime: BackupState): Member["laun
 /** The team with every member's active launch. Never write it to the definition. */
 export const withActiveLaunches = <T extends { members: Member[] }>(team: T, runtime: BackupState): T =>
   ({ ...team, members: team.members.map(member => ({ ...member, launchSnapshot: activeLaunch(member, runtime) })) });
+/**
+ * Whether the conditions in the definition are those that the user applied. Load, Git import and a hand edit change the file without
+ * asking, and an automatic switch spends quota and shows the conversation to another provider. Everything that shows or uses the
+ * conditions asks here.
+ */
+export const conditionsApplied = (member: Member, runtime: { members: readonly Pick<RuntimeMember, "id" | "appliedBackup">[] } | null | undefined) => {
+  const applied = runtime?.members.find(entry => entry.id === member.id)?.appliedBackup;
+  return !!member.backup?.when && !!applied && canonical(applied) === canonical(member.backup);
+};
 /**
  * For Shadow: the kernel knows only the saved launches. So it cannot judge messages to these members, nor the slots of these providers,
  * and a stage that depends on them says `member_on_backup` instead of a match or a difference.

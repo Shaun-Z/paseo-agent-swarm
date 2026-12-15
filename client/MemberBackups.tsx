@@ -48,6 +48,7 @@ export function BackupControl({ workspaceId, member, name, state, kernel, colors
           : <Text style={small}>{t("backup.available", { launch: launchName(member.backup.launch) })}</Text>}
         {primary && <Text style={small}>{primary}</Text>}
         {moving && <Text style={small}>{t("backup.moving")}</Text>}
+        {state.conditionsNotApplied && <Text style={{ color: colors.statusWarning, fontSize: 12 }}>{t("backup.notApplied")}</Text>}
         {kernel && <Text style={small}>{t("backup.refusal.kernel")}</Text>}
       </View>
       {!kernel && !moving && agentId && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>

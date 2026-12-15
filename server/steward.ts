@@ -492,7 +492,7 @@ export async function approveStewardChange({ workspaceId, revision }: RpcInput<t
       }
     };
     let result: Awaited<ReturnType<typeof applyResearchUnlocked>>;
-    try { result = await applyResearchUnlocked(context, team, {}, paseo, { archiveStaleSessions: true, promptOverrides: overrides, beforeWrite: writePrompts }); }
+    try { result = await applyResearchUnlocked(context, team, {}, paseo, { consent: true, archiveStaleSessions: true, promptOverrides: overrides, beforeWrite: writePrompts }); }
     catch (error) {
       // Last resort for a failure after the prompts were written but before the definition was: put back each
       // prompt that still holds the proposed text. Once the definition changed, sessions follow it and stay.

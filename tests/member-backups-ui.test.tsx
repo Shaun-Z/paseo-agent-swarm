@@ -103,3 +103,8 @@ it("puts both moves into the Feed, from the member itself", async () => {
     ["coder-a", translate("backup.returned", { member: "coder-a" })],
   ]));
 });
+
+it("says that conditions do nothing until they are applied", () => {
+  show("a", { outage: out, conditionsNotApplied: true });
+  expect(text()).toContain(en.backup.notApplied);
+});

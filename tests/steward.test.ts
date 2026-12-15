@@ -266,6 +266,8 @@ describe("Steward proposals with a backup launch (REQ-1e)", () => {
     await approveStewardChange({ workspaceId: "wks", revision: review.change!.revision }, fixture.ctx);
     const saved = parse(await readFile(file, "utf8")) as { members: Array<{ id: string; backup?: unknown }> };
     expect(saved.members.find(member => member.id === "lead")!.backup).toEqual(backup);
+    // The review showed the conditions, so the approval puts them into force.
+    expect((await readResearch({ workspaceId: "wks" }, fixture.ctx)).members.find(member => member.id === "lead")).not.toHaveProperty("conditionsNotApplied");
     // The backup is outside the fingerprint: no session is created or reloaded.
     expect(fixture.creates.length).toBe(creates);
     expect(fixture.reloads.length).toBe(reloads);
