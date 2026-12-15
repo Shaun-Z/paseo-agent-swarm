@@ -2,20 +2,26 @@ import { useCreateDraftList } from "./CreateDraftBadge";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import { SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Switch, Text, View } from "react-native";
-import { withAlpha } from "../shared/color";
+import { useEffect, useMemo, useState } from "react";
+import { ActivityIndicator, Text, View } from "react-native";
 import { researchCreateDraftDiscardRpc } from "../shared/create-draft";
 import { activityCounts, filterForest, forestActivityCounts, type ActivityFilter, type AgentForest, type AgentNode } from "../shared/agent-tree";
+import { DASHBOARD_DENSITIES } from "../shared/dashboard-density";
 import { messages } from "./i18n";
 import { teamDeletePreviewRpc, teamDeleteRpc, teamProjectsRpc, teamReconnectRpc, teamRestoreRpc } from "../shared/research-rpc";
-import { AgentDashboardView, ClosedControls, DEFAULT_STATE, DensityToggle, useDashboardData, type DashboardState } from "./AgentDashboard";
+import { AgentDashboardView, DEFAULT_STATE, useDashboardData, type DashboardState } from "./AgentDashboard";
 import { TeamEditor } from "./TeamPanel";
 import { CREATE_DRAFTS_KEY, invalidateTeamQueries, PROJECT_TEAMS_KEY } from "./team-cache";
-import { Button, styles } from "./ui";
-import { InfoTipHost, useDismissInfoTipOnScroll } from "./InfoTipHost";
+import { InfoTipHost } from "./InfoTipHost";
+import { Button, MenuButton, Segmented, Toggle } from "./kit/controls";
+import { Dialog } from "./kit/Dialog";
+import { Card, Disclosure, EmptyState, Notice, Page, Row, Section, SwitchRow } from "./kit/layout";
+import type { MenuEntry } from "./kit/Menu";
+import { shortenMiddle } from "./kit/text";
+import { KitProvider, space, type, useKit } from "./kit/theme";
+import { type ProjectEntry, SwarmCard, type SwarmEntry } from "./SwarmCard";
 
 export const SCREEN_ID = "team";
 
@@ -34,13 +40,14 @@ export function TeamSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
 }
 
 /** Browse every project's agent swarms, open an existing swarm's panel, or create a new swarm. */
-type TeamScreenProps = PluginScreenProps & { openTeamPanel?: (workspaceId: string) => void };
+type TeamScreenProps = PluginScreenProps & { openTeamPanel?: (workspaceId: string) => void; openPanel?: (panel: "agent-dashboard" | "swarm-kernel", workspaceId: string) => void };
+/** More projects than this without a swarm are folded. */
+const SHOWN_EMPTY_PROJECTS = 5;
 export function TeamScreen(props: TeamScreenProps) {
-  return <InfoTipHost><TeamScreenContent {...props} /></InfoTipHost>;
+  return <KitProvider colors={props.theme.colors} compact={props.layout.compact}><InfoTipHost><TeamScreenContent {...props} /></InfoTipHost></KitProvider>;
 }
-function TeamScreenContent({ theme, layout, navigation, openTeamPanel }: TeamScreenProps) {
-  const dismissTipOnScroll = useDismissInfoTipOnScroll();
-  const s = useMemo(() => styles(theme.colors, layout.compact), [theme, layout.compact]);
+function TeamScreenContent({ theme, layout, navigation, openTeamPanel, openPanel }: TeamScreenProps) {
+  const { colors } = useKit();
   const { t } = useTranslation(messages);
   const projects = useProjectTeams();
   const drafts = useCreateDraftList();
@@ -95,6 +102,8 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel }: TeamScr
   const readDeletePreview = useRpc(teamDeletePreviewRpc);
   const reconnect = useRpc(teamReconnectRpc);
   const restore = useRpc(teamRestoreRpc);
+  const [discarding, setDiscarding] = useState<{ projectId: string; workspaceId: string; projectName: string } | null>(null);
+  const [allEmptyShown, setAllEmptyShown] = useState(false);
   const [confirming, setConfirming] = useState<{ projectId: string; file: string } | null>(null);
   const [keepRecords, setKeepRecords] = useState(true);
   const [archiveWorkspace, setArchiveWorkspace] = useState(false);
@@ -103,7 +112,7 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel }: TeamScr
     queryFn: () => readDeletePreview(confirming!),
     enabled: confirming !== null,
   });
-  const [reconnecting, setReconnecting] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState<{ projectId: string; file: string } | null>(null);
   const invalidateTeams = () => { void invalidateTeamQueries(queryClient); };
   const deleted = useMutation({
     mutationFn: (team: { projectId: string; file: string; keepRecords: boolean; archiveWorkspace: boolean }) => remove(team),
@@ -150,9 +159,9 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel }: TeamScr
 
   if (projectId || resumeWorkspaceId) {
     return (
-      <View style={s.screen}>
-        <View style={[s.row, { padding: layout.compact ? 12 : 20, paddingBottom: 0 }]}>
-          <Button s={s} secondary label={t("screen.back")} onPress={() => { setProjectId(null); setResumeWorkspaceId(null); }} />
+      <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+        <View style={{ flexDirection: "row", padding: layout.compact ? space.md : space.xl, paddingBottom: 0 }}>
+          <Button kind="plain" icon="ArrowLeft" label={t("screen.back")} onPress={() => { setProjectId(null); setResumeWorkspaceId(null); }} />
         </View>
         <TeamEditor
           theme={theme}
@@ -165,258 +174,192 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel }: TeamScr
     );
   }
 
-  type ProjectEntry = NonNullable<typeof projects.data>[number];
-  const newTeamLink = (id: string) => (
-    <Pressable accessibilityRole="button" accessibilityLabel={t("screen.newTeam")} hitSlop={8} onPress={() => setProjectId(id)} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <Icon name="Plus" size={14} color={theme.colors.accent} />
-      <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>{t("screen.newTeam")}</Text>
-    </Pressable>
-  );
-  const projectTitleBar = (project: { name: string; root: string }, action?: ReactNode) => (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 10, backgroundColor: withAlpha(theme.colors.accent, 0.1), borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
-      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-        <Text style={[s.text, { fontSize: 15, fontWeight: "700" }]}>{project.name}</Text>
-        <Text style={[s.muted, { flex: 1, minWidth: 0, fontSize: 11 }]} numberOfLines={1}>{project.root}</Text>
-      </View>
-      {action}
-    </View>
-  );
-  const insetPanel = { width: "100%" as const, backgroundColor: theme.colors.surface2, borderRadius: 6, padding: 10, gap: 6 };
-  // Projects without a team or error leave the grid; the rest fill the columns, each into the lightest one.
-  const emptyProjects = (projects.data ?? []).filter((project) => !project.teams.length && !project.errors.length);
-  const teamColumns: ProjectEntry[][] = Array.from({ length: columns }, () => []);
-  const columnWeights = teamColumns.map(() => 0);
-  for (const project of projects.data ?? []) {
-    if (!project.teams.length && !project.errors.length) continue;
-    const lightest = columnWeights.indexOf(Math.min(...columnWeights));
-    teamColumns[lightest]!.push(project);
-    columnWeights[lightest]! += 2 + project.teams.length;
-  }
-  const renderProject = (project: ProjectEntry) => {
-    const occupiedWorkspaces = new Set(project.teams.map((team) => team.workspaceId).filter((id) => id != null));
-    const reconnectWorkspaces = project.workspaces.filter((workspace) => !occupiedWorkspaces.has(workspace.id));
-    return (
-      <View key={project.id} style={[s.card, { minWidth: 0, padding: 0, gap: 0, overflow: "hidden" }]}>
-        {projectTitleBar(project, newTeamLink(project.id))}
-        {project.bindingWarnings?.map(path => <Text key={path} style={{ color: theme.colors.statusWarning, paddingHorizontal: 12, paddingTop: 10 }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
-        {project.errors.map((error) => <Text key={error} style={[s.danger, { paddingHorizontal: 12, paddingTop: 10 }]}>{error}</Text>)}
-        {project.titleConflicts?.map((pair, index) => <Text key={index} style={{ color: theme.colors.statusWarning, paddingHorizontal: 12, paddingTop: 10 }}>{t("research.workspaceTitleConflict", pair)}</Text>)}
-        {project.teams.map((team, index) => (
-          <View key={team.file} style={{ minWidth: 0, paddingHorizontal: 12, paddingVertical: 10, gap: 6, borderTopWidth: index > 0 ? 1 : 0, borderTopColor: theme.colors.border }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: team.workspaceId ? theme.colors.accent : theme.colors.statusWarning }} />
-              <Text style={[s.text, { flex: 1, minWidth: 0, fontSize: 14, fontWeight: "700" }]}>{team.orchestratorWorkspace}</Text>
-              <Text style={s.muted}>{t("research.ui.memberCount", { count: team.members })} · {t("research.ui.roleCount", { count: team.roles })}</Text>
-            </View>
-            {team.goal ? <Text style={s.muted} numberOfLines={2}>{team.goal}</Text> : null}
-            {!team.workspaceId ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>{t("screen.workspaceMissing")}</Text> : null}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {team.workspaceId ? (
-                <Button s={s} secondary label={t("screen.openTeam")} onPress={() => openTeamPanel?.(team.workspaceId!)} />
-              ) : (
-                <Button s={s} label={t("screen.reconnect")} disabled={reconnectBusy} onPress={() => { restored.reset(); setReconnecting(`${project.id}:${team.file}`); }} />
-              )}
-              <Pressable accessibilityRole="button" accessibilityLabel={t("screen.deleteTeam")} disabled={deleted.isPending} hitSlop={8} onPress={() => {
-                setKeepRecords(true); setArchiveWorkspace(false); setConfirming({ projectId: project.id, file: team.file });
-              }} style={{ marginLeft: "auto", opacity: deleted.isPending ? 0.5 : 1 }}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("screen.deleteTeam")}</Text>
-              </Pressable>
-            </View>
-            {!team.workspaceId && reconnecting === `${project.id}:${team.file}` ? (
-              <View style={insetPanel}>
-                <Text style={s.text}>{t("screen.reconnectPick")}</Text>
-                {!reconnectWorkspaces.length ? <Text style={s.muted}>{t("screen.noWorkspaceToPick")}</Text> : null}
-                <View style={s.row}>
-                  {reconnectWorkspaces.map((workspace) => (
-                    <Button key={workspace.id} s={s} label={workspace.title} disabled={reconnectBusy} onPress={() => reconnected.mutate({ projectId: project.id, file: team.file, workspaceId: workspace.id })} />
-                  ))}
-                  <Button s={s} secondary label={t("screen.startNewWorkspace")} disabled={reconnectBusy} onPress={() => restored.mutate({ projectId: project.id, file: team.file })} />
-                  <Button s={s} secondary label={t("review.cancel")} disabled={reconnectBusy} onPress={() => setReconnecting(null)} />
-                </View>
-                {reconnectBusy ? <View style={s.row}><ActivityIndicator color={theme.colors.accent} /><Text style={s.muted}>{t(restored.isPending ? "result.applying" : "loading")}</Text></View> : null}
-                {restored.variables?.projectId === project.id && restored.variables.file === team.file ? <>
-                  {restored.error ? <Text style={s.danger}>{String(restored.error)}</Text> : null}
-                </> : null}
-              </View>
-            ) : null}
-            {confirming?.projectId === project.id && confirming.file === team.file ? (
-              <View style={insetPanel}>
-                <Text style={s.text}>{t("screen.deleteConfirm", { file: team.file })}</Text>
-                {deletePreview.isFetching ? <View style={s.row}><ActivityIndicator color={theme.colors.accent} /><Text style={s.muted}>{t("loading")}</Text></View> : null}
-                {deletePreview.error ? <Text style={s.danger}>{String(deletePreview.error)}</Text> : null}
-                {deletePreview.data ? <>
-                  <Text style={s.text}>{t("screen.deleteSessions", { count: deletePreview.data.sessions.count })}</Text>
-                  <Text style={s.text}>{t("screen.deleteConfigs")}</Text>
-                  {deletePreview.data.configPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
-                  <View style={s.row}>
-                    <Switch accessibilityLabel={t("screen.deleteKeepRecords")} value={keepRecords} onValueChange={setKeepRecords} disabled={deleted.isPending} />
-                    <Text style={s.text}>{t("screen.deleteKeepRecords")}</Text>
-                  </View>
-                  {deletePreview.data.recordPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
-                  {deletePreview.data.externalPaths.length ? <>
-                    <Text style={s.text}>{t("screen.deleteExternalFiles")}</Text>
-                    {deletePreview.data.externalPaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
-                  </> : null}
-                  {deletePreview.data.remainingPackagePaths?.length ? <>
-                    <Text style={s.text}>{t("swarmPackage.remains")}</Text>
-                    {deletePreview.data.remainingPackagePaths.map(path => <Text key={path} selectable style={s.muted}>{path}</Text>)}
-                  </> : null}
-                  <View style={s.row}>
-                    <Switch accessibilityLabel={t("screen.deleteArchiveWorkspace")} value={archiveWorkspace} onValueChange={setArchiveWorkspace} disabled={deleted.isPending || !deletePreview.data.workspaces.length} />
-                    <Text style={s.text}>{t("screen.deleteArchiveWorkspace")}</Text>
-                  </View>
-                  {deletePreview.data.workspaces.map(workspace => <View key={workspace.id}>
-                    <Text style={s.muted}>{workspace.available ? workspace.title : t("screen.deleteWorkspaceSkipped", { workspace: workspace.title })}</Text>
-                    {!workspace.available && workspace.reason ? <Text style={s.muted}>{workspace.reason}</Text> : null}
-                    {workspace.available && workspace.otherAgentCount > 0 ? <Text style={s.danger}>{t("screen.deleteWorkspaceWarning", { workspace: workspace.title, count: workspace.otherAgentCount })}</Text> : null}
-                  </View>)}
-                  {archiveWorkspace ? <Text style={s.muted}>{t("screen.deleteWorkspaceNoRollback")}</Text> : null}
-                </> : null}
-                <View style={s.row}>
-                  <Button s={s} label={t("screen.deleteYes")} disabled={deleted.isPending || deletePreview.isFetching || deletePreview.isError || !deletePreview.data} onPress={() => deleted.mutate({ ...confirming, keepRecords, archiveWorkspace })} />
-                  <Button s={s} secondary label={t("review.cancel")} disabled={deleted.isPending} onPress={() => setConfirming(null)} />
-                </View>
-              </View>
-            ) : null}
-          </View>
-        ))}
-      </View>
-    );
+  const list = projects.data ?? [], small = { ...type.small, color: colors.muted }, body = { ...type.body, color: colors.text };
+  const find = (target: { projectId: string; file: string } | null) => {
+    const project = list.find(({ id }) => id === target?.projectId), team = project?.teams.find(({ file }) => file === target?.file);
+    return project && team ? { project, team } : undefined;
+  };
+  const swarms = list.flatMap(project => project.teams.map(team => ({ project, team })));
+  const swarmRows = Array.from({ length: Math.ceil(swarms.length / columns) }, (_, row) => swarms.slice(row * columns, (row + 1) * columns));
+  const emptyProjects = list.filter(project => !project.teams.length);
+  const foldEmpty = emptyProjects.length > SHOWN_EMPTY_PROJECTS && !allEmptyShown;
+  const problems = list.filter(project => project.errors.length || project.bindingWarnings?.length || project.titleConflicts?.length);
+  const measure = (event: { nativeEvent: { layout: { width: number } } }) => {
+    const width = Math.round(event.nativeEvent.layout.width);
+    setListWidth((current) => current === width ? current : width);
   };
 
-  const renderSection = ({ project, ids }: { project: (typeof agentSections)[number]["project"]; ids: string[] }) => (
-                  <View key={project.id} style={[s.card, { minWidth: 0, padding: 0, gap: 0, overflow: "hidden" }]}>
-                    {projectTitleBar(project)}
-                    <AgentDashboardView
-                      data={dashboard}
-                      workspaceIds={ids}
-                      state={dashState}
-                      setState={setDashState}
-                      colors={theme.colors}
-                      compact={layout.compact}
-                      open={navigation ? (id: string) => navigation.openAgent({ agentId: id }) : undefined}
-                      embedded
-                      activityFilter={activityFilter}
-                      reportForest={(forest) => setForestByProject((current) => current[project.id] === forest ? current : { ...current, [project.id]: forest })}
-                      reportClosed={(closed) => setClosedByProject((current) => current[project.id]?.join("\n") === closed.join("\n") ? current : { ...current, [project.id]: closed })}
-                    />
-                  </View>
-  );
-  return (
-    <ScrollView onScroll={dismissTipOnScroll} style={s.screen} contentContainerStyle={s.body}>
-      <Text style={[s.title, { fontSize: 20, fontWeight: "700" }]}>{t("screen.title")}</Text>
-      <View style={{ flexDirection: "row", borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
-        {(["teams", "agents"] as const).map((id) => (
-          <Pressable
-            key={id}
-            accessibilityRole="button"
-            accessibilityState={{ selected: tab === id }}
-            onPress={() => setTab(id)}
-            style={{ paddingHorizontal: 4, paddingVertical: 8, marginRight: 16, marginBottom: -1, borderBottomWidth: 2, borderBottomColor: tab === id ? theme.colors.accent : "transparent" }}
-          >
-            <Text style={{ color: tab === id ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 13, fontWeight: tab === id ? "600" : "400" }}>
-              {id === "teams" ? t("screen.tabTeams") : t("screen.allAgents", { count: agentTotal })}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-      {projects.isLoading ? <Text style={s.muted}>{t("loading")}</Text> : null}
-      {projects.error ? <Text style={s.danger}>{String(projects.error)}</Text> : null}
-      {tab === "agents" ? (
-        <>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
-            <View style={[s.row, { gap: 8 }]}>
-              {(["all", "working", "awaiting", "idle"] as const).map((id) => (
-                <Pressable
-                  key={id}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: activityFilter === id }}
-                  onPress={() => setActivityFilter(id)}
-                  style={{ paddingHorizontal: 12, paddingVertical: 6, borderRadius: 14, backgroundColor: activityFilter === id ? theme.colors.accent : theme.colors.surface1, borderWidth: 1, borderColor: activityFilter === id ? theme.colors.accent : theme.colors.border }}
-                >
-                  <Text style={{ color: activityFilter === id ? theme.colors.accentForeground : theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                    {t(id === "all" ? "screen.filterAll" : `screen.${id}`, { count: counts[id] })}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-            <View style={{ marginLeft: "auto", flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end", gap: 12 }}>
-              <DensityToggle colors={theme.colors} state={dashState} setState={setDashState} />
-              <View style={{ marginTop: -12 }}>
-                <ClosedControls colors={theme.colors} state={dashState} setState={setDashState} closedIds={closedIds} pad={0} />
-              </View>
-            </View>
-          </View>
-          {agentSections.length > 0 && shownSections.length === 0 ? <Text style={s.muted}>{t("screen.noMatchingAgents")}</Text> : null}
-          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }} onLayout={(event) => {
-            const width = Math.round(event.nativeEvent.layout.width);
-            setListWidth((current) => current === width ? current : width);
-          }}>
-            {sectionColumns.map((column, index) => (
-              <View key={index} style={{ flex: 1, minWidth: 0, gap: 12 }}>
-                {column.map(renderSection)}
-              </View>
-            ))}
-          </View>
-          {hiddenSections.length ? <View style={{ display: "none" }}>{hiddenSections.map(renderSection)}</View> : null}
-        </>
-      ) : null}
-      {tab === "teams" ? <>
-      {drafts.isError && <Text style={s.danger}>{t("createDraft.listError")}</Text>}
-      {drafts.data?.warnings?.map(warning => <View key={`${warning.projectId}:${warning.path}`} style={{ gap: 4 }}>
-        <Text style={{ color: theme.colors.statusWarning }}>{t("createDraft.recordWarning")}</Text>
-        <Text selectable style={s.muted}>{projects.data?.find(project => project.id === warning.projectId)?.name ?? warning.projectId} · {warning.path}</Text>
-        <Text style={s.muted}>{warning.message}</Text>
-      </View>)}
-      {!!drafts.data?.drafts?.length && <View style={s.card}>
-        <Text style={[s.text, { fontWeight: "600" }]}>{t("createDraft.title")}</Text>
-        {drafts.data.drafts.map(draft => <View key={JSON.stringify(draft.target)} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <View style={{ flex: 1, gap: 4 }}><Text style={s.text}>{draft.projectName} · {draft.workspace}</Text><Text style={s.muted}>{draft.teamId}</Text></View>
-          <Button s={s} label={t("createDraft.resume")} onPress={() => {
-            if ("workspaceId" in draft.target) {
-              navigation?.openWorkspace({ workspaceId: draft.target.workspaceId });
-              if (openTeamPanel) openTeamPanel(draft.target.workspaceId); else setResumeWorkspaceId(draft.target.workspaceId);
-            } else setProjectId(draft.target.projectId);
-          }} />
-        </View>)}
-      </View>}
-      {!!drafts.data?.staleDrafts?.length && <View style={s.card}>
-        <Text style={[s.text, { fontWeight: "600" }]}>{t("createDraft.staleTitle")}</Text>
-        {drafts.data.staleDrafts.map(({ projectId, projectName, workspaceId, updatedAt }) => <View key={`${projectId}:${workspaceId}`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <View style={{ flex: 1, gap: 4 }}>
-            <Text style={s.text}>{projectName} · {workspaceId}</Text>
-            <Text style={s.muted}>{t("createDraft.updatedAt", { date: new Date(updatedAt).toLocaleString() })}</Text>
-          </View>
-          <Button s={s} label={t("createDraft.discard")} disabled={discardedDraft.isPending} onPress={() => discardedDraft.mutate({ projectId, workspaceId })} />
-        </View>)}
-      </View>}
+  const startDelete = (project: ProjectEntry, team: SwarmEntry) => { setKeepRecords(true); setArchiveWorkspace(false); setConfirming({ projectId: project.id, file: team.file }); };
+  const menuOf = (project: ProjectEntry, team: SwarmEntry): MenuEntry[] => {
+    const id = team.workspaceId;
+    return [
+      ...(id ? [{ id: "settings", icon: "Settings", label: t("screen.openSettings"), onPress: () => openTeamPanel?.(id) }] : []),
+      ...(id && openPanel ? [
+        { id: "dashboard", icon: "Network", label: t("dashboardTitle"), onPress: () => openPanel("agent-dashboard", id) },
+        { id: "kernel", icon: "Server", label: t("kernelPanel.title"), onPress: () => openPanel("swarm-kernel", id) },
+      ] : []),
+      { id: "delete", icon: "Trash2", label: t("screen.deleteYes"), danger: true, onPress: () => { if (!deleted.isPending) startDelete(project, team); } },
+    ];
+  };
+  const newSwarm = !list.length ? null : list.length === 1
+    ? <Button kind="primary" icon="Plus" label={t("screen.newTeam")} onPress={() => setProjectId(list[0]!.id)} />
+    : <MenuButton kind="primary" icon="Plus" label={t("screen.newTeam")} menuLabel={t("screen.chooseProject")}
+      entries={list.map(project => ({ id: project.id, label: project.name, detail: shortenMiddle(project.root), onPress: () => setProjectId(project.id) }))} />;
 
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }} onLayout={(event) => {
-        const width = Math.round(event.nativeEvent.layout.width);
-        setListWidth((current) => current === width ? current : width);
-      }}>
-        {teamColumns.map((column, index) => (
-          <View key={index} style={{ flex: 1, minWidth: 0, gap: 12 }}>
-            {column.map(renderProject)}
-          </View>
-        ))}
+  // A project with an error may have a definition that could not be read, so the page does not say that there is none.
+  const nothingYet = !!projects.data && !projects.isError && !swarms.length && !list.some(project => project.errors.length);
+  const swarmView = () => <>
+    {(drafts.isError || !!drafts.data?.warnings?.length || problems.length > 0) && <View style={{ gap: space.md }}>
+      {drafts.isError && <Notice tone="danger" text={t("createDraft.listError")} />}
+      {drafts.data?.warnings?.map(warning => {
+        const name = list.find(project => project.id === warning.projectId)?.name ?? warning.projectId;
+        return <Notice key={`${warning.projectId}:${warning.path}`} tone="warning" title={name} text={t("createDraft.recordWarning")} detail={`${warning.path}\n${warning.message}`} />;
+      })}
+      {problems.flatMap(project => [
+        ...project.errors.map(error => <Notice key={`${project.id}:${error}`} tone="danger" title={project.name} text={error} />),
+        ...(project.bindingWarnings ?? []).map(path => <Notice key={`${project.id}:${path}`} tone="warning" title={project.name} text={t("research.runtimeBindingWarning", { path })} />),
+        ...(project.titleConflicts ?? []).map((pair, index) => <Notice key={`${project.id}:title:${index}`} tone="warning" title={project.name} text={t("research.workspaceTitleConflict", pair)} />),
+      ])}
+    </View>}
+    {!!drafts.data?.drafts?.length && <Section title={t("createDraft.title")}><Card rows>
+      {drafts.data.drafts.map(draft => <Row key={JSON.stringify(draft.target)} title={`${draft.projectName} · ${draft.workspace}`} detail={draft.teamId} trailing={<Button label={t("createDraft.resume")} onPress={() => {
+        if ("workspaceId" in draft.target) {
+          navigation?.openWorkspace({ workspaceId: draft.target.workspaceId });
+          if (openTeamPanel) openTeamPanel(draft.target.workspaceId); else setResumeWorkspaceId(draft.target.workspaceId);
+        } else setProjectId(draft.target.projectId);
+      }} />} />)}
+    </Card></Section>}
+    {!!drafts.data?.staleDrafts?.length && <Section title={t("createDraft.staleTitle")}><Card rows>
+      {drafts.data.staleDrafts.map(({ projectId, projectName, workspaceId, updatedAt }) => <Row key={`${projectId}:${workspaceId}`} title={`${projectName} · ${workspaceId}`} detail={t("createDraft.updatedAt", { date: new Date(updatedAt).toLocaleString() })}
+        trailing={<Button label={t("createDraft.discard")} disabled={discardedDraft.isPending} onPress={() => setDiscarding({ projectId, workspaceId, projectName })} />} />)}
+    </Card></Section>}
+    {nothingYet && <EmptyState title={t(list.length ? "screen.noTeams" : "screen.noProjects")} text={t(list.length ? "screen.intro" : "screen.noProjectsHint")} action={newSwarm} />}
+    {swarms.length > 0 && <View style={{ gap: space.md }} onLayout={measure}>
+      {swarmRows.map((row, index) => <View key={index} style={{ flexDirection: "row", gap: space.md }}>
+        {Array.from({ length: columns }, (_, column) => row[column]).map((swarm, column) => <View key={column} style={{ flex: 1, minWidth: 0 }}>
+          {swarm && <SwarmCard {...swarm} width={(listWidth - (columns - 1) * space.md) / columns} activity={activityCounts(allAgents.filter(agent => agent.workspaceId === swarm.team.workspaceId))} menu={menuOf(swarm.project, swarm.team)}
+            onOpen={() => openTeamPanel?.(swarm.team.workspaceId!)} reconnectDisabled={reconnectBusy} onReconnect={() => { restored.reset(); setReconnecting({ projectId: swarm.project.id, file: swarm.team.file }); }} />}
+        </View>)}
+      </View>)}
+    </View>}
+    {emptyProjects.length > 0 && <Section title={t("screen.emptyProjects")} count={emptyProjects.length}><Card rows>
+      {(foldEmpty ? emptyProjects.slice(0, SHOWN_EMPTY_PROJECTS) : emptyProjects).map(project => <Row key={project.id} title={project.name} detail={project.root} selectable
+        trailing={<Button label={t("screen.createSwarm")} accessibilityLabel={t("screen.createSwarmFor", { project: project.name })} onPress={() => setProjectId(project.id)} />} />)}
+      {foldEmpty && <Row title={t("screen.showAll", { count: emptyProjects.length })} onPress={() => setAllEmptyShown(true)} />}
+    </Card></Section>}
+  </>;
+
+  const renderSection = ({ project, ids }: { project: (typeof agentSections)[number]["project"]; ids: string[] }) => (
+    <Card key={project.id} flush>
+      <View style={{ padding: space.lg, paddingBottom: 0, gap: space.line }}>
+        <Text style={{ ...type.card, color: colors.text }}>{project.name}</Text>
+        <Text numberOfLines={1} ellipsizeMode="middle" style={small}>{project.root}</Text>
       </View>
-      {emptyProjects.length ? (
-        <View style={[s.card, { padding: 0, gap: 0, overflow: "hidden" }]}>
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, paddingHorizontal: 12, paddingVertical: 10 }}>
-            <Text style={[s.text, { fontWeight: "600" }]}>{t("screen.emptyProjects")}</Text>
-            <Text style={s.muted}>{emptyProjects.length}</Text>
-          </View>
-          {emptyProjects.map((project) => (
-            <View key={project.id} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 10, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
-              <Text style={[s.text, { fontSize: 13, fontWeight: "600" }]}>{project.name}</Text>
-              <Text style={[s.muted, { flex: 1, minWidth: 0 }]} numberOfLines={1}>{project.root}</Text>
-              {newTeamLink(project.id)}
-            </View>
-          ))}
-        </View>
-      ) : null}
-      </> : null}
-    </ScrollView>
+      <AgentDashboardView
+        data={dashboard}
+        workspaceIds={ids}
+        state={dashState}
+        setState={setDashState}
+        colors={theme.colors}
+        compact={layout.compact}
+        open={navigation ? (id: string) => navigation.openAgent({ agentId: id }) : undefined}
+        embedded
+        activityFilter={activityFilter}
+        reportForest={(forest) => setForestByProject((current) => current[project.id] === forest ? current : { ...current, [project.id]: forest })}
+        reportClosed={(closed) => setClosedByProject((current) => current[project.id]?.join("\n") === closed.join("\n") ? current : { ...current, [project.id]: closed })}
+      />
+    </Card>
   );
+  const agentView = () => <>
+    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.md }}>
+      <Segmented<ActivityFilter> label={t("screen.agentFilter")} value={activityFilter} onChange={setActivityFilter}
+        options={(["all", "working", "awaiting", "idle"] as const).map(id => ({ value: id, label: t(id === "all" ? "screen.filterAll" : `screen.${id}`, { count: counts[id] }) }))} />
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, maxWidth: "100%", ...(!layout.compact && { marginLeft: "auto" }) }}>
+        <MenuButton label={`${t("density.label")}: ${t(`density.${dashState.density}`)}`} menuLabel={t("density.label")}
+          entries={DASHBOARD_DENSITIES.map(density => ({ id: density, label: t(`density.${density}`), checked: density === dashState.density, onPress: () => setDashState({ ...dashState, density }) }))} />
+        <Toggle label={t("showClosed")} value={dashState.showClosed} onValueChange={showClosed => setDashState({ ...dashState, showClosed })} />
+        {dashState.showClosed && dashState.dismissed.length > 0 && <Button kind="plain" label={t("restoreHidden", { count: dashState.dismissed.length })} onPress={() => setDashState({ ...dashState, dismissed: [] })} />}
+        {dashState.showClosed && closedIds.length > 0 && <Button kind="plain" label={t("hideAllClosed", { count: closedIds.length })} onPress={() => setDashState({ ...dashState, dismissed: [...new Set([...dashState.dismissed, ...closedIds])] })} />}
+      </View>
+    </View>
+    {agentSections.length > 0 && shownSections.length === 0 ? <Text style={small}>{t("screen.noMatchingAgents")}</Text> : null}
+    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.md }} onLayout={measure}>
+      {sectionColumns.map((column, index) => (
+        <View key={index} style={{ flex: 1, minWidth: 0, gap: space.md }}>
+          {column.map(renderSection)}
+        </View>
+      ))}
+    </View>
+    {hiddenSections.length ? <View style={{ display: "none" }}>{hiddenSections.map(renderSection)}</View> : null}
+  </>;
+
+  const busyLine = (text: string) => <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}><ActivityIndicator color={colors.accent} /><Text style={small}>{text}</Text></View>;
+  const paths = (path: string) => <Text key={path} selectable style={small}>{path}</Text>;
+  // The file of a swarm is relative, and two projects can have swarms of the same name.
+  const where = (project: ProjectEntry) => <View style={{ gap: space.line }}>
+    <Text selectable style={{ ...type.strong, color: colors.text }}>{project.name}</Text>
+    <Text selectable style={small}>{project.root}</Text>
+  </View>;
+  const lost = find(reconnecting), doomed = find(confirming);
+  const occupiedWorkspaces = new Set(lost?.project.teams.map((team) => team.workspaceId).filter((id) => id != null));
+  const reconnectWorkspaces = lost?.project.workspaces.filter((workspace) => !occupiedWorkspaces.has(workspace.id)) ?? [];
+  return <>
+    <Page title={t("screen.title")} subtitle={swarms.length ? t("screen.subtitle", { count: list.length - emptyProjects.length, swarms: t("screen.swarmCount", { count: swarms.length }) }) : undefined}
+      action={tab === "teams" && nothingYet ? null : newSwarm}>
+      <Segmented<typeof tab> label={t("screen.views")} value={tab} onChange={setTab} options={[{ value: "teams", label: t("screen.tabTeams") }, { value: "agents", label: t("screen.allAgents", { count: agentTotal }) }]} />
+      {projects.isLoading ? <Text style={small}>{t("loading")}</Text> : null}
+      {projects.error ? <Notice tone="danger" text={String(projects.error)} /> : null}
+      {tab === "agents" ? agentView() : swarmView()}
+    </Page>
+
+    <Dialog title={t("screen.reconnectTitle", { name: lost?.team.orchestratorWorkspace ?? "" })} open={!!lost && !lost.team.workspaceId} onClose={() => setReconnecting(null)} cancel={t("review.cancel")} cancelDisabled={reconnectBusy}>
+      {lost && <>
+        {where(lost.project)}
+        <Text style={body}>{t("screen.reconnectPick")}</Text>
+        {!reconnectWorkspaces.length ? <Text style={small}>{t("screen.noWorkspaceToPick")}</Text> : null}
+        <Card rows>
+          {reconnectWorkspaces.map((workspace) => <Row key={workspace.id} title={workspace.title} disabled={reconnectBusy} onPress={() => reconnected.mutate({ projectId: lost.project.id, file: lost.team.file, workspaceId: workspace.id })} />)}
+          <Row title={t("screen.startNewWorkspace")} disabled={reconnectBusy} onPress={() => restored.mutate({ projectId: lost.project.id, file: lost.team.file })} />
+        </Card>
+        {reconnectBusy ? busyLine(t(restored.isPending ? "result.applying" : "loading")) : null}
+        {restored.error && restored.variables?.projectId === lost.project.id && restored.variables.file === lost.team.file ? <Notice inCard tone="danger" text={String(restored.error)} /> : null}
+      </>}
+    </Dialog>
+
+    <Dialog title={t("screen.deleteTitle", { name: doomed?.team.orchestratorWorkspace ?? "" })} open={!!doomed} onClose={() => setConfirming(null)} cancel={t("review.cancel")} cancelDisabled={deleted.isPending}
+      action={{ kind: "danger", label: t("screen.deleteNamed", { name: doomed?.team.orchestratorWorkspace ?? "" }), busy: deleted.isPending, disabled: deleted.isPending || deletePreview.isFetching || deletePreview.isError || !deletePreview.data,
+        onPress: () => { if (confirming) deleted.mutate({ ...confirming, keepRecords, archiveWorkspace }); } }}>
+      {confirming && <>
+        {doomed && where(doomed.project)}
+        <Text style={body}>{t("screen.deleteConfirm", { file: confirming.file })}</Text>
+        {deletePreview.isFetching ? busyLine(t("loading")) : null}
+        {deletePreview.error ? <Notice inCard tone="danger" text={String(deletePreview.error)} /> : null}
+        {deletePreview.data ? <>
+          <Text style={body}>{t("screen.deleteSessions", { count: deletePreview.data.sessions.count })}</Text>
+          <Card rows>
+            <SwitchRow label={t("screen.deleteKeepRecords")} hint={t(keepRecords ? "screen.deleteRecordsKept" : "screen.deleteRecordsRemoved")} value={keepRecords} onValueChange={setKeepRecords} disabled={deleted.isPending} />
+            <SwitchRow label={t("screen.deleteArchiveWorkspace")} value={archiveWorkspace} onValueChange={setArchiveWorkspace} disabled={deleted.isPending || !deletePreview.data.workspaces.length}
+              hint={[...deletePreview.data.workspaces.filter(workspace => workspace.available).map(workspace => workspace.title), t(archiveWorkspace ? "screen.deleteWorkspaceNoRollback" : "screen.deleteWorkspaceStays")].join("\n")} />
+          </Card>
+          {deletePreview.data.workspaces.map(workspace => !workspace.available
+            ? <Notice key={workspace.id} inCard tone="info" text={t("screen.deleteWorkspaceSkipped", { workspace: workspace.title })} detail={workspace.reason} />
+            : workspace.otherAgentCount > 0 ? <Notice key={workspace.id} inCard tone="danger" text={t("screen.deleteWorkspaceWarning", { workspace: workspace.title, count: workspace.otherAgentCount })} /> : null)}
+          <Card rows>
+            <Disclosure title={t("screen.deleteConfigs")} count={deletePreview.data.configPaths.length}>{deletePreview.data.configPaths.map(paths)}</Disclosure>
+            {deletePreview.data.recordPaths.length > 0 && <Disclosure title={t("screen.deleteRecords")} count={deletePreview.data.recordPaths.length}>{deletePreview.data.recordPaths.map(paths)}</Disclosure>}
+            {deletePreview.data.externalPaths.length > 0 && <Disclosure title={t("screen.deleteExternalFiles")} count={deletePreview.data.externalPaths.length}>{deletePreview.data.externalPaths.map(paths)}</Disclosure>}
+            {!!deletePreview.data.remainingPackagePaths?.length && <Disclosure title={t("swarmPackage.remains")} count={deletePreview.data.remainingPackagePaths.length}>{deletePreview.data.remainingPackagePaths.map(paths)}</Disclosure>}
+          </Card>
+        </> : null}
+      </>}
+    </Dialog>
+
+    <Dialog title={t("createDraft.discardTitle")} open={!!discarding} onClose={() => setDiscarding(null)} cancel={t("review.cancel")}
+      action={{ kind: "danger", label: t("createDraft.discard"), disabled: discardedDraft.isPending, onPress: () => {
+        if (discarding) discardedDraft.mutate({ projectId: discarding.projectId, workspaceId: discarding.workspaceId });
+        setDiscarding(null);
+      } }}>
+      {discarding && <Text style={body}>{t("createDraft.discardBody", { project: discarding.projectName, workspace: discarding.workspaceId })}</Text>}
+    </Dialog>
+  </>;
 }

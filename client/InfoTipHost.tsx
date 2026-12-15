@@ -1,5 +1,7 @@
-import { createContext, type ReactNode, type RefObject, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, type ReactNode, type RefObject, useCallback, useContext, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type StyleProp, Text, useWindowDimensions, View, type ViewProps, type ViewStyle } from "react-native";
+import { focusElement } from "./kit/a11y";
+import { MenuLayer, type OpenMenu } from "./kit/MenuLayer";
 import type { TeamColors } from "./TeamControls";
 
 type Tip = {
@@ -21,7 +23,11 @@ export const InfoTipContext = createContext<{
   tip: Tip | undefined;
   open(tip: Tip): void;
   close(id: string): void;
+  /** Closes whatever is open. */
   dismiss(): void;
+  menuId: string | undefined;
+  openMenu(menu: OpenMenu): void;
+  closeMenu(id: string, focusControl: boolean): void;
 } | null>(null);
 
 export function useDismissInfoTipOnScroll() {
@@ -86,20 +92,45 @@ function PositionedTip({ tip, host }: { tip: Tip; host: RefObject<View | null> }
     onLayout={({ nativeEvent: { layout } }) => setSize({ width: layout.width, height: layout.height })} />;
 }
 
-export function InfoTipHost({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
+/** The one layer of a surface above its content. It shows a tip or a menu, never both. */
+export function InfoTipHost({ children, style, closeOpenMenu }: {
+  children: ReactNode; style?: StyleProp<ViewStyle>;
+  /** Filled with a function that closes an open menu and says whether there was one. A dialog asks it before it closes itself. */
+  closeOpenMenu?: RefObject<() => boolean>;
+}) {
   const host = useRef<View>(null);
   const [tip, setTip] = useState<Tip>();
+  const [menu, setMenu] = useState<OpenMenu>();
+  const shown = useRef<OpenMenu | undefined>(undefined), quiet = useRef(false);
 
+  const open = useCallback((next: Tip) => { if (!shown.current && !quiet.current) setTip(next); }, []);
   const close = useCallback((id: string) => setTip(current => current?.id === id ? undefined : current), []);
-  const dismiss = useCallback(() => setTip(undefined), []);
+  const openMenu = useCallback((next: OpenMenu) => { shown.current = next; setTip(undefined); setMenu(next); }, []);
+  const closeMenu = useCallback((id: string, focusControl: boolean) => {
+    const last = shown.current;
+    if (last?.id !== id) return;
+    shown.current = undefined;
+    setMenu(undefined);
+    // The control gets the focus back, but its tip must not open because of that.
+    quiet.current = true;
+    if (focusControl) focusElement(last.anchor);
+    quiet.current = false;
+  }, []);
+  const dismiss = useCallback(() => { setTip(undefined); if (shown.current) closeMenu(shown.current.id, false); }, [closeMenu]);
   const dismissTapped = useCallback(() => setTip(current => current?.tapped ? undefined : current), []);
-  const context = useMemo(() => ({ tip, open: setTip, close, dismiss }), [tip, close, dismiss]);
+  const context = useMemo(() => ({ tip, open, close, dismiss, menuId: menu?.id, openMenu, closeMenu }), [tip, open, close, dismiss, menu, openMenu, closeMenu]);
+  useImperativeHandle(closeOpenMenu, () => () => {
+    if (!shown.current) return false;
+    closeMenu(shown.current.id, true);
+    return true;
+  }, [closeMenu]);
 
   return <InfoTipContext.Provider value={context}>
     <View ref={host} collapsable={false} onPointerDown={dismissTapped} onTouchStart={dismissTapped}
       style={[{ flex: 1, minHeight: 0, position: "relative" }, style]}>
       {children}
       {tip && <PositionedTip key={tip.id} tip={tip} host={host} />}
+      {menu && <MenuLayer key={menu.id} menu={menu} host={host} close={closeMenu} />}
     </View>
   </InfoTipContext.Provider>;
 }

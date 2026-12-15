@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, mockSettings, mockToastError, renderClient, translate } from "./helpers/render-client";
@@ -16,6 +16,12 @@ const colors: TeamColors = {
   statusSuccess: "#00aa00", statusWarning: "#ccaa00", statusDanger: "#cc0000",
 };
 
+/** Discard asks once more in a dialog. */
+async function confirmDiscard() {
+  fireEvent.click(screen.getByRole("button", { name: translate("createDraft.discard") }));
+  const dialog = await screen.findByRole("dialog", { name: translate("createDraft.discardTitle") });
+  fireEvent.click(within(dialog).getByRole("button", { name: translate("createDraft.discard") }));
+}
 const attrOf = (el: HTMLElement, name: string) =>
   (el as unknown as { getAttribute(attr: string): string | null }).getAttribute(name);
 
@@ -217,14 +223,14 @@ describe("TASK-047 Client create-draft list polling & invalidations", () => {
     expect(screen.getByText(new RegExp(translate("createDraft.updatedAt", { date: new Date(updatedAt).toLocaleString() }).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeDefined();
 
     // Rejection (e.g. target came back active) surfaces createDraft.discardError without deleting row.
-    fireEvent.click(screen.getByRole("button", { name: translate("createDraft.discard") }));
+    await confirmDiscard();
     await waitFor(() => {
       expect(mockToastError).toHaveBeenCalledWith(translate("createDraft.discardError"));
     });
     expect(screen.getByText(/Demo Project · wks-stale-99/)).toBeDefined();
 
     // Successful Discard deletes stale draft and refreshes list.
-    fireEvent.click(screen.getByRole("button", { name: translate("createDraft.discard") }));
+    await confirmDiscard();
     await waitFor(() => {
       expect(screen.queryByText(/Demo Project · wks-stale-99/)).toBeNull();
     });

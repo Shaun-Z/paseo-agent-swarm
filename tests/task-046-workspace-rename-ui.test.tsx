@@ -289,7 +289,7 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
         openTeamPanel={openTeamPanel}
       />,
     );
-    const openBtn = await screen.findByRole("button", { name: translate("screen.openTeam") });
+    const openBtn = await screen.findByRole("button", { name: new RegExp(`^${translate("screen.openTeam")}: Alpha, Demo, `) });
     expect(screen.queryByText(translate("screen.workspaceMissing"))).toBeNull();
     expect(screen.getByText(translate("research.workspaceTitleConflict", { first: ".agents/swarms/alpha.yaml", second: ".agents/swarms/beta.yaml" }))).toBeDefined();
     expect(screen.getByText(translate("research.runtimeBindingWarning", { path: ".agents/.runtime/paseo-agent-swarm/alpha-swarm.json" }))).toBeDefined();

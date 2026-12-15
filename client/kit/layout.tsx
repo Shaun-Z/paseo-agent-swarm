@@ -1,0 +1,118 @@
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { Children, type ReactNode, useState } from "react";
+import { ScrollView, type ScrollViewProps, Text, View } from "react-native";
+import { withAlpha } from "../../shared/color";
+import { useDismissInfoTipOnScroll } from "../InfoTipHost";
+import { a11yState } from "./a11y";
+import { Knob } from "./controls";
+import { Press } from "./Press";
+import { hairline, radius, space, type, useKit } from "./theme";
+
+export function Page({ title, subtitle, action, children, ...scroll }: { title: string; subtitle?: string; action?: ReactNode; children: ReactNode } & Pick<ScrollViewProps, "testID">) {
+  const { colors, compact } = useKit(), closeLayers = useDismissInfoTipOnScroll();
+  return <ScrollView {...scroll} onScroll={closeLayers} scrollEventThrottle={100} style={{ flex: 1, backgroundColor: colors.page }} contentContainerStyle={{ padding: compact ? space.lg : space.xl, gap: space.xl }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.md }}>
+      <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 180, gap: space.xs }}>
+        <Text accessibilityRole="header" style={{ ...type.page, color: colors.text }}>{title}</Text>
+        {!!subtitle && <Text style={{ ...type.body, color: colors.muted }}>{subtitle}</Text>}
+      </View>
+      {action}
+    </View>
+    {children}
+  </ScrollView>;
+}
+
+export function Section({ title, count, action, children }: { title: string; count?: number; action?: ReactNode; children: ReactNode }) {
+  const { colors } = useKit();
+  return <View style={{ gap: space.sm }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.xs }}>
+      <Text accessibilityRole="header" style={{ ...type.smallStrong, flexShrink: 1, color: colors.muted }}>{title}</Text>
+      {count !== undefined && <Text style={{ ...type.small, color: colors.muted }}>{count}</Text>}
+      {action && <View style={{ marginLeft: "auto" }}>{action}</View>}
+    </View>
+    {children}
+  </View>;
+}
+
+/** One subject. Never put a card into a card; use rows and `Disclosure`. `rows` draws a line between the children, `flush` leaves the padding to them. */
+export function Card({ children, rows, flush, grow }: { children: ReactNode; rows?: boolean; flush?: boolean; grow?: boolean }) {
+  const { colors } = useKit(), list = Children.toArray(children);
+  return <View style={{ minWidth: 0, flexGrow: grow ? 1 : 0, borderRadius: radius.card, borderWidth: hairline, borderColor: withAlpha(colors.text, 0.1), backgroundColor: colors.card, overflow: "hidden", ...(!rows && !flush && { padding: space.lg, gap: space.sm }) }}>
+    {rows ? list.map((child, index) => <View key={index}>{index > 0 && <Line />}{child}</View>) : children}
+  </View>;
+}
+const Line = () => <View style={{ height: hairline, marginLeft: space.lg, backgroundColor: withAlpha(useKit().colors.text, 0.1) }} />;
+
+/** The trailing part is its own control and lies beside the pressable text, not inside it. */
+export function Row({ title, detail, leading, trailing, onPress, disabled, selectable }: { title: string; detail?: string; leading?: ReactNode; trailing?: ReactNode; onPress?(): void; disabled?: boolean; selectable?: boolean }) {
+  const { colors } = useKit();
+  const inside = { flex: 1, minWidth: 0, minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.sm, paddingHorizontal: space.lg } as const;
+  const content = <>
+    {leading}
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text style={{ ...type.body, color: disabled ? colors.muted : colors.text }}>{title}</Text>
+      {!!detail && <Text selectable={selectable} style={{ ...type.small, color: colors.muted }}>{detail}</Text>}
+    </View>
+  </>;
+  return <View style={{ flexDirection: "row", alignItems: "center" }}>
+    {onPress ? <Press accessibilityLabel={detail ? `${title}, ${detail}` : title} {...a11yState({ disabled: !!disabled })} disabled={disabled} onPress={onPress} style={({ hovered, pressed }) => [inside, { backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" }]}>{content}</Press>
+      : <View style={inside}>{content}</View>}
+    {trailing && <View style={{ flexShrink: 0, maxWidth: "60%", paddingRight: space.lg, paddingVertical: space.sm }}>{trailing}</View>}
+  </View>;
+}
+
+/** A row that opens in place. The closed row says how much is inside. */
+export function Disclosure({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
+  const { colors } = useKit(), [open, setOpen] = useState(false);
+  return <View>
+    <Press accessibilityLabel={count === undefined ? title : `${title}, ${count}`} {...a11yState({ expanded: open })} onPress={() => setOpen(value => !value)}
+      style={({ hovered, pressed }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.sm, paddingHorizontal: space.lg, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
+      <Text style={{ ...type.body, flex: 1, minWidth: 0, color: colors.text }}>{title}</Text>
+      {count !== undefined && <Text style={{ ...type.body, color: colors.muted }}>{count}</Text>}
+      <Icon name={open ? "ChevronDown" : "ChevronRight"} size={16} color={colors.muted} />
+    </Press>
+    {open && <View style={{ gap: space.xs, paddingHorizontal: space.lg, paddingTop: space.xs, paddingBottom: space.md }}>{children}</View>}
+  </View>;
+}
+
+/** The whole row is the switch. */
+export function SwitchRow({ label, hint, value, onValueChange, disabled }: { label: string; hint?: string; value: boolean; onValueChange(value: boolean): void; disabled?: boolean }) {
+  const { colors } = useKit();
+  return <Press accessibilityRole="switch" accessibilityLabel={label} accessibilityHint={hint} {...a11yState({ checked: value, disabled: !!disabled })} disabled={disabled} onPress={() => onValueChange(!value)}
+    style={({ hovered, pressed }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.sm, paddingHorizontal: space.lg, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text style={{ ...type.body, color: disabled ? colors.muted : colors.text }}>{label}</Text>
+      {!!hint && <Text style={{ ...type.small, color: colors.muted }}>{hint}</Text>}
+    </View>
+    <Knob value={value} disabled={disabled} />
+  </Press>;
+}
+
+const noticeIcon = { info: "Info", warning: "TriangleAlert", danger: "CircleAlert" } as const;
+/** Always on the page itself, never only in a tip or a menu. */
+export function Notice({ tone, title, text, detail, action, inCard }: {
+  tone: "info" | "warning" | "danger"; title?: string; text: string; detail?: string; action?: ReactNode;
+  /** Inside a card or a dialog it has no frame of its own. */
+  inCard?: boolean;
+}) {
+  const { colors } = useKit(), ink = tone === "info" ? colors.muted : colors[tone];
+  const body = <View accessibilityRole={tone === "info" ? undefined : "alert"} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
+    <View style={{ paddingTop: 2 }}><Icon name={noticeIcon[tone]} size={16} color={ink} /></View>
+    <View style={{ flex: 1, minWidth: 0, gap: space.xs }}>
+      {!!title && <Text style={{ ...type.strong, color: tone === "info" ? colors.text : ink }}>{title}</Text>}
+      <Text selectable style={{ ...type.body, color: title || tone === "info" ? colors.text : ink }}>{text}</Text>
+      {!!detail && <Text selectable style={{ ...type.small, color: colors.muted }}>{detail}</Text>}
+      {action && <View style={{ flexDirection: "row", paddingTop: space.xs }}>{action}</View>}
+    </View>
+  </View>;
+  return inCard ? body : <Card>{body}</Card>;
+}
+
+export function EmptyState({ title, text, action }: { title: string; text: string; action?: ReactNode }) {
+  const { colors } = useKit();
+  return <Card><View style={{ alignItems: "center", gap: space.sm, paddingVertical: space.xxl }}>
+    <Text style={{ ...type.card, color: colors.text, textAlign: "center" }}>{title}</Text>
+    <Text style={{ ...type.body, maxWidth: 440, color: colors.muted, textAlign: "center" }}>{text}</Text>
+    {action && <View style={{ paddingTop: space.sm }}>{action}</View>}
+  </View></Card>;
+}

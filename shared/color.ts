@@ -73,3 +73,44 @@ export function withAlpha(color: string, alpha: number): string {
   const opacity = rgb?.[2] === undefined ? 1 : Number(rgb[2]);
   return `rgba(${channels.join(", ")}, ${opacity * alpha})`;
 }
+
+/** The opacity that a color states itself; 1 when it states none. */
+function opacityOf(color: string): number {
+  const rgba = /^rgba\(.*,\s*(\d+(?:\.\d+)?|\.\d+)\s*\)$/i.exec(color.trim());
+  return rgba ? Number(rgba[1]) : 1;
+}
+
+/** Paints `share` (0 to 1) of `top` over `under`. Null when a color cannot be parsed. */
+export function mixColors(top: string, under: string, share: number): string | null {
+  const a = parseRgb(top), b = parseRgb(under);
+  if (!a || !b) return null;
+  return `rgb(${a.map((channel, index) => Math.round(channel * share + b[index]! * (1 - share))).join(", ")})`;
+}
+
+/** The smallest contrast at which WCAG 2.1 AA calls text of any size readable. */
+export const READABLE_CONTRAST = 4.5;
+
+/**
+ * `color` as text on every given ground: unchanged when it is readable, otherwise mixed towards `foreground` until it is.
+ * A color that cannot be judged gives `foreground`.
+ */
+export function readableOn(color: string, grounds: string | readonly string[], foreground: string): string {
+  const all = typeof grounds === "string" ? [grounds] : grounds;
+  const readable = (text: string) => all.every(ground => {
+    const painted = mixColors(text, ground, opacityOf(text));
+    return painted !== null && (contrastRatio(painted, ground) ?? 0) >= READABLE_CONTRAST;
+  });
+  if (readable(color)) return color;
+  const solid = mixColors(color, all[0]!, opacityOf(color));
+  if (solid) for (let share = 0.1; share < 0.95; share += 0.1) {
+    const mixed = mixColors(foreground, solid, share);
+    if (mixed && readable(mixed)) return mixed;
+  }
+  return foreground;
+}
+
+/** The first color that is readable on a filled control, or else the one with the most contrast. */
+export function textOnFill(fill: string, choices: readonly [string, ...string[]]): string {
+  const contrast = (color: string) => contrastRatio(color, fill) ?? 0;
+  return choices.find(color => contrast(color) >= READABLE_CONTRAST) ?? choices.reduce((best, color) => contrast(color) > contrast(best) ? color : best);
+}
