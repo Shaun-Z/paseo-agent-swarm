@@ -10,16 +10,16 @@ import { radius, space, type Tone, type, useKit } from "./theme";
 
 type Control = Pick<PressProps, "ref"> & { onPress(): void };
 type ButtonProps = {
-  label: string; kind?: "primary" | "secondary" | "plain" | "danger"; icon?: string; trailingIcon?: string; busy?: boolean; disabled?: boolean;
+  label: string; kind?: "primary" | "secondary" | "plain" | "danger"; /** The danger color for the words only. The filled `danger` is for the dialog that confirms. */ warns?: boolean; icon?: string; trailingIcon?: string; busy?: boolean; disabled?: boolean;
   /** What a screen reader says when the label alone is not clear, for example in a list. */
   accessibilityLabel?: string;
 } & Control;
 
 /** At most one `primary` per view or dialog. */
-export function Button({ label, kind = "secondary", icon, trailingIcon, busy, disabled, accessibilityLabel, ...control }: ButtonProps) {
+export function Button({ label, kind = "secondary", icon, trailingIcon, busy, disabled, warns, accessibilityLabel, ...control }: ButtonProps) {
   const { colors, compact } = useKit(), off = !!disabled || !!busy;
   const filled = !off && (kind === "primary" ? colors.primary : kind === "danger" ? colors.destructive : undefined);
-  const ink = off ? colors.muted : filled ? filled.text : colors.text;
+  const ink = off ? colors.muted : filled ? filled.text : warns ? colors.danger : colors.text;
   return <Press {...control} accessibilityLabel={accessibilityLabel ?? label} {...a11yState({ ...(control as { accessibilityState?: object }).accessibilityState, disabled: off, ...(busy !== undefined && { busy }) })} disabled={off}
     style={({ hovered, pressed }) => ({
       minHeight: compact ? 44 : 36, flexShrink: 1, maxWidth: "100%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.sm, paddingHorizontal: kind === "plain" ? space.sm : space.lg, borderRadius: radius.control,
@@ -37,18 +37,23 @@ export function MenuButton({ label, entries, menuLabel, ...button }: Omit<Button
   return <Button label={label} {...button} {...control} trailingIcon="ChevronDown" />;
 }
 
-type IconButtonProps = { label: string; icon: string; disabled?: boolean } & Control;
-/** A button without a word. Its name is shown as a tip. */
-export function IconButton({ label, icon, disabled, ref: given, ...control }: Omit<IconButtonProps, "ref"> & { ref?: React.RefObject<View | null> }) {
-  const { colors, compact } = useKit(), host = useContext(InfoTipContext), id = useId(), own = useRef<View>(null), ref = given ?? own;
-  const hovered = useRef(false), focused = useRef(false), closeTip = host?.close, size = compact ? 44 : 36;
+/** Shows the name of a control that has no word of its own, while the pointer or the keyboard is on it. */
+export function useNameTip(label: string, ref: React.RefObject<View | null>) {
+  const { colors } = useKit(), host = useContext(InfoTipContext), id = useId(), hovered = useRef(false), focused = useRef(false), closeTip = host?.close;
   useEffect(() => () => closeTip?.(id), [closeTip, id]);
   const tip = () => {
     if (!hovered.current && !focused.current) closeTip?.(id);
     else if (ref.current) host?.open({ id, text: label, colors: colors.raw, anchor: ref.current, tapped: false, controlAlign: "end" });
   };
+  return { close: () => closeTip?.(id), onHover: (inside: boolean) => { hovered.current = inside; tip(); }, onFocusVisible: (inside: boolean) => { focused.current = inside; tip(); } };
+}
+
+type IconButtonProps = { label: string; icon: string; disabled?: boolean } & Control;
+/** A button without a word. Its name is shown as a tip. */
+export function IconButton({ label, icon, disabled, ref: given, ...control }: Omit<IconButtonProps, "ref"> & { ref?: React.RefObject<View | null> }) {
+  const { colors, compact } = useKit(), own = useRef<View>(null), ref = given ?? own, tip = useNameTip(label, ref), size = compact ? 44 : 36;
   return <Press {...control} ref={ref} accessibilityLabel={label} disabled={disabled} {...a11yState({ ...(control as { accessibilityState?: object }).accessibilityState, disabled: !!disabled })}
-    onPress={() => { closeTip?.(id); control.onPress(); }} onHover={inside => { hovered.current = inside; tip(); }} onFocusVisible={inside => { focused.current = inside; tip(); }}
+    onPress={() => { tip.close(); control.onPress(); }} onHover={tip.onHover} onFocusVisible={tip.onFocusVisible}
     style={({ hovered: over, pressed }) => ({ width: size, height: size, alignItems: "center", justifyContent: "center", borderRadius: radius.control, backgroundColor: pressed ? colors.fillPress : over ? colors.fill : "transparent" })}>
     <Icon name={icon} size={18} color={disabled ? colors.muted : colors.text} />
   </Press>;
@@ -65,16 +70,17 @@ export function Badge({ label, tone = "neutral" }: { label: string; tone?: Tone 
   </View>;
 }
 
-/** Two to four views of one surface. */
-export function Segmented<Value extends string>({ label, value, options, onChange }: { label: string; value: Value; options: readonly { value: Value; label: string }[]; onChange(value: Value): void }) {
+/** Two to five views of one surface. */
+export function Segmented<Value extends string>({ label, value, options, onChange }: { label: string; value: Value; options: readonly { value: Value; label: string; /** Something waits in this view. It is said in words and shown as a dot. */ waiting?: string }[]; onChange(value: Value): void }) {
   const { colors, compact } = useKit();
   return <View accessibilityRole="tablist" accessibilityLabel={label} style={{ flexDirection: "row", alignSelf: compact ? "stretch" : "flex-start", maxWidth: "100%", padding: 2, borderRadius: radius.control, backgroundColor: colors.fill }}>
     {options.map(option => {
       const selected = option.value === value;
-      return <Press key={option.value} accessibilityRole="tab" accessibilityLabel={option.label} {...a11yState({ selected })} onPress={() => onChange(option.value)}
-        style={({ hovered, pressed }) => ({ minHeight: compact ? 40 : 32, flexGrow: compact ? 1 : 0, flexShrink: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: compact ? space.sm : space.lg, borderRadius: radius.menuRow,
+      return <Press key={option.value} accessibilityRole="tab" accessibilityLabel={option.waiting ? `${option.label}, ${option.waiting}` : option.label} {...a11yState({ selected })} onPress={() => onChange(option.value)}
+        style={({ hovered, pressed }) => ({ minHeight: compact ? 40 : 32, flexGrow: compact ? 1 : 0, flexShrink: 1, flexDirection: "row", gap: space.xs, alignItems: "center", justifyContent: "center", paddingHorizontal: compact ? space.sm : space.lg, borderRadius: radius.menuRow,
           backgroundColor: selected ? (colors.dark ? colors.fillPress : colors.card) : pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
         <Text numberOfLines={1} style={{ ...type.strong, fontWeight: selected ? "600" : "400", color: selected ? colors.text : colors.muted }}>{option.label}</Text>
+        {option.waiting && <View style={{ width: 8, height: 8, flexShrink: 0, borderRadius: radius.round, backgroundColor: colors.accent }} />}
       </Press>;
     })}
   </View>;

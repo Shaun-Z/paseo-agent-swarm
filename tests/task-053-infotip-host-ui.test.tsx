@@ -62,7 +62,7 @@ function setupBasicTeamSurface() {
   mockRpc.mockImplementation(async name => {
     if (name === "research.read") {
       return {
-        workspace: { id: "wks", name: "research", title: "research", path: "/project" },
+        workspace: "research",
         project: { id: "prj", name: "Research", root: "/project" },
         team: null,
         draft: null,
@@ -304,10 +304,11 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     } as unknown as Parameters<typeof TeamPanel>[0];
     const panel = renderClient(<TeamPanel {...panelProps} />);
     const hostEl = domOf(panel.container).firstElementChild!;
-    const panelTipBtn = await screen.findByRole("button", { name: translate("info.more", { label: translate("research.setup.createConfiguration") }) });
-    expect(domOf(panelTipBtn).getAttribute?.("aria-label")).toBe(translate("info.more", { label: translate("research.setup.createConfiguration") }));
+    fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
+    const panelTipBtn = await screen.findByRole("button", { name: translate("info.more", { label: translate("editor.start") }) });
+    expect(domOf(panelTipBtn).getAttribute?.("aria-label")).toBe(translate("info.more", { label: translate("editor.start") }));
     fireEvent.click(panelTipBtn);
-    const panelTipText = await screen.findByText(translate("research.setup.createHint"));
+    const panelTipText = await screen.findByText(translate("drafter.hint"));
     expect(hostEl.contains?.(panelTipText)).toBe(true);
     expect(domOf(panelTipBtn).parentElement!.contains?.(panelTipText)).toBe(false);
     panel.unmount();
@@ -315,6 +316,8 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     // Real TeamConfigTransfer modal mounts an InfoTipHost inside its Modal content.
     renderClient(
       <TeamConfigTransfer
+        action="load"
+        onClose={() => {}}
         target={{ workspaceId: "wks" }}
         hasFile={true}
         fileName="team.yaml"
@@ -323,7 +326,6 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
         onBusyChange={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: translate("research.transfer.load") }));
     const dialog = domOf(await screen.findByRole("dialog"));
     const transferBtn = screen.getByRole("button", { name: translate("info.more", { label: translate("research.transfer.sourcePath") }) });
     fireEvent.click(transferBtn);

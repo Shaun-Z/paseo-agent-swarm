@@ -1,17 +1,19 @@
 import { useRpc, useSettings, useTranslation } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
 import { drafterPreferences, researchDraftCancelRpc, researchDraftContextRpc, researchDraftStartRpc, researchDraftStatusRpc, type SwarmDraft } from "../shared/swarm-draft";
 import type { Member } from "../shared/research-team";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
-import { TeamAction, type TeamColors } from "./TeamControls";
-import { InfoTip } from "./InfoTip";
 import { messages } from "./i18n";
+import { Button } from "./kit/controls";
+import { Card, Notice, Section } from "./kit/layout";
+import { ChoiceRow } from "./kit/rows";
+import { space } from "./kit/theme";
 
-export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, loadedRevision, onResult, onPending, onBusyChange, onOpenAgent }: {
-  initialAgentId?: string; target: { projectId: string } | { workspaceId: string }; goal: string; cwd: string; colors: TeamColors; loadedRevision?: number;
-  onResult(draft: SwarmDraft, goal: string, revision: number | undefined): void; onPending(agentId: string | null): void; onBusyChange?(busy: boolean): void; onOpenAgent?(agentId: string): void;
+export function SwarmDrafter({ initialAgentId, target, goal, cwd, loadedRevision, onResult, onPending, onBusyChange, onWaitingForDraft, onOpenAgent }: {
+  initialAgentId?: string; target: { projectId: string } | { workspaceId: string }; goal: string; cwd: string; loadedRevision?: number;
+  onResult(draft: SwarmDraft, goal: string, revision: number | undefined): void; onPending(agentId: string | null): void; onBusyChange?(busy: boolean): void; /** The user wants a draft and none is loaded, so drafting is the next thing to do. */ onWaitingForDraft?(waiting: boolean): void; onOpenAgent?(agentId: string): void;
 }) {
   const cache = useQueryClient();
   const { t } = useTranslation(messages);
@@ -64,35 +66,40 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, colors, loaded
   const seenRevision = result?.agentId && consumed.current.agentId === result.agentId ? consumed.current.revision : undefined;
   const newer = result?.draft && result.revision !== undefined && seenRevision !== undefined && result.revision > seenRevision ? result : undefined;
   const running = begin.isPending || result?.status === "running";
-  return <View style={{ gap: 10 }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-      <TeamAction label={t("drafter.blank")} icon="FilePlus" selected={mode === "blank"} colors={colors} disabled={stop.isPending || running} onPress={() => {
+  const wantsDraft = mode === "agent" && seenRevision === undefined;
+  useEffect(() => { onWaitingForDraft?.(wantsDraft); return () => onWaitingForDraft?.(false); }, [wantsDraft]);
+  const agent = result?.agentId ?? agentId, notices: { tone: "info" | "warning" | "danger"; text: string }[] = [
+    ...(mode === "agent" ? [
+      ...(!goal.trim() && projectContext.data?.briefRequired ? [{ tone: "info" as const, text: t("drafter.briefRequired") }] : []),
+      ...(projectContext.isError ? [{ tone: "warning" as const, text: t("drafter.contextError") }] : []),
+      ...(running ? [{ tone: "info" as const, text: t("drafter.running") }] : []),
+      ...(result?.status === "waiting" ? [{ tone: "info" as const, text: t("drafter.waiting") }] : []),
+      ...(seenRevision !== undefined && !newer ? [{ tone: "info" as const, text: t("drafter.loaded", { revision: seenRevision }) }] : []),
+    ] : []),
+    ...(preferences.status === "error" || preferences.status === "invalid" ? [{ tone: "warning" as const, text: t("drafter.preferenceWarning") }] : []),
+    ...[...warnings, ...result?.warnings ?? []].map(text => ({ tone: "warning" as const, text })),
+    ...[...result?.errors ?? [], ...[begin.error, stop.error, query.error].filter(Boolean).map(String)].map(text => ({ tone: "danger" as const, text })),
+  ];
+  return <Section title={t("editor.start")} tip={t("drafter.hint")}>
+    <View accessibilityRole="radiogroup" accessibilityLabel={t("editor.start")}><Card rows>
+      <ChoiceRow label={t("drafter.blank")} hint={t("editor.blankHint")} checked={mode === "blank"} disabled={stop.isPending || running} onPress={() => {
         if (result?.pending) stop.mutate(); else setMode("blank");
       }} />
-      <TeamAction label={t("drafter.withAgent")} icon="Sparkles" selected={mode === "agent"} colors={colors} onPress={() => setMode("agent")} />
-      {mode === "agent" && <InfoTip label={t("drafter.withAgent")} text={t("drafter.hint")} colors={colors} />}
-    </View>
-    {mode === "agent" && <>
-      <MemberLaunchEditor value={launch} cwd={cwd} colors={colors} onChange={value => { edited.current = true; setLaunch(value); }} />
-      <TeamAction label={t("drafter.start")} icon="Sparkles" primary colors={colors} disabled={running || stop.isPending || (!goal.trim() && projectContext.data?.briefRequired !== false) || !launch.provider.trim() || !launch.model.trim()} onPress={() => begin.mutate()} />
-      {!goal.trim() && projectContext.data?.briefRequired && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.briefRequired")}</Text>}
-      {projectContext.isError && <Text style={{ color: colors.statusWarning }}>{t("drafter.contextError")}</Text>}
-      {running && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.running")}</Text>}
-      {result?.status === "waiting" && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.waiting")}</Text>}
-      {seenRevision !== undefined && !newer && <Text style={{ color: colors.foregroundMuted }}>{t("drafter.loaded", { revision: seenRevision })}</Text>}
-      {newer && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-        <Text style={{ color: colors.accent }}>{t("drafter.newRevision", { revision: newer.revision ?? 0 })}</Text>
-        <TeamAction label={t("drafter.loadRevision")} icon="Download" colors={colors} onPress={() => {
-          consumed.current = { agentId: newer.agentId, revision: newer.revision };
-          onResult(newer.draft!, newer.goal ?? goal, newer.revision);
-        }} />
-      </View>}
-      {(result?.pending || agentId) && <TeamAction label={t("drafter.cancel")} icon="X" colors={colors} disabled={stop.isPending || begin.isPending} onPress={() => stop.mutate()} />}
-      {(result?.agentId || agentId) && onOpenAgent && <TeamAction label={t("research.history.openConversation")} icon="MessageSquare" colors={colors} onPress={() => onOpenAgent(result?.agentId ?? agentId!)} />}
-      {(query.error || result?.errors?.length) && <TeamAction label={t("drafter.check")} icon="RotateCw" colors={colors} onPress={() => { void query.refetch(); }} />}
-    </>}
-    {preferences.status === "error" || preferences.status === "invalid" ? <Text style={{ color: colors.statusWarning }}>{t("drafter.preferenceWarning")}</Text> : null}
-    {[...warnings, ...result?.warnings ?? []].map((warning, index) => <Text key={index} style={{ color: colors.statusWarning }}>{warning}</Text>)}
-    {[...result?.errors ?? [], ...[begin.error, stop.error, query.error].filter(Boolean).map(String)].map((error, index) => <Text key={index} style={{ color: colors.statusDanger }}>{error}</Text>)}
-  </View>;
+      <ChoiceRow label={t("drafter.withAgent")} hint={t("editor.agentHint")} checked={mode === "agent"} onPress={() => setMode("agent")} />
+    </Card></View>
+    {mode === "agent" && <MemberLaunchEditor value={launch} cwd={cwd} onChange={value => { edited.current = true; setLaunch(value); }} />}
+    {(notices.length > 0 || mode === "agent" && newer) && <Card>
+      {notices.map(({ tone, text }, index) => <Notice key={index} inCard tone={tone} text={text} />)}
+      {mode === "agent" && newer && <Notice inCard tone="info" text={t("drafter.newRevision", { revision: newer.revision ?? 0 })} action={<Button label={t("drafter.loadRevision")} icon="Download" onPress={() => {
+        consumed.current = { agentId: newer.agentId, revision: newer.revision };
+        onResult(newer.draft!, newer.goal ?? goal, newer.revision);
+      }} />} />}
+    </Card>}
+    {mode === "agent" && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+      <Button kind={wantsDraft ? "primary" : "secondary"} label={t("drafter.start")} icon="Sparkles" disabled={running || stop.isPending || (!goal.trim() && projectContext.data?.briefRequired !== false) || !launch.provider.trim() || !launch.model.trim()} onPress={() => begin.mutate()} />
+      {!!agent && onOpenAgent && <Button label={t("research.history.openConversation")} icon="MessageSquare" onPress={() => onOpenAgent(agent)} />}
+      {(query.error || !!result?.errors?.length) && <Button label={t("drafter.check")} icon="RotateCw" onPress={() => { void query.refetch(); }} />}
+      {(result?.pending || agentId) && <Button label={t("drafter.cancel")} icon="X" disabled={stop.isPending || begin.isPending} onPress={() => stop.mutate()} />}
+    </View>}
+  </Section>;
 }

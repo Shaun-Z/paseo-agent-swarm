@@ -10,8 +10,8 @@ import { messages } from "./i18n";
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type MemberState = RpcOutput<typeof researchReadRpc>["members"][number];
 type LaunchSnapshot = Member["launchSnapshot"];
-export function SettingsLine({ settings, saved = false, launchSnapshot, colors, style }: {
-  settings: SessionSettings | LaunchSnapshot; saved?: boolean; launchSnapshot?: LaunchSnapshot; colors: Colors; style?: TextStyle;
+export function SettingsLine({ settings, saved = false, bare, launchSnapshot, colors, style }: {
+  settings: SessionSettings | LaunchSnapshot; saved?: boolean; /** Only the settings, without saying whose they are. */ bare?: boolean; launchSnapshot?: LaunchSnapshot; colors: Colors; style?: TextStyle;
 }) {
   const { t } = useTranslation(messages);
   const thinking = "effectiveThinkingOptionId" in settings ? sessionThinking(settings) : settings.thinkingOptionId ?? null;
@@ -21,7 +21,7 @@ export function SettingsLine({ settings, saved = false, launchSnapshot, colors, 
     && thinkingDiffers(launchSnapshot.thinkingOptionId, settings.thinkingOptionId, thinking);
   const savedValue = (value: string) => ` ${t("research.ui.savedValue", { value })}`;
   return <Text style={style ?? { color: colors.foregroundMuted, fontSize: 12 }}>
-    {t(saved ? "research.ui.savedSettings" : "research.ui.sessionSettings")}: {settings.provider} / {settings.model ?? missing}
+    {!bare && `${t(saved ? "research.ui.savedSettings" : "research.ui.sessionSettings")}: `}{settings.provider} / {settings.model ?? missing}
     {modelChanged && savedValue(`${launchSnapshot.provider} / ${launchSnapshot.model}`)}
     {settings.modeId ? ` · ${settings.modeId}` : ""} · {t("research.ui.thinkingLevel")}: {thinking ?? missing}
     {thinkingChanged && savedValue(launchSnapshot.thinkingOptionId ?? t("research.ui.providerDefault"))}

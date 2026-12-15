@@ -21,8 +21,7 @@ it("selects a new member together with its backup and clears both with the membe
     if (name === "research.git.import") imports.push(input);
     return { file: "team.yaml", team: incoming, changedFiles: [] };
   });
-  renderClient(<GitTeamImport target={{ workspaceId: "w" }} theme={{ colors } as never} onImported={async () => {}} onBusyChange={() => {}} />);
-  fireEvent.click(screen.getByLabelText(translate("research.git.title")));
+  renderClient(<GitTeamImport open onClose={() => {}} target={{ workspaceId: "w" }} theme={{ colors } as never} onImported={async () => {}} onBusyChange={() => {}} />);
   fireEvent.change(screen.getByLabelText(translate("research.git.repository")), { target: { value: "https://example.com/team.git" } });
   fireEvent.click(screen.getByLabelText(translate("research.git.fetch")));
   fireEvent.click(await screen.findByLabelText(translate("research.git.compare")));

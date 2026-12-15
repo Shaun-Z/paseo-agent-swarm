@@ -2,7 +2,8 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
+import { renderEditor, typeValue } from "./helpers/editor";
 import * as ui from "@getpaseo/plugin/client/ui";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import type { TeamColors } from "../client/TeamControls";
@@ -96,7 +97,7 @@ describe("TASK-040A UI: non-blocking empty Role prompt warning and Apply", () =>
       return input;
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -134,7 +135,7 @@ describe("TASK-040A UI: non-blocking empty Role prompt warning and Apply", () =>
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -145,7 +146,7 @@ describe("TASK-040A UI: non-blocking empty Role prompt warning and Apply", () =>
     const warning = translate("research.emptyRolePrompts", { role: "Anchor" });
     expect(await screen.findByText(warning)).toBeDefined();
 
-    fireEvent.click(screen.getByRole("button", { name: /Roles/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Roles/ }));
     fireEvent.click(screen.getByRole("button", { name: /Anchor/ }));
 
     const promptInput = screen.getByLabelText(translate("research.rolePrompts"));
@@ -183,7 +184,7 @@ describe("TASK-040A UI: non-blocking empty Role prompt warning and Apply", () =>
       return input;
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -201,8 +202,8 @@ describe("TASK-040A UI: non-blocking empty Role prompt warning and Apply", () =>
     // Step 2 (Roles) -> Step 3 (Members & Orchestrator); sole Role & first Orchestrator auto-assigned.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
-    fireEvent.change(screen.getAllByLabelText("Provider")[0]!, { target: { value: "test" } });
-    fireEvent.change(screen.getAllByLabelText("Model")[0]!, { target: { value: "m" } });
+    await typeValue("role.provider", "test");
+    await typeValue("role.model", "m");
 
     // Step 3 -> Step 4 (Review & Apply)
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));

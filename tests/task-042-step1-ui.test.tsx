@@ -3,6 +3,7 @@ import { screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { SwarmProposals } from "../client/SwarmProposals";
 import type { TeamColors } from "../client/TeamControls";
@@ -215,7 +216,7 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained mo
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -223,7 +224,7 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained mo
       />,
     );
 
-    expect(await screen.findByText(translate("research.ui.configuration"))).toBeDefined();
+    expect(await screen.findByRole("button", { name: translate("review.apply") })).toBeDefined();
     expect(screen.queryByText(/nextProposal|ask .* to propose/i)).toBeNull();
     expect(screen.queryByRole("button", { name: /copy prompt/i })).toBeNull();
   });

@@ -3,16 +3,11 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { MemberBackupEditor, newDraftBackup, type BackupIssue } from "../client/MemberBackupEditor";
-import type { TeamColors } from "../client/TeamControls";
 import type { DraftMemberBackup } from "../shared/create-draft";
 
-const colors: TeamColors = {
-  surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333",
-  foreground: "#ffffff", foregroundMuted: "#aaaaaa", accent: "#3366ff", accentForeground: "#ffffff",
-  statusSuccess: "#00aa00", statusWarning: "#ccaa00", statusDanger: "#cc0000",
-};
 const primary = { provider: "test", model: "m", modeId: "ask" };
 
 function setup(quotaProviders: string[] = []) {
@@ -36,7 +31,7 @@ function setup(quotaProviders: string[] = []) {
 
 function Harness({ initial, issues = [], seen }: { initial?: DraftMemberBackup; issues?: BackupIssue[]; seen: Array<DraftMemberBackup | undefined> }) {
   const [value, setValue] = useState(initial);
-  return <MemberBackupEditor value={value} primary={primary} cwd="/project" colors={colors as never} issues={issues}
+  return <MemberBackupEditor value={value} primary={primary} cwd="/project" issues={issues}
     onChange={next => { seen.push(next); setValue(next); }} />;
 }
 
@@ -44,7 +39,7 @@ describe("backup launch editor (REQ-1e)", () => {
   it("adds a backup with the three failure conditions and no quota condition", async () => {
     setup();
     const seen: Array<DraftMemberBackup | undefined> = [];
-    renderClient(<Harness seen={seen} />);
+    renderEditor(<Harness seen={seen} />);
     fireEvent.click(screen.getByLabelText(translate("backup.add")));
     expect(seen.at(-1)).toEqual(newDraftBackup());
     expect(newDraftBackup().when).toEqual({ failure: { usageLimitOver: "2h", signedOutAfter: "10m", runtimeLostAfter: "10m" } });
@@ -55,25 +50,25 @@ describe("backup launch editor (REQ-1e)", () => {
 
   it("says that conditions do nothing until they are applied, and nothing without conditions", async () => {
     setup();
-    const editor = (value: DraftMemberBackup) => <MemberBackupEditor value={value} primary={primary} cwd="/project" colors={colors as never} issues={[]} onChange={() => {}} notApplied />;
-    const view = renderClient(editor(newDraftBackup()));
+    const editor = (value: DraftMemberBackup) => <MemberBackupEditor value={value} primary={primary} cwd="/project" issues={[]} onChange={() => {}} notApplied />;
+    const view = renderEditor(editor(newDraftBackup()));
     expect(await screen.findByText(translate("backup.notApplied"))).toBeTruthy();
     view.unmount();
-    renderClient(editor({ launch: { provider: "other", model: "m" } }));
+    renderEditor(editor({ launch: { provider: "other", model: "m" } }));
     expect(await screen.findByText(translate("backup.noAutomatic"))).toBeTruthy();
     expect(screen.queryByText(translate("backup.notApplied"))).toBeNull();
   });
 
   it("warns when the backup's mode runs unattended and the primary's does not", async () => {
     setup();
-    renderClient(<Harness seen={[]} initial={{ launch: { provider: "other", model: "m", modeId: "full" } }} />);
+    renderEditor(<Harness seen={[]} initial={{ launch: { provider: "other", model: "m", modeId: "full" } }} />);
     expect(await screen.findByText(translate("backup.allowsMore"))).toBeTruthy();
   });
 
   it("switches only by button when automatic switching is off", async () => {
     setup();
     const seen: Array<DraftMemberBackup | undefined> = [];
-    renderClient(<Harness seen={seen} initial={newDraftBackup()} />);
+    renderEditor(<Harness seen={seen} initial={newDraftBackup()} />);
     fireEvent.click(screen.getByLabelText(translate("backup.automatic")));
     expect(seen.at(-1)).toEqual({ launch: { provider: "", model: "" } });
     expect(screen.getByText(translate("backup.noAutomatic"))).toBeTruthy();
@@ -83,7 +78,7 @@ describe("backup launch editor (REQ-1e)", () => {
   it("says when remaining quota cannot be read for the primary's provider", async () => {
     const calls = setup(["claude"]);
     const seen: Array<DraftMemberBackup | undefined> = [];
-    renderClient(<Harness seen={seen} initial={newDraftBackup()} />);
+    renderEditor(<Harness seen={seen} initial={newDraftBackup()} />);
     fireEvent.click(screen.getByLabelText(translate("backup.quota")));
     expect(seen.at(-1)!.when!.quota).toEqual({ remainingAtMost: 10 });
     expect(await screen.findByText(translate("backup.quotaUnavailable"))).toBeTruthy();
@@ -93,7 +88,7 @@ describe("backup launch editor (REQ-1e)", () => {
   it("does not show the notice when the provider's quota can be read, and keeps the percent as typed", async () => {
     setup(["test"]);
     const seen: Array<DraftMemberBackup | undefined> = [];
-    renderClient(<Harness seen={seen} initial={{ launch: { provider: "other", model: "m" }, when: { quota: { remainingAtMost: 10 } } }} />);
+    renderEditor(<Harness seen={seen} initial={{ launch: { provider: "other", model: "m" }, when: { quota: { remainingAtMost: 10 } } }} />);
     await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.backup.quota", {}));
     const inputs = screen.getAllByLabelText(translate("backup.quota"));
     fireEvent.change(inputs.at(-1)!, { target: { value: "25" } });
@@ -108,7 +103,7 @@ describe("backup launch editor (REQ-1e)", () => {
 
   it("shows validation errors in words", () => {
     setup();
-    renderClient(<Harness seen={[]} initial={newDraftBackup()} issues={[
+    renderEditor(<Harness seen={[]} initial={newDraftBackup()} issues={[
       { path: ["launch"], params: { kind: "backupSameLaunch" } },
       { path: ["when", "failure", "usageLimitOver"], params: { kind: "backupDuration" } },
       { path: ["when", "quota", "remainingAtMost"] },
@@ -121,7 +116,7 @@ describe("backup launch editor (REQ-1e)", () => {
 it("does not silently turn a fractional quota threshold into a different integer", async () => {
   setup(["test"]);
   const seen: Array<DraftMemberBackup | undefined> = [];
-  renderClient(<Harness seen={seen} initial={{ launch: { provider: "other", model: "m" }, when: { quota: { remainingAtMost: 10 } } }} />);
+  renderEditor(<Harness seen={seen} initial={{ launch: { provider: "other", model: "m" }, when: { quota: { remainingAtMost: 10 } } }} />);
   await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.backup.quota", {}));
   fireEvent.change(screen.getAllByLabelText(translate("backup.quota")).at(-1)!, { target: { value: "1.5" } });
   expect(seen.at(-1)?.when?.quota?.remainingAtMost).not.toBe(15);

@@ -15,15 +15,15 @@ import { invalidateTeamQueries } from "./team-cache";
 
 type Target = { workspaceId: string } | { projectId: string };
 
-export function TeamConfigTransfer({ target, hasFile, fileName, disabled, theme, onLoaded, onBusyChange }: {
-  target: Target; hasFile: boolean; fileName: string; disabled?: boolean;
+/** The two dialogs for definition files. `action` says which one is open; the buttons for them stand elsewhere. `loses` says what loading replaces. */
+export function TeamConfigTransfer({ action, loses, onClose, target, hasFile, fileName, disabled, theme, onLoaded, onBusyChange }: {
+  action: "load" | "export" | null; loses?: string; onClose(): void; target: Target; hasFile: boolean; fileName: string; disabled?: boolean;
   theme: PluginWorkspacePanelProps["theme"]; onLoaded(result: RpcOutput<typeof researchLoadRpc>): Promise<unknown>; onBusyChange(busy: boolean): void;
 }) {
   const { t } = useTranslation(messages), c = theme.colors;
   const load = useRpc(researchLoadRpc), exportFile = useRpc(researchExportRpc);
   const cache = useQueryClient();
   const isWorkspace = "workspaceId" in target;
-  const [action, setAction] = useState<"load" | "export" | null>(null);
   const [path, setPath] = useState(""), [overwrite, setOverwrite] = useState(false);
   const transfer = useMutation({ onMutate: () => onBusyChange(true), onSettled: () => onBusyChange(false), mutationFn: async () => {
     if (action === "load") {
@@ -38,14 +38,10 @@ export function TeamConfigTransfer({ target, hasFile, fileName, disabled, theme,
   } });
   const selectPath = useCallback((value: string) => { setPath(value); transfer.reset(); }, [transfer.reset]);
   const busy = !!disabled || transfer.isPending;
-  const choose = (next: "load" | "export") => { setAction(next); setPath(""); setOverwrite(false); transfer.reset(); };
-  const close = () => { if (!busy) { setAction(null); transfer.reset(); } };
+  const close = () => { if (!busy) { onClose(); setPath(""); setOverwrite(false); transfer.reset(); } };
   const pathLabel = t(action === "load" ? "research.transfer.sourcePath" : "research.transfer.destinationPath");
   const transferHelp = t(action === "load" ? (isWorkspace ? "research.transfer.loadHint" : "research.transfer.loadDraftHint") : "research.transfer.exportHint");
-  return <View style={{ flexDirection: "row", gap: 2 }}>
-    <TeamAction label={t("research.transfer.load")} icon="FolderOpen" iconOnly colors={c} onPress={() => choose("load")} disabled={busy} />
-    {isWorkspace && <TeamAction label={t("research.transfer.export")} icon="Download" iconOnly colors={c} onPress={() => choose("export")} disabled={busy || !hasFile} />}
-    <Modal title={t(action === "export" ? "research.transfer.export" : "research.transfer.load")} icon={<Icon name={action === "export" ? "Download" : "FolderOpen"} size={20} color={c.foregroundMuted} />} open={!!action} onOpenChange={open => { if (!open) close(); }}>
+  return <Modal title={t(action === "export" ? "research.transfer.export" : "research.transfer.load")} icon={<Icon name={action === "export" ? "Download" : "FolderOpen"} size={20} color={c.foregroundMuted} />} open={!!action} onOpenChange={open => { if (!open) close(); }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, minHeight: 0 }}>
         <InfoTipHost style={{ padding: 18, gap: 14 }}>
           {action && <>
@@ -57,6 +53,7 @@ export function TeamConfigTransfer({ target, hasFile, fileName, disabled, theme,
               </View>
               <TextInput accessibilityLabel={pathLabel} value={path} editable={!busy} onChangeText={selectPath} autoCapitalize="none" autoCorrect={false} style={{ borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, color: c.foreground, backgroundColor: c.surface0, fontSize: 12 }} />
             </View>
+            {action === "load" && !!loses && <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12 }}>{loses}</Text>}
             {action === "export" && <Pressable accessibilityRole="checkbox" accessibilityLabel={t("research.transfer.overwrite")} accessibilityState={{ checked: overwrite }} disabled={busy} onPress={() => { setOverwrite(value => !value); transfer.reset(); }} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><View style={{ width: 18, height: 18, borderRadius: 5, borderWidth: 1, borderColor: overwrite ? c.accent : c.border, backgroundColor: overwrite ? c.accent : c.surface0, alignItems: "center", justifyContent: "center" }}>{overwrite && <Icon name="Check" size={12} color={c.accentForeground} />}</View><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.transfer.overwrite")}</Text></Pressable>}
             <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6, borderTopWidth: 1, borderColor: c.border, paddingTop: 12 }}>
               <TeamAction label={t("review.cancel")} icon="X" iconOnly colors={c} onPress={close} disabled={busy} />
@@ -68,6 +65,5 @@ export function TeamConfigTransfer({ target, hasFile, fileName, disabled, theme,
           </>}
         </InfoTipHost>
       </Modal.Content>
-    </Modal>
-  </View>;
+    </Modal>;
 }

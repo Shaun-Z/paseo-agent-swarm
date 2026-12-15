@@ -1,14 +1,13 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
+import { usePaseo } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { Animated, Platform, Pressable, Text, View, type ViewStyle } from "react-native";
-import { isDarkColor, withAlpha } from "../shared/color";
+import { Animated, Platform, Text, View, type ViewStyle } from "react-native";
+import { withAlpha } from "../shared/color";
 import { STICKY_AVATAR_BOTTOM_INSET, stickyAvatarRange } from "../shared/feed-layout";
-import { hueScheme, MEMBER_HUES, type MemberHueName, type MemberVisual } from "../shared/member-identity";
+import { type MemberVisual } from "../shared/member-identity";
 import { providerCatalogEntries } from "../shared/provider-catalog";
-import { messages } from "./i18n";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -146,117 +145,6 @@ export function StickyAvatarRail({
       <Animated.View style={{ transform: [{ translateY }] }}>
         <MemberAvatar visual={visual} size={size} />
       </Animated.View>
-    </View>
-  );
-}
-
-/** Per-member hue selector offering Auto assignment plus all 8 theme-calibrated member colors. */
-export function MemberColorPicker({
-  value,
-  autoVisual,
-  colors,
-  onChange,
-}: {
-  value: MemberHueName | undefined;
-  autoVisual: MemberVisual;
-  colors: Colors;
-  onChange: (color: MemberHueName | undefined) => void;
-}) {
-  const { t } = useTranslation(messages);
-  const dark = isDarkColor(colors.surface0);
-  const isAuto = value === undefined;
-
-  return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7, alignItems: "center" }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected: isAuto }}
-        accessibilityLabel={t("research.colors.auto")}
-        onPress={() => onChange(undefined)}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 10,
-          paddingVertical: 6,
-          borderRadius: 16,
-          borderWidth: 1,
-          borderColor: isAuto ? autoVisual.avatarBg : colors.border,
-          backgroundColor: isAuto ? autoVisual.badgeBg : colors.surface0,
-        }}
-      >
-        <View
-          style={{
-            width: 16,
-            height: 16,
-            borderRadius: 8,
-            backgroundColor: isAuto ? autoVisual.avatarBg : "transparent",
-            borderWidth: 1.5,
-            borderColor: autoVisual.avatarBg,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          {isAuto ? <Icon name="Check" size={10} color="#FFFFFF" /> : null}
-        </View>
-        <Text
-          style={{
-            color: isAuto ? autoVisual.nameColor : colors.foregroundMuted,
-            fontSize: 12,
-            fontWeight: isAuto ? "700" : "500",
-          }}
-        >
-          {t("research.colors.auto")}
-        </Text>
-      </Pressable>
-
-      {MEMBER_HUES.map(hue => {
-        const selected = value === hue.name;
-        const scheme = hueScheme(hue.name, dark);
-        const label = t(`research.colors.${hue.name}`);
-        return (
-          <Pressable
-            key={hue.name}
-            accessibilityRole="button"
-            accessibilityState={{ selected }}
-            accessibilityLabel={label}
-            onPress={() => onChange(hue.name)}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 16,
-              borderWidth: 1,
-              borderColor: selected ? scheme.avatarBg : colors.border,
-              backgroundColor: selected ? withAlpha(scheme.avatarBg, dark ? 0.2 : 0.12) : colors.surface0,
-            }}
-          >
-            <View
-              style={{
-                width: 16,
-                height: 16,
-                borderRadius: 8,
-                backgroundColor: scheme.avatarBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              {selected ? <Icon name="Check" size={10} color="#FFFFFF" /> : null}
-            </View>
-            <Text
-              style={{
-                color: selected ? scheme.name : colors.foregroundMuted,
-                fontSize: 12,
-                fontWeight: selected ? "700" : "500",
-              }}
-            >
-              {label}
-            </Text>
-          </Pressable>
-        );
-      })}
     </View>
   );
 }

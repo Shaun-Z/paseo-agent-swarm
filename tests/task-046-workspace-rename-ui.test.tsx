@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { renderEditor, typeValue } from "./helpers/editor";
 import { AgentDashboard } from "../client/AgentDashboard";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { TeamScreen } from "../client/TeamScreen";
@@ -18,13 +19,11 @@ const colors: TeamColors = {
 
 const attrOf = (el: HTMLElement, name: string) =>
   (el as unknown as { getAttribute(attr: string): string | null }).getAttribute(name);
-const parentOf = (el: HTMLElement | null): HTMLElement | null =>
-  el ? (el as unknown as { parentElement: HTMLElement | null }).parentElement : null;
-const containsNode = (container: HTMLElement | null, child: HTMLElement | null): boolean => {
-  for (let cur = child; cur; cur = parentOf(cur)) {
-    if (cur === container) return true;
-  }
-  return false;
+/** What an action answered stands directly below the header, before the content of the page. */
+const firstInPage = (answer: HTMLElement) => {
+  const after = (a: unknown, b: unknown) => ((a as { compareDocumentPosition(other: unknown): number }).compareDocumentPosition(b) & 4) !== 0;
+  const content = screen.queryByLabelText(translate("research.teamId")) ?? screen.queryByText(translate("research.teamId")) ?? screen.getByText(translate("editor.swarm"));
+  return after(screen.getAllByRole("heading")[0], answer) && after(answer, content);
 };
 
 function setupPaseo() {
@@ -116,7 +115,7 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -124,7 +123,7 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
       />,
     );
 
-    expect(await screen.findByText(translate("research.ui.configuration"))).toBeDefined();
+    expect(await screen.findByRole("button", { name: translate("review.apply") })).toBeDefined();
     expect(screen.queryByRole("button", { name: translate("research.setup.createConfiguration") })).toBeNull();
     expect(screen.getByText(translate("research.workspaceRenamed", { old: "Alpha", new: "Alpha Renamed" }))).toBeDefined();
     expect(screen.getByText(translate("research.workspaceTitleConflict", { first: ".agents/swarms/alpha.yaml", second: ".agents/swarms/beta.yaml" }))).toBeDefined();
@@ -133,9 +132,7 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
     const applyButton = screen.getByRole("button", { name: translate("review.apply") });
     fireEvent.click(applyButton);
     const applyError = await screen.findByText(/Apply rejected cleanly without hanging/i);
-    const headerBar = parentOf(parentOf(parentOf(applyButton)));
-    expect(headerBar).not.toBeNull();
-    expect(containsNode(headerBar, applyError)).toBe(true);
+    expect(firstInPage(applyError)).toBe(true);
     expect(screen.queryByText(translate("research.applying"))).toBeNull();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
   });
@@ -162,7 +159,7 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -204,7 +201,7 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -218,16 +215,14 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
     fireEvent.change(screen.getByLabelText(translate("role.name")), { target: { value: "Lead" } });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
-    fireEvent.change(screen.getAllByLabelText(translate("role.provider"))[0]!, { target: { value: "test" } });
-    fireEvent.change(screen.getAllByLabelText(translate("role.model"))[0]!, { target: { value: "m" } });
+    await typeValue("role.provider", "test");
+    await typeValue("role.model", "m");
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Review
 
     const applyButton = screen.getByRole("button", { name: translate("review.apply") });
     fireEvent.click(applyButton);
     const guidedErr = await screen.findByText(/Guided apply rejected in header/i);
-    const headerBar = parentOf(parentOf(parentOf(applyButton)));
-    expect(headerBar).not.toBeNull();
-    expect(containsNode(headerBar, guidedErr)).toBe(true);
+    expect(firstInPage(guidedErr)).toBe(true);
     expect(screen.queryByText(translate("research.applying"))).toBeNull();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
   });
@@ -319,13 +314,13 @@ it("blocks Team Editor Apply for a fractional backup quota and sends the correct
     if (name === "research.apply") throw new Error("Test stops after capturing Apply");
     return {};
   });
-  renderClient(<ResearchTeamEditor
+  renderEditor(<ResearchTeamEditor
     target={{ workspaceId: "wks-1" }}
     theme={{ colors } as never}
     layout={{ compact: false, width: 1000, height: 800 } as never}
   />);
-  fireEvent.click(await screen.findByText(translate("research.members")));
-  fireEvent.click(await screen.findByText("lead"));
+  fireEvent.click(await screen.findByRole("tab", { name: /^Members/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /^lead, / }));
   const apply = screen.getByRole("button", { name: translate("review.apply") });
   const input = () => screen.getByRole("textbox", { name: translate("backup.quota") });
   expect(attrOf(apply, "aria-disabled")).not.toBe("true");

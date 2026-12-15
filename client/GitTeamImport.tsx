@@ -21,14 +21,15 @@ function GitImportScrollView(props: ComponentProps<typeof ScrollView>) {
   return <ScrollView {...props} onScroll={dismissTipOnScroll} />;
 }
 
-export function GitTeamImport({ target, workspaceName, theme, disabled, onImported, onBusyChange }: {
-  target: Target; workspaceName?: string; theme: PluginWorkspacePanelProps["theme"]; disabled?: boolean;
+/** `loses` says what an import replaces. */
+export function GitTeamImport({ open, loses, onClose, target, workspaceName, theme, disabled, onImported, onBusyChange }: {
+  open: boolean; loses?: string; onClose(): void; target: Target; workspaceName?: string; theme: PluginWorkspacePanelProps["theme"]; disabled?: boolean;
   onImported(result: RpcOutput<typeof researchGitImportRpc>): Promise<unknown>; onBusyChange(busy: boolean): void;
 }) {
   const { t } = useTranslation(messages), c = theme.colors;
   const fetchRepo = useRpc(researchGitFetchRpc), compare = useRpc(researchGitCompareRpc), importSelected = useRpc(researchGitImportRpc);
   const cache = useQueryClient();
-  const [open, setOpen] = useState(false), [repository, setRepository] = useState(""), [ref, setRef] = useState("HEAD"), [configFile, setConfigFile] = useState("");
+  const [repository, setRepository] = useState(""), [ref, setRef] = useState("HEAD"), [configFile, setConfigFile] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null), [selected, setSelected] = useState<string[]>([]), [expanded, setExpanded] = useState<string | null>(null);
   const lifecycle = { onMutate: () => onBusyChange(true), onSettled: () => onBusyChange(false) };
   const fetching = useMutation({ ...lifecycle, mutationFn: () => fetchRepo({ ...target, repository, ref }), onSuccess: result => { setPlan(null); setConfigFile(result.configFiles.length === 1 ? result.configFiles[0] : ""); } });
@@ -42,7 +43,7 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
   const busy = fetching.isPending || comparing.isPending || importing.isPending;
   let valid = true;
   if (plan && selected.length) { try { mergeGitTeam(plan.before, plan.incoming, plan.changes, selected); } catch { valid = false; } }
-  const close = () => { if (!busy) setOpen(false); };
+  const close = () => { if (!busy) onClose(); };
   const input = { borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, color: c.foreground, backgroundColor: c.surface0, fontSize: 13 };
   const field = (label: string, value: string, change: (text: string) => void, placeholder?: string, help?: string) => <View style={{ gap: 6 }}>
     <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
@@ -52,11 +53,10 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
     <TextInput accessibilityLabel={label} value={value} onChangeText={change} editable={!busy} autoCapitalize="none" autoCorrect={false} placeholder={placeholder} placeholderTextColor={c.foregroundMuted} style={input} />
   </View>;
   const invalidateSource = () => { fetching.reset(); comparing.reset(); importing.reset(); setPlan(null); setConfigFile(""); };
-  return <>
-    <TeamAction label={t("research.git.title")} icon="GitBranch" iconOnly colors={c} disabled={disabled || busy} onPress={() => setOpen(true)} />
-    <Modal title={t("research.git.title")} icon={<Icon name="GitBranch" size={20} color={c.foregroundMuted} />} open={open} onOpenChange={value => { if (!value) close(); }}>
+  return <Modal title={t("research.git.title")} icon={<Icon name="GitBranch" size={20} color={c.foregroundMuted} />} open={open} onOpenChange={value => { if (!value) close(); }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, minHeight: 0 }}>
         <InfoTipHost style={{ padding: 18, gap: 12 }}>
+          {!!loses && <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12 }}>{loses}</Text>}
           <GitImportScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ gap: 14 }} keyboardShouldPersistTaps="handled">
             {!plan ? <>
               {field(t("research.git.repository"), repository, text => { setRepository(text); invalidateSource(); }, "https://github.com/owner/repository", t("research.git.sourceHint"))}
@@ -112,6 +112,5 @@ export function GitTeamImport({ target, workspaceName, theme, disabled, onImport
           </View>
         </InfoTipHost>
       </Modal.Content>
-    </Modal>
-  </>;
+    </Modal>;
 }

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { mockPaseo, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { mockPaseo, mockRpc, mockSettings, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import type { TeamColors } from "../client/TeamControls";
 
@@ -96,7 +97,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
     const startCalls: unknown[] = [];
     mockBlankDraftRpc(startCalls);
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -107,12 +108,9 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
     const briefInput = screen.getByLabelText("Task brief");
     expect(tagOf(briefInput)).toBe("TEXTAREA");
-    const briefInfo = screen.getByRole("button", { name: translate("info.more", { label: translate("research.goal") }) });
-    fireEvent.click(briefInfo);
     expect(screen.getByText(translate("research.goalHint"))).toBeDefined();
-    fireEvent.click(briefInfo);
 
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
     expect(await screen.findByText(translate("drafter.briefRequired"))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).toBe("true");
 
@@ -128,7 +126,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
     const startCalls: unknown[] = [];
     mockBlankDraftRpc(startCalls);
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -138,7 +136,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
     const briefInput = screen.getByLabelText("Task brief");
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
     fireEvent.change(briefInput, { target: { value: "Run QA verification" } });
     await waitFor(() => {
       expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).not.toBe("true");
@@ -179,7 +177,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
       return {};
     });
 
-    const first = renderClient(
+    const first = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -188,7 +186,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
     );
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
 
     await waitFor(() => {
       expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).not.toBe("true");
@@ -207,7 +205,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
 
     // Context check error shows translated warning and disallows empty brief start.
     failContext = true;
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -215,7 +213,7 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
       />,
     );
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
     expect(await screen.findByText(translate("drafter.contextError"))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).toBe("true");
   });

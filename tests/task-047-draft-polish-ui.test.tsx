@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, mockSettings, mockToastError, renderClient, translate } from "./helpers/render-client";
+import { chooseAction, confirmAction, renderEditor, typeValue } from "./helpers/editor";
 import { CreateDraftBadge } from "../client/CreateDraftBadge";
 import { CREATE_DRAFTS_KEY } from "../client/team-cache";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
@@ -124,7 +125,7 @@ describe("TASK-047 Client create-draft list polling & invalidations", () => {
       return {};
     });
 
-    const view = renderClient(
+    const view = renderEditor(
       <>
         <CreateDraftBadge workspaceId="wks-1" theme={{ colors } as never} host={{ id: "h1", label: "Local" }} layout={{ compact: false, platform: "web" }} />
         <ResearchTeamEditor
@@ -144,7 +145,8 @@ describe("TASK-047 Client create-draft list polling & invalidations", () => {
 
     // 2. Draft clear (Cancel) invalidates CREATE_DRAFTS_KEY.
     const beforeClear = listCalls;
-    fireEvent.click(screen.getByRole("button", { name: translate("review.cancel") }));
+    await chooseAction("editor.cancelCreation");
+    confirmAction("editor.cancelCreation");
     await waitFor(() => expect(listCalls).toBeGreaterThan(beforeClear));
 
     // 3. Apply invalidates CREATE_DRAFTS_KEY (even without redundant clear RPC).
@@ -154,8 +156,8 @@ describe("TASK-047 Client create-draft list polling & invalidations", () => {
     fireEvent.change(screen.getByLabelText(translate("role.name")), { target: { value: "Lead" } });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
-    fireEvent.change(screen.getAllByLabelText(translate("role.provider"))[0]!, { target: { value: "test" } });
-    fireEvent.change(screen.getAllByLabelText(translate("role.model"))[0]!, { target: { value: "m" } });
+    await typeValue("role.provider", "test");
+    await typeValue("role.model", "m");
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Review
 
     await waitFor(() => {

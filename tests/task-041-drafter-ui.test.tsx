@@ -2,14 +2,14 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // Register plugin client/UI mocks before importing UI components.
-import { mockPaseo, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { mockPaseo, mockRpc, mockSettings, translate } from "./helpers/render-client";
+import { renderEditor, rowText, typeValue } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import type { TeamColors } from "../client/TeamControls";
 import type { SwarmDraft } from "../shared/swarm-draft";
 
 const attrOf = (el: unknown, name: string) => (el as { getAttribute?(name: string): string | null }).getAttribute?.(name) ?? null;
 const inputValueOf = (el: unknown) => (el as { value?: string }).value ?? "";
-const launchInput = (key: string, index = 0) => screen.getAllByRole("textbox", { name: translate(key) })[index]!;
 
 const colors: TeamColors = {
   surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333",
@@ -126,7 +126,7 @@ describe("TASK-041 drafter UI integration", () => {
     mockSettings.mockReset();
     mockRpc.mockImplementation(async name => (name === "research.read" ? existingReadState() : { status: "idle" }));
 
-    const { unmount } = renderClient(
+    const { unmount } = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -134,13 +134,13 @@ describe("TASK-041 drafter UI integration", () => {
       />,
     );
 
-    expect(await screen.findByText(translate("research.ui.configuration"))).toBeDefined();
-    expect(screen.queryByRole("button", { name: translate("drafter.withAgent") })).toBeNull();
-    expect(screen.queryByRole("button", { name: translate("drafter.blank") })).toBeNull();
+    expect(await screen.findByRole("button", { name: translate("review.apply") })).toBeDefined();
+    expect(screen.queryByRole("radio", { name: translate("drafter.withAgent") })).toBeNull();
+    expect(screen.queryByRole("radio", { name: translate("drafter.blank") })).toBeNull();
     unmount();
 
     mockRpc.mockImplementation(async name => (name === "research.read" ? emptyReadState("research") : { status: "idle" }));
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -149,16 +149,16 @@ describe("TASK-041 drafter UI integration", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    expect(screen.getByRole("button", { name: translate("drafter.blank") })).toBeDefined();
-    expect(screen.getByRole("button", { name: translate("drafter.withAgent") })).toBeDefined();
+    expect(screen.getByRole("radio", { name: translate("drafter.blank") })).toBeDefined();
+    expect(screen.getByRole("radio", { name: translate("drafter.withAgent") })).toBeDefined();
 
     // Navigating to Roles, Members, and Review does NOT expose drafter controls.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
-    expect(screen.queryByRole("button", { name: translate("drafter.withAgent") })).toBeNull();
+    expect(screen.queryByRole("radio", { name: translate("drafter.withAgent") })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
-    expect(screen.queryByRole("button", { name: translate("drafter.withAgent") })).toBeNull();
+    expect(screen.queryByRole("radio", { name: translate("drafter.withAgent") })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
-    expect(screen.queryByRole("button", { name: translate("drafter.withAgent") })).toBeNull();
+    expect(screen.queryByRole("radio", { name: translate("drafter.withAgent") })).toBeNull();
   });
 
   it("remembers the last drafter launch choice, requires goal + provider + model, and warns cleanly if host prefs fail", async () => {
@@ -189,7 +189,7 @@ describe("TASK-041 drafter UI integration", () => {
       return {};
     });
 
-    const { unmount } = renderClient(
+    const { unmount } = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -198,12 +198,12 @@ describe("TASK-041 drafter UI integration", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
 
     // Pre-filled from remembered host preference; Draft swarm disabled until goal entered.
-    expect(inputValueOf(launchInput("role.provider"))).toBe("test");
-    expect(inputValueOf(launchInput("role.model"))).toBe("m");
-    expect(inputValueOf(launchInput("research.launch.mode"))).toBe("plan");
+    await waitFor(() => expect(rowText("role.provider")).toBe("Test provider"));
+    expect(rowText("role.model")).toBe("Model M");
+    expect(rowText("research.launch.mode")).toBe("Plan");
     expect(attrOf(screen.getByRole("button", { name: translate("drafter.start") }), "aria-disabled")).toBe("true");
 
     fireEvent.change(screen.getByLabelText(translate("research.goal")), { target: { value: "Remembered goal" } });
@@ -233,7 +233,7 @@ describe("TASK-041 drafter UI integration", () => {
       reset: async () => false,
       reload: async () => {},
     });
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -241,7 +241,7 @@ describe("TASK-041 drafter UI integration", () => {
       />,
     );
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
     expect(screen.getByText(translate("drafter.preferenceWarning"))).toBeDefined();
   });
 
@@ -275,7 +275,7 @@ describe("TASK-041 drafter UI integration", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ projectId: "prj" }}
         theme={{ colors } as never}
@@ -324,7 +324,7 @@ describe("TASK-041 drafter UI integration", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -335,10 +335,10 @@ describe("TASK-041 drafter UI integration", () => {
     expect(await screen.findByLabelText(translate("drafter.commonPath"))).toBeDefined();
     expect(inputValueOf(screen.getByLabelText(translate("research.goal")))).toBe("Reloaded finished swarm");
     // The editor restores the fields before SwarmDrafter selects agent mode.
-    const draftHelp = await screen.findByRole("button", { name: translate("info.more", { label: translate("drafter.withAgent") }) });
+    const draftHelp = await screen.findByRole("button", { name: translate("info.more", { label: translate("editor.start") }) });
     expect(screen.queryByText(translate("drafter.hint"))).toBeNull();
     fireEvent.click(draftHelp);
-    expect(screen.getByText(translate("drafter.hint"))).toBeDefined();
+    expect(await screen.findByText(translate("drafter.hint"))).toBeDefined();
     expect(screen.getByRole("button", { name: translate("drafter.start") })).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
   });
@@ -368,7 +368,7 @@ describe("TASK-041 drafter UI integration", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -377,10 +377,10 @@ describe("TASK-041 drafter UI integration", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
     fireEvent.change(screen.getByLabelText(translate("research.goal")), { target: { value: "Drafted QA swarm" } });
-    fireEvent.change(launchInput("role.provider"), { target: { value: "test" } });
-    fireEvent.change(launchInput("role.model"), { target: { value: "m" } });
+    await typeValue("role.provider", "test");
+    await typeValue("role.model", "m");
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.start") }));
 
     // Step 1 shows _common.md path and editable commonPromptText once draft finishes.
@@ -410,9 +410,12 @@ describe("TASK-041 drafter UI integration", () => {
 
     // Step 3 (Members): invalid provider 'missing-prov' / 'ghost-model' was NOT dropped and shows availableProvider issue!
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    expect(screen.queryByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeNull(); // The step was not left yet.
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
     expect(screen.getByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: /Verifier/ }));
-    expect(inputValueOf(launchInput("role.provider"))).toBe("missing-prov");
+    fireEvent.click(screen.getByRole("button", { name: /^Verifier, / }));
+    expect(rowText("role.provider")).toBe("missing-prov");
 
     // Step 4 (Review): rationale, emptyRolePrompts warning for cleared Reviewer, and Apply stays blocked while invalid launch exists.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
@@ -456,7 +459,7 @@ describe("TASK-041 drafter UI integration", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -468,11 +471,14 @@ describe("TASK-041 drafter UI integration", () => {
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
 
-    // Fix invalid member launch in Members -> recomputes availability and unlocks Apply on Review!
+    // Review names it. Fix invalid member launch in Members -> recomputes availability and unlocks Apply on Review!
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
+    expect(await screen.findByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
     expect(await screen.findByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /Verifier/ }));
-    fireEvent.change(launchInput("role.provider"), { target: { value: "other" } });
-    fireEvent.change(launchInput("role.model"), { target: { value: "alternative" } });
+    await typeValue("role.provider", "other");
+    await typeValue("role.model", "alternative");
     expect(screen.queryByText(translate("createFlow.issues.availableProvider", { name: "Verifier" }))).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Review
@@ -497,7 +503,7 @@ describe("TASK-041 drafter UI integration", () => {
     mockSettings.mockReset();
     mockRpc.mockImplementation(async name => (name === "research.read" ? emptyReadState("research") : { status: "idle" }));
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -513,8 +519,8 @@ describe("TASK-041 drafter UI integration", () => {
 
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
-    fireEvent.change(launchInput("role.provider"), { target: { value: "any-prov" } });
-    fireEvent.change(launchInput("role.model"), { target: { value: "any-model" } });
+    await typeValue("role.provider", "any-prov");
+    await typeValue("role.model", "any-model");
     expect(await screen.findByText(translate("drafter.catalogWarning"))).toBeDefined();
     expect(screen.queryByText(translate("createFlow.issues.availableProvider", { name: "member-1" }))).toBeNull();
 
@@ -544,7 +550,7 @@ describe("TASK-041 drafter UI integration", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -553,9 +559,9 @@ describe("TASK-041 drafter UI integration", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
-    fireEvent.change(launchInput("role.provider"), { target: { value: "test" } });
-    fireEvent.change(launchInput("role.model"), { target: { value: "m" } });
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
+    await typeValue("role.provider", "test");
+    await typeValue("role.model", "m");
     fireEvent.change(screen.getByLabelText(translate("research.goal")), { target: { value: "Cancel race UI test" } });
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.start") }));
 

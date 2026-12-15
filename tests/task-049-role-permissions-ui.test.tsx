@@ -4,6 +4,7 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 // Register plugin/client mocks before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { renderEditor, stepName } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { RolePermissions } from "../client/RolePermissions";
 import type { TeamColors } from "../client/TeamControls";
@@ -110,14 +111,14 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    const guided = renderClient(
+    const guided = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    expect(await screen.findByText(translate("createFlow.progress", { step: 2, total: 4 }))).toBeDefined();
+    expect(await screen.findByRole("button", stepName(2))).toBeDefined();
     expect(screen.getAllByText(new RegExp(`${translate("permissions.default")}.*${translate("permissions.capabilities.teamMessage.label")}`)).length).toBe(2);
     fireEvent.click(screen.getByText("Orchestrator"));
     expect(screen.getByText(translate("permissions.title"))).toBeDefined();
@@ -125,14 +126,14 @@ describe("TASK-049 Role permission editor UI", () => {
     guided.unmount();
 
     mockRpc.mockImplementation(async name => (name === "research.read" ? state : {}));
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /Roles/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     expect(screen.getAllByText(new RegExp(`${translate("permissions.default")}.*${translate("permissions.capabilities.teamMessage.label")}`)).length).toBe(2);
     fireEvent.click(screen.getByText("Reviewer"));
     expect(screen.getByText(translate("permissions.title"))).toBeDefined();
@@ -357,7 +358,7 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    const guided = renderClient(
+    const guided = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -372,14 +373,14 @@ describe("TASK-049 Role permission editor UI", () => {
     // Tabbed editor: unknown recipient shows {{name}} & {{recipient}} error; Orchestrator without team.message warns non-blockingly.
     const warningState = readStateWithRoles({ grants: [{ capability: "swarm.propose" }] });
     mockRpc.mockImplementation(async name => (name === "research.read" ? warningState : {}));
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /Roles/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     expect(screen.getByText(translate("permissions.orchestratorCannotMessage"))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
   });
@@ -393,7 +394,7 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -437,7 +438,7 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -476,14 +477,14 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    const guided = renderClient(
+    const guided = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    expect(await screen.findByText(translate("createFlow.progress", { step: 2, total: 4 }))).toBeDefined();
+    expect(await screen.findByRole("button", stepName(2))).toBeDefined();
     // Navigate Back -> Next and confirm invalid glob text is still preserved (never silently dropped).
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
@@ -496,15 +497,15 @@ describe("TASK-049 Role permission editor UI", () => {
     // Tabbed editor: 33 grants (> 32 cap) blocks Apply and shows roleGrants error.
     const thirtyThree = Array.from({ length: 33 }, (_, i) => ({ capability: "files.read" as const, scope: [`dir-${i}/**`] }));
     mockRpc.mockImplementation(async name => (name === "research.read" ? readStateWithRoles({ grants: thirtyThree }) : {}));
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /Roles/ }));
-    expect(screen.getByText(translate("createFlow.issues.roleGrants", { name: "Orchestrator" }))).toBeDefined();
+    fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
+    expect(screen.getAllByText(translate("createFlow.issues.roleGrants", { name: "Orchestrator" }))).toHaveLength(2); // In the list and on the Role.
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).toBe("true");
   });
 
@@ -515,7 +516,7 @@ describe("TASK-049 Role permission editor UI", () => {
     state.team.roles[1] = { id: "reviewer", name: "Reviewer", promptFiles: [], grants: [] };
     mockRpc.mockImplementation(async name => (name === "research.read" ? state : {}));
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -523,7 +524,7 @@ describe("TASK-049 Role permission editor UI", () => {
       />,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /Roles/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     expect(screen.getByText(`${translate("permissions.custom")} · ${translate("permissions.none")}`)).toBeDefined();
     expect(screen.queryByText(translate("permissions.orchestratorCannotMessage"))).toBeNull();
   });
@@ -533,7 +534,7 @@ describe("TASK-049 Role permission editor UI", () => {
     const state = readStateWithRoles({ grants: [{ capability: "team.message", scope: ["ghost"] }] });
     mockRpc.mockImplementation(async name => (name === "research.read" ? state : {}));
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -541,7 +542,7 @@ describe("TASK-049 Role permission editor UI", () => {
       />,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /Roles/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     fireEvent.click(screen.getByText("Orchestrator"));
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") }) }));
     fireEvent.click(screen.getByRole("checkbox", { name: "ghost" }));
@@ -567,7 +568,7 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    const view1 = renderClient(
+    const view1 = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
@@ -592,14 +593,14 @@ describe("TASK-049 Role permission editor UI", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}
         layout={{ compact: false, width: 1000, height: 800 } as never}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /Roles/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     fireEvent.click(screen.getByText("Orchestrator"));
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.groups.workspace") }));
     fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.filesRead.label") }));

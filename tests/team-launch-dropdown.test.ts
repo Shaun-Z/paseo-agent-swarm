@@ -151,13 +151,12 @@ describe("#2 the editor renders the explicit states (static, layout assumed not 
 
   it("connects each panel state to a translated hint", () => {
     const source = editor();
-    for (const key of ["research.launch.choicesError", "research.launch.noMatchingChoices", "research.launch.noChoices"]) expect(source).toContain(key);
+    for (const key of ["research.launch.choicesError", "research.launch.noCatalogChoices", "research.launch.noChoices"]) expect(source).toContain(key);
     expect(source).toContain('status === "loading" ? t("loading")');
   });
 
-  it("does not render a scroll strip when there are no choices and nothing optional to show", () => {
-    const source = editor();
-    expect(source).toMatch(/\(optional \|\| choices\.length > 0\) && <ScrollView/);
+  it("says that there are no choices only where the default row does not stand there already", () => {
+    expect(editor()).toContain('status === "empty" && !optional');
   });
 
   it("offers a retry for the error state", () => {
@@ -170,7 +169,7 @@ describe("#2 the editor renders the explicit states (static, layout assumed not 
     const source = editor();
     expect(source).toContain("launchCatalogChoices(catalog.data");
     expect(source).toContain("staleTime: 30_000");
-    expect(source).toContain("optional && <Pressable");
+    expect(source).toContain('optional ? [{ id: "", label: t("research.ui.providerDefault")');
   });
 
   it("keeps the provider and model fields as typed inputs by default so new drafts are unaffected", () => {

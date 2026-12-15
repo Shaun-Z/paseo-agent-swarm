@@ -1,62 +1,44 @@
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Text, View } from "react-native";
 import { changeLaunchProvider, type Member } from "../shared/research-team";
 import { continuousLaunchGaps, CONTINUOUS_FEATURE_DEFAULTS, isAgyProvider, withContinuousDefaults } from "../shared/continuous-launch";
 import { messages } from "./i18n";
+import { Button } from "./kit/controls";
+import { Card, Notice } from "./kit/layout";
+import type { MenuEntry } from "./kit/Menu";
+import { CardText, ExpandRow, MenuRow } from "./kit/rows";
+import { space, type, useKit } from "./kit/theme";
 import { launchCatalogChoices, launchDropdown, type CatalogStatus, type LaunchOption } from "./launch-dropdown";
-import { TeamAction } from "./TeamControls";
-import { InfoTip } from "./InfoTip";
-import { useDismissInfoTipOnScroll } from "./InfoTipHost";
 
-type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type Launch = Member["launchSnapshot"];
 
-/** Typed values remain editable even when discovery is unavailable or a saved value is absent from the catalog. */
-function LaunchField({ label, value, options, onChange, colors: c, optional, selectionOnly, catalogStatus, retryCatalog, description }: {
-  label: string; value: string; options: readonly LaunchOption[]; onChange(value: string): void; colors: Colors;
-  optional?: boolean; selectionOnly?: boolean; catalogStatus?: CatalogStatus; retryCatalog?(): void; description?: string;
+/** One launch setting. A typed value stays possible when discovery is unavailable or the catalog does not know it. */
+function LaunchRow({ label, value, options, onChange, optional, selectionOnly, catalogStatus = "success", retryCatalog }: {
+  label: string; value: string; options: readonly LaunchOption[]; onChange(value: string): void;
+  optional?: boolean; selectionOnly?: boolean; catalogStatus?: CatalogStatus; retryCatalog?(): void;
 }) {
-  const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const { t } = useTranslation(messages);
-  const [open, setOpen] = useState(false), [search, setSearch] = useState("");
-  const { choices, status, searchable } = launchDropdown(options, search, catalogStatus);
-  const placeholder = optional ? t("research.ui.providerDefault") : label;
-  const hint = status === "loading" ? t("loading")
-    : status === "error" ? t("research.launch.choicesError")
-    : status === "noMatches" ? t("research.launch.noMatchingChoices")
-    : status === "empty" && !optional ? t(selectionOnly ? "research.launch.noCatalogChoices" : "research.launch.noChoices") : null;
-  const choose = (id: string) => { onChange(id); setOpen(false); setSearch(""); };
-  return <View style={{ flexGrow: 1, flexBasis: 220, minWidth: 0, gap: 6 }}>
-    <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }}>{label}</Text>
-      {!!description && <InfoTip label={label} text={description} colors={c} />}
-    </View>
-    <View style={{ flexDirection: "row", alignItems: "center", borderWidth: 1, borderColor: c.border, borderRadius: 9, backgroundColor: c.surface0 }}>
-      {selectionOnly ? <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: open }} onPress={() => setOpen(value => !value)} style={{ flex: 1, padding: 10 }}><Text style={{ color: value ? c.foreground : c.foregroundMuted, fontSize: 13 }}>{options.find(option => option.id === value)?.label ?? (value || placeholder)}</Text></Pressable>
-        : <TextInput accessibilityLabel={label} value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={c.foregroundMuted} autoCapitalize="none" autoCorrect={false} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13, padding: 10 }} />}
-      <TeamAction label={label} icon={open ? "ChevronUp" : "ChevronDown"} iconOnly selected={open} colors={c} onPress={() => { setOpen(value => !value); setSearch(""); }} />
-    </View>
-    {open && <View style={{ borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 5, gap: 4, backgroundColor: c.surface0 }}>
-      {searchable && <TextInput accessibilityLabel={t("role.searchPlaceholder")} placeholder={t("role.searchPlaceholder")} placeholderTextColor={c.foregroundMuted} value={search} onChangeText={setSearch} autoCapitalize="none" autoCorrect={false} style={{ padding: 8, color: c.foreground, fontSize: 12 }} />}
-      {hint && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8 }}>
-        <Text accessibilityLiveRegion="polite" style={{ flex: 1, color: status === "error" ? c.statusDanger : c.foregroundMuted, fontSize: 12 }}>{hint}</Text>
-        {status === "error" && retryCatalog && <TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} onPress={retryCatalog} />}
-      </View>}
-      {(optional || choices.length > 0) && <ScrollView onScroll={dismissTipOnScroll} nestedScrollEnabled style={{ maxHeight: 180 }} keyboardShouldPersistTaps="handled">
-        {optional && <Pressable accessibilityRole="button" onPress={() => choose("")} style={{ padding: 9 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.ui.providerDefault")}</Text></Pressable>}
-        {choices.map(option => <Pressable key={option.id} accessibilityRole="button" accessibilityState={{ selected: value === option.id }} onPress={() => choose(option.id)} style={{ padding: 9, borderRadius: 6, backgroundColor: value === option.id ? c.surface2 : "transparent", flexDirection: "row", gap: 8, alignItems: "center" }}><Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>{option.label}</Text>{value === option.id && <Icon name="Check" size={14} color={c.accent} />}</Pressable>)}
-      </ScrollView>}
-    </View>}
-  </View>;
+  const known = options.find(option => option.id === value), status = options.length ? "choices" : launchDropdown(options, "", catalogStatus).status;
+  const note = status === "loading" ? t("loading") : status === "error" ? t("research.launch.choicesError")
+    : status === "empty" && !optional ? t(selectionOnly ? "research.launch.noCatalogChoices" : "research.launch.noChoices") : undefined;
+  const entries: MenuEntry[] = [
+    ...(optional ? [{ id: "", label: t("research.ui.providerDefault"), checked: !value, onPress: () => onChange("") }] : []),
+    ...(value && !known ? [{ id: value, label: value, checked: true, ...(status === "choices" && { detail: t("research.launch.notInList") }), onPress: () => {} }] : []),
+    ...options.map(option => ({ id: option.id, label: option.label, checked: option.id === value, ...(option.label !== option.id && { detail: option.id }), onPress: () => onChange(option.id) })),
+  ];
+  return <MenuRow label={label} value={known?.label ?? value} placeholder={t(optional ? "research.ui.providerDefault" : "research.launch.choose")} entries={entries} extra={{
+    ...(!selectionOnly && { field: t("kit.searchOrType"), use: onChange }),
+    ...(note && { note: { text: note, danger: status === "error", ...(status === "error" && retryCatalog && { action: { label: t("research.picker.refresh"), onPress: retryCatalog } }) } }),
+  }} />;
 }
 
-export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnly = false, description }: {
-  value: Launch; onChange(value: Launch): void; cwd: string; colors: Colors; catalogOnly?: boolean; description?: string;
+/** The launch settings as rows of one card. `before` and `after` are more rows of the same card. */
+export function MemberLaunchEditor({ value, onChange, cwd, catalogOnly = false, before, after }: {
+  value: Launch; onChange(value: Launch): void; cwd: string; catalogOnly?: boolean; before?: ReactNode; after?: ReactNode;
 }) {
+  const { colors } = useKit();
   const { t } = useTranslation(messages), paseo = usePaseo(), cache = useQueryClient();
   const [showFeatures, setShowFeatures] = useState(false);
   const catalog = useQuery({ queryKey: ["research-launch-providers", cwd], queryFn: () => paseo.providers.snapshot({ cwd }), staleTime: 30_000 });
@@ -100,42 +82,42 @@ export function MemberLaunchEditor({ value, onChange, cwd, colors: c, catalogOnl
     if (!Object.keys(featureValues).length) delete next.featureValues;
     onChange(next);
   };
-  return <View style={{ gap: 12 }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("role.provider")} description={description} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => changeRoute(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} colors={c} {...catalogField} />
-      <LaunchField label={t("role.model")} value={value.model} options={models} selectionOnly={catalogOnly} onChange={text => {
-        if (catalogOnly && text !== value.model) changeRoute({ provider: value.provider, model: text, modeId: value.modeId });
-        else setField("model", text);
-      }} colors={c} {...catalogField} />
-    </View>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-      <LaunchField label={t("research.launch.mode")} value={value.modeId ?? ""} options={modes} optional selectionOnly={catalogOnly} onChange={text => setField("modeId", text)} colors={c} />
-      <LaunchField label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={thinkingOptions} optional selectionOnly={catalogOnly} onChange={text => setField("thinkingOptionId", text)} colors={c} />
-    </View>
-    {gaps.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-      <Text style={{ color: c.statusWarning, fontSize: 12, flexGrow: 1, flexBasis: 220 }}>{t("research.launch.agyContinuousWarning")}</Text>
-      <TeamAction label={t("research.launch.agyContinuousEnable")} icon="Zap" colors={c} onPress={() => {
-        const featureValues = Object.fromEntries(Object.entries(value.featureValues ?? {}).filter(([id]) => !gaps.includes(id) || !(id in CONTINUOUS_FEATURE_DEFAULTS)));
-        const cleared: Launch = { ...value, featureValues };
-        if (!Object.keys(featureValues).length) delete cleared.featureValues;
-        onChange(withContinuousDefaults(cleared, continuous.data?.features, modes));
-      }} />
-    </View>}
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded: showFeatures }} onPress={() => setShowFeatures(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}><Icon name={showFeatures ? "ChevronUp" : "ChevronDown"} size={14} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.launch.features")}</Text></Pressable>
-    {showFeatures && <View style={{ gap: 10 }}>
-      {features.isFetching && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("loading")}</Text>}
-      {!!featureError && <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}><Text style={{ color: c.statusDanger, fontSize: 12, flex: 1 }}>{String(featureError)}</Text><TeamAction label={t("research.picker.refresh")} icon="RotateCw" iconOnly colors={c} onPress={() => { void features.refetch(); }} disabled={!provider || !model || features.isFetching} /></View>}
-      {!!featureError && value.featureValues && <TeamAction label={t("research.launch.clearFeatures")} icon="Eraser" colors={c} onPress={() => {
-        const next = { ...value };
-        delete next.featureValues;
-        onChange(next);
-      }} />}
-      {features.data?.features?.map(feature => <View key={feature.id} style={{ flexDirection: "row" }}>
-        <LaunchField label={feature.label} value={value.featureValues?.[feature.id] == null ? "" : String(value.featureValues[feature.id])} optional selectionOnly
+  const featureRows = features.data?.features ?? [], changed = Object.keys(value.featureValues ?? {}).length;
+  return <Card rows>
+    {before}
+    <LaunchRow label={t("role.provider")} value={value.provider} options={providers.map(entry => ({ id: entry.provider, label: entry.label ?? entry.provider }))} selectionOnly={catalogOnly} onChange={text => changeRoute(catalogOnly && text !== value.provider ? { provider: text, model: "" } : changeLaunchProvider(value, text))} {...catalogField} />
+    <LaunchRow label={t("role.model")} value={value.model} options={models} selectionOnly={catalogOnly} onChange={text => {
+      if (catalogOnly && text !== value.model) changeRoute({ provider: value.provider, model: text, modeId: value.modeId });
+      else setField("model", text);
+    }} {...catalogField} />
+    <LaunchRow label={t("research.launch.mode")} value={value.modeId ?? ""} options={modes} optional selectionOnly={catalogOnly} onChange={text => setField("modeId", text)} {...catalogField} />
+    <LaunchRow label={t("research.ui.thinkingLevel")} value={value.thinkingOptionId ?? ""} options={thinkingOptions} optional selectionOnly={catalogOnly} onChange={text => setField("thinkingOptionId", text)} {...catalogField} />
+    {gaps.length > 0 && <CardText><Notice inCard tone="warning" text={t("research.launch.agyContinuousWarning")} action={<Button label={t("research.launch.agyContinuousEnable")} icon="Zap" onPress={() => {
+      const featureValues = Object.fromEntries(Object.entries(value.featureValues ?? {}).filter(([id]) => !gaps.includes(id) || !(id in CONTINUOUS_FEATURE_DEFAULTS)));
+      const cleared: Launch = { ...value, featureValues };
+      if (!Object.keys(featureValues).length) delete cleared.featureValues;
+      onChange(withContinuousDefaults(cleared, continuous.data?.features, modes));
+    }} />} /></CardText>}
+    <ExpandRow label={t("research.launch.features")} value={changed ? t("research.launch.featuresSet", { count: changed }) : undefined} open={showFeatures} onPress={() => setShowFeatures(value => !value)}>
+      {featureRows.map(feature => <View key={feature.id} style={{ paddingLeft: space.lg }}>
+        <LaunchRow label={feature.label} value={value.featureValues?.[feature.id] == null ? "" : String(value.featureValues[feature.id])} optional selectionOnly
           options={feature.type === "toggle" ? [{ id: "true", label: t("research.launch.on") }, { id: "false", label: t("research.launch.off") }] : feature.options}
-          onChange={selected => setFeature(feature.id, selected === "" ? undefined : feature.type === "toggle" ? selected === "true" : selected)} colors={c} />
+          onChange={selected => setFeature(feature.id, selected === "" ? undefined : feature.type === "toggle" ? selected === "true" : selected)} />
       </View>)}
-      {value.featureValues && <Text selectable style={{ color: c.foregroundMuted, fontSize: 11 }}>{JSON.stringify(value.featureValues, null, 2)}</Text>}
-    </View>}
-  </View>;
+      {(features.isFetching || !!featureError || !!value.featureValues || !featureRows.length) && <CardText>
+        {features.isFetching ? <Text style={{ ...type.small, color: colors.muted }}>{t("loading")}</Text>
+          : !featureError && !featureRows.length && <Text style={{ ...type.small, color: colors.muted }}>{t("research.launch.noFeatures")}</Text>}
+        {!!featureError && <Notice inCard tone="danger" text={String(featureError)} action={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+          <Button label={t("research.picker.refresh")} icon="RotateCw" onPress={() => { void features.refetch(); }} disabled={!provider || !model || features.isFetching} />
+          {value.featureValues && <Button label={t("research.launch.clearFeatures")} icon="Eraser" onPress={() => {
+            const next = { ...value };
+            delete next.featureValues;
+            onChange(next);
+          }} />}
+        </View>} />}
+        {value.featureValues && <Text selectable style={{ ...type.small, color: colors.muted }}>{JSON.stringify(value.featureValues, null, 2)}</Text>}
+      </CardText>}
+    </ExpandRow>
+    {after}
+  </Card>;
 }

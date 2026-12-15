@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 // Register plugin/client mocks before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { InfoTip } from "../client/InfoTip";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { RolePermissions } from "../client/RolePermissions";
@@ -132,7 +133,7 @@ describe("TASK-051 InfoTip help and inline warning visibility", () => {
       return {};
     });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks" }}
         theme={{ colors } as never}

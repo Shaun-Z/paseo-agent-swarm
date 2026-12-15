@@ -1,18 +1,19 @@
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { Pressable, Text, TextInput, View } from "react-native";
+import type { ReactNode } from "react";
+import { Text, View } from "react-native";
 import type { DraftMemberBackup } from "../shared/create-draft";
 import { BACKUP_DEFAULT_FAILURE, BACKUP_DEFAULT_QUOTA, BACKUP_FAILURE_KEYS, backupAllowsMore, type BackupFailureKey } from "../shared/member-backup";
 import type { Member } from "../shared/research-team";
 import { researchBackupQuotaRpc } from "../shared/research-rpc";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { messages } from "./i18n";
-import { InfoTip } from "./InfoTip";
+import { Button } from "./kit/controls";
+import { Card, Notice, Section, SwitchRow } from "./kit/layout";
+import { CardText, Field } from "./kit/rows";
+import { space, type, useKit } from "./kit/theme";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
-import { TeamAction } from "./TeamControls";
 
-type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type Launch = Member["launchSnapshot"];
 type When = NonNullable<DraftMemberBackup["when"]>;
 /** A validation issue below `members.<i>.backup`, with that prefix removed. */
@@ -21,35 +22,38 @@ export type BackupIssue = { path: readonly PropertyKey[]; params?: Record<string
 /** A new backup starts with the three failure conditions at their defaults and no quota condition. */
 export const newDraftBackup = (): DraftMemberBackup => ({ launch: { provider: "", model: "" }, when: { failure: { ...BACKUP_DEFAULT_FAILURE } } });
 
-function Choice({ label, checked, disabled, change, colors: c }: { label: string; checked: boolean; disabled?: boolean; change(): void; colors: Colors }) {
-  return <Pressable accessibilityRole="checkbox" accessibilityLabel={label} accessibilityState={{ checked, disabled }} disabled={disabled} onPress={change}
-    style={{ flexDirection: "row", gap: 8, alignItems: "center", flexShrink: 1 }}>
-    <View style={{ height: 16, width: 16, borderRadius: 4, borderWidth: 1, borderColor: checked ? c.accent : c.border, backgroundColor: checked ? c.accent : c.surface0 }} />
-    <Text style={{ color: c.foreground, fontSize: 13, flexShrink: 1 }}>{label}</Text>
-  </Pressable>;
-}
-
-function Small({ label, value, onChange, colors: c, placeholder }: { label: string; value: string; onChange(text: string): void; colors: Colors; placeholder?: string }) {
-  return <TextInput accessibilityLabel={label} value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={c.foregroundMuted}
-    autoCapitalize="none" autoCorrect={false} style={{ width: 72, color: c.foreground, fontSize: 13, padding: 8, borderWidth: 1, borderColor: c.border, borderRadius: 8, backgroundColor: c.surface0 }} />;
+/** One condition: a switch, its value beside it or on a phone below it, and what is wrong with the value. */
+function Condition({ label, value, placeholder, error, disabled, onSwitch, onChange, inset, children }: {
+  label: string; value: string | undefined; placeholder?: string; error?: string; disabled?: boolean; onSwitch(on: boolean): void; onChange(text: string): void; /** It belongs to the condition above it. */ inset?: boolean; children?: ReactNode;
+}) {
+  const { compact } = useKit(), field = value !== undefined && <View style={{ width: compact ? 120 : 96 }}><Field plain label={label} value={value} placeholder={placeholder} disabled={disabled} onChange={onChange} /></View>;
+  return <View style={{ paddingLeft: inset ? space.lg : 0 }}>
+    <SwitchRow label={label} value={value !== undefined} disabled={disabled} onValueChange={onSwitch} beside={!compact && field} />
+    {(compact && field || !!error || children) && <View style={{ gap: space.sm, paddingHorizontal: space.lg, paddingBottom: space.md }}>
+      {compact && field}
+      {!!error && <Notice inCard tone="danger" text={error} />}
+      {children}
+    </View>}
+  </View>;
 }
 
 /** The member's backup launch and when the plugin may switch to it (REQ-1e). The condition for remaining quota does not act yet. */
-export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onChange, disabled, notApplied }: {
-  value: DraftMemberBackup | undefined; primary: Launch; cwd: string; colors: Colors; issues: readonly BackupIssue[];
+export function MemberBackupEditor({ value, primary, cwd, issues, onChange, disabled, notApplied }: {
+  value: DraftMemberBackup | undefined; primary: Launch; cwd: string; issues: readonly BackupIssue[];
   onChange(next: DraftMemberBackup | undefined): void; disabled?: boolean;
   /** The saved conditions do nothing yet. */
   notApplied?: boolean;
 }) {
-  const { t } = useTranslation(messages), paseo = usePaseo(), readQuota = useRpc(researchBackupQuotaRpc);
+  const { t } = useTranslation(messages), { colors } = useKit(), paseo = usePaseo(), readQuota = useRpc(researchBackupQuotaRpc);
   // The same query as the launch editor's, so the catalog is fetched once.
   const catalog = useQuery({ queryKey: ["research-launch-providers", cwd], queryFn: () => paseo.providers.snapshot({ cwd }), staleTime: 30_000, enabled: !!value });
   const quotaOn = !!value?.when?.quota;
   const quota = useQuery({ queryKey: ["research-backup-quota"], queryFn: () => readQuota({}), staleTime: 120_000, retry: false, enabled: quotaOn });
-  if (!value) return <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-    <TeamAction label={t("backup.add")} icon="LifeBuoy" colors={c} disabled={disabled} onPress={() => onChange(newDraftBackup())} />
-    <InfoTip label={t("backup.add")} text={t("backup.hint")} colors={c} />
-  </View>;
+  const small = (text: string) => <Text style={{ ...type.small, color: colors.muted }}>{text}</Text>;
+  if (!value) return <Section title={t("backup.title")}><Card>
+    {small(t("backup.hint"))}
+    <View style={{ flexDirection: "row" }}><Button label={t("backup.add")} icon="LifeBuoy" disabled={disabled} onPress={() => onChange(newDraftBackup())} /></View>
+  </Card></Section>;
   const backup = value;
   const when = backup.when;
   const setWhen = (next: When | undefined) => {
@@ -78,50 +82,41 @@ export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onC
     if (last === "remainingAtMost") return t("backup.error.percent");
     return undefined;
   };
-  const errors = [...new Set(issues.flatMap(issue => issueText(issue) ?? []))];
+  const about = (row: BackupIssue["path"][number]) => issues.filter(issue => issue.path.at(-1) === row).map(issueText).find(Boolean);
+  const named = (kind: string) => issues.filter(issue => issue.params?.kind === kind).map(issueText).find(Boolean);
+  const sameLaunch = named("backupSameLaunch"), noCondition = named("backupNoCondition");
   const quotaUnreadable = quotaOn && quota.data?.available === true && !quota.data.providers.includes(primary.provider.trim());
-  return <View style={{ gap: 10, borderTopWidth: 1, borderColor: c.border, paddingTop: 10 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <Text style={{ color: c.foreground, fontWeight: "600", flex: 1 }}>{t("backup.title")}</Text>
-      <InfoTip label={t("backup.title")} text={t("backup.hint")} colors={c} />
-      <TeamAction label={t("backup.remove")} icon="Trash2" iconOnly danger colors={c} disabled={disabled} onPress={() => onChange(undefined)} />
-    </View>
-    <MemberLaunchEditor value={backup.launch} cwd={cwd} colors={c} description={t("backup.launchHint")} onChange={launch => onChange({ ...backup, launch })} />
-    {allowsMore && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("backup.allowsMore")}</Text>}
-    <Choice label={t("backup.automatic")} checked={!!when} disabled={disabled} colors={c}
-      change={() => setWhen(when ? undefined : { failure: { ...BACKUP_DEFAULT_FAILURE } })} />
-    {!when && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.noAutomatic")}</Text>}
-    {when && notApplied && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("backup.notApplied")}</Text>}
-    {when && <View style={{ gap: 8, paddingLeft: 12 }}>
-      {BACKUP_FAILURE_KEYS.map(key => {
-        const text = when.failure?.[key];
-        return <View key={key} style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <Choice label={t(`backup.failure.${key}`)} checked={text !== undefined} disabled={disabled} colors={c}
-            change={() => setFailure(key, text === undefined ? BACKUP_DEFAULT_FAILURE[key] : undefined)} />
-          {text !== undefined && <Small label={t(`backup.failure.${key}`)} value={text} onChange={next => setFailure(key, next)} colors={c} placeholder={BACKUP_DEFAULT_FAILURE[key]} />}
-        </View>;
-      })}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <Choice label={t("backup.quota")} checked={quotaOn} disabled={disabled} colors={c}
-          change={() => setQuota(quotaOn ? undefined : { remainingAtMost: BACKUP_DEFAULT_QUOTA })} />
-        {when.quota && <Small label={t("backup.quota")} value={String(when.quota.remainingAtMost)} colors={c}
-          onChange={next => setQuota({ ...when.quota!, remainingAtMost: next })} />}
+  const quotaNote = quotaOn && quota.status === "success" && !quota.data.available ? t("backup.quotaUnknown") : quotaUnreadable ? t("backup.quotaUnavailable") : undefined;
+  return <Section title={t("backup.title")} tip={`${t("backup.hint")}\n\n${t("backup.launchHint")}`}>
+    <MemberLaunchEditor value={backup.launch} cwd={cwd} onChange={launch => onChange({ ...backup, launch })} after={(allowsMore || sameLaunch) && <CardText>
+      {sameLaunch && <Notice inCard tone="danger" text={sameLaunch} />}
+      {allowsMore && <Notice inCard tone="warning" text={t("backup.allowsMore")} />}
+    </CardText>} />
+    <Card rows>
+      <View>
+        <SwitchRow label={t("backup.automatic")} hint={when ? undefined : t("backup.noAutomatic")} value={!!when} disabled={disabled} onValueChange={on => setWhen(on ? { failure: { ...BACKUP_DEFAULT_FAILURE } } : undefined)} />
+        {when && (notApplied || noCondition) && <View style={{ gap: space.sm, paddingHorizontal: space.lg, paddingBottom: space.md }}>
+          {noCondition && <Notice inCard tone="danger" text={noCondition} />}
+          {notApplied && <Notice inCard tone="warning" text={t("backup.notApplied")} />}
+        </View>}
       </View>
-      {when.quota && <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap", paddingLeft: 24 }}>
-        <Choice label={t("backup.quotaResets")} checked={when.quota.resetsLaterThan !== undefined} disabled={disabled} colors={c}
-          change={() => {
-            const { resetsLaterThan, ...rest } = when.quota!;
-            setQuota(resetsLaterThan === undefined ? { ...rest, resetsLaterThan: "1h" } : rest);
-          }} />
-        {when.quota.resetsLaterThan !== undefined && <Small label={t("backup.quotaResets")} value={when.quota.resetsLaterThan} colors={c} placeholder="1h"
-          onChange={next => setQuota({ ...when.quota!, resetsLaterThan: next })} />}
-      </View>}
-      {quotaOn && quota.status === "success" && !quota.data.available && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("backup.quotaUnknown")}</Text>}
-      {quotaUnreadable && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("backup.quotaUnavailable")}</Text>}
-      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.consent")}</Text>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.noReading")}</Text>
-    </View>}
-    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.handoff")}</Text>
-    {errors.map(text => <Text key={text} style={{ color: c.statusDanger, fontSize: 12 }}>{text}</Text>)}
-  </View>;
+      {when && BACKUP_FAILURE_KEYS.map(key => <Condition key={key} label={t(`backup.failure.${key}`)} value={when.failure?.[key]} placeholder={BACKUP_DEFAULT_FAILURE[key]} error={about(key)} disabled={disabled}
+        onSwitch={on => setFailure(key, on ? BACKUP_DEFAULT_FAILURE[key] : undefined)} onChange={text => setFailure(key, text)} />)}
+      {when && <Condition label={t("backup.quota")} value={when.quota && String(when.quota.remainingAtMost)} error={about("remainingAtMost")} disabled={disabled}
+        onSwitch={on => setQuota(on ? { remainingAtMost: BACKUP_DEFAULT_QUOTA } : undefined)} onChange={text => setQuota({ ...when.quota!, remainingAtMost: text })}>
+        {quotaNote && <Notice inCard tone="warning" text={quotaNote} />}
+      </Condition>}
+      {when?.quota && <Condition inset label={t("backup.quotaResets")} value={when.quota.resetsLaterThan} placeholder="1h" error={about("resetsLaterThan")} disabled={disabled}
+        onSwitch={on => {
+          const { resetsLaterThan: _, ...rest } = when.quota!;
+          setQuota(on ? { ...rest, resetsLaterThan: "1h" } : rest);
+        }} onChange={text => setQuota({ ...when.quota!, resetsLaterThan: text })} />}
+      <CardText>
+        {when && small(t("backup.consent"))}
+        {when && small(t("backup.noReading"))}
+        {small(t("backup.handoff"))}
+      </CardText>
+    </Card>
+    <View style={{ flexDirection: "row" }}><Button warns label={t("backup.remove")} icon="Trash2" disabled={disabled} onPress={() => onChange(undefined)} /></View>
+  </Section>;
 }

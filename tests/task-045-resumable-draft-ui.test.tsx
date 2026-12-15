@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { chooseAction, confirmAction, renderEditor, stepName, typeValue } from "./helpers/editor";
 import contribute from "../index.client";
 import { CreateDraftBadge } from "../client/CreateDraftBadge";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
@@ -161,7 +162,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     const h = setupPersistedRpc();
     const pendingWritten = h.waitForWrite(state => state.pendingDrafter === "drafter-1");
 
-    const view = renderClient(
+    const view = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -171,7 +172,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
 
     fireEvent.click(await screen.findByRole("button", { name: translate("research.setup.createConfiguration") }));
     fireEvent.change(screen.getByLabelText("Task brief"), { target: { value: "Recovered task brief" } });
-    fireEvent.click(screen.getByRole("button", { name: translate("drafter.withAgent") }));
+    fireEvent.click(screen.getByRole("radio", { name: translate("drafter.withAgent") }));
     fireEvent.click(screen.getByRole("button", { name: translate("drafter.start") }));
 
     const saved = await pendingWritten;
@@ -198,7 +199,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     const replayedWritten = h.waitForWrite(state => state.pendingDrafter === null && state.draft.roles.some(r => r.name === "Anchor"));
     const rolesStepWritten = h.waitForWrite(state => state.step === "roles");
 
-    const view = renderClient(
+    const view = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -212,7 +213,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
 
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: translate("research.setup.createConfiguration") })).toBeNull();
-      expect(screen.getByText(translate("createFlow.progress", { step: 1, total: 4 }))).toBeDefined();
+      expect(screen.getByRole("button", stepName(1))).toBeDefined();
       expect(screen.queryByText(translate("drafter.running"))).toBeNull();
       expect(valueOf(screen.getByLabelText("Task brief"))).toBe("Recovered task brief");
       expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
@@ -221,7 +222,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
     const rolesSaved = await rolesStepWritten;
     expect(rolesSaved.step).toBe("roles");
-    expect(await screen.findByText(translate("createFlow.progress", { step: 2, total: 4 }))).toBeDefined();
+    expect(await screen.findByRole("button", stepName(2))).toBeDefined();
     expect(await screen.findByText("Anchor")).toBeDefined();
     view.unmount();
   });
@@ -242,7 +243,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     );
     const h = setupPersistedRpc({ step: "roles", pendingDrafter: null, draft: initialDraft });
 
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -251,7 +252,9 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     );
 
     await screen.findByText("Anchor");
-    fireEvent.click(screen.getByRole("button", { name: translate("review.cancel") }));
+    await chooseAction("editor.cancelCreation");
+    expect(h.clearCalls).toBe(0); // It asks first, because something was entered.
+    confirmAction("editor.cancelCreation");
     await waitFor(() => {
       expect(h.clearCalls).toBe(1);
       expect(h.persistedState).toBeNull();
@@ -266,7 +269,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     const h = setupPersistedRpc();
     h.setHoldReviewWrite(true);
 
-    const view = renderClient(
+    const view = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -285,8 +288,8 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     fireEvent.change(screen.getByLabelText(translate("role.name")), { target: { value: "Lead" } });
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
     fireEvent.click(screen.getByRole("button", { name: translate("research.addMember") }));
-    fireEvent.change(screen.getAllByLabelText(translate("role.provider"))[0]!, { target: { value: "test" } });
-    fireEvent.change(screen.getAllByLabelText(translate("role.model"))[0]!, { target: { value: "m" } });
+    await typeValue("role.provider", "test");
+    await typeValue("role.model", "m");
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Review
 
     await waitFor(() => expect(h.releaseLateWrite).not.toBeNull());
@@ -351,7 +354,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
       return {};
     });
 
-    const view = renderClient(
+    const view = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -362,7 +365,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     expect(await screen.findByText(translate("createDraft.restoreError"))).toBeDefined();
     expect(screen.getByText(new RegExp(corruptPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("research.setup.createConfiguration") }), "aria-disabled")).toBe("true");
-    expect(attrOf(screen.getByRole("button", { name: translate("research.transfer.load") }), "aria-disabled")).toBe("true");
+    expect(attrOf(screen.getByRole("button", { name: translate("editor.loadFile") }), "aria-disabled")).toBe("true");
     expect(attrOf(screen.getByRole("button", { name: translate("research.git.title") }), "aria-disabled")).toBe("true");
     // Corrupt file is NOT overwritten or silently deleted before explicit user action.
     expect(writes).toBe(0);
@@ -382,14 +385,14 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     await waitFor(() => {
       expect(clears).toBe(1);
       expect(attrOf(screen.getByRole("button", { name: translate("research.setup.createConfiguration") }), "aria-disabled")).not.toBe("true");
-      expect(attrOf(screen.getByRole("button", { name: translate("research.transfer.load") }), "aria-disabled")).not.toBe("true");
+      expect(attrOf(screen.getByRole("button", { name: translate("editor.loadFile") }), "aria-disabled")).not.toBe("true");
       expect(attrOf(screen.getByRole("button", { name: translate("research.git.title") }), "aria-disabled")).not.toBe("true");
     });
     view.unmount();
 
     // Retry alone also recovers if the user repairs the file externally.
     corruptOnDisk = true;
-    const view2 = renderClient(
+    const view2 = renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}
@@ -407,7 +410,7 @@ describe("TASK-045 Resumable create draft UI, WorkspaceRowBadge, and Agent swarm
     // Existing saved team (#192): does NOT auto-clear a corrupt create record on open; renders restore warning with runtime path.
     corruptOnDisk = true;
     savedTeam = { ...teamFixture(), workspace: "Workspace Alpha" };
-    renderClient(
+    renderEditor(
       <ResearchTeamEditor
         target={{ workspaceId: "wks-1" }}
         theme={{ colors } as never}

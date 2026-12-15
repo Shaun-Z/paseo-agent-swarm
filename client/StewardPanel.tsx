@@ -144,7 +144,7 @@ export function StewardPanel({ workspaceId, cwd, colors: c, onOpenAgent, onAppli
         </View>
       </> : <>
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("steward.none")}</Text>
-        <MemberLaunchEditor value={launch} cwd={cwd} colors={c} onChange={value => { edited.current = true; setLaunch(value); }} />
+        <MemberLaunchEditor value={launch} cwd={cwd} onChange={value => { edited.current = true; setLaunch(value); }} />
         <TeamAction label={t("steward.start")} icon="Sparkles" primary colors={c} disabled={start.isPending || !launch.provider.trim() || !launch.model.trim()} onPress={() => start.mutate()} />
       </>}
       {[start.error, stop.error, query.error].filter(Boolean).map((error, index) => <Text key={index} selectable style={{ color: c.statusDanger, fontSize: 12 }}>{String(error)}</Text>)}

@@ -2,6 +2,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { Children, type ReactNode, useState } from "react";
 import { ScrollView, type ScrollViewProps, Text, View } from "react-native";
 import { withAlpha } from "../../shared/color";
+import { InfoTip } from "../InfoTip";
 import { useDismissInfoTipOnScroll } from "../InfoTipHost";
 import { a11yState } from "./a11y";
 import { Knob } from "./controls";
@@ -22,12 +23,13 @@ export function Page({ title, subtitle, action, children, ...scroll }: { title: 
   </ScrollView>;
 }
 
-export function Section({ title, count, action, children }: { title: string; count?: number; action?: ReactNode; children: ReactNode }) {
+export function Section({ title, count, tip, action, children }: { title: string; count?: number; /** What the section is for, beside the title. */ tip?: string; action?: ReactNode; children: ReactNode }) {
   const { colors } = useKit();
   return <View style={{ gap: space.sm }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.xs }}>
       <Text accessibilityRole="header" style={{ ...type.smallStrong, flexShrink: 1, color: colors.muted }}>{title}</Text>
       {count !== undefined && <Text style={{ ...type.small, color: colors.muted }}>{count}</Text>}
+      {!!tip && <View style={{ marginVertical: -space.xs }}><InfoTip label={title} text={tip} colors={colors.raw} /></View>}
       {/* A button is taller than the title. Without the margin the titles of two sections side by side do not line up. */}
       {action && <View style={{ marginLeft: "auto", marginVertical: -space.sm }}>{action}</View>}
     </View>
@@ -76,28 +78,35 @@ export function Disclosure({ title, count, children }: { title: string; count?: 
   </View>;
 }
 
-/** The whole row is the switch. */
-export function SwitchRow({ label, hint, value, onValueChange, disabled }: { label: string; hint?: string; value: boolean; onValueChange(value: boolean): void; disabled?: boolean }) {
-  const { colors } = useKit();
-  return <Press accessibilityRole="switch" accessibilityLabel={label} accessibilityHint={hint} {...a11yState({ checked: value, disabled: !!disabled })} disabled={disabled} onPress={() => onValueChange(!value)}
-    style={({ hovered, pressed }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.sm, paddingHorizontal: space.lg, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
+/** The whole row is the switch. `beside` is a control of its own between the words and the knob. */
+export function SwitchRow({ label, hint, value, onValueChange, disabled, beside }: { beside?: ReactNode; label: string; hint?: string; value: boolean; onValueChange(value: boolean): void; disabled?: boolean }) {
+  const { colors } = useKit(), change = () => onValueChange(!value);
+  const press = <Press accessibilityRole="switch" accessibilityLabel={label} accessibilityHint={hint} {...a11yState({ checked: value, disabled: !!disabled })} disabled={disabled} onPress={change}
+    style={({ hovered, pressed }) => ({ ...(beside && { flex: 1, minWidth: 0 }), minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.sm, paddingHorizontal: space.lg, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
     <View style={{ flex: 1, minWidth: 0 }}>
       <Text style={{ ...type.body, color: disabled ? colors.muted : colors.text }}>{label}</Text>
       {!!hint && <Text style={{ ...type.small, color: colors.muted }}>{hint}</Text>}
     </View>
-    <Knob value={value} disabled={disabled} />
+    {!beside && <Knob value={value} disabled={disabled} />}
   </Press>;
+  // The knob can be pressed too, but for the keyboard and a screen reader the words are the switch.
+  return beside ? <View style={{ flexDirection: "row", alignItems: "center" }}>
+    {press}{beside}
+    <Press accessible={false} aria-hidden tabIndex={-1} disabled={disabled} onPress={change} style={() => ({ minHeight: 48, justifyContent: "center", paddingHorizontal: space.lg })}><Knob value={value} disabled={disabled} /></Press>
+  </View> : press;
 }
 
 const noticeIcon = { info: "Info", warning: "TriangleAlert", danger: "CircleAlert" } as const;
 /** Always on the page itself, never only in a tip or a menu. */
-export function Notice({ tone, title, text, detail, action, inCard }: {
+export function Notice({ tone, title, text, detail, action, inCard, standing }: {
   tone: "info" | "warning" | "danger"; title?: string; text: string; detail?: string; action?: ReactNode;
   /** Inside a card or a dialog it has no frame of its own. */
   inCard?: boolean;
+  /** It is a remark about what is there, and nothing that just happened. A screen reader does not interrupt for it. */
+  standing?: boolean;
 }) {
   const { colors } = useKit(), ink = tone === "info" ? colors.muted : colors[tone];
-  const body = <View accessibilityRole={tone === "info" ? undefined : "alert"} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
+  const body = <View accessibilityRole={tone === "info" || standing ? undefined : "alert"} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
     <View style={{ paddingTop: 2 }}><Icon name={noticeIcon[tone]} size={16} color={ink} /></View>
     <View style={{ flex: 1, minWidth: 0, gap: space.xs }}>
       {!!title && <Text style={{ ...type.strong, color: tone === "info" ? colors.text : ink }}>{title}</Text>}
