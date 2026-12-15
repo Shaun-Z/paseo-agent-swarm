@@ -47,7 +47,7 @@ vi.mock("../server/shadow/native-guard", async original => {
     assertNativeOwned: async () => { if (fence.on) throw new Error("Fixture fence"); } };
 });
 
-type When = { failure?: Record<string, string>; quota?: { remainingAtMost: number } };
+type When = { failure?: Record<string, string>; quota?: { remainingAtMost: number; resetsLaterThan?: string } };
 const all: When = { failure: { usageLimitOver: "2h", signedOutAfter: "10m", runtimeLostAfter: "10m" } };
 const ids = ["coder-a", "coder-b"] as const;
 
@@ -71,8 +71,8 @@ async function setup({ when = all, primary = "claude" }: { when?: When; primary?
   };
   const team = build(when);
   await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
-  const usage = { value: undefined as unknown };
-  Object.assign(f.ctx.paseo.providers, { diagnostic: async () => ({ diagnostic: "" }), listUsage: async () => { if (!usage.value) throw new Error("Usage is off on this host."); return usage.value; } });
+  const usage = { value: undefined as unknown, reads: 0 };
+  Object.assign(f.ctx.paseo.providers, { diagnostic: async () => ({ diagnostic: "" }), listUsage: async () => { usage.reads++; if (!usage.value) throw new Error("Usage is off on this host."); return usage.value; } });
   const told: string[] = [];
   const notifications = { send: async ({ body }: { body: string }) => { told.push(body); return { status: "sent" }; } };
   const begin = () => [registerOutages({ notifications } as never), registerConcurrencyHooks({ notifications, addHook: () => () => {} } as never), registerMoves({ notifications } as never), registerSwitches()];
@@ -113,6 +113,18 @@ async function setup({ when = all, primary = "claude" }: { when?: When; primary?
       const { agentId } = await bound(memberId), turnId = `turn-${++sequence}`;
       input(agentId, turnId);
       await recordTurn(scope, f.ctx.paseo, { agentId, memberId, provider: agent(agentId).provider, turnId, outcome: { kind: "failed", error: { message, ...(code && { code }) } } as never });
+    },
+    done: async (memberId = "coder-a") => {
+      const { agentId } = await bound(memberId), turnId = `turn-${++sequence}`;
+      input(agentId, turnId);
+      await recordTurn(scope, f.ctx.paseo, { agentId, memberId, provider: agent(agentId).provider, turnId, outcome: { kind: "completed" } as never });
+    },
+    /** What is left in each window, and the hours until it resets. The backup's account has plenty. */
+    left: (windows: Record<string, [number, number]>, backup = 90) => {
+      const window = (id: string, [remainingPct, hours]: [number, number]) => ({ id, label: `${id} limit`, remainingPct, resetsAt: new Date(Date.now() + hours * hour).toISOString() });
+      usage.value = { fetchedAt: new Date(Date.now()).toISOString(), providers: [
+        { providerId: "claude", status: "available", windows: Object.entries(windows).map(([id, value]) => window(id, value)) },
+        { providerId: "opencode", status: "available", windows: [window("five", [backup, 1])] }] };
     },
     back: async (memberId = "coder-a") => moveMember({ workspaceId: "wks", memberId, to: "primary", agentId: (await bound(memberId)).agentId, launch: team.members.find(member => member.id === memberId)!.launchSnapshot, confirmed: true }, f.ctx),
     send: async (to: string, summary: string) => {
@@ -368,9 +380,10 @@ describe("the automatic switch after a failure (REQ-1e)", () => {
     expect(JSON.stringify(t.f.creates.at(-1))).toContain("Other rules");
   });
 
-  it("looks at the other members when one cannot be looked at", async () => {
-    const t = await setup(), { agentId } = await t.bound();
-    await t.fail(); t.later(second); await t.fail(limit, "coder-b");
+  it.each(["failure", "quota"])("looks at the other members when one cannot be looked at (%s)", async kind => {
+    const t = await setup(kind === "quota" ? { when: { quota: { remainingAtMost: 10 } } } : {}), { agentId } = await t.bound();
+    if (kind === "quota") { await t.done(); t.later(second); await t.done("coder-b"); t.left({ five: [5, 3] }); }
+    else { await t.fail(); t.later(second); await t.fail(limit, "coder-b"); }
     const { ref } = t.f.ctx.paseo.agents;
     let reads = 0;
     t.f.ctx.paseo.agents.ref = ((id: string) => ({ ...ref(id), ...(id === agentId && { timeline: { refetch: async () => {
@@ -823,5 +836,412 @@ describe("a stop in the middle of an automatic switch", () => {
     expect(t.sends.filter(({ id }) => id.startsWith(CONTINUE_ID)).length).toBeLessThanOrEqual(1);
     expect((await t.moves()).open).toEqual([]);
     expect((await t.events()).filter(event => event.kind === "member-moved")).toHaveLength(1);
+  });
+});
+
+describe("the automatic switch for little remaining quota (REQ-1e)", () => {
+  const low: When = { quota: { remainingAtMost: 10 } };
+  const ready = async (when: When = low) => { const t = await setup({ when }); return { ...t, old: (await t.bound()).agentId }; };
+  type Ready = Awaited<ReturnType<typeof ready>>;
+  /** A turn ends and the plugin looks at once, with a reading that is not older. */
+  const turn = async (t: Ready, windows: Record<string, [number, number]>, memberId = "coder-a") => {
+    t.later(2 * minute); t.left(windows);
+    await t.done(memberId); await t.look();
+    return t.moved(memberId);
+  };
+
+  it("moves the member after a turn, without “continue”, and names the quota and its reset", async () => {
+    const t = await ready();
+    expect(await turn(t, { five: [11, 3] })).toBe(false);
+    expect(await turn(t, { five: [8, 3], week: [40, 90] })).toBe(true);
+    expect(t.sends).toEqual([]);
+    expect(t.told).toEqual(["coder-a: the primary launch has 8% of its quota left (five limit). The plugin switched it to its backup launch. That quota resets in about 3 h 1 min. Then select Switch back in the dashboard."]);
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "member-moved", to: "backup", automatic: true, percentLeft: 8, window: "five limit" })]);
+    expect((await t.moves()).open).toEqual([]);
+    const { members } = await readResearch({ workspaceId: "wks" }, t.f.ctx);
+    expect(members.find(({ id }) => id === "coder-a")!.onBackup).toMatchObject({ retryAfterMs: 3 * hour + RESET_MARGIN_MS });
+    t.later(3 * hour + RESET_MARGIN_MS);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    expect(t.told).toHaveLength(2);
+    expect(t.told[1]).toContain("Select Switch back");
+  });
+
+  it("reuses the quota reading for the backup account in the same automatic move", async () => {
+    const t = await ready();
+    expect(await turn(t, { five: [8, 3] })).toBe(true);
+    expect(t.usage.reads).toBe(1);
+  });
+
+  it("uses only the deciding reading even if the backup becomes low during session creation", async () => {
+    const t = await ready();
+    t.at.created = () => {
+      t.later(2 * minute);
+      t.left({ five: [8, 3] }, 5);
+    };
+    expect(await turn(t, { five: [8, 3] })).toBe(true);
+    expect(t.usage.reads).toBe(1);
+    expect((await t.moves()).windows).toEqual([
+      { memberId: "coder-a", used: [expect.objectContaining({ provider: "claude", window: "five" })] },
+    ]);
+    expect(await t.events()).toEqual([
+      expect.objectContaining({ kind: "member-moved", percentLeft: 8, window: "five limit" }),
+    ]);
+  });
+
+  it("keeps the deciding windows and Feed entry if the usage list changes during creation", async () => {
+    const t = await ready();
+    t.at.created = () => {
+      t.later(2 * minute);
+      t.left({ five: [90, 3], week: [4, 90] });
+    };
+    expect(await turn(t, { five: [8, 3], week: [90, 90] })).toBe(true);
+    expect(t.usage.reads).toBe(1);
+    expect((await t.moves()).windows).toEqual([
+      { memberId: "coder-a", used: [expect.objectContaining({ provider: "claude", window: "five" })] },
+    ]);
+    expect(await t.events()).toEqual([
+      expect.objectContaining({ kind: "member-moved", percentLeft: 8, window: "five limit" }),
+    ]);
+  });
+
+  it.each([
+    ["the intent is older than fifteen minutes", 30, 15 * minute + 1],
+    ["the deciding window reaches its reset", 0.1, 6 * minute],
+  ])("drops an uncommitted quota move at recovery when %s", async (_case, resetHours, elapsed) => {
+    const t = await ready();
+    t.left({ five: [5, resetHours] });
+    await t.done();
+    await interrupted(t);
+    const reads = t.usage.reads;
+    t.later(elapsed);
+    t.left({ five: [4, 30] });
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    const book = await t.moves();
+    expect(t.usage.reads).toBe(reads);
+    expect([(await t.bound()).agentId, t.live(), book.open, book.windows, t.sends, await t.events()]).toEqual([t.old, 1, [], [], [], []]);
+  });
+
+  it("does not use a quota decision made under a condition that Apply has since replaced", async () => {
+    const t = await ready();
+    t.left({ five: [5, 3] });
+    const stricter = t.build({ quota: { remainingAtMost: 4 } });
+    let applied = false;
+    await t.done();
+    files.reading = async path => {
+      if (!path.endsWith("/prompts/common.md")) return;
+      files.reading = undefined;
+      await applyResearch({ workspaceId: "wks", team: stricter, bindings: {} }, t.f.ctx);
+      applied = true;
+    };
+    await t.look();
+    expect(applied).toBe(true);
+    expect((await t.bound()).appliedBackup?.when?.quota).toEqual({ remainingAtMost: 4 });
+    expect((await t.bound()).agentId).toBe(t.old);
+    expect(t.creates).toEqual([]);
+    expect((await t.moves()).windows).toEqual([]);
+  });
+
+  it("leaves the quota windows unused if the deciding reading puts the backup below threshold", async () => {
+    const t = await ready();
+    t.left({ five: [8, 3], week: [6, 90] }, 5);
+    await t.done();
+    await t.look();
+    expect(t.usage.reads).toBe(1);
+    expect((await t.bound()).agentId).toBe(t.old);
+    expect(t.creates).toEqual([]);
+    expect((await t.moves()).windows).toEqual([]);
+    expect(await t.events()).toEqual([
+      expect.objectContaining({ kind: "backup-not-used", percentLeft: 5 }),
+    ]);
+  });
+
+  it("honors the new reset of a window that became eligible again after its previous reset", async () => {
+    const t = await ready();
+    expect(await turn(t, { five: [8, 0.1] })).toBe(true);
+    expect(await t.back()).toMatchObject({ status: "moved" });
+    expect(await turn(t, { five: [8, 0.1] })).toBe(false);
+    const { agentId } = await t.bound();
+    t.later(5 * minute);
+    t.left({ five: [5, 0.1] });
+    await t.done();
+    await interrupted(t);
+    t.later(6 * minute);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    const book = await t.moves();
+    expect((await t.bound()).agentId).toBe(agentId);
+    expect([t.live(), book.open]).toEqual([1, []]);
+  });
+
+  it("recovers both deciding windows after the binding was written but the move record could not be read", async () => {
+    const t = await ready();
+    let interruptedAfterBinding = false;
+    files.reading = async path => {
+      if (!path.includes("/member-moves/") || interruptedAfterBinding || !await t.moved()) return;
+      interruptedAfterBinding = true;
+      throw new Error("The move record could not be read");
+    };
+    await turn(t, { five: [8, 3], week: [6, 90] });
+    files.reading = undefined;
+    expect(interruptedAfterBinding).toBe(true);
+    const before = await t.moves();
+    expect(before.windows).toEqual([]);
+    expect(before.open).toHaveLength(1);
+    expect(before.open[0]?.moved).toBeUndefined();
+    const reserved = (await t.bound()).agentId;
+    const reads = t.usage.reads;
+    t.restart();
+    t.left({ five: [90, 3], week: [90, 90] }, 5);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    const after = await t.moves();
+    expect(after.open).toEqual([]);
+    expect(after.windows).toEqual([{ memberId: "coder-a", used: [
+      expect.objectContaining({ window: "five" }), expect.objectContaining({ window: "week" }),
+    ] }]);
+    expect((await t.bound()).agentId).toBe(reserved);
+    expect(t.usage.reads).toBe(reads);
+    expect(t.sends).toEqual([]);
+  });
+
+  it("starts exactly one turn for a later message", async () => {
+    const t = await ready();
+    await turn(t, { five: [8, 3] });
+    await t.send("coder-a", "later");
+    await drainTeamQueue(t.scope, t.f.ctx.paseo);
+    expect(t.sends.map(({ agentId }) => agentId)).toEqual([(await t.bound()).agentId]);
+    expect(t.got((await t.bound()).agentId)).toEqual(["later"]);
+  });
+
+  it("sends “continue” once when Paseo still held a message for the old session", async () => {
+    const t = await ready();
+    t.queues.set(t.old, [{ id: "q", text: "Lost", held: true, sender: { kind: "user" } }]);
+    await turn(t, { five: [8, 3] });
+    expect(t.got((await t.bound()).agentId)).toEqual(["continue"]);
+    expect(t.sends[0]!.text).toContain("because its primary launch has 8% of its quota left (five limit). This is its backup launch.");
+  });
+
+  it("does nothing without a fresh reading, and when the member stopped, was used or is on its backup", async () => {
+    const t = await ready();
+    await t.done(); await t.look();
+    t.later(2 * minute); t.left({ five: [5, 3] });
+    await t.done(); t.input(t.old, "other"); await t.look();
+    t.later(2 * minute); t.left({ five: [5, 3] });
+    await t.done(); await t.fail(); await t.look();
+    expect([await t.moved(), t.creates]).toEqual([false, []]);
+    // What was cancelled stays so.
+    const { reads } = t.usage;
+    t.later(10 * minute); t.left({ five: [5, 3] }); await t.look();
+    expect([t.creates, t.usage.reads]).toEqual([[], reads]);
+  });
+
+  it("asks for the usage at most every two minutes, also for two members, and looks again for a turn that ended in between", async () => {
+    const t = await ready(), before = t.usage.reads;
+    t.left({ five: [50, 3] });
+    await t.done(); await t.done("coder-b"); await t.look();
+    expect(t.usage.reads - before).toBe(1);
+    t.later(minute); t.left({ five: [5, 3] });
+    await t.done(); await t.look(); await t.look();
+    expect([t.usage.reads - before, await t.moved()]).toEqual([1, false]);
+    t.later(minute); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("waits for a busy session and tries again", async () => {
+    const t = await ready();
+    t.later(2 * minute); t.left({ five: [5, 3] });
+    await t.done(); t.agent(t.old).status = "running"; await t.look();
+    expect(await t.moved()).toBe(false);
+    t.agent(t.old).status = "idle"; t.later(minute); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("does not move the member again after “Switch back” while a sliding window stays low, also after a switch by button", async () => {
+    for (const button of [false, true]) {
+      const t = await ready();
+      if (button) await moveMember({ workspaceId: "wks", memberId: "coder-a", to: "backup", agentId: t.old, launch: t.team.members.find(({ id }) => id === "coder-a")!.backup!.launch, confirmed: true }, t.f.ctx);
+      else await turn(t, { five: [5, 5] });
+      expect(await t.moved()).toBe(true);
+      expect(await t.back()).toMatchObject({ status: "moved" });
+      for (let step = 0; step < 4; step++) expect(await turn(t, { five: [5, 5] })).toBe(false);
+      expect(await turn(t, { five: [60, 5] })).toBe(false);
+      expect(await turn(t, { five: [5, 5] })).toBe(true);
+    }
+  });
+
+  it("switches a member that came back with enough quota when that runs low later", async () => {
+    const t = await ready();
+    await moveMember({ workspaceId: "wks", memberId: "coder-a", to: "backup", agentId: t.old, launch: t.team.members.find(({ id }) => id === "coder-a")!.backup!.launch, confirmed: true }, t.f.ctx);
+    await t.back();
+    expect(await turn(t, { five: [60, 5] })).toBe(false);
+    expect(await turn(t, { five: [5, 5] })).toBe(true);
+  });
+
+  it("switches for a condition that was added after the return", async () => {
+    const t = await setup({ when: all }), t2 = { ...t, old: (await t.bound()).agentId };
+    await t.fail(); await t.look(); await t.back();
+    await applyResearch({ workspaceId: "wks", team: t.build(low), bindings: {} }, t.f.ctx);
+    expect(await turn(t2, { five: [5, 5] })).toBe(true);
+  });
+
+  it("uses up every low window with one switch", async () => {
+    const t = await ready();
+    await turn(t, { five: [5, 2], week: [8, 90] });
+    t.later(3 * hour);
+    await t.back();
+    expect(await turn(t, { five: [90, 5], week: [8, 87] })).toBe(false);
+    expect(await turn(t, { five: [85, 5], week: [8, 87] })).toBe(false);
+    expect(await turn(t, { five: [80, 5], week: [60, 87] })).toBe(false);
+    expect(await turn(t, { five: [70, 5], week: [9, 87] })).toBe(true);
+  });
+
+  it("keeps a second member of the account on its primary when the first one has used the backup's quota", async () => {
+    const t = await ready();
+    t.later(2 * minute); t.left({ five: [5, 3] });
+    await t.done(); t.later(second); t.left({ five: [5, 3] });
+    await t.done("coder-b"); t.later(2 * minute); t.left({ five: [5, 3] });
+    await t.look();
+    expect([await t.moved(), await t.moved("coder-b")]).toEqual([true, false]);
+    // The reading from before the first switch says nothing about the backup's account now.
+    t.later(minute); t.left({ five: [5, 3] }, 6); await t.look();
+    expect([await t.moved("coder-b"), (await t.events()).length]).toEqual([false, 1]);
+    t.later(minute); await t.look();
+    expect(await t.moved("coder-b")).toBe(false);
+    expect((await t.events()).filter(({ memberId }) => memberId === "coder-b")).toEqual([expect.objectContaining({ kind: "backup-not-used", percentLeft: 6 })]);
+    // An idle member asks nothing. It is said once for as long as the quota stays low, and the next turn asks again.
+    const { reads } = t.usage;
+    t.later(6 * minute); t.left({ five: [5, 3] }); await t.look();
+    expect([await t.moved("coder-b"), t.usage.reads]).toEqual([false, reads]);
+    t.later(2 * minute); t.left({ five: [4, 3] }, 6); await t.done("coder-b"); await t.look();
+    expect((await t.events()).filter(({ kind }) => kind === "backup-not-used")).toHaveLength(1);
+    expect(await turn(t, { five: [4, 3] }, "coder-b")).toBe(true);
+  });
+
+  it("puts nothing into force that was not applied, says so once, and switches once after Apply", async () => {
+    const t = await ready();
+    await writeFile(join(t.f.root, "prompts/common.md"), "Other rules\n");
+    expect(await turn(t, { five: [5, 3] })).toBe(false);
+    const { reads } = t.usage;
+    t.later(5 * minute); await t.look();
+    expect([t.usage.reads, t.creates, t.told]).toEqual([reads, [], [expect.stringContaining("if its quota is still low")]]);
+    await applyResearch({ workspaceId: "wks", team: t.team, bindings: {} }, t.f.ctx);
+    t.left({ five: [5, 3] }); await t.look(); await t.look();
+    expect([await t.moved(), t.creates.length]).toEqual([true, 1]);
+  });
+
+  it("takes a prompt along that was applied during the turn", async () => {
+    const t = await ready();
+    t.agent(t.old).status = "running";
+    await writeFile(join(t.f.root, "prompts/common.md"), "Other rules\n");
+    await applyResearch({ workspaceId: "wks", team: t.team, bindings: {} }, t.f.ctx);
+    t.agent(t.old).status = "idle";
+    expect(await turn(t, { five: [5, 3] })).toBe(true);
+    expect([t.creates.length, t.told.length]).toEqual([1, 1]);
+  });
+
+  it("gives up after three sessions that Paseo did not create, until the window recovers", async () => {
+    const t = await ready();
+    t.at.create = () => { throw new Error("No"); };
+    await turn(t, { five: [5, 30] });
+    for (const wait of [minute, 5 * minute]) { t.later(wait - second); await t.look(); t.later(second); t.left({ five: [5, 30] }); await t.look(); }
+    expect(t.creates).toHaveLength(3);
+    expect(t.told).toEqual([expect.stringContaining("does not try again for this quota window")]);
+    t.at.create = undefined;
+    expect(await turn(t, { five: [5, 30] })).toBe(false);
+    await turn(t, { five: [50, 30] });
+    expect(await turn(t, { five: [5, 30] })).toBe(true);
+  });
+
+  it("only says it once under the kernel", async () => {
+    const t = await ready();
+    fence.on = true;
+    await turn(t, { five: [5, 3] }); await turn(t, { five: [4, 3] });
+    expect([t.creates, t.told]).toEqual([[], [expect.stringContaining("not available while the swarm kernel")]]);
+    await turn(t, { five: [50, 3] }); await turn(t, { five: [5, 3] });
+    expect(t.told).toHaveLength(2);
+  });
+
+  it("keeps the used windows over a stop between the commit and its records", async () => {
+    const t = await ready();
+    t.at.archive = () => { throw new Error("Stopped"); };
+    await turn(t, { five: [5, 30] });
+    t.at.archive = undefined;
+    t.restart(); await lookAtMoves(t.scope, t.f.ctx.paseo);
+    expect((await t.moves()).windows).toEqual([{ memberId: "coder-a", used: [expect.objectContaining({ provider: "claude", window: "five" })] }]);
+    expect(t.live()).toBe(1);
+    await t.back();
+    expect(await turn(t, { five: [5, 30] })).toBe(false);
+  });
+
+  it.each<[string, number, number, (t: Ready) => unknown, boolean]>([
+    ["finishes after 15 minutes", 30, 15 * minute, () => {}, true],
+    ["ends after 16 minutes", 30, 16 * minute, () => {}, false],
+    ["ends after the reset of its window", 0.1, 10 * minute, () => {}, false],
+    ["ends after a change of the condition that was not applied", 30, minute, t => t.edit({ quota: { remainingAtMost: 4 } }), false],
+  ])("%s a move that was interrupted before its commit, and reads no usage", async (_what, reset, later, change, moves) => {
+    const t = await ready();
+    t.left({ five: [5, reset] }); await t.done();
+    await interrupted(t);
+    const { reads } = t.usage;
+    t.later(later); t.left({ five: [90, 30] }, 2); await change(t);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    const { open, windows } = await t.moves();
+    expect([open, await t.moved(), t.live(), windows.length, t.sends, t.usage.reads]).toEqual([[], moves, 1, moves ? 1 : 0, [], reads]);
+  });
+
+  it("refuses Apply while a move is open, so the condition that decided it cannot change", async () => {
+    const t = await ready();
+    t.left({ five: [5, 30] }); await t.done();
+    await interrupted(t);
+    const before = (await t.bound()).appliedBackup;
+    await expect(applyResearch({ workspaceId: "wks", team: t.build({ quota: { remainingAtMost: 4 } }), bindings: {} }, t.f.ctx)).rejects.toThrow(/has not finished/);
+    expect((await t.bound()).appliedBackup).toEqual(before);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("finishes an interrupted move although a window that was used up earlier has reset meanwhile", async () => {
+    const t = await ready();
+    await turn(t, { week: [8, 0.5], five: [50, 3] });
+    await t.back();
+    expect(await turn(t, { week: [8, 0.5], five: [50, 3] })).toBe(false);
+    t.later(20 * minute); t.left({ week: [8, 0.2], five: [5, 3] }); await t.done();
+    await interrupted(t);
+    t.later(13 * minute);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("stays if the reading that shows little quota shows the same for the backup", async () => {
+    const t = await ready();
+    t.later(2 * minute); t.left({ five: [5, 3] }, 10); await t.done(); await t.look();
+    expect([t.creates, t.usage.reads, (await t.moves()).windows]).toEqual([[], 1, []]);
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "backup-not-used", percentLeft: 10 })]);
+  });
+
+  it("keeps the used windows over another move, also while a reading does not name them", async () => {
+    const t = await ready({ ...all, ...low });
+    await turn(t, { week: [8, 90] });
+    await t.back();
+    expect(await turn(t, { week: [8, 90] })).toBe(false);
+    await t.fail(texts.signedOut); t.later(11 * minute); await t.look();
+    expect(await t.moved()).toBe(true);
+    await t.back();
+    expect(await turn(t, { five: [50, 3] })).toBe(false);
+    expect(await turn(t, { five: [50, 3], week: [8, 89] })).toBe(false);
+  });
+
+  it("acts only on an applied condition, and reads no usage without one", async () => {
+    const t = await ready(all);
+    await t.edit(low);
+    const { reads } = t.usage;
+    expect(await turn(t, { five: [5, 3] })).toBe(false);
+    expect(t.usage.reads).toBe(reads);
+  });
+
+  it("asks by itself after a turn", async () => {
+    const t = await ready();
+    t.later(2 * minute); t.left({ five: [5, 3] }); clock.fast = true;
+    await t.done();
+    await vi.waitFor(async () => expect(await t.moved()).toBe(true), { timeout: 5_000 });
   });
 });

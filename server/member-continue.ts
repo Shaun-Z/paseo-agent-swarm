@@ -77,11 +77,11 @@ export const continueText = (reason: OutageReason) => `[Sent by the Paseo Agent 
 const timelinePage = 50;
 
 /**
- * Whether "continue" fits into this session now. `changed`: the session is not the member's any more, somebody used it since the
- * failure, or nothing proves that nobody did. `busy` and `unreadable` can pass. With `keepsHeld`, messages that Paseo holds for the
+ * Whether "continue" or a switch fits into this session now. `changed`: the session is not the member's any more, somebody used it since the
+ * turn of `reportId`, or nothing proves that nobody did. `busy` and `unreadable` can pass. With `keepsHeld`, messages that Paseo holds for the
  * session are no reason against it, because they go along.
  */
-export async function sessionUse(paseo: Pick<Api, "agents">, scope: Pick<QueueScope, "workspaceId" | "teamId">, outage: Outage, keepsHeld = false): Promise<"free" | "busy" | "changed" | "unreadable"> {
+export async function sessionUse(paseo: Pick<Api, "agents">, scope: Pick<QueueScope, "workspaceId" | "teamId">, outage: Pick<Outage, "agentId" | "memberId" | "provider" | "reportId">, keepsHeld = false): Promise<"free" | "busy" | "changed" | "unreadable"> {
   const { agentId, memberId, provider, reportId } = outage, ref = paseo.agents.ref(agentId);
   try {
     // The queue comes first: a message leaves it before its turn shows.

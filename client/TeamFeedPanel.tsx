@@ -90,7 +90,8 @@ export function useTeamFeedMessages(
             { member: event.memberId, attempt: event.attempt, reason: t(`outage.reason.${event.reason}`) })
           : event.kind === "member-available" ? t("outage.worksAgain", { member: event.memberId })
           : event.kind === "member-moved" ? [t(event.to === "primary" ? "backup.returned" : event.automatic ? "backup.movedAutomatic" : "backup.moved", { member: event.memberId }),
-            ...(event.reason ? [t(`outage.reason.${event.reason}`)] : []), ...(event.unhandled ? [t("backup.unhandled", { count: event.unhandled })] : [])].join(" · ")
+            ...(event.reason ? [t(`outage.reason.${event.reason}`)] : []),
+            ...(event.percentLeft !== undefined ? [t("backup.quotaLeft", { percent: event.percentLeft }) + (event.window ? ` (${event.window})` : "")] : []), ...(event.unhandled ? [t("backup.unhandled", { count: event.unhandled })] : [])].join(" · ")
           : event.kind === "backup-not-used" ? event.changed ? t("backup.notUsedChanged", { member: event.memberId }) : event.reason
             ? t("backup.notUsed", { member: event.memberId, reason: t(`outage.reason.${event.reason}`) })
             : t("backup.notUsedLow", { member: event.memberId, percent: event.percentLeft ?? 0 })

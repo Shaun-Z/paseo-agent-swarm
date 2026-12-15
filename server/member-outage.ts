@@ -8,7 +8,7 @@ import { canProbe, continueAt, durationParts, isContinue, newWait, OutageSchema,
   usageResetAt, errorFamily, type providerErrorSettings, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
 import type { researchReleaseRpc } from "../shared/research-rpc";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
-import { checkSwitches, wakeSwitches } from "./backup-auto";
+import { checkSwitches, turnCompleted, wakeSwitches } from "./backup-auto";
 import { backupStopped } from "./backup-move";
 import { recordGeneratedEvent } from "./generated-events";
 import { activeGenerated, availabilityFiles, availabilityStore, effectiveGenerated, generatedHash } from "./generated-layer";
@@ -173,7 +173,10 @@ export async function recordTurn(scope: QueueScope, paseo: Api, turn: Turn) {
     else if (outcome.kind === "completed") await recordGoodTurn(scope, paseo, turn, reportId);
     else await recordCanceledTurn(scope, turn, reportId);
   }
-  if (outcome.kind === "completed") lastTurns.set(memberKey(scope, memberId), { agentId, reportId, worked: true });
+  if (outcome.kind === "completed") {
+    lastTurns.set(memberKey(scope, memberId), { agentId, reportId, worked: true });
+    await turnCompleted(scope, paseo, { memberId, agentId, provider: turn.provider, reportId });
+  }
   if (turnId !== null) handled.set(agentId, remembered(handled.get(agentId), reportId));
 }
 

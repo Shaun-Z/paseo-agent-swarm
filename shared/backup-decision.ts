@@ -19,9 +19,9 @@ export function failureDue({ reason, since, resetAt }: Pick<Outage, "reason" | "
 
 /** A window that may not switch this member again before it has recovered. `window` is Paseo's ID for it, which only its provider gives a meaning. */
 export type UsedWindow = { provider: string; window: string; resetsAt?: number };
-type Usage = { fetchedAt?: string | null; providers: readonly { providerId: string; status: string; windows?: readonly (QuotaWindow & { id: string })[] | null }[] };
-/** `percentLeft` and `resetsAt` are of the window to name to the user. */
-export type QuotaDecision = { due?: { percentLeft: number; resetsAt?: number }; used: UsedWindow[] };
+type Usage = { fetchedAt?: string | null; providers: readonly { providerId: string; status: string; windows?: readonly (QuotaWindow & { id: string; label?: string })[] | null }[] };
+/** `percentLeft`, `resetsAt` and `label` are of the window to name to the user. */
+export type QuotaDecision = { due?: { percentLeft: number; resetsAt?: number; label?: string }; used: UsedWindow[] };
 
 /**
  * What a reading of the primary's account means. `used` is the list to keep, whatever happens. `returned`: the member came back since the
@@ -30,7 +30,7 @@ export type QuotaDecision = { due?: { percentLeft: number; resetsAt?: number }; 
  */
 export function quotaDue(usage: Usage, provider: string, quota: NonNullable<BackupWhen["quota"]>, used: readonly UsedWindow[], returned: boolean, now: number): QuotaDecision | undefined {
   const read = usage.fetchedAt ? Date.parse(usage.fetchedAt) : NaN;
-  const windows = now - read <= QUOTA_FRESH_MS ? quotaWindows(usage, provider) as (QuotaWindow & { id: string })[] | undefined : undefined;
+  const windows = now - read <= QUOTA_FRESH_MS ? quotaWindows(usage, provider) as (QuotaWindow & { id: string; label?: string })[] | undefined : undefined;
   if (!windows) return;
   // Two windows with one ID cannot be told apart, also if only one of them has a percentage. So this counts as no reading.
   const ids = usage.providers.find(entry => entry.providerId === provider)!.windows!.map(window => window.id);
@@ -39,7 +39,7 @@ export function quotaDue(usage: Usage, provider: string, quota: NonNullable<Back
   const found = windows.map(window => {
     const left = window.remainingPct ?? 100 - window.usedPct!, at = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
     const resetsAt = Number.isNaN(at) ? undefined : at, low = left <= quota.remainingAtMost;
-    return { window: window.id, left, resetsAt, low, met: low && (later === undefined || (resetsAt !== undefined && resetsAt - now > later)) };
+    return { window: window.id, label: window.label, left, resetsAt, low, met: low && (later === undefined || (resetsAt !== undefined && resetsAt - now > later)) };
   });
   const kept = used.filter(entry => !(entry.resetsAt !== undefined && entry.resetsAt <= now) && !found.some(({ window, low }) => entry.provider === provider && window === entry.window && !low));
   const met = found.filter(entry => entry.met), fresh = met.filter(({ window }) => !kept.some(entry => entry.provider === provider && entry.window === window));
@@ -47,5 +47,5 @@ export function quotaDue(usage: Usage, provider: string, quota: NonNullable<Back
   if (returned || !fresh.length) return { used: returned ? mark(fresh) : kept };
   const [lowest] = [...fresh].sort((a, b) => a.left - b.left);
   // Every low window is used up by one switch. Otherwise the weekly one would switch again after the return for the 5-hour one.
-  return { used: mark(fresh), due: { percentLeft: Math.max(0, lowest!.left), ...(lowest!.resetsAt !== undefined && { resetsAt: lowest!.resetsAt }) } };
+  return { used: mark(fresh), due: { percentLeft: Math.max(0, lowest!.left), ...(lowest!.resetsAt !== undefined && { resetsAt: lowest!.resetsAt }), ...(lowest!.label && { label: lowest!.label }) } };
 }

@@ -37,7 +37,8 @@ export function BackupControl({ workspaceId, member, name, state, kernel, colors
   const answer = start.isPending ? undefined : start.data;
   const small = { color: colors.foregroundMuted, fontSize: 12 } as const;
   const label = t(to === "backup" ? "backup.switch" : "backup.back");
-  const primary = !onBackup?.reason ? undefined : onBackup.retryAfterMs === 0 ? t("backup.primaryReady")
+  const primary = onBackup?.retryAfterMs === 0 ? t("backup.primaryReady")
+    : !onBackup?.reason ? onBackup?.retryAfterMs !== undefined ? t("backup.primaryQuota", { duration: duration(onBackup.retryAfterMs) }) : undefined
     : onBackup.reason === "signed_out" || onBackup.reason === "runtime_lost" ? t("backup.primaryCheck", { reason: t(`outage.reason.${onBackup.reason}`) })
     : onBackup.retryAfterMs !== undefined ? t("backup.primaryLater", { reason: t(`outage.reason.${onBackup.reason}`), duration: duration(onBackup.retryAfterMs) })
     : t("backup.primaryUnknown", { reason: t(`outage.reason.${onBackup.reason}`) });

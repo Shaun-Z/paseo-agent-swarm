@@ -42,7 +42,9 @@ export const GeneratedFeedEventSchema = z.object({
   z.object({ kind: z.literal("member-continued"), reason: OutageReasonSchema, attempt: z.number().int().positive(), unconfirmed: z.literal(true).optional() }),
   // The member works in a new session on its backup or its primary launch. `reason`: why the one that it left could not work.
   // `unhandled`: how many messages Paseo still held for the old session. The ledger shows them as delivered. `automatic`: the user did not click.
-  z.object({ kind: z.literal("member-moved"), to: z.enum(["backup", "primary"]), reason: OutageReasonSchema.optional(), unhandled: z.number().int().positive().optional(), automatic: z.literal(true).optional() }),
+  z.object({ kind: z.literal("member-moved"), to: z.enum(["backup", "primary"]), reason: OutageReasonSchema.optional(), unhandled: z.number().int().positive().optional(), automatic: z.literal(true).optional(),
+    // It left its primary because this much was left of this quota window.
+    percentLeft: z.number().int().min(0).max(100).optional(), window: z.string().max(80).optional() }),
   // A switch was due, but the account of the backup cannot work either: its recorded outage, or what is left of its quota.
   // `changed`: the member has changes that were not applied, and a switch would put them into force.
   z.object({ kind: z.literal("backup-not-used"), changed: z.literal(true).optional(), reason: OutageReasonSchema.optional(), percentLeft: z.number().int().min(0).max(100).optional() }),

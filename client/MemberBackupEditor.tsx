@@ -122,7 +122,6 @@ export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onC
       <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.noReading")}</Text>
     </View>}
     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.handoff")}</Text>
-    {when?.quota && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.notYet")}</Text>}
     {errors.map(text => <Text key={text} style={{ color: c.statusDanger, fontSize: 12 }}>{text}</Text>)}
   </View>;
 }

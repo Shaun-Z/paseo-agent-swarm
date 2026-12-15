@@ -60,6 +60,8 @@ it("does nothing more after Cancel", async () => {
 
 it.each([
   [{ reason: "usage_limit", retryAfterMs: 0 }, en.backup.primaryReady],
+  [{ retryAfterMs: 0 }, en.backup.primaryReady],
+  [{ retryAfterMs: 130 * 60_000 }, translate("backup.primaryQuota", { duration: "2 h 10 min" })],
   [{ reason: "signed_out" }, translate("backup.primaryCheck", { reason: en.outage.reason.signed_out })],
   [{ reason: "network" }, translate("backup.primaryUnknown", { reason: en.outage.reason.network })],
 ])("describes the primary: %j", (onBackup, expected) => {
@@ -110,7 +112,8 @@ it("puts both moves into the Feed, from the member itself", async () => {
   mockRpc.mockResolvedValue({ teamId: "research", messages: [], events: [entry("backup", 1, { reason: "usage_limit", unhandled: 1 }), entry("primary", 2),
     { ...entry("backup", 3, { automatic: true }), eventId: "c" }, { ...entry("", 4, { reason: "signed_out" }), kind: "backup-not-used", eventId: "d" },
     { ...entry("", 5, { percentLeft: 6 }), kind: "backup-not-used", eventId: "e" },
-    { ...entry("", 6, { changed: true }), kind: "backup-not-used", eventId: "f" }] });
+    { ...entry("", 6, { changed: true }), kind: "backup-not-used", eventId: "f" },
+    { ...entry("backup", 7, { automatic: true, percentLeft: 8, window: "5-hour limit" }), eventId: "g" }] });
   const Feed = () => <>{JSON.stringify(useTeamFeedMessages("wks", teamFixture(), [], []).merged?.orderedMessages.map(({ from, summary }) => [from, summary]) ?? [])}</>;
   const view = renderClient(<Feed />);
   await waitFor(() => expect(JSON.parse((view.container as unknown as { textContent: string }).textContent)).toEqual([
@@ -120,6 +123,7 @@ it("puts both moves into the Feed, from the member itself", async () => {
     ["coder-a", translate("backup.notUsed", { member: "coder-a", reason: en.outage.reason.signed_out })],
     ["coder-a", translate("backup.notUsedLow", { member: "coder-a", percent: 6 })],
     ["coder-a", translate("backup.notUsedChanged", { member: "coder-a" })],
+    ["coder-a", `${translate("backup.movedAutomatic", { member: "coder-a" })} · ${translate("backup.quotaLeft", { percent: 8 })} (5-hour limit)`],
   ]));
 });
 

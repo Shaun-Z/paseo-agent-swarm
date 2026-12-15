@@ -1,8 +1,8 @@
 import { z } from "zod";
 
 /**
- * A configured member's backup launch and the conditions under which the plugin may switch to it (REQ-1e). Part a only
- * stores and validates them; nothing switches yet. Pure: no Node or React Native APIs.
+ * A configured member's backup launch and the conditions under which the plugin may switch to it (REQ-1e): what is
+ * stored, its checks, and how Paseo's usage list is read. `backup-decision.ts` judges the conditions. Pure: no Node or React Native APIs.
  */
 const minute = 60_000;
 const UNITS = { m: minute, h: 60 * minute, d: 24 * 60 * minute } as const;

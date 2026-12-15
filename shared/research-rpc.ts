@@ -40,7 +40,7 @@ export const MemberStateSchema = z.object({
   liveUpdate: LiveUpdateSchema.optional(),
   /** Present while the member cannot work after a failed turn. */
   outage: OutageViewSchema.optional(),
-  /** Present while the member works on its backup launch. `reason` and `retryAfterMs` are about the primary. */
+  /** Present while the member works on its backup launch. `reason` and `retryAfterMs` are about the primary. Without `reason`, it had little quota left. */
   onBackup: z.object({ since: z.iso.datetime(), reason: OutageReasonSchema.optional(), retryAfterMs: z.number().optional() }).optional(),
   /** A move has started and "continue" has not been sent yet. */
   moving: z.enum(["backup", "primary"]).optional(),

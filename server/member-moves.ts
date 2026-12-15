@@ -8,6 +8,8 @@ import { projectFileInfo, writeProjectFile } from "./project-files";
 import type { QueueScope } from "./provider-queue";
 import { readResearchRuntime, type RuntimeMember } from "./team-runtime";
 
+const UsedWindowSchema = z.object({ provider: z.string(), window: z.string(), resetsAt: z.number().optional() });
+
 /**
  * One move of a member between its primary and its backup launch. The runtime file says whether it is committed: it is as soon as
  * the member is bound to `session`. So this record never gives a session the right to act; it only says what is left to do, and which sessions the member has left.
@@ -24,8 +26,9 @@ const MoveSchema = z.object({
   queued: z.array(z.string()),
   /** Why the session that the member leaves could not work. */
   cause: z.object({ reason: OutageReasonSchema, readyAt: z.number().optional() }).optional(),
-  /** The plugin started this move by itself, for this cause. */
-  automatic: z.object({ cause: z.string(), announced: z.boolean().optional() }).optional(),
+  /** The plugin started this move by itself, for this cause. With `quota`, the primary still worked: these windows are used up by the move. */
+  automatic: z.object({ cause: z.string(), announced: z.boolean().optional(),
+    quota: z.object({ percentLeft: z.number(), resetsAt: z.number().optional(), label: z.string().optional(), used: z.array(UsedWindowSchema) }).optional() }).optional(),
   /** The waiting messages name the new session. */
   moved: z.boolean().optional(),
   /** "Continue" was tried. It is saved before the call, so it can be lost but never repeated. */
@@ -56,12 +59,16 @@ const BookSchema = z.object({
   /** Sessions that a move left behind and that still have to be archived. */
   leftover: z.array(z.object({ agentId: z.string(), memberId: z.string(), since: z.number() })),
   /** Members on their backup: what is known about the primary. */
-  away: z.array(z.object({ memberId: z.string(), reason: OutageReasonSchema, readyAt: z.number().optional(), told: z.boolean().optional(),
+  away: z.array(z.object({ memberId: z.string(),
+    /** Undefined: it left the primary because little quota was left. */
+    reason: OutageReasonSchema.optional(), readyAt: z.number().optional(), told: z.boolean().optional(),
     /** The outage of the backup that the last notice named. */
     toldOut: z.string().optional() })),
   /** Every committed move, so that an approval that names an earlier session still finds the member. Only `commitMove` adds to it. */
   steps: z.array(z.object({ memberId: z.string(), from: z.string(), to: z.string() })),
   causes: z.array(CauseSchema).default([]),
+  /** Quota windows that cannot switch a member again before they recover. `returned`: it came back, and no reading has been looked at since. */
+  windows: z.array(z.object({ memberId: z.string(), returned: z.boolean().optional(), used: z.array(UsedWindowSchema) })).default([]),
   /** Sessions that got "continue" a moment ago. Paseo may not show the turn yet. */
   started: z.array(z.object({ agentId: z.string(), at: z.number() })),
 });
@@ -83,7 +90,7 @@ export async function openMoves(scope: QueueScope) {
   if (parsed && (!named || named.projectId !== scope.projectId || named.workspaceId !== scope.workspaceId || named.teamId !== scope.teamId)) {
     throw new MovesUnclear(`The record of moves between primary and backup launches is damaged. Remove this file, then try again: ${join(store!.home, store!.file)} Members that a moved member spawned earlier then have to be terminated and spawned again.`);
   }
-  const saved: Omit<Saved, "scope"> = parsed?.data ?? { open: [], leftover: [], away: [], steps: [], causes: [], started: [] };
+  const saved: Omit<Saved, "scope"> = parsed?.data ?? { open: [], leftover: [], away: [], steps: [], causes: [], windows: [], started: [] };
   return {
     ...saved,
     find: (memberId: string) => saved.open.find(move => move.memberId === memberId),
@@ -92,7 +99,7 @@ export async function openMoves(scope: QueueScope) {
       const { root, projectId, workspaceId, teamId } = scope;
       const now = Date.now(), started = this.started.filter(({ at }) => Math.abs(now - at) < PROBE_GAP_MS);
       await writeProjectFile(store.home, store.file, JSON.stringify({ scope: { root, projectId, workspaceId, teamId },
-        open: this.open, leftover: this.leftover, away: this.away, steps: this.steps.slice(-KEPT_STEPS), causes: this.causes, started }) + "\n");
+        open: this.open, leftover: this.leftover, away: this.away, steps: this.steps.slice(-KEPT_STEPS), causes: this.causes, windows: this.windows, started }) + "\n");
     },
   };
 }

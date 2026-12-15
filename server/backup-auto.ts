@@ -1,12 +1,15 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { randomUUID } from "node:crypto";
 import { clearTimeout, setTimeout } from "node:timers";
-import { failureDue } from "../shared/backup-decision";
+import { failureDue, quotaDue, type UsedWindow } from "../shared/backup-decision";
+import { QUOTA_FRESH_MS } from "../shared/member-backup";
 import { PROBE_GAP_MS, type Outage, type OutageReason } from "../shared/member-outage";
-import type { Member, ResearchTeam } from "../shared/research-team";
+import { canonical, type Member, type ResearchTeam } from "../shared/research-team";
 import { changeMoves, moveMember, SessionNotCreated, tell } from "./backup-move";
 import { recordGeneratedEvent } from "./generated-events";
 import { generatedHash } from "./generated-layer";
 import { sessionUse } from "./member-continue";
+import { readUsage } from "./member-backup";
 import { openMoves, type MemberMove, type MoveCause } from "./member-moves";
 import { openOutages } from "./member-outage";
 import { queueKey, type QueueScope } from "./provider-queue";
@@ -16,24 +19,42 @@ import { teamFileErrors } from "./team-directory";
 import { conditionsApplied, readResearchRuntime } from "./team-runtime";
 
 /**
- * The automatic switch to the backup after a failure (REQ-1e). It decides who is due and then takes the same way as the button. Nothing
+ * The automatic switch to the backup, after a failure or when little quota is left (REQ-1e). It decides who is due and then takes the same way as the button. Nothing
  * here brings a member back: only the user does, so a member cannot go back and forth by itself.
  */
 type Api = PluginHandlerContext["paseo"];
 type Runtime = Awaited<ReturnType<typeof readResearchRuntime>>;
+type Own = { team: ResearchTeam; file: string };
 
 const minute = 60_000;
 /** The usage reading that follows a failure can change its reset time, and a turn needs a moment to end in Paseo. */
 const SETTLE_MS = 1_000;
+/** At most one question about the usage in this time, for the whole host. */
+const READ_GAP_MS = 2 * minute;
 const BUSY_MS = minute;
 /** Paseo keeps usage data for this long, so an earlier look at the backup's account shows nothing new. */
 const BLOCKED_MS = 5 * minute;
 /** How long to wait after the first and the second session that Paseo did not create. The third one is the last. */
 const CREATE_RETRY_MS = [minute, 5 * minute];
+/** The causes of quota switches begin with this, and the others are the IDs of outages. */
+const QUOTA = "quota:";
 /** A sleeping computer stops timers, so look at the clock again from time to time. */
 const LONGEST_TIMER_MS = 10 * minute;
 
+type Usage = NonNullable<Awaited<ReturnType<typeof readUsage>>>;
+type Session = Pick<Outage, "memberId" | "agentId" | "provider" | "reportId">;
+/** A member that should leave its primary now. `reportId` is its last turn; another one means that somebody has used the session since. */
+type Due = { cause: string; session: Session; quota?: NonNullable<MemberMove["automatic"]>["quota"]; usage?: Usage;
+  /** Asked again under the Project write lock. */
+  holds(member: Member, runtime: Runtime): Promise<boolean>;
+  /** After three sessions that Paseo did not create. */
+  giveUp?(): Promise<void> };
+
 let active = false;
+/** The last completed turn of each member with a condition for quota, until a reading of its account was looked at. Only a turn uses quota, so nothing else asks. */
+const ended = new Map<string, Map<string, Session & { at: number }>>();
+/** Paseo's last usage list, for all Swarms of this host. */
+let reading: { at: number; usage: ReturnType<typeof readUsage> } | undefined;
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 /** Why a member could not be looked at the last time, so that the log names each cause once. */
 const failures = new Map<string, string>();
@@ -43,9 +64,9 @@ const boundRow = (runtime: Runtime, scope: QueueScope, memberId: string) => {
   return rows.length === 1 ? rows[0] : undefined;
 };
 /** Without reading the definition: whether the user has applied conditions for this member, and it stopped on its primary. */
-const mayBeDue = (runtime: Runtime, scope: QueueScope, outage: Outage) => {
-  const row = boundRow(runtime, scope, outage.memberId);
-  return !!row?.appliedBackup?.when?.failure && !row.onBackup && row.agentId === outage.agentId;
+const mayBeDue = (runtime: Runtime, scope: QueueScope, { memberId, agentId }: Pick<Session, "memberId" | "agentId">, kind: "failure" | "quota" = "failure") => {
+  const row = boundRow(runtime, scope, memberId);
+  return !!row?.appliedBackup?.when?.[kind] && !row.onBackup && row.agentId === agentId;
 };
 
 /**
@@ -60,6 +81,9 @@ async function unapplied(scope: QueueScope, team: ResearchTeam, file: string, me
   return !now || ![row?.fingerprint, row?.appliedFingerprint].includes(now);
 }
 
+/** The same low phase of a window. After its reset, a window keeps its ID and gets another reset time. */
+const isIn = (windows: readonly UsedWindow[], window: UsedWindow) => windows.some(entry => canonical(entry) === canonical(window));
+
 /** Whether this outage should still move the member, asked with the runtime of now. With `asked`, the user wants the primary to be tried. */
 async function failureHolds(scope: QueueScope, member: Member, runtime: Runtime, outageId: string) {
   const current = (await openOutages(scope)).find(member.id);
@@ -70,11 +94,18 @@ async function failureHolds(scope: QueueScope, member: Member, runtime: Runtime,
  * Directly before the commit of an automatic move: whether the member should still leave its primary. Paseo can take long to create the
  * session, and after an interruption hours can have passed. The new session has the prompt that was checked when the move began.
  * The caller holds the Project write lock and the message locks, and looks whether the old session was used.
+ * A move for quota keeps the one reading that decided it, as long as that can still be true. Its condition is still the same one, because
+ * Apply refuses while a move is open.
  */
-export async function stillDue(scope: QueueScope, member: Member | undefined, { automatic }: MemberMove) {
+export async function stillDue(scope: QueueScope, member: Member | undefined, { automatic, from, at }: MemberMove) {
   const runtime = await readResearchRuntime(scope.root, scope.teamId).catch(() => null);
   if (!member?.backup || !automatic || !conditionsApplied(member, runtime)) return false;
-  return failureHolds(scope, member, runtime, automatic.cause);
+  if (!automatic.quota) return failureHolds(scope, member, runtime, automatic.cause);
+  if (!mayBeDue(runtime, scope, { memberId: member.id, agentId: from.agentId }, "quota")) return false;
+  const now = Date.now(), before = (await openMoves(scope)).windows.find(entry => entry.memberId === member.id)?.used ?? [];
+  // The windows that an earlier switch has used up are in the list too, and they do not matter here.
+  const fresh = automatic.quota.used.filter(entry => !isIn(before, entry));
+  return Math.abs(now - at) <= QUOTA_FRESH_MS && !fresh.some(({ resetsAt }) => resetsAt !== undefined && resetsAt <= now);
 }
 
 /** Look soon. It costs nothing for a Swarm without applied conditions. */
@@ -88,6 +119,22 @@ export function wakeSwitches(scope: QueueScope, paseo: Api, delay = SETTLE_MS) {
   }, Math.min(Math.max(0, delay), LONGEST_TIMER_MS));
   (timer as unknown as NodeJS.Timeout).unref();
   timers.set(key, timer);
+}
+
+/** A turn has ended normally. It costs one look at the runtime file for a member without a condition for quota. Never throws. */
+export async function turnCompleted(scope: QueueScope, paseo: Api, session: Session) {
+  if (!active || !mayBeDue(await readResearchRuntime(scope.root, scope.teamId).catch(() => null), scope, session, "quota")) return;
+  const key = queueKey(scope);
+  ended.set(key, (ended.get(key) ?? new Map()).set(session.memberId, { ...session, at: Date.now() }));
+  wakeSwitches(scope, paseo);
+}
+
+/** A usage list that is newer than the end of the turn, or the time until Paseo may be asked again. */
+function usageAfter(paseo: Api, turnAt: number) {
+  const age = reading ? Math.abs(Date.now() - reading.at) : Infinity;
+  if (age >= READ_GAP_MS) reading = { at: Date.now(), usage: readUsage(paseo) };
+  else if (reading!.at < turnAt) return READ_GAP_MS - age;
+  return reading!.usage;
 }
 
 /** Switch every member that is due, one after the other. Never throws. The caller holds no lock. */
@@ -112,7 +159,9 @@ export async function checkSwitches(scope: QueueScope, paseo: Api) {
 /** Returns the time until the next look. */
 async function look(scope: QueueScope, paseo: Api): Promise<number> {
   const seen = await readResearchRuntime(scope.root, scope.teamId).catch(() => null);
-  if (!(await openOutages(scope)).members.some(outage => mayBeDue(seen, scope, outage))) return Infinity;
+  const turns = ended.get(queueKey(scope));
+  for (const turn of turns?.values() ?? []) if (!mayBeDue(seen, scope, turn, "quota")) turns!.delete(turn.memberId);
+  if (!turns?.size && !(await openOutages(scope)).members.some(outage => mayBeDue(seen, scope, outage))) return Infinity;
   const { own, listing } = await researchContext({ workspaceId: scope.workspaceId }, paseo);
   if (own?.team.id !== scope.teamId || teamFileErrors(listing, own.file).length) return LONGEST_TIMER_MS;
   const fenced = !!await nativeFence(paseo, { ...scope, definition: own.file });
@@ -131,8 +180,16 @@ async function look(scope: QueueScope, paseo: Api): Promise<number> {
   }
   let failed: { error: unknown } | undefined;
   for (const { outage, member } of due.sort((a, b) => a.at - b.at)) {
-    try { next = Math.min(next, await (fenced ? sayOnly(scope, member, outage) : switchMember(scope, paseo, own, member, outage))); }
+    try { next = Math.min(next, await (fenced ? sayOnly(scope, member, outage.outageId, outage.agentId) : switchAfterFailure(scope, paseo, own, member, outage))); }
     catch (error) { failed ??= { error }; }
+  }
+  for (const turn of [...turns?.values() ?? []].sort((a, b) => a.at - b.at)) {
+    try {
+      const wait = await lookAtQuota(scope, paseo, own, turn, fenced);
+      // Undefined: the next turn asks again. Another turn can have ended meanwhile.
+      if (wait === undefined) { if (turns!.get(turn.memberId) === turn) turns!.delete(turn.memberId); }
+      else next = Math.min(next, wait);
+    } catch (error) { failed ??= { error }; }
   }
   // The others had their turn. The next look is soon.
   if (failed) throw failed.error;
@@ -140,71 +197,110 @@ async function look(scope: QueueScope, paseo: Api): Promise<number> {
 }
 
 /** Remember something about this cause. A member has one cause at a time. */
-const note = (scope: QueueScope, { memberId, outageId }: Outage, change: Partial<MoveCause>) => changeMoves(scope, book => {
-  const before = book.causes.find(entry => entry.memberId === memberId && entry.cause === outageId);
-  book.causes = [...book.causes.filter(entry => entry.memberId !== memberId), { ...before, memberId, cause: outageId, ...change }];
+const note = (scope: QueueScope, memberId: string, cause: string, change: Partial<MoveCause>) => changeMoves(scope, book => {
+  const before = book.causes.find(entry => entry.memberId === memberId && entry.cause === cause);
+  book.causes = [...book.causes.filter(entry => entry.memberId !== memberId), { ...before, memberId, cause, ...change }];
 });
 
 /** The kernel serves the Swarm, and it cannot change a member's launch yet. */
-async function sayOnly(scope: QueueScope, member: Member, outage: Outage) {
-  const cause = (await openMoves(scope)).causes.find(entry => entry.memberId === member.id && entry.cause === outage.outageId);
-  if (cause?.told) return LONGEST_TIMER_MS;
-  if (!await tell(`${outage.outageId}:kernel`, "A Swarm member stays on its primary launch",
-    `${member.name ?? member.id} would switch to its backup now. That is not available while the swarm kernel manages this Swarm.`, outage.agentId)) return BUSY_MS;
-  await note(scope, outage, { told: true });
+async function sayOnly(scope: QueueScope, member: Member, cause: string, agentId: string) {
+  if ((await openMoves(scope)).causes.find(entry => entry.memberId === member.id && entry.cause === cause)?.told) return LONGEST_TIMER_MS;
+  if (!await tell(`${cause}:kernel`, "A Swarm member stays on its primary launch",
+    `${member.name ?? member.id} would switch to its backup now. That is not available while the swarm kernel manages this Swarm.`, agentId)) return BUSY_MS;
+  await note(scope, member.id, cause, { told: true });
   return LONGEST_TIMER_MS;
 }
 
-async function switchMember(scope: QueueScope, paseo: Api, { team, file }: { team: ResearchTeam; file: string }, member: Member, { memberId, outageId }: Outage): Promise<number> {
+async function switchAfterFailure(scope: QueueScope, paseo: Api, own: Own, member: Member, { memberId, outageId }: Outage) {
   // The members before this one can have taken a while.
-  const now = Date.now(), outage = (await openOutages(scope)).find(memberId), { causes } = await openMoves(scope);
+  const outage = (await openOutages(scope)).find(memberId);
   if (outage?.outageId !== outageId) return Infinity;
-  const cause = causes.find(entry => entry.memberId === memberId && entry.cause === outageId);
+  // A test has just been sent to the primary, and Paseo may not show its turn yet.
+  if (outage.probe && Math.abs(Date.now() - outage.probe.at) < PROBE_GAP_MS) return PROBE_GAP_MS;
+  return switchMember(scope, paseo, own, member, { cause: outageId, session: outage, holds: (member, runtime) => failureHolds(scope, member, runtime, outageId) });
+}
+
+/** Whether the primary's account has little left after this turn, and the switch then. Undefined: nothing more to do for this turn. */
+async function lookAtQuota(scope: QueueScope, paseo: Api, own: Own, turn: Session & { at: number }, fenced: boolean): Promise<number | undefined> {
+  const { memberId, provider } = turn, member = own.team.members.find(({ id }) => id === memberId);
+  const runtime = await readResearchRuntime(scope.root, scope.teamId).catch(() => null), quota = boundRow(runtime, scope, memberId)?.appliedBackup?.when?.quota;
+  if (!member || !quota || !mayBeDue(runtime, scope, turn, "quota")) return;
+  const { windows, causes } = await openMoves(scope), saved = windows.find(entry => entry.memberId === memberId), before = saved?.used ?? [];
+  const open = causes.find(entry => entry.memberId === memberId && entry.cause.startsWith(QUOTA) && !entry.used);
+  // The user knows it, and Apply looks again at once. Until then nobody has to ask for the usage.
+  if (open?.unapplied && await unapplied(scope, own.team, own.file, member, runtime)) return LONGEST_TIMER_MS;
+  // A member that has just moved uses the backup's account, and this one may share it. So an earlier reading does not count.
+  const switched = Math.max(...causes.map(({ at }) => at ?? -Infinity)), answer = usageAfter(paseo, Math.max(turn.at, switched + 1));
+  if (typeof answer === "number") return answer;
+  const usage = await answer;
+  const decision = usage && quotaDue(usage, provider, quota, before, !!saved?.returned, Date.now());
+  if (!decision) return;
+  const keep = (used: typeof before) => changeMoves(scope, book => {
+    book.windows = [...book.windows.filter(entry => entry.memberId !== memberId), ...(used.length ? [{ memberId, used }] : [])];
+    if (!decision.due) book.causes = book.causes.filter(entry => entry.memberId !== memberId || !entry.cause.startsWith(QUOTA) || entry.used);
+  });
+  // The windows of a switch count as used only when it happens. The ones that have recovered are free at once.
+  const used = decision.due ? before.filter(entry => isIn(decision.used, entry)) : decision.used;
+  if (saved?.returned || canonical(used) !== canonical(before) || (open && !decision.due)) await keep(used);
+  if (!decision.due) return;
+  // One name for as long as the quota stays low, so that each thing is said once.
+  const cause = open?.cause ?? `${QUOTA}${randomUUID()}`;
+  if (!open) await note(scope, memberId, cause, {});
+  if (fenced) return await sayOnly(scope, member, cause, turn.agentId) === BUSY_MS ? BUSY_MS : undefined;
+  const wait = await switchMember(scope, paseo, own, member, { cause, session: turn, quota: { ...decision.due, used: decision.used }, usage,
+    // Apply can have saved another condition since the decision. From here on it refuses until the move has ended.
+    holds: async (_member, runtime) => mayBeDue(runtime, scope, turn, "quota") && canonical(boundRow(runtime, scope, memberId)!.appliedBackup!.when!.quota) === canonical(quota), giveUp: () => keep(decision.used) });
+  return wait === Infinity ? undefined : wait;
+}
+
+async function switchMember(scope: QueueScope, paseo: Api, { team, file }: Own, member: Member, { cause: causeId, session, quota, usage, holds, giveUp }: Due): Promise<number> {
+  const now = Date.now(), { causes } = await openMoves(scope), { memberId, agentId } = session;
+  const cause = causes.find(entry => entry.memberId === memberId && entry.cause === causeId);
   if (cause?.used) return Infinity;
   if (cause?.nextAt !== undefined && cause.nextAt > now) return cause.nextAt - now;
   // Members of one account reach its limit together, and the backups often share an account too.
-  const last = Math.max(...causes.filter(({ provider }) => provider === outage.provider).map(({ at }) => at ?? -Infinity));
+  const last = Math.max(...causes.filter(({ provider }) => provider === session.provider).map(({ at }) => at ?? -Infinity));
   if (Math.abs(now - last) < PROBE_GAP_MS) return PROBE_GAP_MS - Math.abs(now - last);
-  // A test has just been sent to the primary, and Paseo may not show its turn yet.
-  if (outage.probe && Math.abs(now - outage.probe.at) < PROBE_GAP_MS) return PROBE_GAP_MS;
-  const use = await sessionUse(paseo, scope, outage, true);
-  if (use !== "free") return use === "changed" ? LONGEST_TIMER_MS : BUSY_MS;
+  const use = await sessionUse(paseo, scope, session, true);
+  if (use !== "free") return use !== "changed" ? BUSY_MS : quota ? Infinity : LONGEST_TIMER_MS;
 
   const notUsed = async (event: { changed?: true; reason?: OutageReason; percentLeft?: number }) => {
     const { changed, percentLeft, reason } = event;
-    await recordGeneratedEvent(scope.root, team.id, { eventId: generatedHash([outageId, "backup-not-used", ...(changed ? ["changed"] : [])]), at: new Date().toISOString(),
-      memberId, agentId: outage.agentId, kind: "backup-not-used", ...(changed && { changed }), ...(reason && { reason }), ...(percentLeft !== undefined && { percentLeft: Math.round(percentLeft) }) });
+    await recordGeneratedEvent(scope.root, team.id, { eventId: generatedHash([causeId, "backup-not-used", ...(changed ? ["changed"] : [])]), at: new Date().toISOString(),
+      memberId, agentId, kind: "backup-not-used", ...(changed && { changed }), ...(reason && { reason }), ...(percentLeft !== undefined && { percentLeft: Math.round(percentLeft) }) });
   };
   if (await unapplied(scope, team, file, member, await readResearchRuntime(scope.root, scope.teamId).catch(() => null))) {
     if (cause?.unapplied) return BLOCKED_MS;
-    if (!await tell(`${outageId}:unapplied`, "A Swarm member stays on its primary launch",
-      `${member.name ?? memberId} should switch to its backup, but it has changes that are not applied. Review them and select Apply. The switch follows then if the member still cannot work.`, outage.agentId)) return BUSY_MS;
+    if (!await tell(`${causeId}:unapplied`, "A Swarm member stays on its primary launch",
+      `${member.name ?? memberId} should switch to its backup, but it has changes that are not applied. Review them and select Apply. The switch follows then if ${quota ? "its quota is still low" : "the member still cannot work"}.`, agentId)) return BUSY_MS;
     await notUsed({ changed: true });
-    await note(scope, outage, { unapplied: true });
+    await note(scope, memberId, causeId, { unapplied: true });
     return BLOCKED_MS;
   }
 
-  const allowed = async ({ team, file }: { team: ResearchTeam; file: string }, member: Member, runtime: NonNullable<Runtime>, fingerprint: string) =>
-    await failureHolds(scope, member, runtime, outageId) && !await unapplied(scope, team, file, member, runtime, fingerprint) && await sessionUse(paseo, scope, outage, true) === "free";
+  const allowed = async ({ team, file }: Own, member: Member, runtime: NonNullable<Runtime>, fingerprint: string) =>
+    await holds(member, runtime) && !await unapplied(scope, team, file, member, runtime, fingerprint) && await sessionUse(paseo, scope, session, true) === "free";
   let answer: Awaited<ReturnType<typeof moveMember>>;
   try {
-    answer = await moveMember({ workspaceId: scope.workspaceId, memberId, to: "backup", agentId: outage.agentId, launch: member.backup!.launch }, { paseo } as PluginHandlerContext,
-      { cause: outageId, allowed });
+    answer = await moveMember({ workspaceId: scope.workspaceId, memberId, to: "backup", agentId, launch: member.backup!.launch }, { paseo } as PluginHandlerContext,
+      { cause: causeId, allowed, ...(quota && { quota, usage }) });
   } catch (error) {
     if (!(error instanceof SessionNotCreated)) throw error;
     const failed = (cause?.failed ?? 0) + 1, wait = CREATE_RETRY_MS[failed - 1];
-    await note(scope, outage, { failed, ...(wait === undefined ? { used: true } : { nextAt: Date.now() + wait }) });
+    if (wait === undefined) await giveUp?.();
+    await note(scope, memberId, causeId, { failed, ...(wait === undefined ? { used: true } : { nextAt: Date.now() + wait }) });
     console.warn(`${memberId} was not switched to its backup (try ${failed}): ${error.message}`);
     if (wait !== undefined) return wait;
-    await tell(`${outageId}:failed`, "A Swarm member could not switch to its backup",
-      `Paseo did not start the backup session of ${member.name ?? memberId} in ${failed} tries. The plugin does not try again for this failure. Check the backup launch, then select Switch to backup in the dashboard.`, outage.agentId);
+    await tell(`${causeId}:failed`, "A Swarm member could not switch to its backup",
+      `Paseo did not start the backup session of ${member.name ?? memberId} in ${failed} tries. The plugin does not try again for this ${quota ? "quota window" : "failure"}. Check the backup launch, then select Switch to backup in the dashboard.`, agentId);
     return Infinity;
   }
   if (answer.status === "moved") return PROBE_GAP_MS;
   if (answer.status === "refused") return BUSY_MS;
   // The Feed keeps the first entry of this cause.
   await notUsed(answer);
-  return BLOCKED_MS;
+  // The primary still works, so the next turn can ask again.
+  return quota ? Infinity : BLOCKED_MS;
 }
 
 export function registerSwitches() {
@@ -214,5 +310,7 @@ export function registerSwitches() {
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     failures.clear();
+    ended.clear();
+    reading = undefined;
   };
 }
