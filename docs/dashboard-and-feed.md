@@ -81,7 +81,7 @@ Do not use the automatic resume (`autoResume`) of the `usage-monitor` plugin bes
 
 ### Try again
 
-**Try again** sends `"continue"` at once, whether **Automatic “continue”** is on or off and also after the last automatic try, and counts as a try (if the session or its provider is busy, it goes out as soon as they are free).
+**Try again** sends `"continue"` at once, whether **Automatic “continue”** is on or off and also after the last automatic try, and counts as a try (if the session or its provider is busy, it goes out as soon as they are free). On a member that stopped on its primary launch, clicking **Try again** stops any automatic switch to its backup for that failure so the primary is tried first until a turn shows the result (*"You asked to try the primary launch again. The automatic switch waits for the result of its next turn."*); the member's next failure makes the conditions count again. There is no time limit: if the member then gets no turn because no message waits and nobody writes to it, it stays on its primary and the automatic switch stays off.
 
 After a refused content check, or if the session was used since the failure, **Try again** works as before and lets one waiting message through as a test. If Paseo refuses **Try again**, the dashboard shows Paseo's text and asks you to reload the session in Paseo and try again; the member stays marked and no held message goes out.
 
@@ -105,18 +105,32 @@ The **Swarm feed** shows each `"continue"` with the member, reason, and try numb
 
 ### Switch to a backup launch
 
-For any configured member with a backup launch (see [Backup launch](configure-a-swarm.md#backup-launch)), **Agent dashboard** shows **Switch to backup** (and **Switch back** once on backup). Only these buttons switch in this version; saved automatic conditions do not switch yet.
+For any configured member with a backup launch (see [Backup launch](configure-a-swarm.md#backup-launch)), **Agent dashboard** shows **Switch to backup** (and **Switch back** once on backup). If **Switch automatically** conditions are set and applied via **Apply** or Steward approval, the plugin also switches the member to its backup automatically when a condition is met:
 
-When you switch to a backup launch:
+- **After a failure (`failure`):** `usageLimitOver` switches at once when the usage limit resets later than that time from now; if no reset time is known, it switches once that time has passed since the failure. `signedOutAfter` and `runtimeLostAfter` switch once the member has been signed out or its runtime lost for that time. Other errors (network, provider overloaded, refused content, unknown) never switch automatically.
+- **Little quota left (`quota`):** checked after a turn that ended normally; switches when a window of the primary's account has at most `remainingAtMost` percent left and, if `resetsLaterThan` is set, resets later than that time from now.
+
+An automatic switch takes the same path as **Switch to backup** (waiting while the session is busy). Members of one provider account in a Swarm switch at least 30 seconds apart. One failure leads to at most one automatic switch; a quota switch uses up every window that met the condition until that window is read above the threshold or its reset time passes (including a window that meets the condition at the first reading after **Switch back**). The plugin never switches back to the primary launch by itself; choose **Switch back** when ready (a notice states when the primary should work again if the reset time is known).
+
+When you switch to a backup launch (by button or automatically):
 
 - The member keeps its ID, Role, prompts, and grants, and gets a new session.
 - The new session receives a handoff file with the end of the old conversation (at most 400 entries and 96 KB, text and tool names only), so the backup's provider receives text that only the primary's provider had seen.
-- The new session gets one `"continue"`, even if **Automatic “continue”** is off (which uses quota).
+- After a manual switch or a failure switch, the new session gets one `"continue"`, even if **Automatic “continue”** is off (which uses quota). After a quota switch, it gets one only if Paseo still held messages for the old session; otherwise it starts with the next message.
 - Messages waiting in the plugin's queue move along. Messages that Paseo already held for the old session are not sent again; they are in the handoff file, and the Feed shows how many there are.
 - The old session is archived, and Swarm tools refuse it from the moment of the switch. Shells and subagents that it started do not move. Members that the moved member spawned keep working with it.
 - **Switch back** always starts another new session with a handoff file; it does not reopen the old one.
 
-Nothing is switched if the session is working, waits for an answer, has background work, or is missing; if the session or launch is no longer the one you saw; if another move of this member is not finished; or while the kernel serves the Swarm or a switch to or from the kernel is open. If the target account is out or low on quota, the plugin asks first (**Switch anyway**).
+Nothing is switched (by button or automatically) if the session is working, waits for an answer, has background work, or is missing; if the session or launch is no longer the one you saw; if another move of this member is not finished; or while the kernel serves the Swarm or a switch to or from the kernel is open. If the target account is out or low on quota, both buttons ask first (**Switch anyway**).
+
+An automatic switch also does nothing when:
+
+- The member has unapplied changes in the saved definition or prompt files (one notice and one Feed entry; after **Apply**, the plugin checks again; **Switch to backup** still works and starts with the saved prompts).
+- The backup's account is out (another member of this Swarm on the same provider is signed out or at its usage limit) or low (at most the member's own `remainingAtMost`, or 10% if it has no quota condition; if the backup's quota cannot be read, the switch still happens); the plugin checks again later.
+- Paseo failed three times to create the backup session for this cause. The plugin then gives up for this cause (one notice; **Switch to backup** still works).
+- The Swarm is on the kernel (one notice).
+
+The **Swarm feed** shows an automatic switch as *"… was switched to its backup launch automatically"* with the reason or remaining percentage, and records a separate entry with the cause when a member stays for unapplied changes or a backup account that is out or low (giving up after three tries or a Swarm on the kernel gives a notice only). Outage and backup notices are in English only.
 
 ## Structured summaries and citations
 
