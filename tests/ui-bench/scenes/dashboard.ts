@@ -2,9 +2,9 @@ import type { Scene } from "../scenes";
 import { agents, ago, feed, isoAgo, paseo, read } from "../data";
 
 type Options = Parameters<typeof read>[1];
-const dashboard = (count: number, options: Options = {}, extra: { feed?: object; tabState?: unknown } = {}) => () => ({
-  paseo: paseo({ agents: agents(count) }), tabState: extra.tabState,
-  rpc: { "research.read": read(count, options), "research.feed": extra.feed ?? feed(), "research.live-sync": { synced: true },
+const dashboard = (count: number, options: Options = {}, extra: { feed?: object; tabState?: unknown; timeline?: (agentId: string) => unknown[]; move?: object } = {}) => () => ({
+  paseo: paseo({ agents: agents(count), timeline: extra.timeline }), tabState: extra.tabState,
+  rpc: { "research.backup.move": extra.move ?? { status: "refused", reason: "running" }, "research.read": read(count, options), "research.feed": extra.feed ?? feed(), "research.live-sync": { synced: true },
     "team.projects": [{ id: "proj-shop", name: "storefront", root: "/home/dev/projects/storefront", workspaces: [{ id: "wks_bench", title: "Checkout release" }], errors: [],
       teams: [{ file: ".agents/swarms/checkout-release.yaml", goal: "", orchestratorWorkspace: "Checkout release", workspaceId: "wks_bench", roles: 5, members: count }] }] },
 });
@@ -16,6 +16,16 @@ const outage: Options = { members: {
 } };
 const backup: Options = { members: { reviewer: { onBackup: { since: isoAgo(75), reason: "usage_limit", retryAfterMs: minutes(95) },
   sessionSettings: { provider: "opencode", model: "deepseek/deepseek-flash", modeId: "build", thinkingOptionId: "high", effectiveThinkingOptionId: "high" } } } };
+const stopped: Options = { members: { reviewer: { status: "unavailable", outage: { state: "unavailable", reason: "usage_limit", forMs: minutes(18), retryAfterMs: minutes(130), waiting: 2 } } } };
+const ready: Options = { members: { reviewer: { onBackup: { since: isoAgo(320), reason: "usage_limit", retryAfterMs: 0 }, pending: true } } };
+const longNames: Options = { team: { workspace: "Checkout release with saved payment methods for returning customers", members: [
+  ["lead", "Release Lead and Coordinator of All Payment Teams", "lead"], ["backend", "Backend Engineer for Payments and Settlements", "backend"],
+  ["frontend", "Frontend-Engineer-for-Checkout-and-Accessibility", "frontend"], ["docs", "Schreiberin der Zahlungsverkehrsdokumentation", "frontend"],
+].map(([id, name, roleId]) => ({ id, name, roleId, launchSnapshot: { provider: "claude", model: "claude-opus-5-5" } })) },
+  members: { docs: { status: "unavailable", outage: { state: "unavailable", reason: "runtime_lost", forMs: minutes(12) } } } };
+const subagents = () => ["Find every test that uses the old cart fixture", "Compare the error rate of both flows", "Read the gateway logs"].map((description, index) => ({
+  seqStart: index + 1, seqEnd: index + 1, seq: index + 1, timestamp: isoAgo(9 - index * 3), item: { type: "tool_call", callId: `sub-${index}`, name: "Agent", status: index === 2 ? "running" : "completed", detail: { type: "sub_agent", subAgentType: "explore", description } } }));
+const map = { click: "overview.openMap" };
 const events = [
   { eventId: "e1", kind: "member-unavailable", at: isoAgo(44), memberId: "frontend", agentId: "agent-frontend", reason: "usage_limit" },
   { eventId: "e2", kind: "member-moved", at: isoAgo(30), memberId: "reviewer", agentId: "agent-reviewer", to: "backup", reason: "usage_limit", automatic: true, percentLeft: 8, window: "5-hour window" },
@@ -32,9 +42,21 @@ export const dashboardScenes: Record<string, Scene> = {
   "dashboard-outage": { surface: "panel:agent-dashboard", data: dashboard(8, outage) },
   "dashboard-backup": { surface: "panel:agent-dashboard", data: dashboard(8, backup) },
   "dashboard-quiet": { surface: "panel:agent-dashboard", data: dashboard(3, {}, { feed: { teamId: "checkout-release", messages: [], events: [] } }) },
-  "constellation-selected": { surface: "panel:agent-dashboard", data: dashboard(8, backup), steps: [{ click: "research.constellation.selectMember", values: { member: "Security Reviewer" } }] },
-  "constellation-full": { surface: "panel:agent-dashboard", data: dashboard(17, { spawned: 3 }), steps: [{ click: "research.constellation.expand" }] },
-  "constellation-full-selected": { surface: "panel:agent-dashboard", data: dashboard(8, backup), steps: [{ click: "research.constellation.expand" }, { click: "research.constellation.selectMember", values: { member: "Security Reviewer" } }] },
+  "dashboard-stopped": { surface: "panel:agent-dashboard", data: dashboard(5, stopped) },
+  "dashboard-ready": { surface: "panel:agent-dashboard", data: dashboard(5, ready) },
+  "dashboard-asks": { surface: "panel:agent-dashboard", data: dashboard(5, stopped, { move: { status: "confirm", provider: "opencode", percentLeft: 4 } }), steps: [{ click: "backup.switch" }] },
+  "dashboard-long": { surface: "panel:agent-dashboard", data: dashboard(4, longNames) },
+  "dashboard-menu": { surface: "panel:agent-dashboard", data: dashboard(8), steps: [{ click: "screen.actionsFor", values: { name: "Checkout release" }, menu: true }] },
+  "dashboard-range": { surface: "panel:agent-dashboard", data: dashboard(3), steps: [{ click: "research.messageRange.24h", menu: true }] },
+  "member": { surface: "panel:agent-dashboard", data: dashboard(8), steps: [{ label: "Release Lead" }] },
+  "member-backup": { surface: "panel:agent-dashboard", data: dashboard(8, backup), steps: [{ label: "Security Reviewer" }] },
+  "member-spawned": { surface: "panel:agent-dashboard", data: dashboard(5, { spawned: 3 }, { timeline: agentId => agentId === "agent-cart-tests" ? subagents() : [] }), steps: [{ label: "Cart regression tests" }] },
+  "map-3": { surface: "panel:agent-dashboard", data: dashboard(3), steps: [map] },
+  "map-8": { surface: "panel:agent-dashboard", data: dashboard(8), steps: [map] },
+  "map-20": { surface: "panel:agent-dashboard", data: dashboard(17, { spawned: 3 }), steps: [map] },
+  "map-outage": { surface: "panel:agent-dashboard", data: dashboard(8, outage), steps: [map] },
+  "map-long": { surface: "panel:agent-dashboard", data: dashboard(4, longNames), steps: [map] },
+  "map-selected": { surface: "panel:agent-dashboard", data: dashboard(8, backup), steps: [map, { click: "research.constellation.selectMember", values: { member: "Security Reviewer" } }] },
   "feed": { surface: "panel:agent-dashboard", data: dashboard(8, {}, { feed: { ...feed(24), events } }), steps: inFeed },
   "feed-empty": { surface: "panel:agent-dashboard", data: dashboard(3, {}, { feed: { teamId: "checkout-release", messages: [], events: [] } }), steps: inFeed },
   "feed-threads": { surface: "panel:agent-dashboard", data: dashboard(8, {}, { feed: feed(24) }), steps: [...inFeed, { click: "research.feed.modeThreads", starts: true }] },

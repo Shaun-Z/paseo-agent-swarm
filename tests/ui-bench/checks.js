@@ -86,6 +86,8 @@
   if (innerWidth <= 400) for (const control of controls) {
     const rect = control.getBoundingClientRect();
     if (parents(control).slice(1).some(at => at.matches("button, [role=button], [role=switch], [role=link]"))) continue;
+    // The map takes a tap near a member itself, within 22 px at every zoom.
+    if (control.closest("[data-testid=constellation-viewport]")) continue;
     if (rect.width < 31.5 || rect.height < 31.5) add("target", control, rect, `${Math.round(rect.width)}×${Math.round(rect.height)}`);
   }
 
@@ -112,6 +114,10 @@
         const x = box.left + box.width * at, y = falls ? box.top + box.height * at : box.bottom - box.height * at;
         return x > rect.left + 1 && x < rect.right - 1 && y > rect.top + 2 && y < rect.bottom - 2;
       });
+      // Only lines of the same window count, and none that the own ground of the text covers.
+      const window = line.closest("[role=dialog]");
+      if (window && !window.contains(holder)) continue;
+      if (color(css(holder).backgroundColor)[3] === 1) continue;
       if (hit) add("line", holder, rect, "a line of the graph runs through it");
     }
   }

@@ -40,13 +40,13 @@ It needs an installed Paseo, Chromium and `npm install`. `rolldown`, which bundl
 | `layer` | An open tip, menu or dialog is covered at a corner, or is partly outside the window |
 | `menu-row` | A row of an open menu is lower than 36 px, or 44 px in a narrow window |
 | `no-tip` | The pointer is on an icon button and no tip opens. Only pictures with `sweep` in `pictures.ts` |
-| `line` | A line of the graph runs through a text |
+| `line` | A line of the graph runs through a text that has no ground of its own |
 | `uneven` | Two fields side by side do not line up |
 | `colour-only` | A check box or radio button shows "on" by its colour only |
 | `no-state` | A check box, radio button or switch has no state for assistive technology |
 | `wrapped` | The word of a button, a badge or a tab takes more than one line |
 | `small` | Text below 11 px |
 | `contrast` | Contrast below 4.5:1. Disabled controls are named as disabled |
-| `target` | A control below 32 px at a width of 380 px |
+| `target` | A control below 32 px at a width of 380 px. Not the members on the map: it takes a tap within 22 px of a member at every zoom |
 
 Look at the picture before you call a result a fault.
