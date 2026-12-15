@@ -149,6 +149,13 @@ describe("texts for a lost program and a refused key", () => {
       "Codex app-server exited early", "Failed.\nCodex app-server exited"]) expect(outageReason("codex", { message }), message).toBe("unknown");
     expect(outageReason("claude", { message: "Codex app-server exited" })).toBe("unknown");
   });
+  it("knows only the proven text of a refused key behind pi", () => {
+    const seen = '401: {"message":"Authentication Fails, Your api key: **** is invalid (request_id: x)","type":"authentication_error","param":null,"code":"authentication_error"} (stopReason=error, model=deepseek/deepseek-flash)';
+    expect(outageReason("pi", { message: seen })).toBe("signed_out");
+    for (const message of [`It said ${seen}`, '401: {"message":"Something else"}', `OpenAI API error (401): ${seen.slice(5)}`, "Pi turn failed"]) expect(outageReason("pi", { message }), message).toBe("unknown");
+    expect(outageReason(errorFamily("pi-trial", { sameAs: { "pi-trial": "pi" } }), { message: seen })).toBe("signed_out");
+    expect(outageReason("pi-trial", { message: seen })).toBe("unknown");
+  });
 });
 
 describe("a provider with its own name", () => {

@@ -100,6 +100,10 @@ const texts: Record<string, readonly Rule[]> = {
     [/^The operation timed out\.?$/, "network"],
     [/^(?:connect )?ECONNREFUSED\b/, "runtime_lost"],
   ],
+  pi: [
+    // Seen with DeepSeek behind pi. pi passes on the answer of each service, so a refused key of another one has another text.
+    [/^401: \{"message":"Authentication Fails\b/, "signed_out"],
+  ],
 };
 const codes: Record<string, Readonly<Record<string, OutageReason>>> = {
   agy: { unavailable: "overloaded", credits_exhausted: "usage_limit", agy_exit: "runtime_lost", agy_launch_failed: "runtime_lost" },
@@ -107,7 +111,7 @@ const codes: Record<string, Readonly<Record<string, OutageReason>>> = {
 };
 
 /** The providers whose errors the plugin knows. */
-export const ERROR_FAMILIES = ["claude", "codex", "opencode", "agy"] as const;
+export const ERROR_FAMILIES = ["claude", "codex", "opencode", "agy", "pi"] as const;
 export type ErrorFamily = (typeof ERROR_FAMILIES)[number];
 /** The provider plugin for agy registers under these names. */
 const aliases: Record<string, ErrorFamily> = { antigravity: "agy", "antigravity-cli": "agy" };

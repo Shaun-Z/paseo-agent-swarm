@@ -5,7 +5,7 @@ import { ERROR_FAMILIES, knownFamily, providerErrorSettings, type ErrorFamily } 
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { messages } from "./i18n";
 
-const names: Record<ErrorFamily, string> = { claude: "Claude", codex: "Codex", opencode: "OpenCode", agy: "agy" };
+const names: Record<ErrorFamily, string> = { claude: "Claude", codex: "Codex", opencode: "OpenCode", agy: "agy", pi: "Pi" };
 
 /** For every provider that the plugin does not know by its ID: whose errors it has. */
 export function ProviderErrorsSettings(_props: PluginSurfaceProps) {
@@ -14,8 +14,8 @@ export function ProviderErrorsSettings(_props: PluginSurfaceProps) {
   const catalog = useQuery({ queryKey: ["provider-errors-catalog"], queryFn: () => paseo.providers.snapshot(), staleTime: 30_000 });
   const sameAs = settings.status === "ready" ? settings.values.sameAs : {};
   const found = new Map(providerCatalogEntries(catalog.data).filter(entry => !knownFamily(entry.provider)).map(entry => [entry.provider, entry.label]));
-  // A provider that is gone for now keeps its choice, and the user can still remove it.
-  const providers = [...new Set([...found.keys(), ...Object.keys(sameAs)])].sort();
+  // A provider that is gone for now keeps its choice, and the user can still remove it. A choice for one that the plugin knows by now has no effect.
+  const providers = [...new Set([...found.keys(), ...Object.keys(sameAs).filter(provider => !knownFamily(provider))])].sort();
   const choose = (provider: string, family: ErrorFamily | "") => {
     if (settings.status !== "ready" && settings.status !== "invalid") return;
     const { [provider]: _old, ...rest } = sameAs;

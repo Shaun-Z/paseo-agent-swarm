@@ -8,7 +8,7 @@ import { en } from "../shared/messages";
 
 const save = vi.fn(async (_values: unknown, _revision: string) => true);
 const entry = (provider: string, label?: string) => ({ provider, label, enabled: true, status: "ready" });
-const show = (settings: object, providers: object[] = [entry("claude", "Claude"), entry("antigravity-cli"), entry("claude-work", "Claude work"), entry("pi")]) => {
+const show = (settings: object, providers: object[] = [entry("claude", "Claude"), entry("antigravity-cli"), entry("claude-work", "Claude work"), entry("pi"), entry("omp")]) => {
   mockPaseo.mockReturnValue({ providers: { snapshot: async () => ({ entries: providers }) } });
   mockSettings.mockReturnValue({ status: "ready", values: { sameAs: {} }, revision: "r1", saving: false, saveError: null, save, ...settings });
   renderClient(<ProviderErrorsSettings {...({} as Parameters<typeof ProviderErrorsSettings>[0])} />);
@@ -18,14 +18,21 @@ beforeEach(() => { save.mockClear(); });
 afterEach(() => { mockSettings.mockReset(); });
 
 it("asks only about providers that the plugin does not know, and saves the choice beside the others", async () => {
-  show({ values: { sameAs: { pi: "codex" } } });
+  show({ values: { sameAs: { omp: "codex" } } });
   expect((await select("Claude work (claude-work)")).value).toBe("");
-  expect((await select("pi")).value).toBe("codex");
+  expect((await select("omp")).value).toBe("codex");
   expect(screen.getAllByRole("combobox")).toHaveLength(2);
   fireEvent.change(await select("Claude work (claude-work)") as never, { target: { value: "claude" } });
-  expect(save).toHaveBeenLastCalledWith({ sameAs: { pi: "codex", "claude-work": "claude" } }, "r1");
-  fireEvent.change(await select("pi") as never, { target: { value: "" } });
+  expect(save).toHaveBeenLastCalledWith({ sameAs: { omp: "codex", "claude-work": "claude" } }, "r1");
+  fireEvent.change(await select("omp") as never, { target: { value: "" } });
   expect(save).toHaveBeenLastCalledWith({ sameAs: {} }, "r1");
+});
+
+it("offers Pi as a choice, and shows no choice saved for a provider that the plugin knows by now", async () => {
+  show({ values: { sameAs: { pi: "codex" } } });
+  expect(screen.queryByLabelText(translate("providerErrors.row", { provider: "pi" }))).toBeNull();
+  fireEvent.change(await select("omp") as never, { target: { value: "pi" } });
+  expect(save).toHaveBeenLastCalledWith({ sameAs: { pi: "codex", omp: "pi" } }, "r1");
 });
 
 it("keeps the choice of a provider that is not on the host now", async () => {
@@ -35,12 +42,12 @@ it("keeps the choice of a provider that is not on the host now", async () => {
 });
 
 it("says when there is nothing to set, and when something cannot be read or saved", async () => {
-  show({}, [entry("claude"), entry("codex"), entry("opencode"), entry("agy")]);
+  show({}, [entry("claude"), entry("codex"), entry("opencode"), entry("agy"), entry("pi")]);
   await waitFor(() => expect(screen.getByText(en.providerErrors.empty)).toBeTruthy());
   show({ status: "invalid", values: undefined, error: "x" });
   await waitFor(() => expect(screen.getByText(en.providerErrors.invalid)).toBeTruthy());
-  fireEvent.change(await select("pi") as never, { target: { value: "codex" } });
-  expect(save).toHaveBeenLastCalledWith({ sameAs: { pi: "codex" } }, "r1");
+  fireEvent.change(await select("omp") as never, { target: { value: "codex" } });
+  expect(save).toHaveBeenLastCalledWith({ sameAs: { omp: "codex" } }, "r1");
   show({ status: "error", values: undefined, error: "x" });
   await waitFor(() => expect(screen.getByText(en.providerErrors.loadFailed)).toBeTruthy());
   show({ saveError: "x" });
