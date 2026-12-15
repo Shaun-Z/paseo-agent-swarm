@@ -20,6 +20,7 @@ import { launchCatalog } from "./launch-catalog";
 import { modelGuideToolView } from "./model-guide-view";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";
+import { assertActsFor } from "./team-messenger";
 import { parseTeamConfig, serializeCommentedConfig } from "./team-config";
 import { projectOf, teamFileErrors, type Project } from "./team-directory";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
@@ -146,9 +147,11 @@ async function guideActor(scope: OrchestratorToolScope, project: Project) {
   const { own, workspace, listing } = await researchContext({ workspaceId: scope.workspaceId }, scope.paseo, project);
   if (!own || own.team.id !== scope.teamId || teamFileErrors(listing, own.file).length ||
       !workspace || await realpath(workspace.workspaceDirectory).catch(() => null) !== project.root) return;
+  try { await assertActsFor({ root: project.root, projectId: project.id, workspaceId: scope.workspaceId, teamId: scope.teamId }, scope.senderMemberId, scope.senderAgentId); }
+  catch { return; }
   const entries = await activeGenerated(project.root, project.id, own.team, scope.workspaceId);
   const effective = effectiveGenerated(own.team, entries);
-  const auth = await swarmActor({ paseo: scope.paseo, own, effective, workspaceId: scope.workspaceId },
+  const auth = await swarmActor({ paseo: scope.paseo, own, effective, root: project.root, projectId: project.id, workspaceId: scope.workspaceId },
     scope.senderMemberId, scope.senderAgentId).catch(() => null);
   if (auth) return { team: own.team, chain: auth.chain };
 }

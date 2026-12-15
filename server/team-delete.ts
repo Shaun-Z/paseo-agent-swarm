@@ -1,4 +1,5 @@
 import { forgetAutomaticContinue } from "./member-continue";
+import { forgetMoves } from "./member-moves";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { lstat, readdir, realpath, rm, unlink } from "./guarded-files";
@@ -164,6 +165,12 @@ export async function deleteTeam({ projectId, file, keepRecords = true, archiveW
     try { await forgetAutomaticContinue(plan.root, projectId, plan.teamId); }
     catch (error) {
       result.fileFailures.push(`Could not turn off the automatic "continue": ${String(error)}`);
+      return result;
+    }
+
+    try { await forgetMoves(projectId, plan.teamId); }
+    catch (error) {
+      result.fileFailures.push(`Could not remove the record of moves to a backup: ${String(error)}`);
       return result;
     }
 

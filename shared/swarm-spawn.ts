@@ -40,6 +40,9 @@ export const GeneratedFeedEventSchema = z.object({
   z.object({ kind: z.literal("member-available") }),
   // The plugin sent "continue" to a member that had stopped. `unconfirmed`: Paseo's answer was lost, so it may not have arrived.
   z.object({ kind: z.literal("member-continued"), reason: OutageReasonSchema, attempt: z.number().int().positive(), unconfirmed: z.literal(true).optional() }),
+  // The member works in a new session on its backup or its primary launch. `reason`: why the one that it left could not work.
+  // `unhandled`: how many messages Paseo still held for the old session. The ledger shows them as delivered.
+  z.object({ kind: z.literal("member-moved"), to: z.enum(["backup", "primary"]), reason: OutageReasonSchema.optional(), unhandled: z.number().int().positive().optional() }),
 ]));
 export type GeneratedFeedEvent = z.infer<typeof GeneratedFeedEventSchema>;
 

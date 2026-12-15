@@ -5,6 +5,7 @@ import { DEFAULT_EXPIRY_MINUTES } from "../../shared/concurrency-policy";
 import { SpawnPolicySchema } from "../../shared/spawn-policy";
 import { activeGenerated, effectiveGenerated, GENERATED_LABEL, promotedSession } from "../generated-layer";
 import { generatedAgentsByReceipt } from "../generated-members";
+import { parentSession } from "../member-moves";
 import { FRAME_MAX, serializeObject } from "../kernel-client/framing";
 
 export const digest = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
@@ -69,7 +70,9 @@ export async function livePolicyProjection(team: ResearchTeam, project: { id: st
       if (ancestor.agentId !== parent.agentId || ancestor.depth + 1 !== parent.depth) continue;
     } else {
       if (parent.depth !== 1 || !team.members.some(member => member.id === parent.memberId)) continue;
-      const agent = (await paseo.agents.ref(parent.agentId).refresh())?.agent;
+      // The same rule as for messages and spawns. An approval that does not lead to the parent's session leaves the member without a parent.
+      const agentId = await parentSession({ root: project.root, projectId: project.id, workspaceId, teamId: team.id }, parent).catch(() => undefined);
+      const agent = agentId && (await paseo.agents.ref(agentId).refresh())?.agent;
       if (!agent || agent.archivedAt || agent.workspaceId !== workspaceId || agent.labels[TEAM_LABEL] !== team.id ||
           agent.labels[MEMBER_LABEL] !== parent.memberId ||
           (agent.labels[GENERATED_LABEL] && !promotedSession(effective, workspaceId, parent.memberId, agent))) continue;

@@ -90,6 +90,26 @@ export async function holdMessages(scope: QueueScope, memberId: string, out: boo
   if (changed.length) await outbox.save();
 }
 
+/** A member got another session. Only messages that Paseo never got follow it; they keep their number, text and place. */
+export async function renameSession(scope: QueueScope, memberId: string, from: string, to: { agentId: string; provider: string }) {
+  const outbox = await openMessageOutbox(scope);
+  let changed = false;
+  for (const item of outbox.items) {
+    const { message } = item;
+    if (item.status !== "queued") continue;
+    if (message.toMemberId === memberId && message.toAgentId === from) {
+      item.message = { ...item.message, toAgentId: to.agentId };
+      item.provider = to.provider;
+      changed = true;
+    }
+    if (message.fromMemberId === memberId && message.fromAgentId === from) {
+      item.message = { ...item.message, fromAgentId: to.agentId };
+      changed = true;
+    }
+  }
+  if (changed) await outbox.save();
+}
+
 export type MessageOutbox = Awaited<ReturnType<typeof openMessageOutbox>>;
 export const isWaiting = (item: QueueItem) => item.status === "queued" || item.status === "sending";
 export const deliveryStatusOf = (item: QueueItem) => item.status === "sending" ? "queued" : item.status;

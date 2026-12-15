@@ -13,6 +13,7 @@ import { SpawnMemberInputSchema, SpawnProposalSchema, SWARM_SPAWN_TOOL, SWARM_TE
 import { activeGenerated, effectiveGenerated, finishGeneratedApproval, GENERATED_LABEL, GENERATED_POLICY,
   generatedApprovalState, generatedEntries, generatedHash, generatedPromptFile, generatedStore, promotedSession, spawnRateStatus, writeGeneratedMirror, type GeneratedIntent } from "./generated-layer";
 import { recordGeneratedEvent, recordSpawnPlacement } from "./generated-events";
+import { MovesUnclear, ParentMoved, parentSession } from "./member-moves";
 import { assertNoPendingMigration } from "./migration-guard";
 import { agentKernelSide, stopThroughKernel, terminateThroughKernel } from "./kernel-stops";
 import { launchCatalog } from "./launch-catalog";
@@ -21,6 +22,7 @@ import { validateSelectedLaunch } from "./launch-validation";
 import { allPages } from "./pagination";
 import { projectImportText, writeProjectFile } from "./project-files";
 import { researchContext, withProjectWriteLock } from "./research-team";
+import { assertActsFor } from "./team-messenger";
 import { proposalDirectory, toolProject, type OrchestratorToolScope } from "./swarm-proposal-store";
 import { serializeTeamConfig } from "./team-config";
 import { projectOf, teamFileErrors } from "./team-directory";
@@ -52,13 +54,13 @@ async function inSwarm<T>(workspaceId: string, paseo: Api, action: (state: Swarm
     await beforeLayer?.({ own, root });
     const { active: receipts, history } = await generatedApprovalState(root, project.id, own.team, workspaceId);
     const effective = effectiveGenerated(own.team, receipts);
-    return action({ paseo, context, own, root, workspaceId, receipts, history, effective });
+    return action({ paseo, context, own, root, projectId: project.id, workspaceId, receipts, history, effective });
   });
 }
 
 type SwarmState = {
   paseo: Api; context: Awaited<ReturnType<typeof researchContext>>; own: NonNullable<Awaited<ReturnType<typeof researchContext>>["own"]>;
-  root: string; workspaceId: string; receipts: Awaited<ReturnType<typeof activeGenerated>>;
+  root: string; projectId: string; workspaceId: string; receipts: Awaited<ReturnType<typeof activeGenerated>>;
   history: Awaited<ReturnType<typeof generatedEntries>>; effective: ReturnType<typeof effectiveGenerated>;
 };
 const nativeScope = (state: SwarmState) => ({ projectId: state.context.project.id, workspaceId: state.workspaceId, teamId: state.own.team.id });
@@ -77,7 +79,10 @@ function allowsDelegation(grant: SwarmGrant, parent: readonly SwarmGrant[]) {
   );
 }
 
-export async function swarmActor(state: Pick<SwarmState, "paseo" | "own" | "effective" | "workspaceId">, memberId: string, agentId: string) {
+type ActorState = Pick<SwarmState, "paseo" | "own" | "effective" | "workspaceId" | "root"> & { projectId: string };
+const scopeOf = ({ root, projectId, workspaceId, own }: ActorState) => ({ root, projectId, workspaceId, teamId: own.team.id });
+
+export async function swarmActor(state: ActorState, memberId: string, agentId: string) {
   const { paseo, own, effective, workspaceId } = state;
   const seen = new Set<string>();
   const chain = [];
@@ -105,7 +110,7 @@ export async function swarmActor(state: Pick<SwarmState, "paseo" | "own" | "effe
       }
       return { chain, depth };
     }
-    current = launch.parent;
+    current = { memberId: launch.parent.memberId, agentId: await parentSession(scopeOf(state), launch.parent) };
   }
 }
 
@@ -113,7 +118,10 @@ export async function swarmActor(state: Pick<SwarmState, "paseo" | "own" | "effe
 export async function mayMessageSpawnedMember(state: Parameters<typeof swarmActor>[0], sender: string, agentId: string, recipient: string) {
   const parent = state.effective.launch.get(sender)?.parent;
   if (!parent) return false;
-  const auth = await swarmActor(state, sender, agentId).catch(() => null);
+  const auth = await swarmActor(state, sender, agentId).catch(error => {
+    if (error instanceof ParentMoved || error instanceof MovesUnclear) throw error;
+    return null;
+  });
   if (!auth) return false;
   if (recipient === parent.memberId || recipient === state.own.team.orchestratorMemberId) {
     return auth.chain[0]?.role.grants?.some(grant => grant.capability === "team.message") ?? false;
@@ -355,24 +363,25 @@ function generationDepth(nodes: Nodes, memberId: string) {
   return seen.size;
 }
 
-function descendsFrom(nodes: Nodes, target: string, ancestor: string, agentId?: string) {
+/** The approval on the way from the target up to this ancestor that names the ancestor as its parent. */
+function approvalBelow(nodes: Nodes, target: string, ancestor: string) {
   const seen = new Set<string>();
   let id = target;
   while (!seen.has(id)) {
     seen.add(id);
     const node = nodes.get(id);
-    if (!node) return false;
-    if (node.parent === ancestor) {
-      if (!node.receipt.intent.parent) return true;
-      const expectedId = node.receipt.intent.parent.agentId;
-      return agentId ? expectedId === agentId : nodes.get(ancestor)?.receipt.sessions.get(expectedId) === ancestor;
-    }
+    if (!node) return;
+    if (node.parent === ancestor) return node.receipt.intent;
     const parent = nodes.get(node.parent);
-    if (!parent || (node.receipt.intent.parent && parent.receipt.sessions.get(node.receipt.intent.parent.agentId) !== node.parent)) return false;
-    if (parent.receipt.promotions?.some(item => item.agentId === node.receipt.intent.parent?.agentId)) return false;
+    if (!parent || (node.receipt.intent.parent && parent.receipt.sessions.get(node.receipt.intent.parent.agentId) !== node.parent)) return;
+    if (parent.receipt.promotions?.some(item => item.agentId === node.receipt.intent.parent?.agentId)) return;
     id = node.parent;
   }
-  return false;
+}
+
+function descendsFrom(nodes: Nodes, target: string, ancestor: string) {
+  const approval = approvalBelow(nodes, target, ancestor);
+  return !!approval && (!approval.parent || nodes.get(ancestor)?.receipt.sessions.get(approval.parent.agentId) === ancestor);
 }
 
 async function assertMayTerminate(state: SwarmState, nodes: Nodes, target: string, byMemberId: string, agentId: string) {
@@ -381,8 +390,10 @@ async function assertMayTerminate(state: SwarmState, nodes: Nodes, target: strin
   if (own.team.members.some(member => member.id === target)) throw new Error("Spec members cannot be terminated.");
   if (!nodes.has(target)) throw new Error("Unknown generated member in this Swarm.");
   const caller = await swarmActor(state, byMemberId, agentId);
-  if (byMemberId !== own.team.orchestratorMemberId &&
-    (!caller.chain.every(({ role }) => allowsSwarmTool(role, "swarm.spawn")) || !descendsFrom(nodes, target, byMemberId, agentId))) {
+  if (byMemberId === own.team.orchestratorMemberId) return;
+  const approval = approvalBelow(nodes, target, byMemberId);
+  if (!approval || !caller.chain.every(({ role }) => allowsSwarmTool(role, "swarm.spawn")) ||
+      (approval.parent && await parentSession(scopeOf(state), approval.parent) !== agentId)) {
     throw new Error("Only the Orchestrator or an ancestor with swarm.spawn can terminate this member.");
   }
 }
@@ -530,7 +541,10 @@ export function createSpawnMemberTool(scope: OrchestratorToolScope & { kernel?: 
         const request = proposalInput(input);
         const project = await toolProject(scope, context);
         if (!project) throw new Error("The caller's Swarm session could not be verified.");
-        const result = await inSwarm(scope.workspaceId, scope.paseo, state => spawn(state, request, scope, clock),
+        const result = await inSwarm(scope.workspaceId, scope.paseo, async state => {
+          await assertActsFor(scopeOf(state), scope.senderMemberId, scope.senderAgentId);
+          return spawn(state, request, scope, clock);
+        },
           { root: project.root, teamId: scope.teamId }, undefined, noSavedStop(scope.kernel));
         return { text: JSON.stringify(result), structuredContent: result, ...(result.status === "refused" ? { isError: true } : {}) };
       } catch (error) { return errorResult(error); }
@@ -551,7 +565,10 @@ export function createTerminateMemberTool(scope: OrchestratorToolScope & { kerne
         const expected = { root: project.root, teamId: scope.teamId };
         const kernel: { swarm?: SwitchedSwarm } = {};
         const outcome = await inSwarm(scope.workspaceId, scope.paseo, async state => {
-          if (!kernel.swarm) return terminate(state, memberId, senderMemberId, senderAgentId);
+          if (!kernel.swarm) {
+            await assertActsFor(scopeOf(state), senderMemberId, senderAgentId);
+            return terminate(state, memberId, senderMemberId, senderAgentId);
+          }
           await assertMayTerminate(state, generatedNodes(state), memberId, senderMemberId, senderAgentId);
           return undefined;
         }, expected, undefined, async (paseo, target) => { kernel.swarm = await agentKernelSide(scope.kernel, paseo, target); });

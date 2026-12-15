@@ -127,16 +127,23 @@ export async function continueStore(root: string, projectId: string, teamId: str
   return store && { home: store.home, directory: `${projectPluginDirectory(projectId)}/automatic-continue/${teamId}` };
 }
 
-/** Every availability file of this host, for the first look after a plugin start. */
-export async function availabilityFiles() {
+/** Moves between a member's primary and backup launch, one file for each Workspace of the Swarm. */
+export async function memberMoveStore(root: string, projectId: string, teamId: string, workspaceId: string) {
+  const store = await hostStore(root, projectId, teamId);
+  return store && { home: store.home, file: `${projectPluginDirectory(projectId)}/member-moves/${generatedHash([teamId, workspaceId])}.json` };
+}
+
+/** Every availability or move file of this host, for the first look after a plugin start. */
+export const availabilityFiles = () => hostFiles("availability");
+export async function hostFiles(kind: "availability" | "member-moves") {
   const supplied = process.env.PASEO_HOME;
   if (!supplied || !isAbsolute(supplied)) return [];
   const home = await realpath(supplied), base = "plugin-data/paseo-agent-swarm";
   const files: { home: string; file: string }[] = [];
   for (const project of await filesIn(home, base)) {
     if (!/^[0-9a-f]{64}$/.test(project)) continue;
-    for (const name of await filesIn(home, `${base}/${project}/availability`)) {
-      if (name.endsWith(".json")) files.push({ home, file: `${base}/${project}/availability/${name}` });
+    for (const name of await filesIn(home, `${base}/${project}/${kind}`)) {
+      if (name.endsWith(".json")) files.push({ home, file: `${base}/${project}/${kind}/${name}` });
     }
   }
   return files;

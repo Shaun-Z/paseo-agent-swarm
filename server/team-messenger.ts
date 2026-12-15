@@ -28,6 +28,7 @@ import { DEFAULT_EXPIRY_MINUTES } from "../shared/concurrency-policy";
 import { deliveryStatusOf, drainMessageOutbox, expireOverdueMessages, expiryObservation, holdExpiry, isWaiting, openMessageOutbox, outboxLock, providerCounts, queueKey, type QueueItem, type QueueScope, type QueueSession } from "./provider-queue";
 import { keepSavedSessions, readKernelFeed } from "./kernel-feed";
 import { kernelSide, sendThroughKernel } from "./kernel-messages";
+import { asideSessions, justMoved, mayActUnbound, MovesUnclear, movesOrNone, openMoves, ParentMoved } from "./member-moves";
 import { assertNoPendingMigration } from "./migration-guard";
 import type { ExpiredMessage, SwitchedSwarms } from "./primary/switched";
 import { assertNativeOwned, nativeFence } from "./shadow/native-guard";
@@ -249,13 +250,19 @@ async function checkSender(params: Omit<QueueScope, "root"> & Pick<MessengerScop
   }
   const role = senderApproval ? { grants: senderApproval.member.grants } : memberRole(team, params.senderMemberId);
   const parent = memberRole(team, team.orchestratorMemberId);
+  let parentProblem: string | undefined;
   const authorized = senderApproval?.parent
-    ? await mayMessageSpawnedMember({ paseo: params.paseo, own, effective: generated, workspaceId: params.workspaceId },
-      params.senderMemberId, params.senderAgentId, recipient)
+    ? await mayMessageSpawnedMember({ paseo: params.paseo, own, effective: generated, root, projectId: params.projectId, workspaceId: params.workspaceId },
+      params.senderMemberId, params.senderAgentId, recipient).catch(error => {
+        // A damaged record can be repaired and an open move ends, so a waiting message stays. A parent that was reset does not come back.
+        if (!(error instanceof ParentMoved) && (deferred || !(error instanceof MovesUnclear))) throw error;
+        parentProblem = error.message;
+        return false;
+      })
     : allowsSwarmTool(role, "team.message", recipient) &&
       (!senderApproval || (senderApproval.orchestratorMemberId === team.orchestratorMemberId && allowsSwarmTool(parent, "team.message", recipient)));
   if (!authorized) {
-    return "The current Role requires a team.message grant for this recipient.";
+    return parentProblem ?? "The current Role requires a team.message grant for this recipient.";
   }
 
   const lookup = Promise.all([
@@ -281,6 +288,13 @@ function runtimeMemberMatch(runtime: Awaited<ReturnType<typeof readResearchRunti
   const matches = runtime.members.filter(entry => entry.id === memberId);
   if (!matches.length) return undefined;
   return matches.length === 1 && matches[0].agentId === agentId;
+}
+
+const OTHER_SESSION = "This member works in another session now, so this one can no longer act for it. Nothing was done.";
+/** Throws unless this session is the member. Without a binding, for example during a repair, the labels and the record of moves decide. */
+export async function assertActsFor(scope: QueueScope, memberId: string, agentId: string) {
+  const bound = runtimeMemberMatch(await readResearchRuntime(scope.root, scope.teamId).catch(() => null), scope.workspaceId, memberId, agentId);
+  if (!(bound ?? mayActUnbound(await openMoves(scope), { memberId, agentId }))) throw new Error(OTHER_SESSION);
 }
 
 export function createTeamSendMessageTool(params: MessengerScope) {
@@ -323,6 +337,11 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const { swarm } = fenced ? await kernelSide(params.kernel, params.paseo, target) : {};
         if (fenced && !swarm) {
           return { isError: true, text: `${fenced.message} This message was not sent. Send it again later with team_send_message. Do not use send_agent_prompt instead.` };
+        }
+
+        if (!swarm) {
+          try { await assertActsFor({ ...params, root }, params.senderMemberId, params.senderAgentId); }
+          catch (error) { return { isError: true, text: error instanceof Error ? error.message : String(error) }; }
         }
 
         const validRecipients = team.members.filter(member => member.id !== params.senderMemberId).map(member => member.id);
@@ -369,8 +388,10 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         }
 
         const entries = await allPages(cursor => params.paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
+        const moves = hooksAvailable ? await movesOrNone(scope) : undefined;
+        const aside = asideSessions(moves, moves && (await readResearchRuntime(root, params.teamId).catch(() => null))?.members);
         const targets = entries.map(entry => entry.agent)
-          .filter(agent => agent.labels[MEMBER_LABEL] === input.toMemberId && isSwarmSession(scope, generated, agent));
+          .filter(agent => !aside.has(agent.id) && agent.labels[MEMBER_LABEL] === input.toMemberId && isSwarmSession(scope, generated, agent));
         if (targets.length === 0) {
           return { isError: true, text: `Swarm member "${input.toMemberId}" has no active session. Ask the user to Apply or reset that member.` };
         }
@@ -382,7 +403,7 @@ export function createTeamSendMessageTool(params: MessengerScope) {
         const provider = targetAgent.provider;
         const capped = hooksAvailable && Object.hasOwn(own.team.concurrency?.perProvider ?? {}, provider);
         // Without a limit, the outbox is used only while the recipient cannot work or older messages still wait for it.
-        const held = hooksAvailable && !capped && (!!(await openOutages(scope)).find(input.toMemberId) ||
+        const held = hooksAvailable && !capped && (!!(await openOutages(scope)).find(input.toMemberId) || !!moves?.find(input.toMemberId) ||
           (await openMessageOutbox(scope).catch(() => ({ items: [] as QueueItem[] }))).items.some(item => isWaiting(item) && item.message.toMemberId === input.toMemberId));
         if ((capped || held) && !outboxLocked) return acquireOutboxLock;
         attributed = true;
@@ -749,13 +770,17 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
   const gate = await outageGate(scope, own.team.orchestratorMemberId, outbox.items);
   const sessions = countableSessions(scope, effective, agents, capture);
   // Paseo can show a session as idle for a moment after it took "continue".
-  for (const agentId of gate?.continued ?? []) {
+  const moves = await movesOrNone(scope);
+  for (const agentId of [...gate?.continued ?? [], ...justMoved(moves)]) {
     const session = sessions.get(agentId);
     if (session) sessions.set(agentId, { ...session, occupied: true });
   }
   await drainMessageOutbox(outbox, own.team.concurrency, {
     ...nativeDelivery(scope, paseo, effective, () => assertNativeOwned(paseo, scope), capture),
-    out: gate?.out, held: gate?.held, claiming: gate?.claiming, sessions,
+    out: gate?.out, claiming: gate?.claiming, sessions,
+    // During a move, the sessions in these messages are about to change. "Continue" comes first.
+    held: (item, recipient) => !!moves?.open.some(move => move.memberId === item.message.toMemberId || (!move.moved && move.memberId === item.message.fromMemberId)) ||
+      !!gate?.held(item, recipient),
     capture: capture && observer ? operation => observer.attempt(scope, operation) : undefined,
     occupancy: capture && observer ? data => observer.fact(scope, "occupancy", data) : undefined,
   });
@@ -778,6 +803,10 @@ export async function nativeContinueSide(scope: QueueScope, paseo: Api): Promise
   for (const [agentId, { provider, occupied }] of sessions) if (occupied) take(provider, agentId);
   for (const item of (await openMessageOutbox(scope)).items) if (item.reserved) take(item.provider, item.message.toAgentId);
   for (const { provider, agentId } of justContinued(await openOutages(scope))) take(provider, agentId);
+  for (const agentId of justMoved(await movesOrNone(scope))) {
+    const provider = sessions.get(agentId)?.provider;
+    if (provider) take(provider, agentId);
+  }
   return {
     orchestratorMemberId: own.team.orchestratorMemberId,
     session(memberId) {

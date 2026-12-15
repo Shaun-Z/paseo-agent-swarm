@@ -61,6 +61,8 @@ export function backupAllowsMore(entries: readonly ModeEntry[], primary: Launch,
 
 export type QuotaWindow = { usedPct?: number | null; remainingPct?: number | null; resetsAt?: string | null; durationSeconds?: number | null };
 type UsageEntry = { providerId: string; status: string; windows?: readonly QuotaWindow[] | null };
+/** An older reading says nothing about the account now. */
+export const QUOTA_FRESH_MS = 15 * minute;
 /**
  * The windows that a quota condition reads for this provider: exactly one `available` entry whose ID equals the provider ID
  * (no aliases), and only windows with a percent. Undefined when there is no such reading.
@@ -70,6 +72,14 @@ export function quotaWindows(usage: { providers: readonly UsageEntry[] }, provid
   if (accounts.length !== 1 || accounts[0]!.status !== "available") return;
   const windows = (accounts[0]!.windows ?? []).filter(window => typeof window.remainingPct === "number" || typeof window.usedPct === "number");
   return windows.length ? windows : undefined;
+}
+
+/** The lowest remaining percent among the windows with at most `atMost` left. Undefined: no such window, or no fresh reading. */
+export function lowQuota(usage: { providers: readonly UsageEntry[]; fetchedAt?: string | null }, provider: string, atMost: number, now: number): number | undefined {
+  const read = usage.fetchedAt ? Date.parse(usage.fetchedAt) : NaN;
+  if (!(now - read <= QUOTA_FRESH_MS)) return;
+  const low = (quotaWindows(usage, provider) ?? []).map(window => window.remainingPct ?? 100 - window.usedPct!).filter(left => left <= atMost);
+  return low.length ? Math.max(0, Math.min(...low)) : undefined;
 }
 
 /** Providers whose remaining quota this host can read now, for the editor. */

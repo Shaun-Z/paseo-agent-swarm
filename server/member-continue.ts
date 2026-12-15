@@ -132,7 +132,7 @@ export async function continueDue(scope: QueueScope) {
  * Paseo's error is only a text. The texts below can mean that the message arrived. Every other one counts as a refusal, also one that
  * nobody has seen yet. That is safe: after a refusal only a click tries again, and it looks first whether the session was used.
  */
-function refusedBy(error: unknown) {
+export function refusedBy(error: unknown) {
   const { code, message } = error instanceof Error ? error as Error & { code?: unknown } : { code: undefined, message: String(error) };
   const unclear = (typeof code === "string" && (code.startsWith("DAEMON_") || code === "invalid_response")) ||
     /agent_request_(?:outcome_unknown|key_conflict)|time[ds]? ?out|no response|connection|disconnected/i.test(message);

@@ -58,6 +58,7 @@ const unguardedRpcs: Record<string, string> = {
   "research.steward.change.discard": STEWARD,
   "research.live-sync": "records a setting that the session already has; it creates nothing",
   "research.member.release": "changes only the plugin's own record of a stopped member, never a definition or a session; a protected swarm is refused",
+  "research.backup.move": "answers a protected swarm with a refusal instead of an error; see the case below",
   "research.backup.quota": "only reads Paseo's usage list for the backup editor, never a definition, a swarm file or a session",
   "research.continue.set": "changes only the plugin's own switch on this host, never a definition or a session; every \"continue\" checks the fence itself (member-continue.test.ts, session-continue.test.ts)",
   "research.hint.dismiss": "changes only display preferences",
@@ -292,6 +293,17 @@ describe.skipIf(process.platform !== "linux")("every native writer", { timeout: 
       if (!called.mock.calls.length) silent.push(name);
     }
     expect(silent).toEqual([]);
+  });
+
+  it("research.backup.move refuses a protected swarm and changes nothing", async () => {
+    const x = await setup();
+    const input = { workspaceId: "wks", memberId: "coder-a", to: "backup", agentId: x.f.agents.find(agent => agent.labels[MEMBER_LABEL] === "coder-a")!.id, launch: { provider: "other", model: "m" } };
+    await x.enrol(true);
+    const before = await x.effects();
+    await expect(x.call("research.backup.move", input)).resolves.toEqual({ status: "refused", reason: "kernel" });
+    expect(await x.effects()).toEqual(before);
+    await x.enrol(false);
+    await expect(x.call("research.backup.move", input)).rejects.toThrow("has no backup launch");
   });
 
   it.each(guardedReads)("%s answers again after the swarm is no longer protected", async name => {

@@ -4,8 +4,8 @@ import { SpawnPolicySchema, SpawnRateStatusSchema } from "./spawn-policy";
 import { GeneratedFeedEventSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { OutageViewSchema } from "./member-outage";
-import { AgentProfileSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
+import { OutageReasonSchema, OutageViewSchema } from "./member-outage";
+import { AgentProfileSchema, LaunchSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
 import { SessionSettingsSchema } from "./member-settings";
 import { GitChangeSchema } from "./git-team";
 import { StructuredFeedMessageSchema } from "./team-feed";
@@ -40,8 +40,10 @@ export const MemberStateSchema = z.object({
   liveUpdate: LiveUpdateSchema.optional(),
   /** Present while the member cannot work after a failed turn. */
   outage: OutageViewSchema.optional(),
-  /** Present while the member works on its backup launch. */
-  onBackup: z.object({ since: z.iso.datetime() }).optional(),
+  /** Present while the member works on its backup launch. `reason` and `retryAfterMs` are about the primary. */
+  onBackup: z.object({ since: z.iso.datetime(), reason: OutageReasonSchema.optional(), retryAfterMs: z.number().optional() }).optional(),
+  /** A move has started and "continue" has not been sent yet. */
+  moving: z.enum(["backup", "primary"]).optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(ModelGuideViewSchema),
@@ -157,6 +159,22 @@ export const researchContinueSetRpc = defineRpc({ name: "research.continue.set",
 /** Providers whose remaining quota this host can read, for the backup editor. `available` is false when usage could not be read at all. */
 export const researchBackupQuotaRpc = defineRpc({ name: "research.backup.quota", input: z.object({}),
   output: z.object({ available: z.boolean(), providers: z.array(z.string()) }) });
+/** Why a move between the primary and the backup launch did not start, or ended before it took effect. Nothing changed then. */
+export const BACKUP_MOVE_REFUSALS = ["running", "background", "no_session", "changed", "moving", "kernel"] as const;
+/**
+ * Move a configured member to a new session on its backup launch, or back. `agentId` and `launch` are the session and the target that the
+ * user saw: a definition that was loaded or edited since then starts nothing.
+ * `confirm`: the target's account is out or low, and the user has to agree. `moved` without `continued`: "continue" waits for a provider slot.
+ */
+export const researchBackupMoveRpc = defineRpc({ name: "research.backup.move",
+  input: z.object({ workspaceId: z.string(), memberId: ResearchIdSchema, to: z.enum(["backup", "primary"]), agentId: z.string(), launch: LaunchSchema, confirmed: z.boolean().optional() }),
+  output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("moved"), agentId: z.string(), continued: z.boolean(),
+      /** Messages that Paseo still held for the old session. They are in the handoff file and are not sent again. */
+      unhandled: z.number().int().positive().optional() }),
+    z.object({ status: z.literal("confirm"), provider: z.string(), reason: OutageReasonSchema.optional(), percentLeft: z.number().optional(), retryAfterMs: z.number().optional() }),
+    z.object({ status: z.literal("refused"), reason: z.enum(BACKUP_MOVE_REFUSALS) }),
+  ]) });
 export const researchLiveSyncRpc = defineRpc({ name: "research.live-sync", input: z.object({ workspaceId: z.string(), memberId: z.string(), agentId: z.string(), fingerprint: z.string() }),
   output: z.object({ synced: z.boolean() }) });
 export const researchResetRpc = defineRpc({ name: "research.reset", input: z.object({ workspaceId: z.string(), memberId: z.string() }), output: z.object({ agentId: z.string() }) });

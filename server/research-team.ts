@@ -32,6 +32,7 @@ import { existingRuntimeFile, resolveTeamStorageRoot } from "./swarm-paths";
 import { projectFileInfo, projectImportText, writeProjectFile } from "./project-files";
 import { teamConcurrencyStatus } from "./team-messenger";
 import { automaticContinue } from "./member-continue";
+import { asideSessions, movesOrNone } from "./member-moves";
 import { kernelOutageViews, outageViews } from "./member-outage";
 import { kernelConcurrency, kernelSide } from "./kernel-messages";
 import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
@@ -298,8 +299,10 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       ? kernelOutageViews(switched, fromFile) : fromFile()).catch(() => undefined);
     unreadableOutages = outages?.unreadable;
     continues = await automaticContinue({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id });
+    const moves = await movesOrNone({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id });
+    const aside = asideSessions(moves, runtime?.members);
     for (const member of effective.members) {
-      const agents = candidates(entries, workspace.id, team.id, member.id).filter(belongs);
+      const agents = candidates(entries, workspace.id, team.id, member.id).filter(agent => belongs(agent) && !aside.has(agent.id));
       const bound = runtime?.members.find(entry => entry.id === member.id)?.agentId;
       const agent = agents.find(candidate => candidate.id === bound) ??
         agents.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || a.id.localeCompare(b.id))[0];
@@ -319,12 +322,14 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
         ? { memberId: member.id, agentId: entry.agentId, fingerprint: entry.pendingFingerprint, settings: entry.pendingSettings } : undefined;
       const outage = agent && outages?.views.get(member.id);
       const status = memberSessionStatus(agent);
-      const backup = onBackup(member, runtime);
+      const backup = onBackup(member, runtime), away = moves?.away.find(item => item.memberId === member.id), moving = moves?.find(member.id)?.to;
       members.push({ id: member.id, agentId: agent?.id ?? null, pending,
         // A member that runs or asks something is shown as such. Its record stays until the turn ends.
         status: outage?.state === "unavailable" && status !== "running" && status !== "question" ? "unavailable" : status,
         ...(outage ? { outage } : {}),
-        ...(backup ? { onBackup: { since: backup.since } } : {}),
+        ...(backup ? { onBackup: { since: backup.since, ...(away && { reason: away.reason,
+          ...(away.readyAt !== undefined && { retryAfterMs: Math.max(0, away.readyAt - Date.now()) }) }) } } : {}),
+        ...(moving ? { moving } : {}),
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(activeLaunch(member, runtime), agent),
         error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}),
         ...(liveUpdate ? { liveUpdate } : {}),
@@ -413,6 +418,9 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
     const saved = await readResearchRuntimeFile(root, runtime);
     if (saved?.workspaceId === leadWorkspace?.id) previous = saved;
   } catch (error) { if (!(error instanceof SyntaxError) && !(error instanceof z.ZodError)) throw error; }
+  // The next look finishes or ends such a move within seconds. Until then nobody can say which launch is the active one.
+  const unfinished = workspace && (await movesOrNone({ root, projectId: project.id, workspaceId: workspace.id, teamId: team.id }))?.open.find(move => !move.moved);
+  if (unfinished) throw new Error(`The move of ${unfinished.memberId} to its ${unfinished.to} launch has not finished. Try again in a few seconds.`);
   // From here on every launch is the active one, so an Apply leaves a member on its backup. `spec` is what gets saved.
   team = withActiveLaunches(team, previous);
   let prompts = await compiled(root, team, file, sources, generated);
