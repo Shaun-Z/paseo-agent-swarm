@@ -89,12 +89,14 @@ export function useTeamFeedMessages(
           : event.kind === "member-continued" ? t(event.unconfirmed ? "outage.continuedUnconfirmed" : "outage.continued",
             { member: event.memberId, attempt: event.attempt, reason: t(`outage.reason.${event.reason}`) })
           : event.kind === "member-available" ? t("outage.worksAgain", { member: event.memberId })
+          : event.kind === "member-moved" ? [t(event.to === "backup" ? "backup.moved" : "backup.returned", { member: event.memberId }),
+            ...(event.reason ? [t(`outage.reason.${event.reason}`)] : []), ...(event.unhandled ? [t("backup.unhandled", { count: event.unhandled })] : [])].join(" · ")
           : t(event.kind === "generated-member-ended" ? "spawn.ended" : event.kind === "generated-member-terminated" ? "spawn.terminated"
             : event.kind === "generated-member-restored" ? "spawn.restored" : "spawn.spawned", { member: event.memberId });
         return {
           id: event.eventId, kind: "event",
           // Nobody knows who ended a member under the kernel, so that entry names only the member.
-          from: event.kind === "generated-member-ended" || event.kind === "member-unavailable" || event.kind === "member-available" || event.kind === "member-continued" ? event.memberId : event.byMemberId ?? USER_PARTICIPANT,
+          from: event.kind === "generated-member-ended" || event.kind === "member-unavailable" || event.kind === "member-available" || event.kind === "member-continued" || event.kind === "member-moved" ? event.memberId : event.byMemberId ?? USER_PARTICIPANT,
           agentId: event.agentId, memberId: event.memberId, timestamp: Date.parse(event.at), sequence: 0,
           summary, body: summary, truncated: false, tags: [], fileCount: 0, structured: true,
         };

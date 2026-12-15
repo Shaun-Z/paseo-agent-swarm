@@ -3,8 +3,8 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Text, View } from "react-native";
-import { durationParts } from "../shared/member-outage";
 import { researchReleaseRpc, type researchReadRpc } from "../shared/research-rpc";
+import { useDuration } from "./duration-text";
 import { messages } from "./i18n";
 import { InfoTip } from "./InfoTip";
 import { invalidateTeamQueries } from "./team-cache";
@@ -19,16 +19,13 @@ export function MemberOutages({ workspaceId, members, nameOf, unreadable, colors
   colors: PluginWorkspacePanelProps["theme"]["colors"];
 }) {
   const { t } = useTranslation(messages);
+  const duration = useDuration();
   const release = useRpc(researchReleaseRpc);
   const cache = useQueryClient();
   const again = useMutation({ mutationFn: (memberId: string) => release({ workspaceId, memberId }), onSuccess: () => invalidateTeamQueries(cache) });
   const out = members.filter((member): member is typeof member & { outage: Outage } => !!member.outage);
   if (!out.length && !unreadable) return null;
 
-  const duration = (ms: number) => {
-    const { hours, minutes } = durationParts(ms);
-    return [...(hours ? [t("outage.hours", { hours })] : []), ...(minutes ? [t("outage.minutes", { minutes })] : [])].join(" ");
-  };
   const next = ({ state, reason, retryAfterMs, continues }: Outage) => continues === "sent" ? t("outage.continueSent")
     : continues === "planned" ? (retryAfterMs ? t("outage.continuePlanned", { duration: duration(retryAfterMs) }) : t("outage.continueNow"))
     : state === "probing" ? t("outage.probing")

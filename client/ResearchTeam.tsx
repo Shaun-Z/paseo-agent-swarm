@@ -34,6 +34,7 @@ import { MemberAvatar, MemberColorPicker, useProviderIcons } from "./MemberAvata
 import { DEFAULT_FEED_STATE, FeedTabStateSchema, TeamFeedPanel, useTeamFeedMessages, type OverviewFeedFilter } from "./TeamFeedPanel";
 import { teamHistorySources, useTeamHistory } from "./useTeamHistory";
 import { TeamHistoryStatus } from "./TeamHistoryStatus";
+import { BackupControl, launchInUse, MemberBackups } from "./MemberBackups";
 import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
 import { MemberConstellation } from "./MemberConstellation";
 import { useOverviewSubagents } from "./useOverviewSubagents";
@@ -223,8 +224,9 @@ export function ResearchGraph({
         {selectedMember.id === lead.id ? t("orchestrator") : team.roles.find(role => role.id === selectedMember.roleId)?.name ?? selectedMember.roleId}
       </Text>
       {selectedSettings
-        ? <SettingsLine settings={selectedSettings} launchSnapshot={selectedMember.launchSnapshot} colors={c} />
+        ? <SettingsLine settings={selectedSettings} launchSnapshot={launchInUse(selectedMember, selectedState)} colors={c} />
         : <SettingsLine settings={selectedMember.launchSnapshot} saved colors={c} />}
+      {selectedState && <BackupControl key={selectedMember.id} workspaceId={workspaceId} member={selectedMember} state={selectedState} kernel={!!data.kernel} colors={c} />}
       {selectedParent && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {t("research.constellation.spawnedBy", { parent: memberName(selectedParent) })}
       </Text>}
@@ -313,6 +315,7 @@ export function ResearchGraph({
     {data.bindingWarnings?.map(path => <Text key={path} style={{ color: c.statusWarning }}>{t("research.runtimeBindingWarning", { path })}</Text>)}
     {data.errors.map(message => <Text key={message} style={{ color: c.statusDanger }}>{message}</Text>)}
     <MemberOutages workspaceId={workspaceId} members={data.members} nameOf={memberName} unreadable={data.unreadableOutages} colors={c} />
+    <MemberBackups workspaceId={workspaceId} members={team.members} states={memberStates} nameOf={memberName} kernel={!!data.kernel} colors={c} />
     {!expanded && rangeControls}
     <View onLayout={event => setContentWidth(Math.round(event.nativeEvent.layout.width))} style={{ width: "100%", minWidth: 0, flexDirection: wide ? "row" : "column", gap: 16, alignItems: "flex-start" }}>
     <View style={{ flex: wide ? 1 : undefined, width: wide ? undefined : "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", gap: 8 }}>
@@ -723,7 +726,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {!draft.members.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Users" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyMembers")}</Text></View>}
     {draft.members.map((member, memberIndex) => {
       const mv = draftVisuals.get(member.id, member.name ?? member.id);
-      const savedLaunch = data.team?.members.find(saved => saved.id === member.id)?.launchSnapshot;
+      const savedMember = data.team?.members.find(saved => saved.id === member.id), savedLaunch = savedMember?.launchSnapshot;
+      const memberState = data.members.find(state => state.id === member.id);
       const autoVisual = buildMemberVisuals({
         members: draft.members.map(entry => {
           if (entry.rowKey !== member.rowKey) return entry;
@@ -787,7 +791,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
           ? [{ path: issue.path.slice(3), params: "params" in issue ? issue.params as Record<string, unknown> | undefined : undefined }] : []) ?? []}
         onChange={backup => changeDraft(current => updateEditorMember(current, member.rowKey, { backup }))} />
       {savedLaunch && <SettingsLine settings={savedLaunch} saved colors={c} />}
-      <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} launchSnapshot={savedLaunch} colors={c} />
+      <CurrentMemberSettings state={memberState} launchSnapshot={savedMember && launchInUse(savedMember, memberState)} colors={c} />
       {(() => { const state = data.members.find(m => m.id === member.id); return <>
         {state?.pending && <Text style={{ color: c.statusWarning, fontSize: 11 }}>{t("research.ui.pending")}</Text>}
         {state?.error && <Text style={{ color: c.statusDanger, fontSize: 12 }}>{state.error}</Text>}
