@@ -307,3 +307,43 @@ describe("TASK-046 UI across Panel, Dashboard, and Agent swarms screen after Wor
     }
   });
 });
+
+it("blocks Team Editor Apply for a fractional backup quota and sends the corrected whole number", async () => {
+  setupPaseo();
+  const current = renamedReadState();
+  current.team.members[0]!.backup = { launch: { provider: "other", model: "m" }, when: { quota: { remainingAtMost: 10 } } };
+  mockRpc.mockImplementation(async name => {
+    if (name === "research.read") return current;
+    if (name === "research.create-draft.read") return { state: null };
+    if (name === "research.backup.quota") return { available: true, providers: ["test"] };
+    if (name === "research.apply") throw new Error("Test stops after capturing Apply");
+    return {};
+  });
+  renderClient(<ResearchTeamEditor
+    target={{ workspaceId: "wks-1" }}
+    theme={{ colors } as never}
+    layout={{ compact: false, width: 1000, height: 800 } as never}
+  />);
+  fireEvent.click(await screen.findByText(translate("research.members")));
+  fireEvent.click(await screen.findByText("lead"));
+  const apply = screen.getByRole("button", { name: translate("review.apply") });
+  const input = () => screen.getByRole("textbox", { name: translate("backup.quota") });
+  expect(attrOf(apply, "aria-disabled")).not.toBe("true");
+
+  fireEvent.change(input(), { target: { value: "1.5" } });
+  expect(attrOf(input(), "value")).toBe("1.5");
+  expect(screen.getByText(translate("backup.error.percent"))).toBeDefined();
+  expect(attrOf(apply, "aria-disabled")).toBe("true");
+  fireEvent.click(apply);
+  expect(mockRpc.mock.calls.some(([name]) => name === "research.apply")).toBe(false);
+
+  fireEvent.change(input(), { target: { value: "17" } });
+  expect(screen.queryByText(translate("backup.error.percent"))).toBeNull();
+  expect(attrOf(apply, "aria-disabled")).not.toBe("true");
+  fireEvent.click(apply);
+  await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.apply", expect.objectContaining({
+    team: expect.objectContaining({ members: expect.arrayContaining([expect.objectContaining({
+      id: "lead", backup: expect.objectContaining({ when: { quota: { remainingAtMost: 17 } } }),
+    })]) }),
+  })));
+});

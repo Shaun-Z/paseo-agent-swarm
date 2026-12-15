@@ -894,15 +894,43 @@ describe("TASK-042 promotion", () => {
     const preview = await previewMemberPromotion(request, h.ctx);
     await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, h.ctx);
     const before = await readResearch({ workspaceId: "wks" }, h.ctx), creates = h.f.creates.length;
+    const reloads = h.reloads.length;
     const state = before.members.find(member => member.id === "rev-1")!;
     expect(state.pending).toBe(false);
-    const team = { ...before.team!, members: before.team!.members.map(member => member.id === "rev-1"
-      ? { ...member, backup: { launch: { ...member.launchSnapshot, modeId: "plan" } } } : member) };
-    await applyResearch({ workspaceId: "wks", team: team as typeof h.team, bindings: {} }, h.ctx);
-    const after = await readResearch({ workspaceId: "wks" }, h.ctx);
-    expect(after.team!.members.find(member => member.id === "rev-1")!.backup).toBeDefined();
-    expect(after.members.find(member => member.id === "rev-1")).toMatchObject({ agentId: state.agentId, pending: false });
-    expect(h.f.creates).toHaveLength(creates);
+    const promoted = before.team!.members.find(member => member.id === "rev-1")!;
+    const backup = { launch: { ...promoted.launchSnapshot, modeId: "default" } };
+    const applyBackup = async (next: typeof promoted.backup) => {
+      const team = { ...before.team!, members: before.team!.members.map(member => member.id === "rev-1"
+        ? { ...member, backup: next } : member) };
+      await applyResearch({ workspaceId: "wks", team: team as typeof h.team, bindings: {} }, h.ctx);
+      const after = await readResearch({ workspaceId: "wks" }, h.ctx);
+      expect(after.team!.members.find(member => member.id === "rev-1")!.backup).toEqual(next);
+      expect(after.members.find(member => member.id === "rev-1")).toMatchObject({ agentId: state.agentId, pending: false });
+      expect(h.f.creates).toHaveLength(creates);
+      expect(h.reloads).toHaveLength(reloads);
+      expect(h.f.agents.find(agent => agent.id === state.agentId)?.archivedAt).toBeFalsy();
+    };
+
+    await applyBackup(backup);
+    await applyBackup({ launch: { provider: "claude", model: "claude-opus-4-5", modeId: "default" }, when: { quota: { remainingAtMost: 17 } } });
+
+    const promptPath = join(h.f.root, preview.items[0]!.promptPath);
+    const originalPrompt = await readFile(promptPath, "utf8");
+    await writeFile(promptPath, "Changed prompt while a backup is configured.");
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).members.find(member => member.id === "rev-1"))
+      .toMatchObject({ agentId: state.agentId, pending: true });
+    await writeFile(promptPath, originalPrompt);
+    await applyBackup(undefined);
+
+    const current = await readResearch({ workspaceId: "wks" }, h.ctx);
+    const currentTeam = ResearchTeamSchema.parse(current.team);
+    const changedRole = { ...currentTeam, members: currentTeam.members.map(member => member.id === "rev-1"
+      ? { ...member, roleId: "anchor" } : member) };
+    expect(promoted.roleId).not.toBe("anchor");
+    const file = join(h.f.root, current.file!);
+    await writeFile(file, serializeTeamConfig(file, changedRole));
+    expect((await readResearch({ workspaceId: "wks" }, h.ctx)).members.find(member => member.id === "rev-1"))
+      .toMatchObject({ agentId: state.agentId, pending: true });
   });
 
   it("archives the promoted session on reset and reuses its replacement on the next Apply", async () => {
