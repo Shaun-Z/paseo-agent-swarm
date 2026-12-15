@@ -12,6 +12,7 @@ The Swarm kernel (`swarm-kernel`) is a standalone Rust daemon that takes over me
 - **Operator passphrase (`token+passphrase`):** The Swarm's Operator must have a passphrase set before you choose **Switch to the kernel**. The panel's check does not detect a missing passphrase: if none is set, the Swarm closes, the approval command fails in the terminal, and Paseo stays in charge only after you choose **Cancel the switch** or the five-minute wait expires.
 - **Clean Shadow report:** The Swarm must be enrolled in [Shadow mode](shadow-mode.md) and have a confirmed comparison report with no unexplained differences.
 - **Size and spawn limits:** The Swarm cannot switch if it has more than 256 live generated members, a spawn chain deeper than 16, or more than 512 configured members, or if its spawn settings exceed 256 generated members or depth 16.
+- **No member on backup:** A switch to the kernel is refused while any member is on its backup launch or a backup move is open.
 
 Messages for members that stopped after an error are held only by a kernel version that can hold messages.
 

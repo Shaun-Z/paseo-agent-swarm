@@ -108,6 +108,15 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - If the file that records which members cannot work is damaged, the member counts as able to work and the dashboard names the file.
 - Outage notices are in English only (Dashboard and Feed are in all four languages). Times depend on the host clock.
 
+### Backup launches
+
+- Backup launches and manual switching were verified with automated tests only (not run on a Paseo daemon or with a real provider yet).
+- Only **Switch to backup** and **Switch back** switch in this version; saved `backup.when` conditions do not switch yet.
+- At a switch, the backup's provider receives a handoff file with the end of the conversation (up to 400 entries and 96 KB, text and tool names only) that only the primary's provider had seen.
+- Native `send_agent_prompt` is not controlled, and neither is an old session that a user opens in Paseo.
+- An older plugin version's **Apply** drops the record that a member is on its backup and gives that member a new session of its primary launch, so members it spawned lose their parent (as after a Reset). `v0.5.17` ignores the `backup` field and its **Apply** removes it from the definition file, so you have to set it again (from reading `v0.5.17`, not run).
+- If the runtime file lists a member twice, every Swarm tool refuses that member until **Apply** repairs the file.
+
 ### Storage, files and Git
 
 - Sessions applied by earlier versions have no recorded launch. Apply compares them with the model, mode and thinking the session reports and treats an unreported value as unchanged. It never removes a feature option it has no record of setting; reset the member if such an option must go.
@@ -139,6 +148,7 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - An unsandboxed member running as the same OS user can impersonate the Operator, tamper with comparisons or replace a writable kernel binary.
 - Shadow evidence defaults to 30 days of retention, configurable in the kernel home.
 - Shadow provisioning currently requires Linux and procfs. Other hosts continue to use native delivery.
+- Shadow mode reports a member on its backup launch as incomplete and names the cause.
 - For Shadow, the SHA-256 of the kernel binary is optional. Without it, a replaced binary is started without a question, and a newer kernel version changes the ledger for good at its first start (so an older kernel refuses it). Switching to the kernel always requires the SHA-256.
 
 ### Swarm kernel
@@ -152,6 +162,7 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - While the kernel is in charge, **Apply**, spawning, **Reset**, and changes to the spawn settings are refused; hand the Swarm back first.
 - Native `send_agent_prompt` still bypasses the kernel and is not recorded in its ledger.
 - A Swarm cannot switch if it has more than 256 live generated members, a spawn chain deeper than 16, or more than 512 configured members, or if its spawn settings exceed 256 generated members or depth 16.
+- A switch to the kernel is refused while a member is on its backup launch or a backup move is open.
 - Each bound session reloads once after a switch. If Paseo reports background commands for a session, the reload waits for them unless you choose to end them; for providers that do not report background commands (such as Pi), the session reloads as soon as it is idle and can end them.
 - The plugin can neither refuse nor cancel a change of model, mode, or thinking in the composer. A client suspended mid-push can still write an earlier approved value, and the user can change these settings by hand at any time. Neither touches the kernel's messages or permissions.
 - The kernel keeps all audit records for now, so the ledger only grows (the panel shows its size on this host; a deletion rule comes later).

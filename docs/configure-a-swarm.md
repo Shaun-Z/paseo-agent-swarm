@@ -89,6 +89,14 @@ Launch settings are stored per member. Manually switching providers clears featu
 
 The member editor shows **Current session** settings alongside the saved launch parameters. Model, explicit mode or thinking-selection changes are marked **Differs from saved settings**, separately from pending prompt/config updates. The Overview member details show the current session’s model and effective thinking level, with a quiet saved value when either differs. Agent updates and polling refresh the current values. Unreported values remain unknown. Provider defaults and automatic thinking resolution do not by themselves indicate a manual change. Displaying differences does not change settings: Apply reuses the session and reset uses saved launch parameters.
 
+### Backup launch
+
+A configured member can have one **backup launch** (provider, model, mode, and thinking) set in **Members**; generated members cannot have one. **Apply** saves it as `backup.launch` in the swarm definition without reloading the member's session. The editor warns if the backup launch's mode allows more than the primary launch's mode.
+
+You can also configure **Switch automatically** conditions (`backup.when`): `failure` (`usageLimitOver`, `signedOutAfter`, `runtimeLostAfter` with durations such as `10m`, `2h`, or `1d`, from 1 minute to 7 days) and `quota` (`remainingAtMost` from 1 to 50 percent, and optionally `resetsLaterThan`). **Only the Switch to backup button works in this version; conditions are saved, but they do not switch yet.**
+
+**Apply** leaves a member on its backup. Removing the backup from the definition and applying ends that; if the provider differs, the member gets a new session with a handoff. To switch manually, see [Switch to a backup launch](dashboard-and-feed.md#switch-to-a-backup-launch).
+
 ## Apply, reset and rebind
 
 For each configured member, Apply keeps, updates or replaces the session, and it refuses to replace one that is running a turn.

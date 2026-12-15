@@ -103,6 +103,21 @@ Members of one provider start 30 seconds apart, the Orchestrator first, and only
 
 The **Swarm feed** shows each `"continue"` with the member, reason, and try number. Under the kernel, `"continue"` still goes directly to Paseo and is not a Swarm message.
 
+### Switch to a backup launch
+
+For any configured member with a backup launch (see [Backup launch](configure-a-swarm.md#backup-launch)), **Agent dashboard** shows **Switch to backup** (and **Switch back** once on backup). Only these buttons switch in this version; saved automatic conditions do not switch yet.
+
+When you switch to a backup launch:
+
+- The member keeps its ID, Role, prompts, and grants, and gets a new session.
+- The new session receives a handoff file with the end of the old conversation (at most 400 entries and 96 KB, text and tool names only), so the backup's provider receives text that only the primary's provider had seen.
+- The new session gets one `"continue"`, even if **Automatic “continue”** is off (which uses quota).
+- Messages waiting in the plugin's queue move along. Messages that Paseo already held for the old session are not sent again; they are in the handoff file, and the Feed shows how many there are.
+- The old session is archived, and Swarm tools refuse it from the moment of the switch. Shells and subagents that it started do not move. Members that the moved member spawned keep working with it.
+- **Switch back** always starts another new session with a handoff file; it does not reopen the old one.
+
+Nothing is switched if the session is working, waits for an answer, has background work, or is missing; if the session or launch is no longer the one you saw; if another move of this member is not finished; or while the kernel serves the Swarm or a switch to or from the kernel is open. If the target account is out or low on quota, the plugin asks first (**Switch anyway**).
+
 ## Structured summaries and citations
 
 Structured summaries use one line. Members can cite only structured messages they sent or received. The Swarm ledger supplies the feed's message numbers and explicit citations.
