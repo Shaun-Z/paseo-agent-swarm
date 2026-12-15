@@ -91,6 +91,6 @@ export async function start() {
     </Sheets></Portal></Toast></Viewport></Actions></Gestures></SafeArea></I18n></QueryClientProvider>,
   );
 }
-export const steps = () => scene?.steps ?? [];
+export const steps = () => (scene?.steps ?? []).filter(step => step.phone === undefined || step.phone === host.width() < 600);
 export const problems = () => bench.problems;
 export { translate } from "./sdk-client";
