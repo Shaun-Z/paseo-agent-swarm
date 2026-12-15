@@ -6,6 +6,7 @@ import { parse, stringify } from "yaml";
 import { lookAtMoves, moveMember, registerMoves, resumeMoves } from "../server/backup-move";
 import { hostFiles } from "../server/generated-layer";
 import { openMoves } from "../server/member-moves";
+import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
 import { openOutages, recordTurn, registerOutages } from "../server/member-outage";
 import { createSwarmModelGuideTool, createSwarmProposeModelGuideTool } from "../server/model-guide";
 import { openMessageOutbox } from "../server/provider-queue";
@@ -777,4 +778,34 @@ it("does not commit a reserved session that no longer belongs to the Workspace",
   expect((await t.bound()).agentId).toBe(old);
   expect(t.agent(old).archivedAt).toBeFalsy();
   expect(t.sends).toEqual([]);
+});
+
+it("does not apply changed backup conditions when a member spawns a child or when the child is promoted", async () => {
+  const t = await setup(everyTool);
+  const member = t.team.members.find(entry => entry.id === "coder-a")!;
+  const consented = { ...backup, when: { quota: { remainingAtMost: 17 } } };
+  member.backup = consented;
+  await t.applied();
+  expect((await t.bound()).appliedBackup).toEqual(consented);
+
+  const saved = await readResearch({ workspaceId: "wks" }, t.f.ctx);
+  const changed = { ...t.team, members: t.team.members.map(entry => entry.id === "coder-a"
+    ? { ...entry, backup: { ...backup, when: { quota: { remainingAtMost: 40 } } } } : entry) };
+  await writeFile(join(t.scope.root, saved.file!), stringify(changed));
+  const { agentId } = await t.bound(), creates = t.f.creates.length;
+  const spawn = createSpawnMemberTool({ projectRoot: t.scope.root, workspaceId: "wks", teamId: t.team.id,
+    senderMemberId: "coder-a", senderAgentId: agentId, paseo: t.f.ctx.paseo });
+  const result = await spawn.execute({ memberId: "consent-child", role: {
+    id: "consent-child-role", name: "Child", promptBody: "Help the parent.", grants: [{ capability: "team.message" }],
+  }, launchSnapshot: { provider: "claude", model: "m", modeId: "auto" } } as never, { agent: { id: agentId, workspaceId: "wks" } } as never);
+  expect(result).toMatchObject({ structuredContent: { status: "spawned" } });
+  expect(t.f.creates).toHaveLength(creates + 1);
+  expect(await t.bound()).toMatchObject({ agentId, appliedBackup: consented });
+  expect(await t.state()).toMatchObject({ conditionsNotApplied: true });
+
+  const request = { workspaceId: "wks", members: [{ memberId: "consent-child" }] };
+  const preview = await previewMemberPromotion(request, t.f.ctx);
+  await confirmMemberPromotion({ ...request, promotionId: preview.promotionId, previewHash: preview.previewHash }, t.f.ctx);
+  expect(await t.bound()).toMatchObject({ agentId, appliedBackup: consented });
+  expect(await t.state()).toMatchObject({ conditionsNotApplied: true });
 });

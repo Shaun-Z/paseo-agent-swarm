@@ -115,3 +115,33 @@ describe("the remaining quota", () => {
     expect(judge([five(5)], { used })?.due).toBeDefined();
   });
 });
+
+it("rejects duplicate quota window IDs even when only one carries a percentage", () => {
+  const quota = { remainingAtMost: 10 };
+  const windows = [{ id: "short", remainingPct: 8 }, { id: "short", resetsAt: new Date(now + hour).toISOString() }];
+  const usage = { fetchedAt: new Date(now).toISOString(), providers: [{ providerId: "claude", status: "available", windows }] };
+  expect(quotaDue(usage, "claude", quota, [], false, now)).toBeUndefined();
+});
+
+it("uses both low windows on return and rearms only the window seen to recover", () => {
+  const quota = { remainingAtMost: 10 };
+  const evaluate = (time: number, returned: boolean, used: UsedWindow[], short: number | undefined) =>
+    quotaDue({ fetchedAt: new Date(time).toISOString(), providers: [{ providerId: "claude", status: "available",
+      windows: [
+        ...short === undefined ? [] : [{ id: "sliding", remainingPct: short, resetsAt: new Date(time + 5 * hour).toISOString() }],
+        { id: "weekly", remainingPct: 4, resetsAt: new Date(now + 90 * hour).toISOString() },
+      ] }] }, "claude", quota, used, returned, time)!;
+
+  const first = evaluate(now, true, [], 8);
+  expect(first.due).toBeUndefined();
+  expect(first.used.map(window => window.window)).toEqual(["sliding", "weekly"]);
+  expect(evaluate(now + hour, false, first.used, 8)).toEqual(first);
+  expect(evaluate(now + hour, false, first.used, undefined)).toEqual(first);
+  const recovered = evaluate(now + 2 * hour, false, first.used, 11);
+  expect(recovered.due).toBeUndefined();
+  expect(recovered.used.map(window => window.window)).toEqual(["weekly"]);
+  const fell = evaluate(now + 3 * hour, false, recovered.used, 9);
+  expect(fell.due).toEqual({ percentLeft: 9, resetsAt: now + 8 * hour });
+  expect(fell.used.map(window => window.window)).toEqual(["weekly", "sliding"]);
+  expect(evaluate(now + 4 * hour, false, fell.used, 9).due).toBeUndefined();
+});

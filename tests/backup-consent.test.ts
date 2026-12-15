@@ -2,7 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { applyResearch, readResearch, resetResearchMember } from "../server/research-team";
+import { applyResearch, confirmLiveSync, readResearch, resetResearchMember } from "../server/research-team";
 import { digest, livePolicyProjection } from "../server/shadow/policy";
 import { restoreTeam } from "../server/team-directory";
 import { conditionsApplied, readResearchRuntime } from "../server/team-runtime";
@@ -70,4 +70,20 @@ it("counts a missing or damaged record as not applied, and keeps the rest of the
     expect(conditionsApplied(team().members[0]!, await runtime())).toBe(false);
     expect(await state()).toMatchObject({ conditionsNotApplied: true });
   }
+});
+
+it("keeps the earlier consent when the composer confirms a launch changed by Restore", async () => {
+  const changed = team({ launchSnapshot: { provider: "test", model: "alternative" }, backup: backup("1m") });
+  await edit(changed);
+  const { file } = await readResearch({ workspaceId: "wks" }, f.ctx);
+  await restoreTeam({ projectId: f.projects[0]!.id, file: file! }, f.ctx);
+
+  const { agentId, pendingFingerprint } = await row();
+  expect(pendingFingerprint).toBeDefined();
+  const agent = f.agents.find(agent => agent.id === agentId)!;
+  agent.model = "alternative";
+  await expect(confirmLiveSync({ workspaceId: "wks", memberId: "lead", agentId, fingerprint: pendingFingerprint! }, f.ctx))
+    .resolves.toEqual({ synced: true });
+  expect(await row()).toMatchObject({ agentId, appliedBackup: backup(), appliedLaunch: { model: "alternative" } });
+  expect(await state()).toMatchObject({ conditionsNotApplied: true });
 });
