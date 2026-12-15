@@ -105,6 +105,7 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - Detection needs Paseo's lifecycle hooks. A turn that never ends is not detected, and a failed turn without a turn ID counts again each time it is reported.
 - An unrecognised error text is shown as `unknown error` (`unknown`), and the next message is tried at once.
 - Without a choice in the **Provider errors** plugin setting, the plugin recognises errors by the provider's ID only. A provider entry added under its own name (such as `claude-work` extending `claude`) is not recognised as Claude: every failure, including a usage limit or a sign-out, counts as `unknown error` (`unknown`), the next message is tried at once (waiting only after repeated failures), no reset time is shown, there is no automatic `"continue"`, and failure backup conditions never switch (**Try again** still works). Selecting a base provider in **Provider errors** applies to error texts only; quota, limits, and launches stay with the provider's own ID, and a wrong choice can name a wrong reason.
+- For Pi, the plugin recognises only the refused-key error of DeepSeek (`401: {"message":"Authentication Fails`), which counts as a missing sign-in. Pi passes on the error text of the service behind it, so every other Pi error counts as `unknown`.
 - If the file that records which members cannot work is damaged, the member counts as able to work and the dashboard names the file.
 - Outage notices are in English only (Dashboard and Feed are in all four languages). Times depend on the host clock.
 
@@ -113,6 +114,8 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 - Backup launches, quota checks, and manual or automatic switching were verified with automated tests using simulated providers only (nothing has run on a Paseo daemon, with a real provider, or with real usage data yet).
 - Saved `backup.when` conditions act only after **Apply** or Steward approval (including after an update from a version without automatic switches).
 - A member can reach its usage limit before a low quota reading is seen: quota is read after a turn, at most once every 2 minutes per host, and Paseo keeps its own copy for some minutes (failure conditions then apply). After a plugin start, the quota condition waits for the next turn that ends.
+- Quota is read only after a turn, from a reading that can be about 5 minutes old. A provider that goes on with paid credits when a window is empty can therefore spend some before the switch. Codex does this without an error, also when the 5-hour window is full again but the weekly one is empty. A threshold well above 0 lowers that risk.
+- If the quota could not be read at **Switch back**, the first reading after it counts as the state at the return. A window that became empty in between does not switch the member again.
 - A provider without readable quota on this host never switches for quota; two windows with the same ID count as no reading.
 - One usage reading decides a quota switch. A backup account that becomes low while the new session is created is used anyway; if the backup then stops too, messages wait and the dashboard shows it.
 - Two Swarms on one host do not coordinate their backup switches.
