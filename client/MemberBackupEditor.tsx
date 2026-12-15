@@ -34,7 +34,7 @@ function Small({ label, value, onChange, colors: c, placeholder }: { label: stri
     autoCapitalize="none" autoCorrect={false} style={{ width: 72, color: c.foreground, fontSize: 13, padding: 8, borderWidth: 1, borderColor: c.border, borderRadius: 8, backgroundColor: c.surface0 }} />;
 }
 
-/** The member's backup launch and when the plugin may switch to it (REQ-1e). Nothing switches in this version yet. */
+/** The member's backup launch and when the plugin may switch to it (REQ-1e). The condition for remaining quota does not act yet. */
 export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onChange, disabled, notApplied }: {
   value: DraftMemberBackup | undefined; primary: Launch; cwd: string; colors: Colors; issues: readonly BackupIssue[];
   onChange(next: DraftMemberBackup | undefined): void; disabled?: boolean;
@@ -122,7 +122,7 @@ export function MemberBackupEditor({ value, primary, cwd, colors: c, issues, onC
       <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.noReading")}</Text>
     </View>}
     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.handoff")}</Text>
-    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.notYet")}</Text>
+    {when?.quota && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("backup.notYet")}</Text>}
     {errors.map(text => <Text key={text} style={{ color: c.statusDanger, fontSize: 12 }}>{text}</Text>)}
   </View>;
 }

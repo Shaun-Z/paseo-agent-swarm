@@ -14,8 +14,8 @@ const [first] = teamFixture().members;
 const launchSnapshot = { provider: "claude", model: "opus", modeId: "plan" };
 const member = (id: string, backup = true) => ({ ...first!, id, launchSnapshot, ...(backup && { backup: { launch: { ...launchSnapshot, provider: "opencode", model: "flash" } } }) });
 const out = { state: "unavailable", reason: "usage_limit", forMs: 0 };
-const show = (id: string, state: object, { kernel = false, backup = true } = {}) =>
-  renderClient(<MemberBackups workspaceId="wks" members={[member(id, backup)]} nameOf={value => value.toUpperCase()} kernel={kernel} colors={colors}
+const show = (id: string, state: object, { kernel = false, backup = true, when }: { kernel?: boolean; backup?: boolean; when?: object } = {}) =>
+  renderClient(<MemberBackups workspaceId="wks" members={[when ? { ...member(id), backup: { ...member(id).backup!, when } } : member(id, backup)] as never} nameOf={value => value.toUpperCase()} kernel={kernel} colors={colors}
     states={new Map([[id, { id, agentId: `${id}-agent`, status: "idle", pending: false, error: null, sessionSettings: null, settingsChanged: false, ...state } as never]])} />);
 const text = () => (screen.getByTestId("member-backups") as unknown as { textContent: string }).textContent;
 beforeEach(() => { mockRpc.mockReset(); });
@@ -67,6 +67,18 @@ it.each([
   expect(text()).toContain(expected);
 });
 
+it("says why nothing switches after a click on Try again, only if it would switch otherwise", () => {
+  const when = { failure: { usageLimitOver: "2h" } }, said = (state: object, reason = "usage_limit", extra = {}) => {
+    const { unmount } = show("a", { outage: { ...out, reason, asked: true }, ...state }, { when, ...extra });
+    const found = text().includes(en.backup.askedPrimary);
+    unmount();
+    return found;
+  };
+  expect(said({})).toBe(true);
+  expect([said({ outage: out }), said({}, "signed_out"), said({}, "usage_limit", { when: undefined }), said({ conditionsNotApplied: true }), said({}, "usage_limit", { kernel: true }),
+    said({ onBackup: { since: "2026-12-14T02:00:00.000Z" } })]).toEqual([false, false, false, false, false, false]);
+});
+
 it("has no button during a move and under the kernel", () => {
   const { unmount } = show("a", { moving: "backup" });
   expect(text()).toContain(en.backup.moving);
@@ -95,12 +107,19 @@ it("compares a session with the launch that it should have", () => {
 it("puts both moves into the Feed, from the member itself", async () => {
   const entry = (to: string, minute: number, more = {}) => ({ eventId: to, kind: "member-moved", to, at: `2026-12-14T02:0${minute}:00.000Z`, memberId: "coder-a", agentId: "a1", ...more });
   mockPaseo.mockReturnValue({ agents: { subscribe: () => () => {} } });
-  mockRpc.mockResolvedValue({ teamId: "research", messages: [], events: [entry("backup", 1, { reason: "usage_limit", unhandled: 1 }), entry("primary", 2)] });
+  mockRpc.mockResolvedValue({ teamId: "research", messages: [], events: [entry("backup", 1, { reason: "usage_limit", unhandled: 1 }), entry("primary", 2),
+    { ...entry("backup", 3, { automatic: true }), eventId: "c" }, { ...entry("", 4, { reason: "signed_out" }), kind: "backup-not-used", eventId: "d" },
+    { ...entry("", 5, { percentLeft: 6 }), kind: "backup-not-used", eventId: "e" },
+    { ...entry("", 6, { changed: true }), kind: "backup-not-used", eventId: "f" }] });
   const Feed = () => <>{JSON.stringify(useTeamFeedMessages("wks", teamFixture(), [], []).merged?.orderedMessages.map(({ from, summary }) => [from, summary]) ?? [])}</>;
   const view = renderClient(<Feed />);
   await waitFor(() => expect(JSON.parse((view.container as unknown as { textContent: string }).textContent)).toEqual([
     ["coder-a", [translate("backup.moved", { member: "coder-a" }), en.outage.reason.usage_limit, translate("backup.unhandled", { count: 1 })].join(" · ")],
     ["coder-a", translate("backup.returned", { member: "coder-a" })],
+    ["coder-a", translate("backup.movedAutomatic", { member: "coder-a" })],
+    ["coder-a", translate("backup.notUsed", { member: "coder-a", reason: en.outage.reason.signed_out })],
+    ["coder-a", translate("backup.notUsedLow", { member: "coder-a", percent: 6 })],
+    ["coder-a", translate("backup.notUsedChanged", { member: "coder-a" })],
   ]));
 });
 

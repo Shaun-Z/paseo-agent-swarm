@@ -1,0 +1,827 @@
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { stringify } from "yaml";
+import { checkSwitches, registerSwitches } from "../server/backup-auto";
+import { lookAtMoves, moveMember, registerMoves } from "../server/backup-move";
+import { setAutomaticContinue } from "../server/member-continue";
+import { openMoves } from "../server/member-moves";
+import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
+import { createSpawnMemberTool } from "../server/swarm-spawn";
+import { checkOutages, openOutages, recordTurn, registerOutages, releaseMember, resumeOutages } from "../server/member-outage";
+import { applyResearch, confirmLiveSync, readResearch, resetResearchMember } from "../server/research-team";
+import { createTeamSendMessageTool, drainTeamQueue, readTeamFeed, registerConcurrencyHooks, withMessagingStopped } from "../server/team-messenger";
+import { ensureTeamStorage, teamSessionEnvironment } from "../server/team-environment";
+import { restoreTeam } from "../server/team-directory";
+import { readResearchRuntime } from "../server/team-runtime";
+import { CONTINUE_ID, RESET_MARGIN_MS } from "../shared/member-outage";
+import { MEMBER_LABEL, type ResearchTeam } from "../shared/research-team";
+import { teamFixture } from "./fixtures/research";
+import { createServerFixture } from "./fixtures/team-server";
+
+const second = 1_000, minute = 60 * second, hour = 60 * minute, start = Date.parse("2026-12-14T02:00:00Z");
+/** The reset is 4 h 10 min after `start`. */
+const limit = "You've hit your 5-hour limit · resets 11:10pm (America/Phoenix) · out of usage credits";
+const texts = { limit, unknownReset: "You've hit your weekly limit", signedOut: "Not logged in · Please run /login", strange: "Something else" };
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+/** Only the date is fake. `fast` makes the plugin's own timers short; otherwise the tests call what a timer would. */
+const clock = vi.hoisted(() => ({ fast: false, planned: new Map<unknown, number>() }));
+vi.mock("node:timers", async importOriginal => {
+  const timers = await importOriginal<typeof import("node:timers")>();
+  return { ...timers,
+    setTimeout: (work: () => void, ms: number) => { const timer = timers.setTimeout(work, clock.fast ? Math.min(ms, 5) : Math.max(ms, 60_000)); clock.planned.set(timer, ms); return timer; },
+    clearTimeout: (timer: never) => { clock.planned.delete(timer); timers.clearTimeout(timer); } };
+});
+/** Runs before the plugin reads a file. */
+const files = vi.hoisted(() => ({ reading: undefined as ((path: string) => Promise<void>) | undefined }));
+vi.mock("../server/guarded-files", async original => {
+  const actual = await original<typeof import("../server/guarded-files")>();
+  return { ...actual, readFile: async (...options: [string]) => { await files.reading?.(String(options[0])); return actual.readFile(...options); } };
+});
+const fence = vi.hoisted(() => ({ on: false }));
+vi.mock("../server/shadow/native-guard", async original => {
+  const actual = await original<typeof import("../server/shadow/native-guard")>();
+  return { ...actual, nativeFence: async () => fence.on ? new Error("Fixture fence") : undefined,
+    assertNativeOwned: async () => { if (fence.on) throw new Error("Fixture fence"); } };
+});
+
+type When = { failure?: Record<string, string>; quota?: { remainingAtMost: number } };
+const all: When = { failure: { usageLimitOver: "2h", signedOutAfter: "10m", runtimeLostAfter: "10m" } };
+const ids = ["coder-a", "coder-b"] as const;
+
+/** Never the same turn twice: the plugin remembers the turns of a session, and two fixtures in one test have the same session names. */
+let sequence = 0;
+async function setup({ when = all, primary = "claude" }: { when?: When; primary?: string } = {}) {
+  fence.on = false; clock.fast = false; clock.planned.clear(); files.reading = undefined;
+  vi.useFakeTimers({ toFake: ["Date"], now: start });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const home = await realpath(await mkdtemp(join(tmpdir(), "paseo-auto-")));
+  vi.stubEnv("PASEO_HOME", home);
+  const f = await createServerFixture();
+  f.setProvidersSnapshot({ entries: ["claude", "opencode", "agy"].map(provider => ({ provider, enabled: true, status: "ready", modes: [{ id: "auto" }], models: [{ id: "m", label: "M", isSelectable: true }] })) });
+  const build = (when: When) => {
+    const team = teamFixture();
+    for (const member of team.members) {
+      member.launchSnapshot = { ...member.launchSnapshot, provider: primary, model: "m" };
+      if ((ids as readonly string[]).includes(member.id)) Object.assign(member, { backup: { launch: { provider: "opencode", model: "m" }, when } });
+    }
+    return team;
+  };
+  const team = build(when);
+  await applyResearch({ workspaceId: "wks", team, bindings: {} }, f.ctx);
+  const usage = { value: undefined as unknown };
+  Object.assign(f.ctx.paseo.providers, { diagnostic: async () => ({ diagnostic: "" }), listUsage: async () => { if (!usage.value) throw new Error("Usage is off on this host."); return usage.value; } });
+  const told: string[] = [];
+  const notifications = { send: async ({ body }: { body: string }) => { told.push(body); return { status: "sent" }; } };
+  const begin = () => [registerOutages({ notifications } as never), registerConcurrencyHooks({ notifications, addHook: () => () => {} } as never), registerMoves({ notifications } as never), registerSwitches()];
+  let stops = begin();
+  const scope = { root: await realpath(f.root), projectId: f.projects[0]!.id, workspaceId: "wks", teamId: team.id };
+  onTestFinished(async () => {
+    stops.forEach(stop => stop());
+    await withMessagingStopped(scope, async () => {});
+    await rm(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    await f.cleanup(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); });
+  const queues = new Map<string, { id: string; text: string; held?: boolean; sender: object }[]>(), timelines = new Map<string, unknown[]>();
+  const sends: { agentId: string; text: string; id: string }[] = [];
+  /** Throws at a step, before or after Paseo has done it. */
+  const at: Partial<Record<"create" | "created" | "archive" | "send" | "sent", (agentId: string) => unknown>> = {};
+  const creates: string[] = [], prompts = new Map<string, string>();
+  const input = (agentId: string, turnId = `t${sequence}`) => {
+    timelines.set(agentId, [...timelines.get(agentId) ?? [], { item: { type: "user_message", text: "x" }, seqStart: ++sequence, turnId }]);
+  };
+  const { ref } = f.ctx.paseo.agents, workspaceRef = f.ctx.paseo.workspaces.ref;
+  f.ctx.paseo.agents.ref = ((id: string) => ({ ...ref(id), commands: async () => ({ commands: [], error: null }), reload: async () => null,
+    queue: { list: async () => ({ items: queues.get(id) ?? [] }) },
+    timeline: { append: async () => ({ seq: 1, epoch: "e" }), refetch: async () => ({ entries: timelines.get(id) ?? [] }) },
+    archive: async () => { await at.archive?.(id); return ref(id).archive(); },
+    send: async (text: string, options: { messageId: string }) => { await at.send?.(id); sends.push({ agentId: id, text, id: options.messageId }); input(id); await at.sent?.(id); },
+  })) as never;
+  f.ctx.paseo.workspaces.ref = ((id: string) => { const handle = workspaceRef(id); return { ...handle, agents: { ...handle.agents,
+    create: async (options: { agentId: string }) => { creates.push(options.agentId); prompts.set(options.agentId, JSON.stringify(options)); await at.create?.(options.agentId); const result = await handle.agents.create(options as never);
+      const { id, labels, provider } = f.agents.find(entry => entry.id === result.id)!;
+      await teamSessionEnvironment({ request: { agentId: id, workspaceId: "wks", cwd: f.root, provider, purpose: "interactive", reason: "create", title: id, background: false, labels, metadata: {}, tools: [], mcpServers: {}, env: {} } } as never, f.ctx);
+      await at.created?.(options.agentId); return result; } } }; }) as never;
+  const bound = async (memberId = "coder-a") => (await readResearchRuntime(scope.root, team.id))!.members.find(member => member.id === memberId)!;
+  const agent = (id: string) => f.agents.find(entry => entry.id === id)!;
+  return { f, scope, usage, told, queues, sends, at, creates, prompts, input, bound, agent, build,
+    look: () => checkSwitches(scope, f.ctx.paseo),
+    moves: () => openMoves(scope),
+    outage: async (memberId = "coder-a") => (await openOutages(scope)).find(memberId),
+    fail: async (message = limit, memberId = "coder-a", code?: string) => {
+      const { agentId } = await bound(memberId), turnId = `turn-${++sequence}`;
+      input(agentId, turnId);
+      await recordTurn(scope, f.ctx.paseo, { agentId, memberId, provider: agent(agentId).provider, turnId, outcome: { kind: "failed", error: { message, ...(code && { code }) } } as never });
+    },
+    back: async (memberId = "coder-a") => moveMember({ workspaceId: "wks", memberId, to: "primary", agentId: (await bound(memberId)).agentId, launch: team.members.find(member => member.id === memberId)!.launchSnapshot, confirmed: true }, f.ctx),
+    send: async (to: string, summary: string) => {
+      const senderAgentId = (await bound("lead")).agentId;
+      return createTeamSendMessageTool({ projectRoot: scope.root, projectId: scope.projectId, projectName: "P", workspaceId: "wks", teamId: team.id, senderMemberId: "lead", senderAgentId, paseo: f.ctx.paseo, ensureStorage: ensureTeamStorage })
+        .execute({ toMemberId: to, threadId: "t", summary, body: "B" }, { agent: { id: senderAgentId, workspaceId: "wks" } } as never);
+    },
+    moved: async (memberId = "coder-a") => !!(await bound(memberId)).onBackup,
+    live: (memberId = "coder-a") => f.agents.filter(entry => entry.labels[MEMBER_LABEL] === memberId && !entry.archivedAt).length,
+    got: (agentId: string) => sends.filter(send => send.agentId === agentId).map(({ id, text }) => id.startsWith(CONTINUE_ID) ? "continue" : /Summary: (.*)/.exec(text)![1]),
+    events: async () => ((await readTeamFeed({ workspaceId: "wks" }, f.ctx)).events ?? []).filter(event => event.kind === "member-moved" || event.kind === "backup-not-used"),
+    team, save: async (next: ResearchTeam) => { await writeFile(join(f.root, (await readResearch({ workspaceId: "wks" }, f.ctx)).file!), stringify(next)); return next; },
+    edit: async (when: When) => writeFile(join(f.root, (await readResearch({ workspaceId: "wks" }, f.ctx)).file!), stringify(build(when))),
+    restart: () => { stops.forEach(stop => stop()); stops = begin(); },
+    later: (ms: number) => { vi.setSystemTime(Date.now() + ms); },
+  };
+}
+type Setup = Awaited<ReturnType<typeof setup>>;
+
+/** The plugin stops after Paseo created the session and before the member is bound to it. */
+const interrupted = async (t: Setup, start: () => Promise<unknown> = t.look) => {
+  const { agentId } = await t.bound(), { ref } = t.f.ctx.paseo.agents;
+  let stopped = false;
+  t.at.created = () => { stopped = true; };
+  t.f.ctx.paseo.agents.ref = ((id: string) => { const handle = ref(id); return { ...handle, ...(id === agentId && { queue: { list: async () => { if (stopped) throw new Error("Stopped"); return handle.queue.list(); } } }) }; }) as never;
+  await start();
+  stopped = false; delete t.at.created;
+  expect([(await t.moves()).open.length, await t.moved(), t.live()]).toEqual([1, false, 2]);
+  t.restart();
+  return agentId;
+};
+
+describe("the automatic switch after a failure (REQ-1e)", () => {
+  it("looks soon at a member that failed while another one was being switched", async () => {
+    const t = await setup(), soon = () => [...clock.planned.values()].filter(ms => ms === second).length;
+    await t.fail(texts.signedOut);
+    t.later(11 * minute);
+    t.at.create = () => t.fail(texts.signedOut, "coder-b");
+    await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(soon()).toBe(1);
+  });
+
+  it("moves a member with a long usage limit once, with one “continue”, one notice and one Feed entry", async () => {
+    const t = await setup(), old = (await t.bound()).agentId;
+    await t.fail();
+    await t.send("coder-a", "waiting");
+    await t.look();
+    const now = await t.bound();
+    expect(now).toMatchObject({ onBackup: {} });
+    expect(t.agent(now.agentId).provider).toBe("opencode");
+    expect(t.live()).toBe(1);
+    expect(t.got(now.agentId)[0]).toBe("continue");
+    expect(t.sends[0]!.text).toMatch(/because its primary launch cannot work now \(the usage limit is reached\)\. This is its backup launch\./);
+    expect(t.told).toEqual(["coder-a: the usage limit is reached. The plugin switched it to its backup launch. Its primary can probably work again in about 4 h 11 min. Then select Switch back in the dashboard."]);
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "member-moved", to: "backup", automatic: true, reason: "usage_limit" })]);
+    expect(t.got(old)).toEqual([]);
+    for (let round = 0; round < 3; round++) { t.later(hour); await t.look(); await lookAtMoves(t.scope, t.f.ctx.paseo); }
+    expect(t.creates).toHaveLength(1);
+    expect(t.told).toHaveLength(1);
+  });
+
+  it.each([
+    ["signed out", texts.signedOut, undefined, 10 * minute],
+    ["a lost runtime", "x", "agy_exit", 10 * minute],
+    ["a usage limit without a known reset", texts.unknownReset, undefined, 2 * hour],
+  ])("waits for the user's time after %s", async (_what, message, code, wait) => {
+    const t = await setup({ primary: code ? "agy" : "claude" });
+    await t.fail(message, "coder-a", code);
+    t.later(wait - 1); await t.look();
+    expect(await t.moved()).toBe(false);
+    t.later(1); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("stays without a met condition: a short limit, an unknown error, no such key, button only", async () => {
+    for (const [when, message, later] of [
+      [{ failure: { usageLimitOver: "5h" } }, limit, 0], [all, texts.strange, 100 * hour], [{ failure: { signedOutAfter: "1m" } }, limit, 0],
+      [{ quota: { remainingAtMost: 50 } }, limit, 0],
+    ] as const) {
+      const t = await setup({ when });
+      await t.fail(message); expect(await t.outage()).toBeDefined();
+      t.later(later); await t.look();
+      expect(await t.moved()).toBe(false);
+    }
+  });
+
+  it.each([
+    ["reset passed", limit, 12 * hour, false], ["reset within the limit", limit, 3 * hour, false], ["reset beyond the limit", limit, hour, true],
+    ["no known reset, old", texts.unknownReset, 3 * hour, true], ["no known reset, young", texts.unknownReset, hour, false],
+    ["signed out", texts.signedOut, 11 * minute, true],
+  ])("finds an old outage at the plugin's start: %s", async (_what, message, later, moves) => {
+    const t = await setup();
+    await t.fail(message);
+    t.later(later);
+    t.restart();
+    clock.fast = true;
+    resumeOutages(t.f.ctx.paseo);
+    if (moves) await vi.waitFor(async () => expect(await t.moved()).toBe(true), { timeout: 5_000 });
+    else { await new Promise(resolve => setTimeout(resolve, 150)); expect(await t.moved()).toBe(false); }
+  });
+
+  it("takes a later reset time from the usage data, and looks by itself after a failure", async () => {
+    const t = await setup();
+    t.usage.value = { fetchedAt: new Date(start).toISOString(), providers: [{ providerId: "claude", status: "available", windows: [{ id: "w", usedPct: 100, resetsAt: new Date(start + 5 * hour).toISOString() }] }] };
+    clock.fast = true;
+    await t.fail(texts.unknownReset);
+    await vi.waitFor(async () => expect(await t.moved()).toBe(true), { timeout: 5_000 });
+    expect((await t.moves()).away).toMatchObject([{ memberId: "coder-a", readyAt: start + 5 * hour + RESET_MARGIN_MS }]);
+  });
+
+  it("says nothing about a primary that the member has left, and nothing while somebody uses the session", async () => {
+    const t = await setup();
+    await t.fail(); await t.look();
+    expect(await t.moved()).toBe(true);
+    const told = t.told.length;
+    await t.fail("fetch failed", "coder-a", "ECONNREFUSED");
+    expect(await t.outage()).toMatchObject({ reason: "runtime_lost", provider: "opencode" });
+    t.later(11 * minute); fence.on = true; await t.look();
+    expect(t.told.slice(told).filter(text => text.includes("would switch"))).toEqual([]);
+
+    const used = await setup();
+    await writeFile(join(used.f.root, "prompts/common.md"), "Other rules\n");
+    await used.fail(); used.input((await used.bound()).agentId, "other"); await used.look();
+    expect([used.told, await used.events()]).toEqual([[], []]);
+  });
+
+  it("acts only on conditions that the user applied, and at once after they were", async () => {
+    const t = await setup({ when: { failure: { usageLimitOver: "5h" } } });
+    await t.edit(all);
+    await t.fail(); await t.look();
+    expect(await t.moved()).toBe(false);
+    clock.fast = true;
+    await applyResearch({ workspaceId: "wks", team: t.build(all), bindings: {} }, t.f.ctx);
+    await vi.waitFor(async () => expect(await t.moved()).toBe(true), { timeout: 5_000 });
+  });
+
+  it.each<[string, (t: Setup) => Promise<ResearchTeam>]>([
+    ["a prompt file", async t => { await writeFile(join(t.f.root, "prompts/common.md"), "Other rules\n"); return t.team; }],
+    ["its Role", async t => { const team = t.build(all); for (const role of team.roles) role.promptFiles = ["prompts/common.md"]; return t.save(team); }],
+    ["its primary launch", async t => { const team = t.build(all); team.members.find(({ id }) => id === "coder-a")!.launchSnapshot.modeId = "other"; return t.save(team); }],
+    ["its backup", async t => { const team = t.build({ failure: { usageLimitOver: "1h" } }); return t.save(team); }],
+  ])("does not put a change of %s into force that was not applied, says so once, and switches after Apply", async (_what, change) => {
+    const t = await setup();
+    const team = await change(t);
+    await t.fail(); await t.look(); t.later(5 * minute); await t.look();
+    expect(t.creates).toEqual([]);
+    expect(t.told).toEqual([expect.stringContaining("it has changes that are not applied")]);
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "backup-not-used", changed: true })]);
+    await applyResearch({ workspaceId: "wks", team, bindings: {} }, t.f.ctx);
+    await t.look(); t.later(minute); await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(t.creates).toHaveLength(1);
+  });
+
+  /** An Apply or another writer that leaves the new mode of coder-a for an open client to confirm. */
+  const otherMode = (t: Setup) => { const team = t.build(all); team.members.find(({ id }) => id === "coder-a")!.launchSnapshot.modeId = "other"; return team; };
+  const common = (t: Setup) => writeFile(join(t.f.root, "prompts/common.md"), "Other rules\n");
+  const apply = (t: Setup, team: ResearchTeam) => applyResearch({ workspaceId: "wks", team, bindings: {} }, t.f.ctx);
+
+  it("switches after an Apply whose setting no client has confirmed, and a late confirmation changes nothing", async () => {
+    const t = await setup();
+    await apply(t, otherMode(t));
+    const { agentId, pendingFingerprint } = await t.bound();
+    expect(pendingFingerprint).toBeDefined();
+    await t.fail(); await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(t.told).not.toContainEqual(expect.stringContaining("not applied"));
+    t.agent(agentId).currentModeId = "other";
+    const row = await t.bound();
+    for (const id of [agentId, row.agentId]) expect(await confirmLiveSync({ workspaceId: "wks", memberId: "coder-a", agentId: id, fingerprint: pendingFingerprint! }, t.f.ctx)).toEqual({ synced: false });
+    expect(await t.bound()).toEqual(row);
+    // The return takes the launch that was applied.
+    t.later(minute);
+    expect(await moveMember({ workspaceId: "wks", memberId: "coder-a", to: "primary", agentId: row.agentId, launch: otherMode(t).members.find(({ id }) => id === "coder-a")!.launchSnapshot, confirmed: true }, t.f.ctx)).toMatchObject({ status: "moved" });
+    expect((await t.bound()).appliedLaunch).toMatchObject({ modeId: "other" });
+  });
+
+  it("stays if a prompt file changed after such an Apply", async () => {
+    const t = await setup();
+    await apply(t, otherMode(t));
+    await common(t);
+    await t.fail(); await t.look(); await t.look();
+    expect(t.creates).toEqual([]);
+    expect(t.told).toEqual([expect.stringContaining("Review them and select Apply.")]);
+  });
+
+  it.each<[string, (t: Setup) => Promise<unknown>]>([
+    ["Reset of another member", t => resetResearchMember({ workspaceId: "wks", memberId: "coder-b" }, t.f.ctx)],
+    ["Restore", async t => restoreTeam({ projectId: t.scope.projectId, file: (await readResearch({ workspaceId: "wks" }, t.f.ctx)).file! }, t.f.ctx)],
+  ])("does not take a pending setting for applied after a %s", async (_what, write) => {
+    const t = await setup();
+    await t.save(otherMode(t));
+    await write(t);
+    expect((await t.bound()).pendingFingerprint).toBeDefined();
+    t.creates.length = 0;
+    await t.fail(); await t.look();
+    expect(await t.moved()).toBe(false);
+    expect(t.creates).toEqual([]);
+    expect(t.told).toEqual([expect.stringContaining("it has changes that are not applied")]);
+  });
+
+  it("keeps the record of what was applied through every other writer of the runtime file", async () => {
+    const t = await setup(), workspaceId = "wks";
+    const team = t.build(all);
+    team.roles.find(({ id }) => id === team.members.find(({ id }) => id === "coder-a")!.roleId)!.grants = [{ capability: "swarm.spawn" }, { capability: "team.message" }] as never;
+    await apply(t, team);
+    const applied = (await t.bound()).appliedFingerprint;
+    expect(applied).toBe((await t.bound()).fingerprint);
+    const changed = structuredClone(team);
+    changed.members.find(({ id }) => id === "coder-a")!.launchSnapshot.modeId = "other";
+    await t.save(changed);
+    const keeps = async (what: string, write: () => Promise<unknown>) => {
+      await write();
+      expect([what, (await t.bound()).appliedFingerprint]).toEqual([what, applied]);
+    };
+    const launch = (to: "backup" | "primary") => { const member = changed.members.find(({ id }) => id === "coder-a")!; return to === "backup" ? member.backup!.launch : member.launchSnapshot; };
+    await keeps("Restore", async () => restoreTeam({ projectId: t.scope.projectId, file: (await readResearch({ workspaceId }, t.f.ctx)).file! }, t.f.ctx));
+    await keeps("live sync", async () => {
+      const { agentId, pendingFingerprint } = await t.bound();
+      t.agent(agentId).currentModeId = "other";
+      expect(await confirmLiveSync({ workspaceId, memberId: "coder-a", agentId, fingerprint: pendingFingerprint! }, t.f.ctx)).toEqual({ synced: true });
+    });
+    await keeps("spawn", async () => {
+      const { agentId } = await t.bound();
+      expect(await createSpawnMemberTool({ projectRoot: t.scope.root, workspaceId, teamId: team.id, senderMemberId: "coder-a", senderAgentId: agentId, paseo: t.f.ctx.paseo })
+        .execute({ memberId: "child", role: { id: "child-role", name: "Child", promptBody: "Help.", grants: [{ capability: "team.message" }] }, launchSnapshot: { provider: "claude", model: "m", modeId: "auto" } } as never,
+          { agent: { id: agentId, workspaceId } } as never)).toMatchObject({ structuredContent: { status: "spawned" } });
+    });
+    await keeps("promotion", async () => {
+      const request = { workspaceId, members: [{ memberId: "child" }] }, { promotionId, previewHash } = await previewMemberPromotion(request, t.f.ctx);
+      await confirmMemberPromotion({ ...request, promotionId, previewHash }, t.f.ctx);
+    });
+    for (const to of ["backup", "primary"] as const) await keeps(`move to ${to}`, async () =>
+      expect(await moveMember({ workspaceId, memberId: "coder-a", to, agentId: (await t.bound()).agentId, launch: launch(to), confirmed: true }, t.f.ctx)).toMatchObject({ status: "moved" }));
+    await keeps("Reset", () => resetResearchMember({ workspaceId, memberId: "coder-a" }, t.f.ctx));
+    await keeps("Reset of another member", () => resetResearchMember({ workspaceId, memberId: "coder-b" }, t.f.ctx));
+    // Apply while the member works on its backup records the primary launch.
+    await moveMember({ workspaceId, memberId: "coder-a", to: "backup", agentId: (await t.bound()).agentId, launch: launch("backup"), confirmed: true }, t.f.ctx);
+    await apply(t, team);
+    expect(await t.bound()).toMatchObject({ onBackup: {}, appliedFingerprint: applied });
+  });
+
+  it("takes a prompt that was applied during a turn for applied, and the new session has it", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    t.agent(agentId).status = "running";
+    await common(t);
+    await apply(t, t.team);
+    expect(await t.bound()).toMatchObject({ reloadPending: true });
+    t.agent(agentId).status = "idle";
+    await t.fail(); await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(JSON.stringify(t.f.creates.at(-1))).toContain("Other rules");
+  });
+
+  it("looks at the other members when one cannot be looked at", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail(); t.later(second); await t.fail(limit, "coder-b");
+    const { ref } = t.f.ctx.paseo.agents;
+    let reads = 0;
+    t.f.ctx.paseo.agents.ref = ((id: string) => ({ ...ref(id), ...(id === agentId && { timeline: { refetch: async () => {
+      // Both looks at its use work, and then its last input cannot be read.
+      if (++reads > 2) throw new Error("The timeline cannot be read.");
+      return ref(id).timeline.refetch({ direction: "tail", limit: 50 });
+    } } }) })) as never;
+    await t.look();
+    expect(reads).toBe(3);
+    expect([await t.moved(), await t.moved("coder-b")]).toEqual([false, true]);
+  });
+
+  it("asks again under the lock whether everything is applied", async () => {
+    const t = await setup();
+    await t.fail();
+    // The usage of the backup is read under the lock, after the first look and before the session is created.
+    const { withProjectWriteLock } = await import("../server/research-team");
+    let looking: Promise<void> | undefined;
+    await withProjectWriteLock(t.scope.root, async () => {
+      looking = t.look();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await writeFile(join(t.f.root, "prompts/common.md"), "Other rules\n");
+    });
+    await looking;
+    expect(t.creates).toEqual([]);
+  });
+
+  it("keeps the primary if its prompt changes during the backup usage check", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail(texts.signedOut);
+    t.later(10 * minute);
+    const listUsage = vi.fn(async () => {
+      await writeFile(join(t.f.root, "prompts/common.md"), "Changes not applied\n");
+      throw new Error("Usage is off on this host.");
+    });
+    Object.assign(t.f.ctx.paseo.providers, { listUsage });
+    await t.look();
+    expect(listUsage).toHaveBeenCalledTimes(1);
+    expect(await t.bound()).toMatchObject({ agentId });
+    expect(t.creates).toEqual([]);
+    expect(t.sends).toEqual([]);
+  });
+
+  it.each<[string, (t: Setup) => Promise<unknown>, boolean]>([
+    ["the common prompt", t => writeFile(join(t.f.root, "prompts/common.md"), "Unapplied text\n"), false],
+    ["the Role prompt", t => writeFile(join(t.f.root, "prompts/programmer.md"), "Unapplied text\n"), false],
+    ["the definition", t => { const team = t.build(all); for (const member of team.members) if (member.backup) member.backup.launch.model = "Unapplied text"; team.roles.forEach(role => { role.name = "Unapplied text"; }); return t.save(team); }, true],
+  ])("never uses an edit of %s during the usage lookup", async (_what, edit, moves) => {
+    const t = await setup();
+    await t.fail();
+    Object.assign(t.f.ctx.paseo.providers, { listUsage: async () => { await edit(t); throw new Error("Usage is off on this host."); } });
+    await t.look();
+    expect(await t.moved()).toBe(moves);
+    expect([...t.prompts.values()].join("\n")).not.toContain("Unapplied text");
+  });
+
+  it.each<[string, (t: Setup) => unknown]>([
+    ["the reset has passed", t => t.later(12 * hour)],
+    ["the conditions were changed", t => t.edit({ failure: { usageLimitOver: "1h" } })],
+    ["the user wants the primary to be tried", t => releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx)],
+  ])("ends a move that was interrupted before its commit if %s", async (_what, change) => {
+    const t = await setup();
+    await t.fail();
+    const old = await interrupted(t);
+    await change(t);
+    await lookAtMoves(t.scope, t.f.ctx.paseo);
+    const moves = await t.moves();
+    expect([moves.open, moves.causes, (await t.bound()).agentId, t.live()]).toEqual([[], [], old, 1]);
+    expect([t.sends.filter(({ agentId }) => agentId !== old), await t.events()]).toEqual([[], []]);
+  });
+
+  it("switches for a new outage after it has ended an interrupted move", async () => {
+    const t = await setup();
+    await t.fail();
+    await interrupted(t);
+    t.later(12 * hour);
+    await lookAtMoves(t.scope, t.f.ctx.paseo); await t.look();
+    expect(await t.moved()).toBe(false);
+    const { agentId } = await t.bound(), turnId = `turn-${++sequence}`;
+    t.input(agentId, turnId);
+    await recordTurn(t.scope, t.f.ctx.paseo, { agentId, memberId: "coder-a", provider: "claude", turnId, outcome: { kind: "completed" } as never });
+    expect(await t.outage()).toBeUndefined();
+    await t.fail(texts.signedOut); t.later(11 * minute); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("finishes an interrupted move once if it is still due, and a move by button at any time", async () => {
+    for (const button of [false, true]) {
+      const t = await setup();
+      await t.fail();
+      const { agentId } = await t.bound();
+      await interrupted(t, button ? () => moveMember({ workspaceId: "wks", memberId: "coder-a", to: "backup", agentId, launch: { provider: "opencode", model: "m" } }, t.f.ctx).catch(() => {}) : t.look);
+      t.later(button ? 12 * hour : 10 * minute);
+      for (let round = 0; round < 2; round++) { await lookAtMoves(t.scope, t.f.ctx.paseo); await t.look(); t.later(2 * minute); }
+      expect([await t.moved(), t.creates.length, t.live(), t.sends.filter(({ id }) => id.startsWith(CONTINUE_ID)).length]).toEqual([true, 1, 1, 1]);
+    }
+  });
+
+  it("checks the prompt that the new session would get, not the file as it is by then", async () => {
+    const t = await setup(), file = join(t.f.root, "prompts/common.md"), applied = await readFile(file, "utf8");
+    await t.fail();
+    let reverted = 0;
+    Object.assign(t.f.ctx.paseo.providers, { listUsage: async () => {
+      await writeFile(file, "Unapplied text\n");
+      // The prompt is compiled first. Then the check reads the outage, and by that time the edit is undone.
+      files.reading = async path => { if (path.includes("availability")) { files.reading = undefined; reverted++; await writeFile(file, applied); } };
+      throw new Error("Usage is off on this host.");
+    } });
+    await t.look();
+    expect([reverted, t.creates, await t.moved()]).toEqual([1, [], false]);
+  });
+
+  it("gives the new session the prompt that was checked, also if the file changes right after it", async () => {
+    const t = await setup();
+    await t.fail();
+    const { ref } = t.f.ctx.paseo.agents, { agentId } = await t.bound();
+    let reads = 0;
+    t.f.ctx.paseo.agents.ref = ((id: string) => ({ ...ref(id), ...(id === agentId && { timeline: { refetch: async () => {
+      // The second look at its use is the last question before the move begins.
+      if (++reads === 2) await writeFile(join(t.f.root, "prompts/common.md"), "Changes not applied\n");
+      return ref(id).timeline.refetch({ direction: "tail", limit: 50 });
+    } } }) })) as never;
+    await t.look();
+    const now = await t.bound();
+    expect(now).toMatchObject({ onBackup: {} });
+    expect(t.prompts.get(now.agentId)).toEqual(expect.not.stringContaining("Changes not applied"));
+  });
+
+  it("does not move a session that somebody used, or that is at work", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail();
+    t.agent(agentId).status = "running"; await t.look();
+    t.agent(agentId).status = "idle";
+    Object.assign(t.agent(agentId), { backgroundWork: { count: 1 } }); await t.look();
+    Object.assign(t.agent(agentId), { backgroundWork: undefined });
+    expect(t.creates).toEqual([]);
+    t.input(agentId, "the user's turn"); await t.look();
+    expect(t.creates).toEqual([]);
+  });
+
+  it("stops if the session is used while the new one starts, and counts no failed try", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail();
+    t.at.created = () => t.input(agentId, "the user's turn");
+    await t.look();
+    expect(await t.moved()).toBe(false);
+    expect(t.live()).toBe(1);
+    expect((await t.moves()).causes).toEqual([]);
+  });
+
+  it("keeps the primary when Try again is accepted before the backup binding commits", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail();
+    const primary = t.agent(agentId);
+    const originalStatus = primary.status;
+    const accepted: unknown[] = [];
+    t.at.created = async () => {
+      primary.status = "running";
+      try {
+        accepted.push(await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx));
+        accepted.push((await t.outage())?.wish);
+      } finally {
+        primary.status = originalStatus;
+      }
+    };
+    await t.look();
+    expect(accepted).toEqual([{ released: true }, true]);
+    expect(t.creates).toHaveLength(1);
+    expect((await t.bound()).agentId).toBe(agentId);
+    expect(t.live()).toBe(1);
+    expect((await t.moves()).causes).toEqual([]);
+    expect(t.sends.filter(send => send.agentId !== agentId)).toEqual([]);
+  });
+
+  it("sends “continue” to the primary after such a click, and switches only when that fails too", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail();
+    t.at.created = async () => {
+      t.agent(agentId).status = "running";
+      await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx);
+      t.agent(agentId).status = "idle";
+    };
+    await t.look();
+    delete t.at.created;
+    t.later(minute); await checkOutages(t.scope, t.f.ctx.paseo); await t.look();
+    expect([t.got(agentId), await t.moved(), t.creates.length]).toEqual([["continue"], false, 1]);
+    await t.fail(); t.later(minute); await t.look();
+    expect([await t.moved(), t.live()]).toEqual([true, 1]);
+  });
+
+  it("keeps the primary after a click that Paseo's held message turns into a wait for the next one, also before the commit", async () => {
+    for (const during of [false, true]) {
+      const t = await setup(), { agentId } = await t.bound();
+      t.queues.set(agentId, [{ id: "q", text: "Held", held: true, sender: { kind: "user" } }]);
+      await t.fail();
+      const click = async () => {
+        expect(await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx)).toEqual({ released: true });
+        expect(await t.outage()).toMatchObject({ state: "probing", asked: true });
+        expect((await t.outage())!.wish).toBeUndefined();
+      };
+      if (during) t.at.created = click; else await click();
+      await t.look(); delete t.at.created;
+      t.later(hour); await t.look();
+      expect([(await t.bound()).agentId, t.creates.length, t.live(), (await t.moves()).causes]).toEqual([agentId, during ? 1 : 0, 1, []]);
+      // The next turn is the test. It fails, so the conditions count again.
+      await t.fail(); t.later(minute); await t.look(); await t.look();
+      expect([await t.moved(), t.live()]).toEqual([true, 1]);
+      expect((await t.events()).filter(({ kind }) => kind === "member-moved")).toHaveLength(1);
+    }
+  });
+
+  it("changes nothing for a click after the commit", async () => {
+    const t = await setup();
+    await t.fail(); await t.look();
+    const { agentId } = await t.bound();
+    expect(await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx)).toEqual({ released: false });
+    await t.look();
+    expect([(await t.bound()).agentId, await t.moved(), await t.outage(), t.got(agentId)]).toEqual([agentId, true, undefined, ["continue"]]);
+  });
+
+  it("switches an idle member whose waiting time ended without a click", async () => {
+    const t = await setup();
+    await t.fail(texts.unknownReset);
+    t.later(31 * minute); await checkOutages(t.scope, t.f.ctx.paseo); await t.look();
+    expect([(await t.outage())!.state, await t.moved()]).toEqual(["probing", false]);
+    t.later(90 * minute); await t.look(); await t.look();
+    expect([await t.moved(), t.creates.length]).toEqual([true, 1]);
+
+    const u = await setup({ primary: "agy" });
+    await u.fail("gone", "coder-a", "agy_exit");
+    u.later(2 * minute); await checkOutages(u.scope, u.f.ctx.paseo); await u.look();
+    expect([(await u.outage())!.state, await u.moved()]).toEqual(["probing", false]);
+    u.later(8 * minute); await u.look(); await u.look();
+    expect([await u.moved(), u.creates.length]).toEqual([true, 1]);
+  });
+
+  it("does not switch after a click whose test the user stopped, nor after a restart", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail();
+    await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, t.f.ctx);
+    expect(t.got(agentId)).toEqual(["continue"]);
+    t.later(minute);
+    await recordTurn(t.scope, t.f.ctx.paseo, { agentId, memberId: "coder-a", provider: "claude", turnId: `turn-${++sequence}`, outcome: { kind: "canceled" } as never });
+    expect(await t.outage()).toMatchObject({ state: "probing", asked: true });
+    await t.look();
+    t.restart(); clock.fast = true; resumeOutages(t.f.ctx.paseo);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    expect([await t.moved(), t.creates]).toEqual([false, []]);
+
+    const u = await setup();
+    await u.fail(texts.signedOut);
+    u.at.send = () => { throw new Error("The session is closed."); };
+    await releaseMember({ workspaceId: "wks", memberId: "coder-a" }, u.f.ctx);
+    expect(await u.outage()).toMatchObject({ refused: true, asked: true });
+    // The dashboard still names the refusal, for a member with a backup too.
+    expect((await readResearch({ workspaceId: "wks" }, u.f.ctx)).members.find(({ id }) => id === "coder-a")!.outage).toMatchObject({ asked: true, refusal: expect.stringContaining("The session is closed") });
+    u.restart(); u.later(11 * minute); clock.fast = true; resumeOutages(u.f.ctx.paseo);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    await u.look();
+    expect([await u.moved(), u.creates]).toEqual([false, []]);
+  });
+
+  it("takes messages along that Paseo still holds for the old session", async () => {
+    const t = await setup(), { agentId } = await t.bound();
+    await t.fail();
+    t.queues.set(agentId, [{ id: "q", text: "held", held: true, sender: { kind: "user" } }]);
+    await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(t.sends[0]!.text).toContain("1 message(s) that may not have been handled");
+  });
+
+  it("switches before a “continue” that is due at the same time, but never against a click on Try again", async () => {
+    const t = await setup();
+    await setAutomaticContinue({ workspaceId: "wks", on: true }, t.f.ctx);
+    await t.fail(texts.unknownReset);
+    const old = (await t.bound()).agentId;
+    t.later(3 * hour); await checkOutages(t.scope, t.f.ctx.paseo);
+    expect(await t.moved()).toBe(true);
+    expect(t.got(old)).toEqual([]);
+    expect(t.got((await t.bound()).agentId)).toEqual(["continue"]);
+
+    const u = await setup();
+    await u.fail();
+    await withMessagingStopped(u.scope, async () => {
+      const book = await openOutages(u.scope);
+      book.put("coder-a", { ...book.find("coder-a")!, wish: true, asked: true });
+      await book.save();
+    });
+    await u.look();
+    expect(await u.moved()).toBe(false);
+    await withMessagingStopped(u.scope, async () => {
+      const book = await openOutages(u.scope);
+      book.put("coder-a", { ...book.find("coder-a")!, wish: undefined, asked: undefined });
+      await book.save();
+    });
+    await u.look();
+    expect(await u.moved()).toBe(true);
+  });
+
+  it("waits while a test message to the primary may still start its turn", async () => {
+    const t = await setup();
+    await t.fail();
+    await withMessagingStopped(t.scope, async () => {
+      const book = await openOutages(t.scope);
+      book.put("coder-a", { ...book.find("coder-a")!, probe: { deliveryId: "d", at: Date.now() } });
+      await book.save();
+    });
+    t.later(29 * second); await t.look();
+    expect(await t.moved()).toBe(false);
+    t.later(second); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("switches members of one account 30 seconds apart, in the order in which they became due", async () => {
+    const t = await setup();
+    await t.fail(limit, "coder-b"); t.later(second); await t.fail();
+    await t.look();
+    expect([await t.moved("coder-b"), await t.moved()]).toEqual([true, false]);
+    t.later(29 * second); await t.look();
+    expect(await t.moved()).toBe(false);
+    t.later(second); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("stays while the backup's account is out or low, says so once, and looks again", async () => {
+    const t = await setup();
+    const reading = (remainingPct: number) => ({ fetchedAt: new Date(Date.now()).toISOString(), providers: [{ providerId: "opencode", status: "available", windows: [{ id: "w", remainingPct }] }] });
+    t.usage.value = reading(6);
+    await t.fail(); await t.look();
+    t.later(5 * minute); t.usage.value = reading(6); await t.look();
+    expect(await t.moved()).toBe(false);
+    expect(await t.events()).toEqual([expect.objectContaining({ kind: "backup-not-used", memberId: "coder-a", percentLeft: 6 })]);
+    expect(t.told).toEqual([]);
+    t.later(5 * minute); t.usage.value = reading(60); await t.look();
+    expect(await t.moved()).toBe(true);
+  });
+
+  it("checks the backup's account again for the second member", async () => {
+    const t = await setup();
+    const reading = (remainingPct: number) => { t.usage.value = { fetchedAt: new Date(Date.now()).toISOString(), providers: [{ providerId: "opencode", status: "available", windows: [{ id: "w", remainingPct }] }] }; };
+    reading(60);
+    await t.fail(); await t.fail(limit, "coder-b"); await t.look();
+    t.later(minute); reading(9); await t.look();
+    expect([await t.moved(), await t.moved("coder-b")]).toEqual([true, false]);
+  });
+
+  it("gives up after three sessions that Paseo did not create, also across a restart, and says so once", async () => {
+    const t = await setup();
+    t.at.create = () => { throw new Error("Paseo is full."); };
+    await t.fail(); await t.look();
+    t.later(minute - 1); await t.look();
+    expect(t.creates).toHaveLength(1);
+    t.later(1); t.restart(); await t.look();
+    t.later(5 * minute - 1); await t.look();
+    expect(t.creates).toHaveLength(2);
+    t.later(1); await t.look();
+    expect(t.told).toEqual([expect.stringContaining("did not start the backup session of coder-a in 3 tries")]);
+    t.later(hour); await t.look();
+    expect(t.creates).toHaveLength(3);
+    expect(await t.moved()).toBe(false);
+    expect((await t.outage())?.agentId).toBe((await t.bound()).agentId);
+    // The button still works.
+    t.at.create = undefined;
+    const { agentId } = await t.bound();
+    expect(await moveMember({ workspaceId: "wks", memberId: "coder-a", to: "backup", agentId, launch: { provider: "opencode", model: "m" } }, t.f.ctx)).toMatchObject({ status: "moved" });
+  });
+
+  it("after a return, switches again only for a new outage", async () => {
+    const t = await setup();
+    await t.fail(); await t.look();
+    expect(await t.back()).toMatchObject({ status: "moved" });
+    t.later(minute); await t.look();
+    expect(await t.moved()).toBe(false);
+    await t.fail(); await t.look();
+    expect(await t.moved()).toBe(true);
+    expect(t.creates).toHaveLength(3);
+  });
+
+  it("says once that it has switched a member, also while “continue” has to wait", async () => {
+    const t = await setup();
+    t.at.created = id => { t.agent(id).status = "running"; };
+    await t.fail(); await t.look();
+    await lookAtMoves(t.scope, t.f.ctx.paseo); await lookAtMoves(t.scope, t.f.ctx.paseo);
+    expect([(await t.moves()).open.length, t.sends, t.told.length]).toEqual([1, [], 1]);
+  });
+
+  it("never switches a member that works on its backup", async () => {
+    const t = await setup();
+    await t.fail(); await t.look();
+    await t.fail("The operation timed out"); t.later(50 * hour); await t.look();
+    expect(t.creates).toHaveLength(1);
+  });
+
+  it("says both in one notice if the backup stopped and the primary's time is over, in either order", async () => {
+    const both = "coder-a works on its backup, and the backup cannot work now either: network error. The waiting time of its primary is over. Select Switch back in the dashboard to return.";
+    const t = await setup();
+    await t.fail(); await t.look();
+    await t.fail("The operation timed out");
+    t.later(5 * hour); t.told.length = 0;
+    await lookAtMoves(t.scope, t.f.ctx.paseo); await lookAtMoves(t.scope, t.f.ctx.paseo);
+    expect(t.told).toEqual([both]);
+
+    const u = await setup();
+    await u.fail(); await u.look();
+    u.later(5 * hour); await lookAtMoves(u.scope, u.f.ctx.paseo);
+    u.told.length = 0;
+    await u.fail("The operation timed out"); await lookAtMoves(u.scope, u.f.ctx.paseo);
+    u.later(10 * second); await checkOutages(u.scope, u.f.ctx.paseo); await lookAtMoves(u.scope, u.f.ctx.paseo);
+    expect(u.told).toEqual([both]);
+
+    // The failure itself starts the look.
+    const v = await setup();
+    await v.fail(); await v.look();
+    v.later(5 * hour); await lookAtMoves(v.scope, v.f.ctx.paseo);
+    v.told.length = 0; clock.fast = true;
+    await v.fail("The operation timed out");
+    await vi.waitFor(() => expect(v.told).toContain(both), { timeout: 5_000 });
+    expect(u.told.filter(text => text.includes("stopped"))).toEqual([]);
+  });
+
+  it("only says so while the kernel serves the Swarm", async () => {
+    const t = await setup();
+    await t.fail();
+    fence.on = true;
+    await t.look(); t.later(hour); await t.look();
+    expect(t.creates).toEqual([]);
+    expect(t.told).toEqual(["coder-a would switch to its backup now. That is not available while the swarm kernel manages this Swarm."]);
+  });
+});
+
+describe("a stop in the middle of an automatic switch", () => {
+  class Stop extends Error {}
+  const steps: [string, (t: Setup) => void][] = [
+    ["before the session exists", t => { t.at.create = () => { throw new Stop(); }; }],
+    ["after the session was created", t => { t.at.created = () => { throw new Stop(); }; }],
+    ["at the archive of the old session", t => { t.at.archive = () => { throw new Stop(); }; }],
+    ["before “continue”", t => { t.at.send = () => { throw new Stop("connection lost"); }; }],
+    ["after “continue”", t => { t.at.sent = () => { throw new Stop("connection lost"); }; }],
+  ];
+  it.each(steps)("%s: one session, at most one “continue”", async (_step, plant) => {
+    const t = await setup();
+    await t.fail();
+    plant(t);
+    await t.look();
+    for (const key of Object.keys(t.at)) delete t.at[key as keyof typeof t.at];
+    t.restart();
+    for (let round = 0; round < 3; round++) { t.later(2 * minute); await lookAtMoves(t.scope, t.f.ctx.paseo); await t.look(); await drainTeamQueue(t.scope, t.f.ctx.paseo); }
+    expect(await t.moved()).toBe(true);
+    expect(t.live()).toBe(1);
+    expect(t.sends.filter(({ id }) => id.startsWith(CONTINUE_ID)).length).toBeLessThanOrEqual(1);
+    expect((await t.moves()).open).toEqual([]);
+    expect((await t.events()).filter(event => event.kind === "member-moved")).toHaveLength(1);
+  });
+});

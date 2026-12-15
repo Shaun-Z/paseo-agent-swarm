@@ -10,6 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
 import { researchBackupMoveRpc, researchBackupQuotaRpc, researchContinueSetRpc, researchLiveSyncRpc, researchReleaseRpc } from "./shared/research-rpc";
 import { backupQuota } from "./server/member-backup";
+import { registerSwitches } from "./server/backup-auto";
 import { moveMember, registerMoves, resumeMoves } from "./server/backup-move";
 import { setAutomaticContinue } from "./server/member-continue";
 import { registerOutages, releaseMember, resumeOutages } from "./server/member-outage";
@@ -76,6 +77,7 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(researchDraftCancelRpc, cancelSwarmDraft);
   const stopOutages = registerOutages(server, server.registerSettings(providerErrorSettings));
   const stopMoves = registerMoves(server);
+  const stopSwitches = registerSwitches();
   // The kernel has to hear of a failed turn before it hears that the session is free, so its Driver looks only after the record.
   const stopConcurrency = registerConcurrencyHooks(server, reloadAfterTurn, paseo => primary.wake(paseo));
   server.addHook("agent.open.before", (input, context) => {
@@ -127,5 +129,5 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(teamDeleteRpc, deleteTeam);
   server.handle(teamReconnectRpc, reconnectTeam);
   server.handle(teamRestoreRpc, restoreTeam);
-  return async () => { stopConcurrency(); stopOutages(); stopMoves(); await primary.stop(); await stopShadow(); await cleanupGitImports(); };
+  return async () => { stopConcurrency(); stopOutages(); stopMoves(); stopSwitches(); await primary.stop(); await stopShadow(); await cleanupGitImports(); };
 }

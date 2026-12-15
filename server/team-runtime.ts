@@ -28,7 +28,10 @@ function RuntimeMemberSchema() {
      * panel shows an error instead of the wrong launch; the next Apply rebuilds the runtime on the saved launch. */
     onBackup: z.object({ since: z.iso.datetime() }).optional(),
     /** The backup with its conditions as the user last applied it. Damaged or absent, no condition acts until the next Apply. */
-    appliedBackup: MemberBackupSchema.optional().catch(undefined) });
+    appliedBackup: MemberBackupSchema.optional().catch(undefined),
+    /** For a member with a backup: the configuration on its primary launch as the user last applied it. Reset, Restore and a spawn also
+     * write `pendingFingerprint`, so that one does not prove it. */
+    appliedFingerprint: z.string().optional().catch(undefined) });
 }
 export type RuntimeMember = z.infer<ReturnType<typeof RuntimeMemberSchema>>;
 type BackupState = { members: readonly Pick<RuntimeMember, "id" | "onBackup">[] } | null | undefined;

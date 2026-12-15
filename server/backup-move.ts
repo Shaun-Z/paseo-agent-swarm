@@ -7,13 +7,14 @@ import { BACKUP_DEFAULT_QUOTA, lowQuota } from "../shared/member-backup";
 import { CONTINUE_ID, RESET_MARGIN_MS } from "../shared/member-outage";
 import { canonical, MEMBER_LABEL, TEAM_LABEL, type Member, type ResearchTeam } from "../shared/research-team";
 import type { researchBackupMoveRpc } from "../shared/research-rpc";
+import { stillDue } from "./backup-auto";
 import { recordGeneratedEvent } from "./generated-events";
 import { generatedHash, hostFiles } from "./generated-layer";
 import { realpath } from "./guarded-files";
 import { readUsage } from "./member-backup";
 import { refusedBy } from "./member-continue";
 import { MovesUnclear, openMoves, readMoveScope, type MemberMove } from "./member-moves";
-import { openOutages } from "./member-outage";
+import { openOutages, reasonTexts, spoken } from "./member-outage";
 import { assertNoPendingMigration } from "./migration-guard";
 import { findDelivery, readSession } from "./primary/paseo-adapter";
 import { holdMessages, outboxLock, queueKey, renameSession, type QueueScope } from "./provider-queue";
@@ -27,6 +28,7 @@ import { nativeContinueSide, occupancyState, wakeTeamQueue, withMessagingStopped
 import { onBackup, type RuntimeMember } from "./team-runtime";
 
 type Api = PluginHandlerContext["paseo"];
+type Runtime = NonNullable<Awaited<ReturnType<typeof readResearchRuntimeFile>>>;
 type Answer = RpcOutput<typeof researchBackupMoveRpc>;
 type Refusal = Extract<Answer, { status: "refused" }>["reason"];
 
@@ -86,8 +88,8 @@ async function writeMoveHandoff(scope: QueueScope, paseo: Api, { runtime }: { ru
     queued: items.map(({ id }) => id) };
 }
 
-const moveText = ({ to, handoff, queued }: Pick<MemberMove, "to" | "handoff" | "queued">) => `[Sent by the Paseo Agent Swarm plugin, not by a member or the user]\n\n` +
-  `You are the same Swarm member in a new session, because the user moved it to its ${to} launch. ${handoff} (Project-relative) holds the end of the previous conversation. ` +
+const moveText = ({ to, handoff, queued, automatic, cause }: Pick<MemberMove, "to" | "handoff" | "queued" | "automatic" | "cause">) => `[Sent by the Paseo Agent Swarm plugin, not by a member or the user]\n\n` +
+  `You are the same Swarm member in a new session, because ${automatic ? `its primary launch cannot work now${cause ? ` (${reasonTexts[cause.reason]})` : ""}. This is its backup launch` : `the user moved it to its ${to} launch`}. ${handoff} (Project-relative) holds the end of the previous conversation. ` +
   "Read it first and check what is already done before you repeat anything, then continue. " +
   (queued.length ? `Its last part has ${queued.length} message(s) that may not have been handled. ` : "") + "Shells and watchers of the previous session do not run here. If nothing is left to do, say so and stop.";
 
@@ -108,12 +110,18 @@ async function targetTrouble(scope: QueueScope, paseo: Api, member: Member, to: 
   return percentLeft === undefined ? undefined : { status: "confirm", provider, percentLeft };
 }
 
+/** Paseo refused the new session, or nobody knows whether it exists. Nothing has changed for the member. */
+export class SessionNotCreated extends Error {}
+/** The plugin moves the member by itself. `allowed` is asked under the Project write lock, with the definition and the runtime as they are then.
+ * `fingerprint` is of the primary launch with the very prompt that the new session gets, so a file that changes later changes nothing. */
+type Automatic = { cause: string; allowed(own: { team: ResearchTeam; file: string }, member: Member, runtime: Runtime, fingerprint: string): Promise<boolean> };
+
 /**
- * The button. Until `commitMove`, only the old session is the member; from then on only the new one. The Project write lock keeps Apply,
+ * The button, and with `automatic` the switch after a failure. Until `commitMove`, only the old session is the member; from then on only the new one. The Project write lock keeps Apply,
  * a spawn and the start of a switch to the kernel away from all of it.
  */
 export async function moveMember({ workspaceId, memberId, to, agentId, launch: shown, confirmed }: RpcInput<typeof researchBackupMoveRpc>,
-  { paseo }: PluginHandlerContext): Promise<Answer> {
+  { paseo }: PluginHandlerContext, automatic?: Automatic): Promise<Answer> {
   const project = await projectOf(paseo, { workspaceId });
   const root = await realpath(project.root);
   return withProjectWriteLock(root, async () => {
@@ -134,19 +142,20 @@ export async function moveMember({ workspaceId, memberId, to, agentId, launch: s
     if (canonical(shown) !== canonical(launch)) return refused("changed");
     const free = await sessionFree(paseo, scope, memberId, agentId);
     if (free !== "free") return refused(free);
-
+    // This can take seconds. What is asked after it is still true when the move begins.
     const trouble = confirmed ? undefined : await targetTrouble(scope, paseo, member, to, launch.provider);
-    if (trouble) return trouble;
 
     const target = { ...member, launchSnapshot: launch };
     const team = { ...own.team, members: own.team.members.map(entry => entry === member ? target : entry) };
     const prompt = (await compiled(root, team, own.file)).get(memberId)!;
+    if (automatic && !await automatic.allowed(own, member, bound.runtime, prompt.fingerprintFor(member.launchSnapshot))) return refused("changed");
+    if (trouble) return trouble;
     const from = { agentId, provider: (await readSession(paseo, agentId) as { provider: string }).provider, lastInput: await lastInput(paseo, agentId) };
     const outage = (await openOutages(scope)).find(memberId);
     const readyAt = outage && (outage.resetAt !== undefined ? outage.resetAt + RESET_MARGIN_MS : outage.nextTryAt);
     const move: MemberMove = { id: randomUUID(), memberId, to, at: Date.now(), from, session: randomUUID(), launch, fingerprint: prompt.fingerprint,
       ...await writeMoveHandoff(scope, paseo, bound, memberId, agentId, from.provider),
-      ...(outage && { cause: { reason: outage.reason, ...(readyAt !== undefined && { readyAt }) } }) };
+      ...(outage && { cause: { reason: outage.reason, ...(readyAt !== undefined && { readyAt }) } }), ...(automatic && { automatic: { cause: automatic.cause } }) };
     await changeMoves(scope, book => { book.open.push(move); });
     try {
       const handle = await paseo.workspaces.ref(workspaceId).agents.create({ ...memberSession(team, target, prompt, movePrompt(move.handoff)),
@@ -158,10 +167,11 @@ export async function moveMember({ workspaceId, memberId, to, agentId, launch: s
     } catch (error) {
       // Paseo can have created it although the answer was lost. The next look archives it then.
       await abandonMove(scope, paseo, move);
-      throw error;
+      if (!automatic) throw error;
+      throw new SessionNotCreated(error instanceof Error ? error.message : String(error), { cause: error });
     }
     let answer: Awaited<ReturnType<typeof commitMove>>;
-    try { answer = await commitMove(scope, paseo, own.file, move); }
+    try { answer = await commitMove(scope, paseo, own, move); }
     catch (error) {
       // The failure can be after the commit. The next look reads the runtime file and finishes or ends the move.
       arm(scope, paseo, RETRY_MS);
@@ -178,7 +188,7 @@ export async function moveMember({ workspaceId, memberId, to, agentId, launch: s
   });
 }
 
-function changeMoves(scope: QueueScope, change: (book: Awaited<ReturnType<typeof openMoves>>) => void) {
+export function changeMoves(scope: QueueScope, change: (book: Awaited<ReturnType<typeof openMoves>>) => void) {
   return exclusive(outboxLock(scope), async () => {
     const book = await openMoves(scope);
     change(book);
@@ -200,11 +210,14 @@ async function abandonMove(scope: QueueScope, paseo: Api, { id, memberId, sessio
  * Bind the member to its new session. No message and no tool call of the Swarm is running meanwhile: the caller holds the Project write
  * lock, and this holds both message locks. The waiting messages follow before anything can look at them.
  */
-function commitMove(scope: QueueScope, paseo: Api, definition: string, move: MemberMove): Promise<"committed" | Refusal> {
+function commitMove(scope: QueueScope, paseo: Api, own: { team: ResearchTeam; file: string }, move: MemberMove): Promise<"committed" | Refusal> {
+  const member = own.team.members.find(({ id }) => id === move.memberId);
   return withMessagingStopped(scope, async () => {
-    await assertNativeOwned(paseo, { ...scope, definition });
+    await assertNativeOwned(paseo, { ...scope, definition: own.file });
     const free = await sessionFree(paseo, scope, move.memberId, move.from.agentId);
     if (free !== "free") return free;
+    // Nobody asked for an automatic move, so its cause has to hold until now. A click on Try again needs the same lock.
+    if (move.automatic && !await stillDue(scope, member, move)) return "changed";
     // Whatever came after the handoff file was written would be lost.
     if (await lastInput(paseo, move.from.agentId) !== move.from.lastInput ||
         (await queuedIds(paseo, move.from.agentId)).join("\n") !== move.queued.join("\n")) return "changed";
@@ -215,7 +228,8 @@ function commitMove(scope: QueueScope, paseo: Api, definition: string, move: Mem
     const { file, runtime, entry } = bound;
     const next: RuntimeMember = { id: entry.id, agentId: move.session, fingerprint: move.fingerprint, appliedLaunch: move.launch,
       ...(move.to === "backup" && { onBackup: { since: new Date().toISOString() } }),
-      ...(entry.appliedBackup && { appliedBackup: entry.appliedBackup }) };
+      ...(entry.appliedBackup && { appliedBackup: entry.appliedBackup }),
+      ...(entry.appliedFingerprint && { appliedFingerprint: entry.appliedFingerprint }) };
     runtime.members = runtime.members.map(member => member === entry ? next : member);
     await atomic(join(scope.root, file), JSON.stringify(runtime, null, 2) + "\n");
     await moveMessages(scope, move);
@@ -225,7 +239,7 @@ function commitMove(scope: QueueScope, paseo: Api, definition: string, move: Mem
 
 /** After the commit: the waiting messages, the outage and the records follow the member. It can be repeated. The caller holds the outbox lock. */
 async function moveMessages(scope: QueueScope, move: MemberMove) {
-  const { memberId, session, to, cause } = move;
+  const { memberId, session, to, cause, automatic } = move;
   await renameSession(scope, memberId, move.from.agentId, { agentId: session, provider: move.launch.provider });
   const outages = await openOutages(scope), outage = outages.find(memberId);
   if (outage && outage.agentId !== session) {
@@ -236,6 +250,9 @@ async function moveMessages(scope: QueueScope, move: MemberMove) {
   const book = await openMoves(scope);
   if (book.open.some(entry => entry.id === move.id && !entry.moved)) book.steps.push({ memberId, from: move.from.agentId, to: session });
   book.open = book.open.map(entry => entry.id === move.id ? { ...entry, moved: true } : entry);
+  if (automatic) {
+    book.causes = [...book.causes.filter(entry => entry.memberId !== memberId), { memberId, cause: automatic.cause, used: true, provider: move.from.provider, at: Date.now() }];
+  }
   if (!book.leftover.some(entry => entry.agentId === move.from.agentId)) book.leftover.push({ agentId: move.from.agentId, memberId, since: Date.now() });
   book.away = [...book.away.filter(entry => entry.memberId !== memberId), ...(to === "backup" && cause ? [{ memberId, ...cause }] : [])];
   await book.save();
@@ -260,7 +277,7 @@ async function archiveLeftovers(scope: QueueScope, paseo: Api) {
 }
 
 /** Send "continue" once. True: nothing is left to do, also if Paseo refused it. The caller holds the Project write lock. */
-async function continueMove(scope: QueueScope, paseo: Api, { id, memberId, session, to, handoff, queued, launch, at }: MemberMove) {
+async function continueMove(scope: QueueScope, paseo: Api, { id, memberId, session, to, handoff, queued, launch, at, automatic, cause }: MemberMove) {
   const done = await exclusive(outboxLock(scope), async () => {
     const book = await openMoves(scope), move = book.open.find(entry => entry.id === id);
     if (!move) return true;
@@ -288,7 +305,7 @@ async function continueMove(scope: QueueScope, paseo: Api, { id, memberId, sessi
       await book.save();
       throw error;
     }
-    try { await paseo.agents.ref(session).send(moveText({ to, handoff, queued }), { activeTurnBehavior: "queue", messageId: deliveryId }); }
+    try { await paseo.agents.ref(session).send(moveText({ to, handoff, queued, automatic, cause }), { activeTurnBehavior: "queue", messageId: deliveryId }); }
     catch (error) {
       const refusal = refusedBy(error);
       const arrived = refusal === undefined && await findDelivery(paseo, session, deliveryId).catch(() => undefined);
@@ -302,12 +319,23 @@ async function continueMove(scope: QueueScope, paseo: Api, { id, memberId, sessi
   return done;
 }
 
+const switchedText = (memberId: string, cause: MemberMove["cause"]) => {
+  const wait = cause?.readyAt === undefined ? undefined : cause.readyAt - Date.now();
+  return `${memberId}: ${cause ? reasonTexts[cause.reason] : "the primary launch cannot work"}. The plugin switched it to its backup launch. ` + (
+    cause?.reason === "signed_out" ? "Sign in again, then select Switch back in the dashboard."
+      : cause?.reason === "usage_limit" && wait !== undefined && wait > 0 ? `Its primary can probably work again in about ${spoken(wait)}. Then select Switch back in the dashboard.`
+      : "When its primary works again, select Switch back in the dashboard.");
+};
+
 /** Everything after the commit, in order. Each step can be repeated. True: nothing is left to do now. */
 async function finishMoves(scope: QueueScope, paseo: Api) {
   const { open } = await openMoves(scope);
-  for (const { id, memberId, session, to, cause, queued, at } of open) {
+  for (const { id, memberId, session, to, cause, queued, at, automatic } of open) {
     await recordGeneratedEvent(scope.root, scope.teamId, { eventId: generatedHash([id, "moved"]), at: new Date(at).toISOString(), memberId, agentId: session,
-      kind: "member-moved", to, ...(cause && { reason: cause.reason }), ...(queued.length && { unhandled: queued.length }) }).catch(warn("The Feed entry of a member's move was not written"));
+      kind: "member-moved", to, ...(automatic && { automatic: true }), ...(cause && { reason: cause.reason }), ...(queued.length && { unhandled: queued.length }) }).catch(warn("The Feed entry of a member's move was not written"));
+    if (automatic && !automatic.announced && await tell(`${id}:automatic`, "A Swarm member works on its backup", switchedText(memberId, cause), session)) {
+      await changeMoves(scope, book => { for (const move of book.open) if (move.id === id) move.automatic = { ...automatic, announced: true }; });
+    }
   }
   await archiveLeftovers(scope, paseo);
   let done = true;
@@ -322,7 +350,7 @@ const timers = new Map<string, ReturnType<typeof setTimeout>>();
 /** Swarms whose damaged record was reported. Each look finds it again until the user has repaired it. */
 const reported = new Set<string>();
 
-async function tell(key: string, title: string, body: string, agentId: string) {
+export async function tell(key: string, title: string, body: string, agentId: string) {
   if (!notifications) return false;
   return notifications.send({ key: generatedHash(["member-move", key]), title, body, open: { type: "agent", agentId } })
     .then(({ status }) => status !== "rate_limited", () => false);
@@ -355,7 +383,7 @@ export async function lookAtMoves(scope: QueueScope, paseo: Api) {
       const bound = (await boundMember(scope, move.memberId))?.entry.agentId;
       if (bound === move.session) await exclusive(outboxLock(scope), () => moveMessages(scope, move));
       // Without a session, or if the old one was used meanwhile, the user has to decide again.
-      else if (bound !== move.from.agentId || await commitMove(scope, paseo, own.file, move) !== "committed") await abandonMove(scope, paseo, move);
+      else if (bound !== move.from.agentId || await commitMove(scope, paseo, own, move) !== "committed") await abandonMove(scope, paseo, move);
     }
     const done = await finishMoves(scope, paseo);
     const next = await tellReady(scope, own.team);
@@ -367,20 +395,34 @@ export async function lookAtMoves(scope: QueueScope, paseo: Api) {
 
 /** One notice for each member whose primary should work again. Only a known time counts. Returns the time until the next look. */
 async function tellReady(scope: QueueScope, team: ResearchTeam) {
-  const now = Date.now();
+  const now = Date.now(), outages = await openOutages(scope);
   let next = Infinity;
   for (const entry of (await openMoves(scope)).away) {
-    if (entry.told || entry.readyAt === undefined) continue;
-    if (entry.readyAt > now) { next = Math.min(next, entry.readyAt - now); continue; }
+    if (entry.readyAt === undefined) continue;
     const member = team.members.find(({ id }) => id === entry.memberId), bound = await boundMember(scope, entry.memberId);
-    if (member && bound && onBackup(member, bound.runtime) && !await tell(`${entry.memberId}:${entry.readyAt}:ready`, "A primary launch should work again",
-      `${member.name ?? member.id} works on its backup. The waiting time of its primary is over. Select Switch back in the dashboard to return.`, bound.entry.agentId)) {
+    // The backup stopped too. Nothing happens by itself then, so one notice has to say both.
+    const found = outages.find(entry.memberId), out = found && found.agentId === bound?.entry.agentId ? found : undefined;
+    if (entry.told && (!out || out.outageId === entry.toldOut)) continue;
+    if (entry.readyAt > now) { next = Math.min(next, entry.readyAt - now); continue; }
+    if (member && bound && onBackup(member, bound.runtime) && !await tell(`${entry.memberId}:${entry.readyAt}:ready${out ? `:${out.outageId}` : ""}`, "A primary launch should work again",
+      `${member.name ?? member.id} works on its backup${out ? `, and the backup cannot work now either: ${reasonTexts[out.reason]}` : ""}. The waiting time of its primary is over. Select Switch back in the dashboard to return.`, bound.entry.agentId)) {
       next = Math.min(next, FAILED_MS);
       continue;
     }
-    await changeMoves(scope, book => { book.away = book.away.map(other => other.memberId === entry.memberId ? { ...other, told: true } : other); });
+    await changeMoves(scope, book => { book.away = book.away.map(other => other.memberId === entry.memberId ? { ...other, told: true, ...(out && { toldOut: out.outageId }) } : other); });
+    if (out) await exclusive(outboxLock(scope), async () => {
+      const book = await openOutages(scope), outage = book.find(out.memberId);
+      if (outage?.outageId !== out.outageId) return;
+      book.put(out.memberId, { ...outage, stoppedNotice: true });
+      await book.save();
+    });
   }
   return next;
+}
+
+/** A member on its backup stopped. If the waiting time of its primary is over, the user has to know both. */
+export async function backupStopped(scope: QueueScope, paseo: Api, memberId: string) {
+  if (active && (await openMoves(scope)).away.some(entry => entry.memberId === memberId)) arm(scope, paseo, 0);
 }
 
 /** Timers end with the plugin. The first call after a start finds the saved moves again. */

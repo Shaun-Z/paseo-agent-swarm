@@ -24,12 +24,30 @@ const MoveSchema = z.object({
   queued: z.array(z.string()),
   /** Why the session that the member leaves could not work. */
   cause: z.object({ reason: OutageReasonSchema, readyAt: z.number().optional() }).optional(),
+  /** The plugin started this move by itself, for this cause. */
+  automatic: z.object({ cause: z.string(), announced: z.boolean().optional() }).optional(),
   /** The waiting messages name the new session. */
   moved: z.boolean().optional(),
   /** "Continue" was tried. It is saved before the call, so it can be lost but never repeated. */
   continued: z.boolean().optional(),
 });
 export type MemberMove = z.infer<typeof MoveSchema>;
+
+/** What the plugin did about a member's last cause for an automatic switch. One cause leads to one switch at most. */
+const CauseSchema = z.object({
+  memberId: z.string(), cause: z.string(),
+  /** The member was switched, or the plugin has given up. */
+  used: z.boolean().optional(),
+  /** When it was switched away from this provider. */
+  provider: z.string().optional(), at: z.number().optional(),
+  /** Sessions that Paseo did not create, and when to try again. */
+  failed: z.number().int().positive().optional(), nextAt: z.number().optional(),
+  /** The user knows that the member has changes that were not applied. */
+  unapplied: z.boolean().optional(),
+  /** The user knows that nothing happens under the kernel. */
+  told: z.boolean().optional(),
+});
+export type MoveCause = z.infer<typeof CauseSchema>;
 
 const BookSchema = z.object({
   // The file name is a hash, and after a plugin start nothing else says which Swarm it is for.
@@ -38,9 +56,12 @@ const BookSchema = z.object({
   /** Sessions that a move left behind and that still have to be archived. */
   leftover: z.array(z.object({ agentId: z.string(), memberId: z.string(), since: z.number() })),
   /** Members on their backup: what is known about the primary. */
-  away: z.array(z.object({ memberId: z.string(), reason: OutageReasonSchema, readyAt: z.number().optional(), told: z.boolean().optional() })),
+  away: z.array(z.object({ memberId: z.string(), reason: OutageReasonSchema, readyAt: z.number().optional(), told: z.boolean().optional(),
+    /** The outage of the backup that the last notice named. */
+    toldOut: z.string().optional() })),
   /** Every committed move, so that an approval that names an earlier session still finds the member. Only `commitMove` adds to it. */
   steps: z.array(z.object({ memberId: z.string(), from: z.string(), to: z.string() })),
+  causes: z.array(CauseSchema).default([]),
   /** Sessions that got "continue" a moment ago. Paseo may not show the turn yet. */
   started: z.array(z.object({ agentId: z.string(), at: z.number() })),
 });
@@ -62,7 +83,7 @@ export async function openMoves(scope: QueueScope) {
   if (parsed && (!named || named.projectId !== scope.projectId || named.workspaceId !== scope.workspaceId || named.teamId !== scope.teamId)) {
     throw new MovesUnclear(`The record of moves between primary and backup launches is damaged. Remove this file, then try again: ${join(store!.home, store!.file)} Members that a moved member spawned earlier then have to be terminated and spawned again.`);
   }
-  const saved: Omit<Saved, "scope"> = parsed?.data ?? { open: [], leftover: [], away: [], steps: [], started: [] };
+  const saved: Omit<Saved, "scope"> = parsed?.data ?? { open: [], leftover: [], away: [], steps: [], causes: [], started: [] };
   return {
     ...saved,
     find: (memberId: string) => saved.open.find(move => move.memberId === memberId),
@@ -71,7 +92,7 @@ export async function openMoves(scope: QueueScope) {
       const { root, projectId, workspaceId, teamId } = scope;
       const now = Date.now(), started = this.started.filter(({ at }) => Math.abs(now - at) < PROBE_GAP_MS);
       await writeProjectFile(store.home, store.file, JSON.stringify({ scope: { root, projectId, workspaceId, teamId },
-        open: this.open, leftover: this.leftover, away: this.away, steps: this.steps.slice(-KEPT_STEPS), started }) + "\n");
+        open: this.open, leftover: this.leftover, away: this.away, steps: this.steps.slice(-KEPT_STEPS), causes: this.causes, started }) + "\n");
     },
   };
 }

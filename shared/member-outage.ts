@@ -57,6 +57,8 @@ export const OutageSchema = z.object({
   continues: z.number().int().positive().optional(),
   /** The user selected Try again, and "continue" has not been sent yet. */
   wish: z.boolean().optional(),
+  /** The user selected Try again for this failure, so the primary is tried and no automatic switch to a backup starts. The next failure drops it. */
+  asked: z.boolean().optional(),
   /** Somebody used the session after its last failed turn, so "continue" would name the wrong turn. */
   used: z.boolean().optional(),
   /** Paseo refused "continue" for this failure. Only another click tries it again. */
@@ -282,10 +284,12 @@ export const OutageViewSchema = z.object({
   continues: z.enum(["planned", "sent"]).optional(),
   /** Paseo's own text, when it refused "continue". */
   refusal: z.string().optional(),
+  /** The user selected Try again, and no turn has shown the result yet. */
+  asked: z.literal(true).optional(),
 });
 export type OutageView = z.infer<typeof OutageViewSchema>;
 export function outageView(outage: Outage, now: number): OutageView {
-  return { state: outage.state, reason: outage.reason, forMs: Math.max(0, now - outage.since),
+  return { state: outage.state, reason: outage.reason, forMs: Math.max(0, now - outage.since), ...(outage.asked && { asked: true as const }),
     ...(outage.state === "unavailable" && outage.nextTryAt !== undefined && { retryAfterMs: Math.max(0, outage.nextTryAt - now) }) };
 }
 

@@ -78,9 +78,10 @@ const timelinePage = 50;
 
 /**
  * Whether "continue" fits into this session now. `changed`: the session is not the member's any more, somebody used it since the
- * failure, or nothing proves that nobody did. `busy` and `unreadable` can pass.
+ * failure, or nothing proves that nobody did. `busy` and `unreadable` can pass. With `keepsHeld`, messages that Paseo holds for the
+ * session are no reason against it, because they go along.
  */
-export async function sessionUse(paseo: Pick<Api, "agents">, scope: Pick<QueueScope, "workspaceId" | "teamId">, outage: Outage): Promise<"free" | "busy" | "changed" | "unreadable"> {
+export async function sessionUse(paseo: Pick<Api, "agents">, scope: Pick<QueueScope, "workspaceId" | "teamId">, outage: Outage, keepsHeld = false): Promise<"free" | "busy" | "changed" | "unreadable"> {
   const { agentId, memberId, provider, reportId } = outage, ref = paseo.agents.ref(agentId);
   try {
     // The queue comes first: a message leaves it before its turn shows.
@@ -90,7 +91,7 @@ export async function sessionUse(paseo: Pick<Api, "agents">, scope: Pick<QueueSc
         agent.workspaceId !== scope.workspaceId || agent.provider !== provider) return "changed";
     if (!queue) return "unreadable";
     if (occupancyState(agent) !== "idle" || queue.items.some(item => !item.held)) return "busy";
-    if (queue.items.length) return "changed";
+    if (queue.items.length && !keepsHeld) return "changed";
     const { entries } = await ref.timeline.refetch({ direction: "tail", limit: timelinePage });
     // The plugin can have missed a turn, for example during a reload. The last turn in the timeline has to be the one that failed.
     for (const { item, turnId } of [...entries].sort((a, b) => b.seqStart - a.seqStart)) {

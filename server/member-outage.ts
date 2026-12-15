@@ -8,6 +8,8 @@ import { canProbe, continueAt, durationParts, isContinue, newWait, OutageSchema,
   usageResetAt, errorFamily, type providerErrorSettings, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
 import type { researchReleaseRpc } from "../shared/research-rpc";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import { checkSwitches, wakeSwitches } from "./backup-auto";
+import { backupStopped } from "./backup-move";
 import { recordGeneratedEvent } from "./generated-events";
 import { activeGenerated, availabilityFiles, availabilityStore, effectiveGenerated, generatedHash } from "./generated-layer";
 import { readFile, realpath } from "./guarded-files";
@@ -221,7 +223,10 @@ async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: P
     arm(scope, paseo, book);
   });
   // The provider's own number is better than the text, but asking can take seconds. The record is there already.
-  if (reason === "usage_limit") void applyUsage(scope, paseo, provider).catch(warn("The usage limit of a Swarm member was not read"));
+  if (reason === "usage_limit") {
+    void applyUsage(scope, paseo, provider).catch(warn("The usage limit of a Swarm member was not read")).then(() => wakeSwitches(scope, paseo));
+  } else wakeSwitches(scope, paseo);
+  await backupStopped(scope, paseo, memberId).catch(warn("The moves of a Swarm member were not read"));
 }
 
 async function recordGoodTurn(scope: QueueScope, paseo: Api, turn: Turn, reportId: string) {
@@ -264,7 +269,7 @@ async function applyUsage(scope: QueueScope, paseo: Api, provider: string) {
   });
 }
 
-const reasonTexts: Record<OutageReason, string> = {
+export const reasonTexts: Record<OutageReason, string> = {
   usage_limit: "the usage limit is reached",
   content_refused: "the provider refused the content",
   overloaded: "the provider is overloaded",
@@ -280,7 +285,7 @@ function listed(names: readonly string[]) {
   return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0]!;
 }
 
-function spoken(ms: number) {
+export function spoken(ms: number) {
   const { hours, minutes } = durationParts(ms);
   return [hours && `${hours} h`, minutes && `${minutes} min`].filter(Boolean).join(" ");
 }
@@ -466,6 +471,7 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
   const fenced = await nativeFence(paseo, scope);
   for (const provider of new Set(before.members.filter(entry => (entry.usageCheckAt ?? Infinity) <= Date.now()).map(entry => entry.provider))) {
     await applyUsage(scope, paseo, provider);
+    wakeSwitches(scope, paseo);
   }
   if (fenced) {
     // The kernel ends the waiting times and sends the test messages.
@@ -476,6 +482,8 @@ export async function checkOutages(scope: QueueScope, paseo: Api) {
   const agents = await allPages(cursor => paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 100, cursor } }));
   // A failure here only delays "continue". The notices go on.
   if (planned <= Date.now()) {
+    // A member that should be on its backup by now gets no "continue" on its primary.
+    await checkSwitches(scope, paseo);
     try {
       while (await continueUnderPaseo(scope, paseo));
       continueFailures.delete(queueKey(scope));
@@ -672,7 +680,7 @@ export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof r
     const book = await exclusive(outboxLock(scope), async () => {
       const current = await openOutages(scope), outage = current.find(memberId);
       if (!outage || kernelReportId(outage) !== kernelReportId(clicked) || outage.probe) return;
-      current.put(memberId, { ...outage, wish: true });
+      current.put(memberId, { ...outage, wish: true, asked: true });
       await current.save();
       return current;
     });
@@ -690,7 +698,7 @@ export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof r
     if (outage?.state !== "unavailable") return { released: fenced };
     // The kernel answered about the report that the user saw. A newer one goes to the kernel as usual.
     if (fenced && (!clicked || kernelReportId(outage) !== kernelReportId(clicked))) return { released: true };
-    book.put(memberId, probing(outage));
+    book.put(memberId, { ...probing(outage), asked: true });
     await book.save();
     arm(scope, paseo, book);
     return { released: true };
@@ -710,6 +718,7 @@ export function resumeOutages(paseo: Api) {
       if (!saved.success) continue;
       arm(saved.data.scope, paseo, saved.data);
       wakeTeamQueue(saved.data.scope, paseo);
+      wakeSwitches(saved.data.scope, paseo);
     }
   })().catch(warn("The saved outages of Swarm members were not read"));
 }

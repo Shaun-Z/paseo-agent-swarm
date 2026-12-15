@@ -1,4 +1,5 @@
 import { teamForWorkspaceTitle } from "./team-workspaces";
+import { wakeSwitches } from "./backup-auto";
 import { activeLaunch, conditionsApplied, onBackup, readResearchRuntime, readResearchRuntimeFile, withActiveLaunches } from "./team-runtime";
 export { readResearchRuntime, readResearchRuntimeFile } from "./team-runtime";
 import { clearStoredCreateDraft } from "./create-draft-store";
@@ -347,8 +348,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
 /** Apply using a context read under the caller's Project write lock. */
 export type AppliedPlacement = { member_id: string; agent_ref: string; provider: string; live: boolean };
 export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof researchContext>>, team: ResearchTeam, bindings: Record<string, string>, paseo: Api, options: { resetId?: string; storageOriginId?: string;
-  /** The user has confirmed this definition. Reset, a restore and a spawn only use it, so they never put conditions into force. */
-  consent?: boolean; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean;
+  /** The user has confirmed this definition, with "all" also its conditions for a switch to a backup. Reset, a restore and a spawn only use it. */
+  consent?: "definition" | "all"; approval?: GeneratedIntent; seedModelGuide?: boolean; archiveStaleSessions?: boolean;
   observePlacement?: (members: AppliedPlacement[]) => void; observeDefinition?: (digest: string, previousDigest?: string) => void;
   /** Prompt text to compile with in place of the files on disk, keyed by definition path. */
   promptOverrides?: ReadonlyMap<string, Buffer>;
@@ -429,8 +430,12 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   let prompts = await compiled(root, team, file, sources, generated);
   const backupState = (member: ResearchTeam["members"][number]) => {
     const state = onBackup(member, previous);
-    const applied = options.consent ? member.backup : previous?.members.find(entry => entry.id === member.id)?.appliedBackup;
-    return { ...(state && { onBackup: state }), ...(applied && { appliedBackup: applied }) };
+    const before = previous?.members.find(entry => entry.id === member.id);
+    const applied = options.consent === "all" ? member.backup : before?.appliedBackup;
+    // Of the saved launch, also while the member works on its backup.
+    const fingerprint = !options.consent ? before?.appliedFingerprint
+      : member.backup && prompts.get(member.id)?.fingerprintFor(spec.members.find(({ id }) => id === member.id)!.launchSnapshot);
+    return { ...(state && { onBackup: state }), ...(applied && { appliedBackup: applied }), ...(fingerprint && { appliedFingerprint: fingerprint }) };
   };
   const staleSessions = new Set<string>();
   if (leadWorkspace) {
@@ -487,7 +492,7 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   const env = await ensureTeamStorage(project.root, team.id);
   const boundEntry = (member: ResearchTeam["members"][number], agent: { id: string; labels: Record<string, string> }): RuntimeMember => {
     // Its backup state comes from the definition being applied: a saved record outlives a backup that this Apply removes.
-    const { onBackup: _saved, appliedBackup: _applied, ...entry } = previous?.members.find(entry => entry.id === member.id && entry.agentId === agent.id) ??
+    const { onBackup: _saved, appliedBackup: _applied, appliedFingerprint: _fingerprint, ...entry } = previous?.members.find(entry => entry.id === member.id && entry.agentId === agent.id) ??
       { id: member.id, agentId: agent.id, fingerprint: agent.labels[CONFIG_LABEL] ?? "" } as RuntimeMember;
     return { ...entry, ...backupState(member) };
   };
@@ -612,6 +617,8 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
     }
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
+  // A member that is out can have got its conditions, or a session that matches the definition, only now.
+  wakeSwitches({ root: await realpath(root), projectId: project.id, workspaceId, teamId: team.id }, paseo);
   if (options.observePlacement) options.observePlacement(directory.members.map(member => ({ member_id: member.id,
     agent_ref: member.agentId, provider: team.members.find(candidate => candidate.id === member.id)!.launchSnapshot.provider, live: true })));
   return { workspaceId, workspace: workspaceLabel(leadWorkspace), orchestratorAgentId: coordinator.agentId, file: join(project.root, file),
@@ -668,7 +675,7 @@ export async function applyResearch({ team: input, bindings, storageOriginId, pr
     }
     const result = await applyResearchUnlocked(context, spec, bindings, paseo, { storageOriginId: origin,
       // The operator confirms the saved file for the kernel. That dialog shows no conditions, so it does not put them into force.
-      consent: !approval, seedModelGuide: true,
+      consent: approval ? "definition" : "all", seedModelGuide: true,
       archiveStaleSessions: true, observePlacement: approval?.observePlacement, observeDefinition: approval?.observeDefinition });
     if (!approval && context.workspace) {
       const scope = { projectId: project.id, workspaceId: context.workspace.id, teamId: spec.id };

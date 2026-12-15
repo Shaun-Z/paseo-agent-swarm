@@ -1,3 +1,4 @@
+import { failureDue } from "../shared/backup-decision";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
@@ -40,6 +41,9 @@ export function BackupControl({ workspaceId, member, name, state, kernel, colors
     : onBackup.reason === "signed_out" || onBackup.reason === "runtime_lost" ? t("backup.primaryCheck", { reason: t(`outage.reason.${onBackup.reason}`) })
     : onBackup.retryAfterMs !== undefined ? t("backup.primaryLater", { reason: t(`outage.reason.${onBackup.reason}`), duration: duration(onBackup.retryAfterMs) })
     : t("backup.primaryUnknown", { reason: t(`outage.reason.${onBackup.reason}`) });
+  const { outage } = state;
+  // Only where the plugin would switch by itself otherwise.
+  const waitsForPrimary = !kernel && !onBackup && !state.conditionsNotApplied && outage?.asked && failureDue({ reason: outage.reason, since: 0 }, member.backup.when, 0) !== undefined;
   return <View testID={`member-backup-${member.id}`} style={{ gap: 4 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
       <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
@@ -47,6 +51,7 @@ export function BackupControl({ workspaceId, member, name, state, kernel, colors
         {onBackup ? <Text style={{ color: colors.statusWarning, fontSize: 12 }}>{t("backup.on", { launch: launchName(member.backup.launch) })}</Text>
           : <Text style={small}>{t("backup.available", { launch: launchName(member.backup.launch) })}</Text>}
         {primary && <Text style={small}>{primary}</Text>}
+        {waitsForPrimary && <Text style={small}>{t("backup.askedPrimary")}</Text>}
         {moving && <Text style={small}>{t("backup.moving")}</Text>}
         {state.conditionsNotApplied && <Text style={{ color: colors.statusWarning, fontSize: 12 }}>{t("backup.notApplied")}</Text>}
         {kernel && <Text style={small}>{t("backup.refusal.kernel")}</Text>}
