@@ -507,6 +507,39 @@ describe("Try again", () => {
     expect(t.continued()).toHaveLength(2);
     expect(await t.view("coder-a")).not.toHaveProperty("refusal");
   });
+  it("continues a member after its first unknown error, once, while it waits for a test message", async () => {
+    const t = await setup({ on: false });
+    await t.fail("coder-a", "Something new");
+    await t.check();
+    expect(await t.view("coder-a")).toMatchObject({ state: "probing", reason: "unknown", canContinue: true });
+    expect(await t.click("coder-a")).toEqual({ released: true });
+    expect(t.got()).toEqual(["coder-a:continue"]);
+    expect(await t.view("coder-a")).toMatchObject({ state: "probing", continues: "sent" });
+    expect(await t.view("coder-a")).not.toHaveProperty("canContinue");
+    expect(await t.click("coder-a")).toEqual({ released: false });
+    expect(t.got()).toEqual(["coder-a:continue"]);
+  });
+  it("offers no continue in that state after refused content, after a use of the session and while a test message is on its way", async () => {
+    const t = await setup({ on: false });
+    t.agent("coder-a").provider = "codex";
+    await t.fail("coder-a", "This content was flagged for possible cybersecurity risk.");
+    await t.fail("coder-b", "Something new");
+    await t.cancel("coder-b");
+    await t.check();
+    for (const member of ["coder-a", "coder-b"]) {
+      expect(await t.view(member)).toMatchObject({ state: "probing" });
+      expect(await t.view(member)).not.toHaveProperty("canContinue");
+      expect(await t.click(member)).toEqual({ released: false });
+    }
+    await t.fail("coder-b", "Something new");
+    t.later(5 * minute); await t.check();
+    expect(await t.view("coder-b")).toMatchObject({ state: "probing", canContinue: true });
+    await t.send("coder-b", "one");
+    expect(t.got()).toEqual(["coder-b:one"]);
+    expect(await t.view("coder-b")).not.toHaveProperty("canContinue");
+    expect(await t.click("coder-b")).toEqual({ released: false });
+    expect(t.continued()).toEqual([]);
+  });
   it("waits for a free slot and then goes without another click", async () => {
     const t = await setup({ on: false });
     await setTeamConcurrency({ workspaceId: "wks", policy: { perProvider: { claude: 1 } } }, t.f.ctx);

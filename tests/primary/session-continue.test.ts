@@ -250,6 +250,20 @@ describe("Try again", () => {
     expect(t.kernel.reports.at(-1)).toEqual({ member: "coder-a", state: "unavailable", wait: 1800 });
     expect((await t.views()).views.get("coder-a")).toMatchObject({ state: "probing", continues: "sent", waiting: 2 });
   });
+  it("continues a member that the kernel already lets test, without a release by the kernel", async () => {
+    const t = await setup({ on: false });
+    await t.fail("coder-a", "Something new");
+    await t.report();
+    t.kernel.rows!.set("coder-a", { state: "probing", reason: "unknown", for_ms: 0, held: 0 });
+    expect((await t.views()).views.get("coder-a")).toMatchObject({ state: "probing", canContinue: true });
+    expect(await t.click("coder-a")).toEqual({ released: true });
+    expect(t.release).not.toHaveBeenCalled();
+    await t.pass();
+    expect(t.to()).toEqual(["coder-a"]);
+    expect((await t.views()).views.get("coder-a")).toMatchObject({ continues: "sent" });
+    await t.pass();
+    expect(t.to()).toEqual(["coder-a"]);
+  });
   it("asks the kernel to let a message through only after a refused content check or a use of the session", async () => {
     const t = await setup();
     const { agentId } = t.bound.get("coder-a")!;

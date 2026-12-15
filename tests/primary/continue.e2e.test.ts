@@ -110,6 +110,24 @@ describe.skipIf(!!skip)(`"continue" under the real kernel${skip ? ` (skipped: ${
     expect(x.got()).toEqual(["continue"]);
   }, 240_000);
 
+  it("is sent by a click to a member that the kernel lets test after its first unknown error", async context => {
+    const x = await switched(false);
+    if (!await x.capable()) return context.skip("this kernel does not know SPEC 14.15");
+    await x.fail("Something new");
+    await until(async () => expect(await x.outage()).toMatchObject({ state: "probing", reason: "unknown", canContinue: true }));
+    await expect(x.click()).resolves.toEqual({ released: true });
+    await until(() => expect(x.got()).toEqual(["continue"]));
+    await until(async () => expect(await x.outage()).toMatchObject({ continues: "sent" }));
+    expect(await x.outage()).not.toHaveProperty("canContinue");
+    await x.send("Held");
+    // The kernel has to hold the message until the turn of "continue" has ended.
+    await new Promise(resolve => setTimeout(resolve, 12_000));
+    expect(x.got()).toEqual(["continue"]);
+    await x.good();
+    await until(() => expect(x.got()).toEqual(["continue", "Held"]));
+    expect(await x.outage()).toBeUndefined();
+  }, 240_000);
+
   it("does not hand the Swarm back during the call, and Paseo's side does not send it again", async context => {
     const x = await switched(false);
     if (!await x.capable()) return context.skip("this kernel does not know SPEC 14.15");

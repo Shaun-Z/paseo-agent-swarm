@@ -292,6 +292,8 @@ export const OutageViewSchema = z.object({
   refusal: z.string().optional(),
   /** The user selected Try again, and no turn has shown the result yet. */
   asked: z.literal(true).optional(),
+  /** Try again can send "continue". So the button helps also while the member only waits for a test message. */
+  canContinue: z.literal(true).optional(),
 });
 export type OutageView = z.infer<typeof OutageViewSchema>;
 export function outageView(outage: Outage, now: number): OutageView {

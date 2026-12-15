@@ -43,7 +43,7 @@ export function MemberOutages({ workspaceId, members, nameOf, unreadable, colors
         {outage.refusal !== undefined && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{t("outage.refused", { error: outage.refusal })}</Text>}
         {outage.lastKnown && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t("outage.lastKnown")}</Text>}
       </View>
-      {outage.state === "unavailable" && !outage.lastKnown && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      {(outage.state === "unavailable" || outage.canContinue) && !outage.lastKnown && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
         <TeamAction label={t("outage.tryAgain")} icon="RotateCw" colors={colors} disabled={again.isPending} onPress={() => again.mutate(id)} />
         <InfoTip label={t("outage.tryAgain")} text={t(outage.reason === "content_refused" ? "outage.tryAgainMessage" : "outage.tryAgainHint")} colors={colors} />
       </View>}

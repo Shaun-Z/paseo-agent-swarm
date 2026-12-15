@@ -127,6 +127,9 @@ export function plannedAt(book: Pick<Outages, "turnOf">, outage: Outage, automat
   return last?.agentId === outage.agentId && last.ids.at(-1) === outage.reportId ? continueAt(outage, automatic) : undefined;
 }
 
+/** Whether Try again can send "continue", as far as the records say. After refused content, the same message would be refused again. */
+const canContinue = (book: Pick<Outages, "turnOf">, outage: Outage) => outage.reason !== "content_refused" && plannedAt(book, { ...outage, wish: true }, false) !== undefined;
+
 /** Sessions that got "continue" a moment ago. Paseo may not show the turn yet. */
 export const justContinued = (book: Pick<Outages, "members">) =>
   book.members.filter(({ probe }) => isContinue(probe) && Math.abs(Date.now() - probe!.at) < PROBE_GAP_MS);
@@ -635,13 +638,13 @@ export async function kernelOutageViews(swarm: SwitchedSwarm | undefined, fromFi
     return { unreadable: undefined, views: new Map([...rows].map(([memberId, { state, reason, for_ms, held, ...rest }]) => {
       const mine = own.get(memberId);
       if (mine?.continues) return [memberId, { ...mine, waiting: held }];
-      return [memberId, { state, reason, forMs: for_ms, waiting: held, ...(mine?.refusal !== undefined && { refusal: mine.refusal }),
+      return [memberId, { state, reason, forMs: for_ms, waiting: held, ...(mine?.refusal !== undefined && { refusal: mine.refusal }), ...(state === "probing" && mine?.canContinue && { canContinue: true as const }),
         ...("retry_after_ms" in rest && rest.retry_after_ms !== undefined && { retryAfterMs: rest.retry_after_ms }) }];
     })) };
   }
   if (swarm && !swarm.holdsMessages) return { unreadable: undefined, views: new Map() };
   const { views, unreadable } = await fromFile();
-  return { unreadable, views: new Map([...views].map(([memberId, view]) => [memberId, { ...view, lastKnown: true }])) };
+  return { unreadable, views: new Map([...views].map(([memberId, { canContinue: _can, ...view }]) => [memberId, { ...view, lastKnown: true }])) };
 }
 
 /** For the dashboard. `sessionOf` gives the member's current session. */
@@ -653,7 +656,7 @@ export async function outageViews(scope: QueueScope, sessionOf: (memberId: strin
     if (session && session !== outage.agentId) return [outage.memberId, outageView(probing(outage, session), now)];
     const view = outageView(outage, now), planned = plannedAt(book, outage, automatic), refusal = outage.refused ? refusals.get(outage.reportId) : undefined;
     return [outage.memberId, planned !== undefined ? { ...view, state: "unavailable", retryAfterMs: Math.max(0, planned - now), continues: "planned" }
-      : { ...view, ...(isContinue(outage.probe) && { continues: "sent" as const }), ...(refusal !== undefined && { refusal }) }];
+      : { ...view, ...(canContinue(book, outage) && { canContinue: true as const }), ...(isContinue(outage.probe) && { continues: "sent" as const }), ...(refusal !== undefined && { refusal }) }];
   }));
   return { views, unreadable: book.unreadable };
 }
@@ -676,8 +679,7 @@ export async function releaseMember({ workspaceId, memberId }: RpcInput<typeof r
   const unconfirmed = (error: unknown) => {
     throw new Error(`The swarm kernel did not confirm this. Try again later. (${error instanceof Error ? error.message : String(error)})`);
   };
-  const continues = clicked && (clicked.state === "unavailable" || plannedAt(seen, clicked, await automaticContinue(scope)) !== undefined) && clicked.reason !== "content_refused" &&
-    plannedAt(seen, { ...clicked, wish: true }, false) !== undefined && ["free", "busy"].includes(await sessionUse(paseo, scope, clicked));
+  const continues = clicked && canContinue(seen, clicked) && ["free", "busy"].includes(await sessionUse(paseo, scope, clicked));
   // A kernel that does not know about outages delivers as before, so there is nothing to continue.
   if (continues && (!swarm || await swarm.outages().catch(unconfirmed))) {
     const book = await exclusive(outboxLock(scope), async () => {

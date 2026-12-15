@@ -38,6 +38,14 @@ it("has no button while the next message is the test, and says what to do after 
   expect(screen.queryByText(en.outage.tryAgain)).toBeNull();
 });
 
+it("has the button while a member waits for a test message and “continue” can go instead", async () => {
+  mockRpc.mockResolvedValue({ released: true });
+  show([member("a", { state: "probing", reason: "unknown", forMs: 0, canContinue: true }), member("b", { state: "probing", reason: "unknown", forMs: 0, canContinue: true, lastKnown: true })]);
+  expect(text()).toContain(en.outage.probing);
+  fireEvent.click(screen.getByText(en.outage.tryAgain));
+  await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.member.release", { workspaceId: "wks", memberId: "a" }));
+});
+
 it("says how many messages wait, and offers no click on a last known state", () => {
   show([member("a", { state: "unavailable", reason: "network", forMs: 0, waiting: 2 }), member("b", { state: "unavailable", reason: "network", forMs: 0, waiting: 0, lastKnown: true })]);
   expect(text()).toContain(translate("outage.waiting", { count: 2 }));
