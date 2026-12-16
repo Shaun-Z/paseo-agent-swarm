@@ -130,13 +130,36 @@ const agentOf = (id: string, title: string, provider: string, model: string, sta
   id, title, provider, model, status, workspaceId: "wks_bench", currentModeId: modes[provider] ?? null, thinkingOptionId: "high", effectiveThinkingOptionId: "high",
   labels: {}, archivedAt: null, requiresAttention: false, attentionReason: null, createdAt: isoAgo(600), updatedAt: isoAgo(4), ...extra,
 });
+/** The sessions of a Project with trees of three levels and every state that a card can show. */
+export const everyAgent = () => {
+  const under = (id: string) => ({ parentAgentId: id });
+  const asks = (attentionReason: string) => ({ requiresAttention: true, attentionReason });
+  return [
+    agentOf("t-lead", "Release Lead", "claude", "claude-opus-5-5", "running", { labels: { "workspace-agents": "orchestrator" } }),
+    agentOf("t-api", "Payment API #4F2A", "codex", "gpt-6.2-sol", "running", { ...under("t-lead"), labels: { role: "Backend" } }),
+    agentOf("t-tests", "Write the tests for expired cards and for refunds of cards that were removed", "opencode", "deepseek/deepseek-flash", "idle", { ...under("t-api"), ...asks("finished"), thinkingOptionId: null, effectiveThinkingOptionId: null }),
+    agentOf("t-form", "Checkout form", "claude", "claude-sonnet-5-5", "idle", { ...under("t-lead"), ...asks("permission"), labels: { role: "Frontend" } }),
+    agentOf("t-logs", "Log survey", "pi", "qwen4-coder", "error", { ...under("t-lead"), ...asks("error") }),
+    agentOf("t-docs", "Guide", "claude", "claude-haiku-5-5", "idle", under("t-lead")),
+    agentOf("t-plan", "Plan the migration", "codex", "gpt-6.2-sol", "idle"),
+    agentOf("t-data", "Copy old cards", "codex", "gpt-6.2-sol", "running", under("t-plan")),
+    agentOf("t-solo", "Explain the build", "claude", "claude-haiku-5-5", "idle"),
+    agentOf("t-stuck", "Update the lock file", "pi", "qwen4-coder", "error"),
+    agentOf("t-old", "Old price import", "opencode", "deepseek/deepseek-flash", "closed"),
+    agentOf("t-gone", "Survey of the gateway", "claude", "claude-haiku-5-5", "closed", { archivedAt: isoAgo(90) }),
+  ] as ReturnType<typeof agents>;
+};
+/** The same agents, with one tree in a second project. */
+export const agentsOfTwoProjects = () => everyAgent().map(agent => agent.id === "t-plan" || agent.id === "t-data" ? { ...agent, workspaceId: "w4" } : agent);
+export const manyAgents = (count: number) => Array.from({ length: count }, (_, index) => agentOf(`many-${index}`, `${people[index % people.length]![1]} ${index + 1}`, people[index % people.length]![3], people[index % people.length]![4], index % 3 ? "idle" : "running",
+  index % 8 ? { parentAgentId: `many-${index % 8 < 5 ? index - index % 8 : index - 4}` } : {})) as ReturnType<typeof agents>;
 export const agents = (count: number) => people.slice(0, count).map(([id, name, , provider, model], index) => agentOf(`agent-${id}`, name, provider, model, statuses[index] === "running" ? "running" : "idle", {
   labels: { "paseo-agent-team.team": "checkout-release", "paseo-agent-team.member": id, ...(id === "lead" && { "workspace-agents": "orchestrator" }) },
   ...(id === "mobile" && { requiresAttention: true, attentionReason: "permission" }) }));
 
 const request: Record<string, string> = { lead: "Prepare the release notes for the new checkout and ask everybody for open points.", backend: "Move the card token out of the request address." };
 /** Only what the plugin's client calls. A missing part fails loudly in the picture's report. */
-export function paseo(options: { agents?: ReturnType<typeof agents>; timeline?: (agentId: string) => unknown[]; workspaces?: Json[] } = {}) {
+export function paseo(options: { agents?: ReturnType<typeof agents>; timeline?: (agentId: string) => unknown[]; workspaces?: Json[]; archiveFails?: boolean } = {}) {
   const off = () => {};
   const list = options.agents ?? [];
   const timeline = (id: string) => {
@@ -147,8 +170,8 @@ export function paseo(options: { agents?: ReturnType<typeof agents>; timeline?: 
   const subscription = { release: async () => {} };
   return {
     agents: {
-      subscribe: () => off, list: async () => ({ entries: list.map(agent => ({ agent })), subscription, pageInfo: { hasMore: false } }),
-      ref: (id: string) => ({ archive: async () => {}, timeline: { refetch: async () => timeline(id), subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }) } }),
+      subscribe: () => off, list: async (query?: { filter?: { includeArchived?: boolean } }) => ({ entries: list.filter(agent => !agent.archivedAt || query?.filter?.includeArchived).map(agent => ({ agent })), subscription, pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({ archive: async () => { if (options.archiveFails) throw new Error("The host did not answer."); }, timeline: { refetch: async () => timeline(id), subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }) } }),
     },
     workspaces: { subscribe: () => off, list: async () => ({ entries: options.workspaces ?? [{ id: "wks_bench", title: "Checkout release", name: "Checkout release", projectId: "proj-shop" }], subscription }) },
     projects: { subscribe: () => off },

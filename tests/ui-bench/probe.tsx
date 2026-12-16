@@ -9,7 +9,7 @@ import { Dialog } from "../../client/kit/Dialog";
 import { Card as KitCard, Disclosure, EmptyState, Notice, Page, Row, Section, SwitchRow } from "../../client/kit/layout";
 import type { MenuEntry } from "../../client/kit/Menu";
 import { KitProvider } from "../../client/kit/theme";
-import type { TeamColors } from "../../client/TeamControls";
+import type { KitColors as TeamColors } from "../../client/kit/theme";
 
 const options = (text: string) => text.split(",").map(label => ({ label, value: label }));
 const models = options(Array.from({ length: 40 }, (_, index) => `claude-model-${index + 1} with a rather long name`).join(","));

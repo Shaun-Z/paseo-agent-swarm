@@ -62,4 +62,7 @@ export const dashboardScenes: Record<string, Scene> = {
   "feed-threads": { surface: "panel:agent-dashboard", data: dashboard(8, {}, { feed: feed(24) }), steps: [...inFeed, { click: "research.feed.modeThreads", starts: true }] },
   "feed-kernel-silent": { surface: "panel:agent-dashboard", data: dashboard(8, { extra: { kernel: { state: "unavailable", confirmedAt: ago(26) } } }, { feed: { ...feed(), kernel: { state: "unavailable", confirmedAt: ago(26) } } }), steps: inFeed },
   "popover": { surface: "popover", data: dashboard(8, outage) },
+  "popover-3": { surface: "popover", data: dashboard(3, { members: { reviewer: { status: "missing", agentId: null } } }) },
+  "popover-20": { surface: "popover", data: dashboard(17, { spawned: 3 }) },
+  "popover-long": { surface: "popover", data: dashboard(4, longNames) },
 };

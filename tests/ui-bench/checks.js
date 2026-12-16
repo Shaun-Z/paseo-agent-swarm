@@ -147,7 +147,7 @@
     if (!visible(element) || element.id === "overlay-root") return false;
     const style = css(element);
     return element.matches("[role=dialog], [role=menu], [role=listbox], [role=tooltip], [aria-modal=true]")
-      || ["absolute", "fixed"].includes(style.position) && Number(style.zIndex) >= 30 && element.textContent.trim() && color(style.backgroundColor)[3] > 0;
+      || element.matches("[data-testid=info-tip]") || ["absolute", "fixed"].includes(style.position) && Number(style.zIndex) >= 30 && element.textContent.trim() && color(style.backgroundColor)[3] > 0;
   });
   const rowHeight = innerWidth < 600 ? 44 : 36;
   for (const menu of menus) for (const row of menu.querySelectorAll("[role=menuitem], [role=menuitemradio]")) if (row.offsetHeight < rowHeight - 0.5) add("menu-row", row, row.getBoundingClientRect(), `${row.offsetHeight} high, ${rowHeight} wanted`);

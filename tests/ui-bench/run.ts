@@ -158,7 +158,7 @@ async function sweep(page: Page, problems: string[]): Promise<Fault[]> {
       await new Promise(done => setTimeout(done, 250 * (attempt + 1)));
       await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: spot.x, y: spot.y });
       await new Promise(done => setTimeout(done, 200));
-      shown = await page.evaluate<number>(`[...document.querySelectorAll("*")].filter(e => getComputedStyle(e).position === "absolute" && Number(getComputedStyle(e).zIndex) >= 30 && e.textContent.trim()).length`);
+      shown = await page.evaluate<number>(`[...document.querySelectorAll("[data-testid=info-tip]")].filter(e => e.textContent.trim()).length`);
     }
     if (shown) opened++; else found.push({ kind: "no-tip", text: spot.label.slice(0, 70), x: spot.x, y: spot.y, width: 0, height: 0, detail: "the pointer is on it and no tip opens" });
     found.push(...(await page.evaluate<Fault[]>(checks)).filter(fault => fault.kind === "layer").map(fault => ({ ...fault, detail: `tip of "${spot.label.slice(0, 60)}": ${fault.detail}` })));

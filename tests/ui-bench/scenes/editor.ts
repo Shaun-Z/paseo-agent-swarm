@@ -48,6 +48,18 @@ const change = { revision: 2, editedBy: "steward", updatedAt: isoAgo(6), summary
     backup: { launch: { provider: "opencode", model: "deepseek/deepseek-flash", modeId: "build" }, when: { failure: { usageLimitOver: "2h" } } } }, { kind: "added", subject: "file", id: "prompts/performance.md" }],
   issues: [], stale: false };
 
+const withSteward = (waiting: object | null, steps: Step[] = []): Scene => edit([...go("steward"), ...steps], { "research.steward.read": { steward: { agentId: "agent-steward", status: waiting ? "idle" : "running", title: "Steward" }, change: waiting } });
+const cited = (value: number, ...sourceIndexes: number[]) => ({ value, basis: "cited", sourceIndexes }), guessed = (value: number) => ({ value, basis: "inferred" });
+const model = (more: Json = {}): Json => ({ modelId: "claude-sonnet-5-5", vendor: "Anthropic", displayName: "Claude Sonnet 5.5", strengths: ["coding", "tool-use"], weaknesses: ["low-latency"], verifiedAt: "2026-11-02",
+  thinkingNotes: "High effort helps with changes over many files.", notes: "Good for most work of a member.", costTier: cited(3, 0), speedTier: guessed(3), contextWindowTokens: cited(200000, 0),
+  sources: [{ title: "Model overview", url: "https://example.com/models", publishedAt: "2026-10-28" }], routes: [{ provider: "claude", model: "claude-sonnet-5-5" }], ...more });
+const newer = model({ verifiedAt: "2026-12-14", speedTier: cited(4, 1), maxOutputTokens: guessed(64000), strengths: ["coding", "tool-use", "code-review"], weaknesses: [], notes: undefined,
+  sources: [...model().sources as object[], { title: "Independent speed test with long prompts", url: "https://example.com/speed" }],
+  routes: [{ provider: "claude", model: "claude-sonnet-5-5" }, { provider: "opencode", model: "anthropic/claude-sonnet-5-5", costTier: cited(4, 0), contextWindowTokens: guessed(128000) }] });
+const conflicts = [{ modelId: "gpt-6.2-sol", rows: [model({ modelId: "gpt-6.2-sol", vendor: "OpenAI", displayName: undefined, notes: undefined, thinkingNotes: undefined }), model({ modelId: "gpt-6.2-sol", vendor: "OpenAI", costTier: guessed(4), contextWindowTokens: guessed(200000), sources: [] })] }];
+const proposal = (more: Json = {}): Json => ({ kind: "model-guide", schemaVersion: 3, id: "11111111-1111-4111-8111-111111111111", createdAt: isoAgo(30), fromMemberId: "lead", fromAgentId: "agent-lead", status: "pending", issues: [], baseline: "a".repeat(64), proposal: { upserts: [], removals: [] }, changes: [{ kind: "added", after: newer }], settingsChange: { before: { staleAfterDays: 90, ignoredRoutes: [] }, after: { staleAfterDays: 30, ignoredRoutes: [{ provider: "pi", model: "qwen3-coder", reason: "Replaced by qwen4-coder" }] } }, ...more });
+const guide = (proposals: object[], more: Json = {}): Scene => edit([{ click: "editor.part", starts: true, phone: true }, { click: "proposals.title", starts: true }], { "research.proposals": { proposals, ...more } });
+
 /** The Security Reviewer with every permission of its own, and one recipient that is no member any more. */
 const custom = (unknown = false) => ({ team: { roles: team(6).roles.map(role => role.id !== "reviewer" ? role : { ...role, grants: [
   { capability: "team.message", scope: ["lead", "backend", ...(unknown ? ["former-tester"] : [])] }, { capability: "swarm.spawn" }, { capability: "paseo.read" },
@@ -143,5 +155,19 @@ export const editorScenes: Record<string, Scene> = {
   "editor-git-source": edit(fetched, git),
   "editor-git-changes": edit([...compared, { click: "research.git.details", starts: true, nth: 1 }], git),
   "steward-none": edit([...go("steward")]),
-  "steward-change": edit([...go("steward"), { click: "steward.showDiff" }], { "research.steward.read": { steward: { agentId: "agent-steward", status: "idle", title: "Steward" }, change } }),
+  "steward-ready": edit([...go("steward"), { click: "role.provider", starts: true }, { label: "Claude", starts: true }]),
+  "steward-running": withSteward(null),
+  "steward-stop": withSteward(change, [{ click: "steward.stop" }]),
+  "steward-change": withSteward(change),
+  "steward-diff": withSteward(change, [{ click: "steward.definition", values: { file: change.file }, starts: true }, { label: "prompts/performance.md", starts: true }]),
+  "steward-stale": withSteward({ ...change, stale: true }),
+  "steward-issues": withSteward({ ...change, issues: ["members.6.roleId: unknown role performance", "prompts/performance.md: the file is empty"] }),
+  "steward-edit": withSteward(change, [{ click: "steward.edit" }]),
+  "steward-discard": withSteward(change, [{ click: "steward.discard" }]),
+  "steward-unreadable": edit([...go("steward")], { "research.steward.read": { steward: null, change: null, changeError: "Could not read .agents/.runtime/paseo-agent-swarm/steward/changes/checkout-release.json" } }),
+  "proposals": guide([proposal()]),
+  "proposals-changed": guide([proposal({ changes: [{ kind: "changed", before: model(), after: newer }] })]),
+  "proposals-states": guide([proposal({ id: "11111111-1111-4111-8111-111111111111", status: "approved" }), proposal({ id: "22222222-1111-4111-8111-111111111111", status: "stale" }), proposal({ id: "33333333-1111-4111-8111-111111111111", status: "needs-resubmission" }), proposal({ id: "44444444-1111-4111-8111-111111111111", status: "rejected" })]),
+  "proposals-conflicts": guide([proposal({ resolvedConflicts: conflicts, changes: [{ kind: "removed", before: model() }] })], { migrationConflicts: conflicts }),
+  "proposals-empty": guide([]),
 };

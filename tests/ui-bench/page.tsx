@@ -78,8 +78,9 @@ export async function start() {
   ];
   const queries = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const colors = hostTheme.colors;
+  // The app's PluginPopoverSurface: as wide as its content (280 to 420) and at most 440 high, without padding. On a phone it is a sheet of the full width.
   const frame = surface === "popover"
-    ? { width: Math.min(340, host.width() - 24), margin: 12, alignSelf: "flex-end", borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface0, overflow: "hidden" }
+    ? { ...(compact ? { width: "100%", maxHeight: "80%" } : { margin: 12, alignSelf: "flex-end", minWidth: 280, maxWidth: 420, maxHeight: 440 }), borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface0, overflow: "hidden" }
     : { flex: 1, minHeight: 0 };
   host.createRoot(host.root).render(
     <QueryClientProvider client={queries}><I18n><SafeArea><Gestures style={{ flex: 1 }}><Actions><Viewport><Toast><Portal><Sheets>
