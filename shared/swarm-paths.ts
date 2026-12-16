@@ -7,6 +7,10 @@ export const DEFINITION_DIRECTORIES = [SWARMS_DIR, ".agents/teams"] as const;
 export const SINGLE_DEFINITIONS = ["swarm", "team"].flatMap(name =>
   ["json", "yaml", "yml"].map(extension => `.agents/${name}.${extension}`));
 
+/** Errors about a definition name its path. Others, such as unreadable Agent Profiles, do not mean that a swarm exists. */
+export const namesDefinition = (errors: readonly string[]) =>
+  errors.some(error => [...DEFINITION_DIRECTORIES, ...SINGLE_DEFINITIONS].some(path => error.includes(path)));
+
 export const SWARM_RUNTIME_ROOT = ".agents/.runtime/paseo-agent-swarm";
 export const LEGACY_RUNTIME_ROOT = ".agents/.runtime/paseo-agent-team";
 export const RUNTIME_ROOTS = [SWARM_RUNTIME_ROOT, LEGACY_RUNTIME_ROOT] as const;

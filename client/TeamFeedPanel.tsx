@@ -10,6 +10,7 @@ import { withAlpha } from "../shared/color";
 import { groupFeedRows } from "../shared/feed-layout";
 import { buildMemberVisuals } from "../shared/member-identity";
 import { researchFeedRpc, type researchReadRpc } from "../shared/research-rpc";
+import { namesDefinition } from "../shared/swarm-paths";
 import { buildTeamFeedView, mergeTeamMessages, type FeedMessage, type FeedThread } from "../shared/team-feed";
 import { inOverviewWindow, isDirectedMessage, OverviewRangeSchema, type OverviewRange, type overviewWindow } from "../shared/team-overview";
 import { USER_PARTICIPANT } from "../shared/team-history";
@@ -486,9 +487,11 @@ export function TeamFeedPanel({
     return { list: context(false), thread: context(true) };
   }, [feed, visuals, memberNames, activeIds, navigation, roomy, overviewFilter, filterWindow, memberFilter, normalizedQuery]);
 
+  const broken = !team && namesDefinition(data.errors);
   if (!team || !feed) return <View style={{ padding: compact ? space.lg : space.xl, gap: space.sm }}>
     {data.errors.map(error => <Notice key={error} tone="danger" text={error} />)}
-    <EmptyState title={t("feedTitle")} text={t("research.feed.noTeam")} action={openConfiguration && <Button kind="primary" label={t("research.setup.createConfiguration")} onPress={openConfiguration} />} />
+    <EmptyState title={t(broken ? "overview.brokenFile" : "feedTitle")} text={t(broken ? "overview.brokenFileHint" : "research.feed.noTeam")}
+      action={openConfiguration && <Button kind="primary" label={broken ? t("research.ui.openConfiguration") : t("research.setup.createConfiguration")} onPress={openConfiguration} />} />
   </View>;
 
   const wide = panelWidth >= 840;

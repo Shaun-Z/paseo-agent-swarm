@@ -35,6 +35,7 @@ const events = [
 const inFeed = [{ click: "feedTitle" }];
 export const dashboardScenes: Record<string, Scene> = {
   "dashboard-none": { surface: "panel:agent-dashboard", data: () => ({ paseo: paseo(), rpc: { "research.read": { ...read(3), file: null, team: null, members: [], identities: {} }, "research.feed": { teamId: null, messages: [] } } }) },
+  "dashboard-broken-file": { surface: "panel:agent-dashboard", data: () => ({ paseo: paseo(), rpc: { "research.read": { ...read(3), file: null, team: null, members: [], identities: {}, errors: [".agents/swarms/checkout-release.yaml: members.2.roleId: unknown role"] }, "research.feed": { teamId: null, messages: [] } } }) },
   "dashboard-3": { surface: "panel:agent-dashboard", data: dashboard(3) },
   "dashboard-8": { surface: "panel:agent-dashboard", data: dashboard(8) },
   "dashboard-20": { surface: "panel:agent-dashboard", data: dashboard(17, { spawned: 3 }) },

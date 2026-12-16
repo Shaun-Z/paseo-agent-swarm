@@ -41,6 +41,7 @@ import {
   subagentsFromTimeline,
   type ProviderSubagent,
 } from "../shared/subagents";
+import { namesDefinition } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { useReducedMotion } from "./useReducedMotion";
 import { useProviderSubagentEvents } from "./useProviderSubagentEvents";
@@ -610,14 +611,15 @@ export function AgentDashboard(props: AgentDashboardProps) {
     <PendingLiveSync workspaceId={props.workspaceId} updates={currentLiveUpdates(query)} />
     <SwarmDashboard {...props} data={query.data} />
   </>;
-  return <KitProvider colors={props.theme.colors} compact={props.layout.compact}><InfoTipHost><NoSwarm query={query} create={props.openConfiguration} /></InfoTipHost></KitProvider>;
+  return <KitProvider colors={props.theme.colors} compact={props.layout.compact}><InfoTipHost><NoSwarm query={query} open={props.openConfiguration} /></InfoTipHost></KitProvider>;
 }
-function NoSwarm({ query, create }: { query: ReturnType<typeof useResearch>; create?(): void }) {
-  const { t } = useTranslation(messages);
+function NoSwarm({ query, open }: { query: ReturnType<typeof useResearch>; open?(): void }) {
+  const { t } = useTranslation(messages), broken = namesDefinition(query.data?.errors ?? []);
   return <Page title={t("research.ui.activity")}>
     {query.isLoading ? <Notice tone="info" text={t("loading")} /> : query.error ? <Notice tone="danger" text={String(query.error)} /> : <>
       {query.data?.errors.map(error => <Notice key={error} tone="danger" text={error} />)}
-      <EmptyState title={t("overview.noSwarm")} text={t("overview.noSwarmHint")} action={create && <Button kind="primary" label={t("research.setup.createConfiguration")} onPress={create} />} />
+      <EmptyState title={t(broken ? "overview.brokenFile" : "overview.noSwarm")} text={t(broken ? "overview.brokenFileHint" : "overview.noSwarmHint")}
+        action={open && <Button kind="primary" label={broken ? t("research.ui.openConfiguration") : t("research.setup.createConfiguration")} onPress={open} />} />
     </>}
   </Page>;
 }
