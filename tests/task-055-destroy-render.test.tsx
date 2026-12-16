@@ -56,7 +56,7 @@ function rpcFixture() {
 }
 
 async function openDelete() {
-  await screen.findByRole("button", { name: /^Open swarm: research/ });
+  await screen.findByRole("button", { name: /^Open swarm settings: research/ });
   fireEvent.click(screen.getByRole("button", { name: "More actions for research" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Delete swarm" }));
   await screen.findByText("Member sessions to archive (3)");

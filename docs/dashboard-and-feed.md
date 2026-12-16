@@ -143,7 +143,7 @@ Structured summaries use one line. Members can cite only structured messages the
 
 ## Agent swarms and All agents
 
-The sidebar's **Agent swarms** screen shows swarm cards with **Reconnect** and a **...** menu (**Open swarm settings**, **Agent dashboard**, **Swarm kernel**, and **Delete swarm**), and lists projects without a swarm (**Create swarm**).
+The sidebar's **Agent swarms** screen shows swarm cards and lists projects without a swarm (**Create swarm**). Selecting a card opens the **Agent dashboard** of its Workspace. A card has a **...** menu (**Open swarm settings**, **Agent dashboard**, **Swarm kernel**, and **Delete swarm**), and **Reconnect** when its Workspace was not found.
 
 **All agents** displays native sessions across projects with:
 

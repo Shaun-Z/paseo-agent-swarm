@@ -14,10 +14,10 @@ import { space, type, useKit } from "./kit/theme";
 export type ProjectEntry = RpcOutput<typeof teamProjectsRpc>[number];
 export type SwarmEntry = ProjectEntry["teams"][number];
 
-/** The card is one button that opens the swarm. Its "..." button lies beside that button, not inside it. */
-export function SwarmCard({ project, team, activity, menu, onOpen, onReconnect, reconnectDisabled, width }: {
+/** The card is one button. Its name starts with `opens`, which says where it leads. Its "..." button lies beside that button, not inside it. */
+export function SwarmCard({ project, team, activity, menu, opens, onOpen, onReconnect, reconnectDisabled, width }: {
   project: ProjectEntry; team: SwarmEntry; activity: { working: number; awaiting: number; idle: number };
-  menu: readonly MenuEntry[]; onOpen(): void; onReconnect(): void; reconnectDisabled: boolean; width: number;
+  menu: readonly MenuEntry[]; opens: string; onOpen(): void; onReconnect(): void; reconnectDisabled: boolean; width: number;
 }) {
   const { t } = useTranslation(messages);
   const { colors } = useKit(), name = team.orchestratorWorkspace;
@@ -42,7 +42,7 @@ export function SwarmCard({ project, team, activity, menu, onOpen, onReconnect, 
   </>;
   const inside = { flexGrow: 1, gap: space.md, padding: space.lg } as const;
   return <Card flush grow>
-    {team.workspaceId ? <Press {...hint(project.root)} accessibilityLabel={`${t("screen.openTeam")}: ${[name, project.name, size, ...states.map(state => state.label)].join(", ")}`} onPress={onOpen}
+    {team.workspaceId ? <Press {...hint(`${opens} · ${project.root}`)} accessibilityLabel={`${opens}: ${[name, project.name, size, ...states.map(state => state.label)].join(", ")}`} onPress={onOpen}
       style={({ hovered, pressed }) => [inside, { backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" }]}>{content}</Press>
       : <View {...hint(project.root)} style={inside}>
         {content}

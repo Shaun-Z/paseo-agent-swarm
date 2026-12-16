@@ -96,7 +96,7 @@ describe("4.1 header, state sentence, New swarm and Segmented", () => {
   it("starts directly with one project and opens a menu with names and middle-shortened paths with several", async () => {
     projects = [project("only", { teams: [swarm("Solo", "w1")], workspaces: [{ id: "w1", title: "Solo" }] })];
     const one = show();
-    await screen.findByRole("button", { name: /^Open swarm: Solo/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Solo/ });
     fireEvent.click(button("New swarm"));
     await waitFor(() => expect(callsOf("research.read")).toEqual([{ projectId: "only" }]));
     expect(button(translate("screen.back"))).toBeDefined();
@@ -104,7 +104,7 @@ describe("4.1 header, state sentence, New swarm and Segmented", () => {
     calls = [];
     projects = twoProjects();
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     fireEvent.click(button("New swarm"));
     const menu = await screen.findByRole("menu", { name: translate("screen.chooseProject") });
     const items = within(menu).getAllByRole("menuitem");
@@ -129,10 +129,10 @@ describe("4.2-4.3 cards: order, content, accessibility, actions, state", () => {
     projects = twoProjects();
     setAgents([{ id: "a", workspaceId: "w1", status: "running" }, { id: "b", workspaceId: "w1", status: "running" }, { id: "c", workspaceId: "w1", status: "idle" }, { id: "d", workspaceId: "w2", status: "running" }, { id: "e", workspaceId: "w3", status: "idle" }]);
     show();
-    const alpha = await screen.findByRole("button", { name: "Open swarm: Alpha, shop, 3 members · 2 roles, Working 2" });
-    const beta = screen.getByRole("button", { name: "Open swarm: Beta, shop, 4 members · 3 roles, Working 1" });
-    const gamma = screen.getByRole("button", { name: "Open swarm: Gamma, api, 2 members · 1 role, Idle 1" });
-    expect(alpha.getAttribute("title")).toBe(twoProjects()[0]!.root);
+    const alpha = await screen.findByRole("button", { name: "Open dashboard: Alpha, shop, 3 members · 2 roles, Working 2" });
+    const beta = screen.getByRole("button", { name: "Open dashboard: Beta, shop, 4 members · 3 roles, Working 1" });
+    const gamma = screen.getByRole("button", { name: "Open dashboard: Gamma, api, 2 members · 1 role, Idle 1" });
+    expect(alpha.getAttribute("title")).toBe(`Open dashboard · ${twoProjects()[0]!.root}`);
     // Order follows projects and their teams.
     const text = document.body.textContent ?? "";
     expect(text.indexOf("Alpha")).toBeLessThan(text.indexOf("Beta"));
@@ -154,13 +154,14 @@ describe("4.2-4.3 cards: order, content, accessibility, actions, state", () => {
     expect(openTeamPanel).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("menu-outside"));
     fireEvent.click(alphaEl);
-    expect(openTeamPanel).toHaveBeenCalledWith("w1");
+    expect(openPanel.mock.calls).toEqual([["agent-dashboard", "w1"]]);
+    expect(openTeamPanel).not.toHaveBeenCalled();
   });
 
   it("offers only existing panels in the menu and Delete last, with no Feed entry", async () => {
     projects = twoProjects();
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     const menu = await openMenu("Alpha");
     const items = within(menu).getAllByRole("menuitem");
     expect(items.map(item => item.textContent)).toEqual(["Open swarm settings", translate("dashboardTitle"), translate("kernelPanel.title"), "Delete swarm"]);
@@ -177,8 +178,8 @@ describe("4.2-4.3 cards: order, content, accessibility, actions, state", () => {
   it("shows the workspace warning badge, old sentence and visible secondary Reconnect on a card without Workspace", async () => {
     projects = [project("api", { workspaces: [{ id: "w2", title: "Beta" }, { id: "w3", title: "Free" }], teams: [swarm("Beta", "w2"), swarm("Lost", null)] })];
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Beta/ });
-    expect(screen.queryByRole("button", { name: /^Open swarm: Lost/ })).toBeNull();
+    await screen.findByRole("button", { name: /^Open dashboard: Beta/ });
+    expect(screen.queryByRole("button", { name: /^Open dashboard: Lost/ })).toBeNull();
     expect(screen.getByText("workspace not found")).toBeDefined();
     expect(screen.queryByText(/^Working|^Idle|^Awaiting/)).toBeNull();
     const reconnect = button("Reconnect: Lost");
@@ -197,7 +198,7 @@ describe("4.2-4.3 cards: order, content, accessibility, actions, state", () => {
     projects = [project("quiet", { workspaces: [{ id: "wq", title: "Quiet" }], teams: [swarm("Quiet", "wq", { members: 2, roles: 1 })] })];
     setAgents([]);
     show();
-    const card = await screen.findByRole("button", { name: "Open swarm: Quiet, quiet, 2 members · 1 role" });
+    const card = await screen.findByRole("button", { name: "Open dashboard: Quiet, quiet, 2 members · 1 role" });
     expect(within(card).queryByText(/^(Awaiting|Working|Idle)\b/)).toBeNull();
     expect(card.textContent).not.toMatch(/Awaiting|Working|Idle/);
   });
@@ -210,9 +211,9 @@ describe("4.2-4.3 cards: order, content, accessibility, actions, state", () => {
       { id: "old", workspaceId: "w1", status: "running", archivedAt: "2026-01-01" },
     ]);
     show();
-    await screen.findByRole("button", { name: "Open swarm: Alpha, shop, 3 members · 2 roles, Working 2" });
-    expect(screen.getByRole("button", { name: "Open swarm: Beta, shop, 4 members · 3 roles, Awaiting 1" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Open swarm: Gamma, api, 2 members · 1 role, Idle 1" })).toBeDefined();
+    await screen.findByRole("button", { name: "Open dashboard: Alpha, shop, 3 members · 2 roles, Working 2" });
+    expect(screen.getByRole("button", { name: "Open dashboard: Beta, shop, 4 members · 3 roles, Awaiting 1" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Open dashboard: Gamma, api, 2 members · 1 role, Idle 1" })).toBeDefined();
     expect(calls.filter(([name]) => name === "research.read")).toHaveLength(0);
     expect(new Set(calls.map(([name]) => name))).toEqual(new Set(["team.projects", "research.create-draft.list"]));
     expect(screen.queryByText(/Outage|needs you/i)).toBeNull();
@@ -294,7 +295,7 @@ describe("4.6-4.8 notices, drafts, discard and projects without a swarm", () => 
     });
     drafts = { drafts: [], staleDrafts: [], warnings: [{ projectId: "shop", path: "/drafts/record.json", message: "Unexpected end" }] };
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     const text = document.body.textContent ?? "";
     const cardPos = text.indexOf("Goal of Alpha");
     for (const part of ["bad.yaml: unknown role", "/run/binding.json", "/drafts/record.json", "Unexpected end", "shop", "api"]) {
@@ -320,7 +321,7 @@ describe("4.6-4.8 notices, drafts, discard and projects without a swarm", () => 
     };
     answers["research.create-draft.discard"] = { ok: true };
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     const text = document.body.textContent ?? "";
     expect(text.indexOf(translate("createDraft.title"))).toBeLessThan(text.indexOf("Goal of Alpha"));
     const resume = button(translate("createDraft.resume"));
@@ -348,7 +349,7 @@ describe("4.6-4.8 notices, drafts, discard and projects without a swarm", () => 
   it("folds projects without a swarm from six on, keeps the project path selectable, and opens Create swarm for that project", async () => {
     projects = [project("shop", { workspaces: [{ id: "w1", title: "Alpha" }], teams: [swarm("Alpha", "w1")] }), ...Array.from({ length: 6 }, (_, i) => project(`empty-${i}`, { root: `/home/dev/projects/empty-${i}`, name: `Empty ${i}` }))];
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     expect(screen.getAllByRole("button", { name: /^Create swarm/ })).toHaveLength(5);
     fireEvent.click(button(translate("screen.showAll", { count: 6 })));
     expect(screen.getAllByRole("button", { name: /^Create swarm/ })).toHaveLength(6);
@@ -373,7 +374,7 @@ describe("4.5 delete dialog: content order, defaults, RPC and disabled rules", (
     answers["team.delete-preview"] = preview;
     answers["team.delete"] = { files: [".agents/swarms/Alpha.yaml"], archived: 3, failures: [], fileFailures: [], deletedPaths: [], keptRecordPaths: [], workspaceResults: [] };
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     fireEvent.click(within(await openMenu("Alpha")).getByRole("menuitem", { name: "Delete swarm" }));
     const dialog = await screen.findByRole("dialog", { name: translate("screen.deleteTitle", { name: "Alpha" }) });
     await waitFor(() => expect(callsOf("team.delete-preview")).toEqual([{ projectId: "shop", file: ".agents/swarms/Alpha.yaml" }]));
@@ -426,7 +427,7 @@ describe("4.5 delete dialog: content order, defaults, RPC and disabled rules", (
     answers["team.delete-preview"] = { ...preview, workspaces: [] };
     answers["team.delete"] = { files: [], archived: 0, failures: [], fileFailures: [], deletedPaths: [], keptRecordPaths: [], workspaceResults: [] };
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Same, Project one/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Same, Project one/ });
     const menus = screen.getAllByRole("button", { name: "More actions for Same" });
     expect(menus).toHaveLength(2);
     fireEvent.click(menus[1]!);
@@ -467,7 +468,7 @@ describe("4.5 delete dialog: content order, defaults, RPC and disabled rules", (
     const pending = new Promise(resolve => { resolvePreview = resolve; });
     answers["team.delete-preview"] = pending;
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     fireEvent.click(within(await openMenu("Alpha")).getByRole("menuitem", { name: "Delete swarm" }));
     const dialog = await screen.findByRole("dialog");
     const final = within(dialog).getByRole("button", { name: "Delete Alpha" });
@@ -492,7 +493,7 @@ describe("4.5 delete dialog: content order, defaults, RPC and disabled rules", (
     let resolveDelete: (value: unknown) => void = () => {};
     answers["team.delete"] = new Promise(resolve => { resolveDelete = resolve; });
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     fireEvent.click(within(await openMenu("Alpha")).getByRole("menuitem", { name: "Delete swarm" }));
     const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(within(dialog).getByRole("button", { name: "Delete Alpha" }).getAttribute("aria-disabled")).not.toBe("true"));
@@ -520,7 +521,7 @@ describe("4.5 reconnect dialog: requests, defaults and disabled rules", () => {
     answers["team.reconnect"] = { ok: true, errors: [] };
     answers["team.restore"] = { workspaceId: "w9", workspace: "New", orchestratorAgentId: "a", file: ".agents/swarms/Lost.yaml" };
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Beta/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Beta/ });
     fireEvent.click(button("Reconnect: Lost"));
     let dialog = await screen.findByRole("dialog", { name: translate("screen.reconnectTitle", { name: "Lost" }) });
     expect(within(dialog).queryByRole("button", { name: "Beta" })).toBeNull();
@@ -549,7 +550,7 @@ describe("4.5 reconnect dialog: requests, defaults and disabled rules", () => {
     let resolveReconnect: (value: unknown) => void = () => {};
     answers["team.reconnect"] = new Promise(resolve => { resolveReconnect = resolve; });
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Beta/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Beta/ });
     fireEvent.click(button("Reconnect: Lost"));
     let dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Free" }));
@@ -585,7 +586,7 @@ describe("4.10 All agents keeps its filter counts and controls, with the new sty
     projects = twoProjects();
     setAgents([{ id: "a", workspaceId: "w1", status: "running" }, { id: "b", workspaceId: "w1", status: "running" }, { id: "c", workspaceId: "w2", status: "idle" }]);
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     fireEvent.click(screen.getByRole("tab", { name: /^All agents/ }));
     await waitFor(() => expect(screen.getAllByRole("tab").map(el => el.textContent)).toEqual(["Swarms", "All agents 3", "All 3", "Working 2", "Awaiting 0", "Idle 1"]));
     expect(screen.getByText("shop")).toBeDefined();
@@ -606,7 +607,7 @@ describe("4.10 All agents keeps its filter counts and controls, with the new sty
     projects = twoProjects();
     setAgents([{ id: "a", workspaceId: "w1", status: "running" }]);
     show();
-    await screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+    await screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
     fireEvent.click(screen.getByRole("tab", { name: /^All agents/ }));
     await screen.findByText("shop");
     expect(primaryCount()).toBe(1); // header New swarm remains the only primary

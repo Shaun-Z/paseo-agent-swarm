@@ -72,14 +72,14 @@ describe("TASK-068 Agent swarm user-facing rename & stable identifiers", () => {
   });
 
   it("uses Swarm wording across widened 4-locale UI labels and tool metadata/prompts", () => {
-    expect([en.feedTitle, en.research.teamId, en.screen.newTeam, en.screen.openTeam, en.screen.deleteYes])
-      .toEqual(["Swarm feed", "Swarm ID", "New swarm", "Open swarm", "Delete swarm"]);
-    expect([ko.feedTitle, ko.research.teamId, ko.screen.newTeam, ko.screen.openTeam, ko.screen.deleteYes])
-      .toEqual(["스웜 피드", "스웜 ID", "새 스웜", "스웜 열기", "스웜 삭제"]);
-    expect([ja.feedTitle, ja.research.teamId, ja.screen.newTeam, ja.screen.openTeam, ja.screen.deleteYes])
-      .toEqual(["スウォームフィード", "スウォーム ID", "新しいスウォーム", "スウォームを開く", "スウォームを削除"]);
-    expect([zh.feedTitle, zh.research.teamId, zh.screen.newTeam, zh.screen.openTeam, zh.screen.deleteYes])
-      .toEqual(["蜂群消息流", "蜂群 ID", "新建蜂群", "打开蜂群", "删除蜂群"]);
+    expect([en.feedTitle, en.research.teamId, en.screen.newTeam, en.screen.deleteYes])
+      .toEqual(["Swarm feed", "Swarm ID", "New swarm", "Delete swarm"]);
+    expect([ko.feedTitle, ko.research.teamId, ko.screen.newTeam, ko.screen.deleteYes])
+      .toEqual(["스웜 피드", "스웜 ID", "새 스웜", "스웜 삭제"]);
+    expect([ja.feedTitle, ja.research.teamId, ja.screen.newTeam, ja.screen.deleteYes])
+      .toEqual(["スウォームフィード", "スウォーム ID", "新しいスウォーム", "スウォームを削除"]);
+    expect([zh.feedTitle, zh.research.teamId, zh.screen.newTeam, zh.screen.deleteYes])
+      .toEqual(["蜂群消息流", "蜂群 ID", "新建蜂群", "删除蜂群"]);
 
     const team = ResearchTeamSchema.parse({
       version: 2,

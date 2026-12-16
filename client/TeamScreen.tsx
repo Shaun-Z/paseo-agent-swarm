@@ -239,7 +239,7 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel, openPanel
       {swarmRows.map((row, index) => <View key={index} style={{ flexDirection: "row", gap: space.md }}>
         {Array.from({ length: columns }, (_, column) => row[column]).map((swarm, column) => <View key={column} style={{ flex: 1, minWidth: 0 }}>
           {swarm && <SwarmCard {...swarm} width={(listWidth - (columns - 1) * space.md) / columns} activity={activityCounts(allAgents.filter(agent => agent.workspaceId === swarm.team.workspaceId))} menu={menuOf(swarm.project, swarm.team)}
-            onOpen={() => openTeamPanel?.(swarm.team.workspaceId!)} reconnectDisabled={reconnectBusy} onReconnect={() => { restored.reset(); setReconnecting({ projectId: swarm.project.id, file: swarm.team.file }); }} />}
+            opens={t(openPanel ? "research.ui.openDashboard" : "screen.openSettings")} onOpen={() => { const id = swarm.team.workspaceId!; if (openPanel) openPanel("agent-dashboard", id); else openTeamPanel?.(id); }} reconnectDisabled={reconnectBusy} onReconnect={() => { restored.reset(); setReconnecting({ projectId: swarm.project.id, file: swarm.team.file }); }} />}
         </View>)}
       </View>)}
     </View>}

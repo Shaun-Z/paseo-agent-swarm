@@ -1255,7 +1255,6 @@ export const en = {
   screen: {
     title: "Agent swarms",
     newTeam: "New swarm",
-    openTeam: "Open swarm",
     noTeams: "No swarms yet",
     emptyProjects: "Projects without a swarm",
     tabTeams: "Swarms",
@@ -2592,7 +2591,6 @@ export const ko: Shape<typeof en> = {
   screen: {
     title: "에이전트 스웜",
     newTeam: "새 스웜",
-    openTeam: "스웜 열기",
     noTeams: "아직 스웜이 없습니다",
     emptyProjects: "스웜이 없는 프로젝트",
     tabTeams: "스웜",
@@ -3926,7 +3924,6 @@ export const ja: Shape<typeof en> = {
   screen: {
     title: "エージェントスウォーム",
     newTeam: "新しいスウォーム",
-    openTeam: "スウォームを開く",
     noTeams: "まだスウォームがありません",
     emptyProjects: "スウォームのないプロジェクト",
     tabTeams: "スウォーム",
@@ -5260,7 +5257,6 @@ export const zh: Shape<typeof en> = {
   screen: {
     title: "智能体蜂群",
     newTeam: "新建蜂群",
-    openTeam: "打开蜂群",
     noTeams: "还没有蜂群",
     emptyProjects: "没有蜂群的项目",
     tabTeams: "蜂群",

@@ -40,25 +40,33 @@ beforeEach(() => {
   });
 });
 const openTeamPanel = vi.fn<(id: string) => void>(), openPanel = vi.fn<(panel: string, id: string) => void>(), openWorkspace = vi.fn<(target: object) => void>();
-const show = () => {
+const show = (more: object = {}) => {
   for (const mock of [openTeamPanel, openPanel, openWorkspace]) mock.mockReset();
-  return renderClient(<TeamScreen theme={{ colors }} host={{ id: "host", label: "Host" }} layout={{ compact: false, platform: "web" }} params={{}} navigation={{ openWorkspace, openAgent: () => {} } as never} openTeamPanel={openTeamPanel} openPanel={openPanel} />);
+  return renderClient(<TeamScreen theme={{ colors }} host={{ id: "host", label: "Host" }} layout={{ compact: false, platform: "web" }} params={{}} navigation={{ openWorkspace, openAgent: () => {} } as never} openTeamPanel={openTeamPanel} openPanel={openPanel} {...more} />);
 };
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
-const loaded = () => screen.findByRole("button", { name: /^Open swarm: Alpha/ });
+const loaded = () => screen.findByRole("button", { name: /^Open dashboard: Alpha/ });
 const openMenu = async (name: string) => { fireEvent.click(button(`More actions for ${name}`)); return screen.findByRole("menu", { name: `More actions for ${name}` }); };
 const sent = (name: string) => calls.filter(call => call[0] === name).map(call => call[1]);
 
 describe("Agent swarms: cards", () => {
-  it("opens the swarm from the card and says swarm, project and state", async () => {
+  it("opens the dashboard from the card and says swarm, project and state", async () => {
     show();
     const card = await loaded();
-    await waitFor(() => expect(button("Open swarm: Alpha, shop, 3 members · 2 roles, Working 2")).toBeDefined());
-    expect((card as unknown as { getAttribute(name: string): string }).getAttribute("title")).toBe("/home/dev/projects/some/deep/folder/of/this/host/shop");
+    await waitFor(() => expect(button("Open dashboard: Alpha, shop, 3 members · 2 roles, Working 2")).toBeDefined());
+    expect((card as unknown as { getAttribute(name: string): string }).getAttribute("title")).toBe("Open dashboard · /home/dev/projects/some/deep/folder/of/this/host/shop");
     expect(within(card).queryByRole("button")).toBeNull();
     fireEvent.click(card);
-    expect(openTeamPanel.mock.calls).toEqual([["w1"]]);
+    expect(openPanel.mock.calls).toEqual([["agent-dashboard", "w1"]]);
+    expect(openTeamPanel).not.toHaveBeenCalled();
     expect(screen.getByText("3 swarms in 2 projects")).toBeDefined();
+  });
+  it("opens the settings from the card, and says so, where panels cannot be opened", async () => {
+    show({ openPanel: undefined });
+    const card = await screen.findByRole("button", { name: /^Open swarm settings: Alpha/ });
+    expect((card as unknown as { getAttribute(name: string): string }).getAttribute("title")).toMatch(/^Open swarm settings · /);
+    fireEvent.click(card);
+    expect(openTeamPanel.mock.calls).toEqual([["w1"]]);
   });
   it("offers the panels of the Workspace in the menu, and Delete last", async () => {
     show();
@@ -76,7 +84,7 @@ describe("Agent swarms: cards", () => {
     answers["team.reconnect"] = { ok: true, errors: [] };
     show();
     await loaded();
-    expect(screen.queryByRole("button", { name: /^Open swarm: Lost/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Open dashboard: Lost/ })).toBeNull();
     expect(within(await openMenu("Lost")).getAllByRole("menuitem").map(textOf)).toEqual(["Delete swarm"]);
     fireEvent.click(screen.getByTestId("menu-outside"));
     fireEvent.click(button("Reconnect: Lost"));
