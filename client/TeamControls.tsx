@@ -37,15 +37,3 @@ export function TeamAction({ label, icon, onPress, colors: c, disabled, primary,
       style={{ top: 40, ...(tooltipAlign === "start" ? { left: 0 } : { right: 0 }), minWidth: 90, maxWidth: 250 }} />}
   </View>;
 }
-
-export function TeamFileRow({ name, directory, selected, checkbox, onPress, colors: c, disabled }: {
-  name: string; directory?: boolean; selected?: boolean; checkbox?: boolean; onPress(): void; colors: TeamColors; disabled?: boolean;
-}) {
-  const [hovered, setHovered] = useState(false);
-  return <Pressable accessibilityRole={checkbox && !directory ? "checkbox" : "button"} accessibilityLabel={name} accessibilityState={checkbox && !directory ? { checked: !!selected } : { selected: !!selected }} disabled={disabled} onPress={onPress} onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 38, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 7, backgroundColor: selected || hovered || pressed ? c.surface2 : "transparent", opacity: disabled ? 0.45 : 1 })}>
-    <Icon name={directory ? "Folder" : "FileText"} size={16} color={directory || selected ? c.accent : c.foregroundMuted} />
-    <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13 }}>{name}</Text>
-    {(directory || selected) && <Icon name={directory ? "ChevronRight" : "Check"} size={14} color={selected ? c.accent : c.foregroundMuted} />}
-  </Pressable>;
-}

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockRpc, renderClient, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { KernelStopNotice } from "../client/KernelStopNotice";
 import { SpawnControls } from "../client/SpawnControls";
 import type { KernelStop } from "../shared/research-rpc";
@@ -44,9 +45,12 @@ describe("the answer of a stop that involves the kernel", () => {
 
   it("appears below Stop All", async () => {
     mockRpc.mockResolvedValue({ terminated: [], failed: [], kernel: { state: "after_handback", sessions: [{ memberId: "helper", agentId: "agent-1" }] } });
-    renderClient(<SpawnControls preferences={{ workspaceId: "wks", dismissedHints: [] }} saved={SpawnPolicySchema.parse({})}
-      hasMembers roles={[]} colors={colors} onOpenAgent={() => {}} />);
+    renderEditor(<SpawnControls preferences={{ workspaceId: "wks", dismissedHints: [] }} saved={SpawnPolicySchema.parse({})}
+      hasMembers roles={[]} onOpenAgent={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: translate("spawn.stopAll") }));
+    // It asks first. The question has a button with the same words.
+    expect(mockRpc).not.toHaveBeenCalled();
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: translate("spawn.stopAll") }));
     await waitFor(() => expect(screen.getByText(translate("kernelStop.afterHandback"))).toBeDefined());
     expect(screen.getByText("helper")).toBeDefined();
   });

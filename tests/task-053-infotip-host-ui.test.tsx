@@ -6,6 +6,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { describe, expect, it, vi } from "vitest";
 // Register plugin/client mocks before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { InfoTip } from "../client/InfoTip";
 import { InfoTipHost, useDismissInfoTipOnScroll } from "../client/InfoTipHost";
 import { SpawnControls } from "../client/SpawnControls";
@@ -314,26 +315,20 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     panel.unmount();
 
     // Real TeamConfigTransfer modal mounts an InfoTipHost inside its Modal content.
-    renderClient(
+    renderEditor(
       <TeamConfigTransfer
         action="load"
         onClose={() => {}}
         target={{ workspaceId: "wks" }}
         hasFile={true}
         fileName="team.yaml"
-        theme={{ colors } as never}
         onLoaded={async () => {}}
         onBusyChange={() => {}}
       />,
     );
     const dialog = domOf(await screen.findByRole("dialog"));
-    const transferBtn = screen.getByRole("button", { name: translate("info.more", { label: translate("research.transfer.sourcePath") }) });
-    fireEvent.click(transferBtn);
-    await waitFor(() => {
-      const hintText = screen.getByText(/\.json, \.yaml, \.yml\./);
-      expect(dialog.contains?.(hintText)).toBe(true);
-      expect(domOf(transferBtn).parentElement!.contains?.(hintText)).toBe(false);
-    });
+    // What a path can be is text in the dialog now, without a tip.
+    expect(dialog.contains?.(screen.getByText(/\.json, \.yaml, \.yml\./))).toBe(true);
   });
 
   it("hosts TeamAction icon-only tooltips as final host child, shares single bubble with InfoTip, closes on press, and falls back inline", async () => {
@@ -404,7 +399,7 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     const roles = [{ id: "coder", name: "Coder", promptFiles: ["prompts/coder.md"] }] as ResearchTeam["roles"];
     const onAllowSpawn = vi.fn();
 
-    renderClient(
+    renderEditor(
       <InfoTipHost>
         <SpawnControls
           preferences={{ workspaceId: "wks", dismissedHints: [] }}
@@ -412,7 +407,6 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
           hasMembers={false}
           roles={roles}
           onAllowSpawn={onAllowSpawn}
-          colors={colors}
         />
       </InfoTipHost>,
     );

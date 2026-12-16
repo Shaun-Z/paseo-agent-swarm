@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { AutomaticContinue } from "../client/AutomaticContinue";
 import { ShowNeedsYou } from "./helpers/dashboard";
 import { useTeamFeedMessages } from "../client/TeamFeedPanel";
@@ -11,7 +12,6 @@ import { memberStatusLabel, memberStatusTone } from "../shared/member-status";
 import { OUTAGE_REASONS } from "../shared/member-outage";
 import { teamFixture } from "./fixtures/research";
 
-const colors = { statusWarning: "#a60", statusDanger: "#c00", foregroundMuted: "#888", foreground: "#000", border: "#ccc", accent: "#00c" } as never;
 const member = (id: string, outage?: object) => ({ id, agentId: `${id}-agent`, status: "idle", pending: false, error: null, sessionSettings: null, settingsChanged: false, outage }) as never;
 const show = (states: never[]) => renderClient(<ShowNeedsYou states={states} />);
 const text = () => (screen.getByTestId("needs-you") as unknown as { textContent: string }).textContent;
@@ -91,7 +91,7 @@ it("says when the plugin sends continue, that it did, and what Paseo answered to
 
 it("turns the automatic continue on at once and names its cost", async () => {
   mockRpc.mockResolvedValue({ on: true });
-  renderClient(<AutomaticContinue workspaceId="wks" saved={false} colors={colors} />);
+  renderEditor(<AutomaticContinue workspaceId="wks" saved={false} />);
   for (const line of [en.automaticContinue.cost, en.automaticContinue.host, en.automaticContinue.usageMonitor]) expect(screen.getByText(line)).toBeTruthy();
   fireEvent.click(screen.getByLabelText(en.automaticContinue.switch));
   await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("research.continue.set", { workspaceId: "wks", on: true }));

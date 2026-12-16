@@ -71,28 +71,25 @@ describe("TASK-051 InfoTip help and inline warning visibility", () => {
   });
 
   it("moves RolePermissions descriptive copy to InfoTip while keeping unknown recipients and noWorkspaceGrants inline", () => {
-    renderClient(
+    renderEditor(
       <RolePermissions
         grants={[{ capability: "team.message", scope: ["ghost"] }, { capability: "swarm.spawn" }]}
         isOrchestratorRole={true}
         sharedRoleMembers={[]}
         memberIds={["lead"]}
-        colors={colors}
         onChange={() => {}}
       />,
     );
 
-    expect(screen.queryByText(translate("permissions.customHelp"))).toBeNull();
+    // What Default and Custom mean, and what an empty scope means, is text (spec 9.3).
+    expect(screen.getByText(translate("permissions.customHelp"))).toBeDefined();
     expect(screen.queryByText(translate("permissions.workspaceHelp"))).toBeNull();
     expect(screen.queryByText(translate("permissions.capabilities.swarmSpawn.help"))).toBeNull();
 
     // Inline warnings stay immediately visible without opening InfoTips.
     expect(screen.getByText(translate("permissions.noWorkspaceGrants"))).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") }) }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") })}, `) }));
     expect(screen.getByText(translate("permissions.unknownRecipient"))).toBeDefined();
-    expect(screen.queryByText(translate("permissions.emptyScope"))).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.allMembers") }) }));
     expect(screen.getByText(translate("permissions.emptyScope"))).toBeDefined();
   });
 

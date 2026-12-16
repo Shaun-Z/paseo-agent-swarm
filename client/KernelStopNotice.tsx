@@ -2,6 +2,7 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { Pressable, Text, View } from "react-native";
 import { messages } from "./i18n";
 import type { KernelStop } from "../shared/research-rpc";
+import { space, type } from "./kit/theme";
 
 const texts = {
   stopped: "kernelStop.stopped", unknown: "kernelStop.unknown", unavailable: "kernelStop.unavailable",
@@ -19,18 +20,18 @@ export function KernelStopNotice({ stop, colors, onOpenAgent }: {
   const { t } = useTranslation(messages);
   if (!stop) return null;
   const { state, sessions, sessionsEnd, unsaved, unlisted } = stop;
-  return <View style={{ gap: 4 }}>
-    <Text accessibilityRole="alert" style={{ color: settled.has(state) ? colors.foreground : colors.statusWarning }}>{[t(texts[state]),
+  return <View style={{ gap: space.xs }}>
+    <Text accessibilityRole="alert" style={{ ...type.body, color: settled.has(state) ? colors.foreground : colors.statusWarning }}>{[t(texts[state]),
       ...(sessionsEnd ? [t(endTexts[sessionsEnd])] : []), ...(unsaved ? [t("kernelStop.unsaved")] : [])].join(" ")}</Text>
-    {unlisted && <Text style={{ color: colors.statusWarning }}>{t("kernelStop.unlisted")}</Text>}
-    {sessions.length > 0 && <Text style={{ color: colors.foregroundMuted }}>{t("kernelStop.sessions")}</Text>}
+    {unlisted && <Text style={{ ...type.body, color: colors.statusWarning }}>{t("kernelStop.unlisted")}</Text>}
+    {sessions.length > 0 && <Text style={{ ...type.body, color: colors.foregroundMuted }}>{t("kernelStop.sessions")}</Text>}
     {sessions.map(({ memberId, agentId }, index) => {
       const name = memberId ?? agentId ?? t("kernelStop.unnamed");
       return agentId && onOpenAgent
-        ? <Pressable key={agentId} accessibilityRole="link" accessibilityLabel={t("kernelStop.open", { member: name })} onPress={() => onOpenAgent(agentId)}>
-          <Text style={{ color: colors.accent }}>{name}</Text>
+        ? <Pressable key={agentId} accessibilityRole="link" accessibilityLabel={t("kernelStop.open", { member: name })} onPress={() => onOpenAgent(agentId)} hitSlop={space.md} style={{ minHeight: 24, justifyContent: "center" }}>
+          <Text style={{ ...type.body, color: colors.accent }}>{name}</Text>
         </Pressable>
-        : <Text key={agentId ?? index} style={{ color: colors.foreground }}>{name}</Text>;
+        : <Text key={agentId ?? index} style={{ ...type.body, color: colors.foreground }}>{name}</Text>;
     })}
   </View>;
 }

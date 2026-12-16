@@ -206,8 +206,8 @@ describe("TASK-049 Role permissions: defaults, scopes, validation, and YAML roun
   it("enforces React Native primitives/theme colors without hex literals, docs accuracy, and 4-locale balance", () => {
     const rolePermSrc = readFileSync(resolve(__dirname, "../client/RolePermissions.tsx"), "utf8");
     expect(rolePermSrc).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(rolePermSrc).toContain('accessibilityRole="checkbox"');
-    expect(rolePermSrc).toContain('accessibilityRole="radio"');
+    // Their roles come from the shared components: a switch per permission, two tabs for the mode, check boxes for the scope.
+    for (const part of ["<SwitchRow", "<Segmented", "<CheckRow"]) expect(rolePermSrc).toContain(part);
     expect(rolePermSrc).not.toMatch(/from\s+["']react-dom["']|<div\b|<input\b|<button\b/);
 
     for (const locale of Object.entries({ ko, ja, zh })) {

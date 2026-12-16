@@ -366,7 +366,7 @@ describe("UI-S3a 8.4 Basics, start choice and drafter", () => {
     expect(attr(button("createFlow.next"), "aria-disabled")).not.toBe("true");
     // Launch rows are in the Basics section and the common prompts card comes after them.
     expect(valueRow("role.provider")).toBeDefined();
-    const common = screen.getByLabelText(translate("research.commonPrompts"));
+    const common = screen.getByRole("button", { name: `${translate("editor.typePath")}: ${translate("editor.commonPromptFiles")}` });
     expect(valueRow("role.provider").compareDocumentPosition(common) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 

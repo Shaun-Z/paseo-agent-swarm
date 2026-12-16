@@ -1,20 +1,23 @@
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
-import { Pressable, Switch, Text, TextInput, View } from "react-native";
+import { Text, View } from "react-native";
 import { researchSpawnPolicyRpc, researchStopGeneratedRpc } from "../shared/research-rpc";
 import { generatedLimit } from "../shared/generated-profiles";
 import { SpawnPolicySchema, SpawnProviderSchema, SpawnRateSchema, type SpawnPolicy, type SpawnRateStatus } from "../shared/spawn-policy";
 import { rolesWithSpawnGrant } from "../shared/swarm-grants";
 import type { ResearchTeam } from "../shared/research-team";
+import { canonical } from "../shared/research-team";
+import { LimitActions } from "./editor/LimitActions";
+import { GuidanceTip, guidanceText, type HintPreferences } from "./GuidanceTip";
 import { messages } from "./i18n";
-import { invalidateTeamQueries } from "./team-cache";
-import { TeamAction } from "./TeamControls";
 import { KernelStopNotice } from "./KernelStopNotice";
-import { GuidanceTip, type HintPreferences } from "./GuidanceTip";
-
-type Colors = PluginWorkspacePanelProps["theme"]["colors"];
+import { Button } from "./kit/controls";
+import { Dialog } from "./kit/Dialog";
+import { Card, Notice, Section, SwitchRow } from "./kit/layout";
+import { CardText, FieldRow } from "./kit/rows";
+import { space, type, useKit } from "./kit/theme";
+import { invalidateTeamQueries } from "./team-cache";
 const rateFields = { windowMinutes: "spawn.rateWindowMinutes", maxSpawns: "spawn.rateMaxSpawns" } as const;
 const limitKeys = {
   claude: "generatedMembers.limitClaude", opencode: "generatedMembers.limitOpencode",
@@ -22,18 +25,19 @@ const limitKeys = {
   unsupported: "generatedMembers.limitUnsupported",
 } as const;
 
-export function SpawnControls({ preferences, saved, rateStatus, hasMembers, roles, colors, pendingSpawnRole, beforeAllowSpawn, onAllowSpawn, onOpenAgent }: {
-  preferences: HintPreferences; saved?: SpawnPolicy; rateStatus?: SpawnRateStatus; hasMembers: boolean; roles: ResearchTeam["roles"]; colors: Colors;
+export function SpawnControls({ preferences, saved, rateStatus, hasMembers, memberCount = 0, roles, pendingSpawnRole, beforeAllowSpawn, onAllowSpawn, onOpenAgent }: {
+  preferences: HintPreferences; saved?: SpawnPolicy; rateStatus?: SpawnRateStatus; hasMembers: boolean; /** How many generated members Stop all ends. */ memberCount?: number; roles: ResearchTeam["roles"];
   pendingSpawnRole?: string; beforeAllowSpawn?: ReactNode; onAllowSpawn?: () => void;
   onOpenAgent?: (agentId: string) => void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTranslation(messages), { colors } = useKit();
   const { workspaceId } = preferences;
   const update = useRpc(researchSpawnPolicyRpc);
   const stop = useRpc(researchStopGeneratedRpc);
   const cache = useQueryClient();
   const policy = saved ?? SpawnPolicySchema.parse({});
   const [draft, setDraft] = useState<SpawnPolicy | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [confirmingProvider, setConfirmingProvider] = useState<SpawnPolicy["allowedProviders"][number]>();
   const current = draft ?? policy;
   const rate = current.rate;
@@ -55,80 +59,66 @@ export function SpawnControls({ preferences, saved, rateStatus, hasMembers, role
     onSuccess: async () => { setDraft(null); setConfirmingProvider(undefined); await invalidateTeamQueries(cache); },
   });
   const busy = save.isPending || stopAll.isPending;
-  return <View style={{ padding: 14, gap: 10, borderColor: colors.border, borderWidth: 1, borderRadius: 10 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-      <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("spawn.policy")}</Text>
-      <GuidanceTip preferences={preferences} colors={colors} label={t("spawn.policy")} hints={[
-        { id: "spawn-grant", text: t("guidance.spawnGrant") },
-        { id: "spawn-roles", text: roleHint },
-      ]} />
-    </View>
-    {policy.autoApprove && !spawningRoles.length && <View style={{ gap: 4 }}>
-      {pendingSpawnRole
-        ? <Text style={{ color: colors.statusWarning }}>{t("permissions.applySpawn", { role: pendingSpawnRole })}</Text>
-        : <>
-          <Text style={{ color: colors.foregroundMuted }}>{t("guidance.autoWithoutSpawn")}</Text>
-          {beforeAllowSpawn}
-          {onAllowSpawn && <TeamAction label={t("permissions.allowOrchestratorSpawn")} icon="Plus"
-            onPress={onAllowSpawn} disabled={busy} colors={colors} />}
-        </>}
-    </View>}
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Switch accessibilityLabel={t("spawn.auto")} disabled={busy} value={current.autoApprove} onValueChange={autoApprove => setDraft({ ...current, autoApprove })} />
-      <Text style={{ color: colors.foreground }}>{t("spawn.auto")}</Text>
-      {!policy.autoApprove && spawningRoles.length > 0 && <GuidanceTip preferences={preferences} colors={colors} label={t("spawn.auto")}
-        hints={[{ id: "manual-spawn", text: t("guidance.manualSpawn") }]} />}
-    </View>
-    {(["maxGeneratedMembers", "maxDepth"] as const).map(key => <View key={key} style={{ gap: 4 }}>
-      <Text style={{ color: colors.foreground }}>{t(`spawn.${key}`)}</Text>
-      <TextInput accessibilityLabel={t(`spawn.${key}`)} keyboardType="number-pad" editable={!busy}
-        value={String(current[key])} onChangeText={text => {
-          if (/^\d{0,6}$/.test(text)) setDraft({ ...current, [key]: Number(text) });
-        }} style={{ color: colors.foreground, borderColor: colors.border, borderWidth: 1, borderRadius: 6, padding: 8 }} />
-    </View>)}
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Switch accessibilityLabel={t("spawn.rateEnabled")} disabled={busy} value={!!rate} onValueChange={enableRate} />
-      <Text style={{ color: colors.foreground }}>{t("spawn.rateEnabled")}</Text>
-    </View>
-    {rate && <View style={{ gap: 6 }}>
-      {(["windowMinutes", "maxSpawns"] as const).map(key => <View key={key} style={{ gap: 4 }}>
-        <Text style={{ color: colors.foreground }}>{t(rateFields[key])}</Text>
-        <TextInput accessibilityLabel={t(rateFields[key])} keyboardType="number-pad" editable={!busy}
-          value={String(rate[key])} onChangeText={text => {
-            if (/^\d{0,4}$/.test(text)) setDraft({ ...current, rate: { ...rate, [key]: Number(text) } });
-          }} style={{ color: colors.foreground, borderColor: colors.border, borderWidth: 1, borderRadius: 6, padding: 8 }} />
-      </View>)}
-      {!rateValid && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{t("spawn.rateInvalid")}</Text>}
-      {rateStatus && <Text style={{ color: colors.foregroundMuted }}>{t("spawn.rateUsage", rateStatus)}</Text>}
-    </View>}
-    <Text style={{ color: colors.foreground }}>{t("spawn.providers")}</Text>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+  const small = { ...type.small, color: colors.muted };
+  const changed = !!draft && canonical(draft) !== canonical(policy);
+  return <Section title={t("spawn.policy")} tip={guidanceText(preferences, [
+    { id: "spawn-grant", text: t("guidance.spawnGrant") },
+    { id: "spawn-roles", text: roleHint },
+  ])}>
+    <Card rows>
+      <CardText><Text style={small}>{t("spawn.about")}</Text><Text style={small}>{t("limits.ownSave")}</Text></CardText>
+      {policy.autoApprove && !spawningRoles.length && <CardText>
+        {pendingSpawnRole
+          ? <Notice inCard standing tone="warning" text={t("permissions.applySpawn", { role: pendingSpawnRole })} />
+          : <>
+            <Notice inCard standing tone="info" text={t("guidance.autoWithoutSpawn")} />
+            {beforeAllowSpawn}
+            {onAllowSpawn && <View style={{ flexDirection: "row" }}><Button wrap label={t("permissions.allowOrchestratorSpawn")} onPress={onAllowSpawn} disabled={busy} /></View>}
+          </>}
+      </CardText>}
+      <SwitchRow label={t("spawn.auto")} disabled={busy} value={current.autoApprove} onValueChange={autoApprove => setDraft({ ...current, autoApprove })}
+        beside={!policy.autoApprove && spawningRoles.length > 0 && <GuidanceTip preferences={preferences} colors={colors.raw} label={t("spawn.auto")}
+          hints={[{ id: "manual-spawn", text: t("guidance.manualSpawn") }]} />} />
+      {(["maxGeneratedMembers", "maxDepth"] as const).map(key => <FieldRow key={key} number label={t(`spawn.${key}`)} disabled={busy} value={String(current[key])} onChange={text => {
+        if (/^\d{0,6}$/.test(text)) setDraft({ ...current, [key]: Number(text) });
+      }} />)}
+      <SwitchRow label={t("spawn.rateEnabled")} disabled={busy} value={!!rate} onValueChange={enableRate} />
+      {rate && (["windowMinutes", "maxSpawns"] as const).map(key => <FieldRow key={key} number label={t(rateFields[key])} disabled={busy} value={String(rate[key])} onChange={text => {
+        if (/^\d{0,4}$/.test(text)) setDraft({ ...current, rate: { ...rate, [key]: Number(text) } });
+      }} />)}
+      {rate && (!rateValid || rateStatus) && <CardText>
+        {!rateValid && <Notice inCard tone="danger" text={t("spawn.rateInvalid")} />}
+        {rateStatus && <Text style={small}>{t("spawn.rateUsage", rateStatus)}</Text>}
+      </CardText>}
+    </Card>
+    <Text style={{ ...small, paddingHorizontal: space.xs, paddingTop: space.sm }}>{t("spawn.providers")}</Text>
+    <Card rows>
       {SpawnProviderSchema.options.map(provider => {
         const checked = current.allowedProviders.includes(provider);
-        return <Pressable key={provider} accessibilityRole="checkbox" accessibilityState={{ checked, disabled: busy }} disabled={busy} onPress={() => {
-          if (checked) setDraft({ ...current, allowedProviders: current.allowedProviders.filter(entry => entry !== provider) });
-          else setConfirmingProvider(provider);
-        }} style={{ borderWidth: 1, borderColor: checked ? colors.accent : colors.border, borderRadius: 6, padding: 8 }}>
-          <Text style={{ color: checked ? colors.accent : colors.foreground }}>{provider}</Text>
-        </Pressable>;
+        return <View key={provider}>
+          <SwitchRow label={provider} value={checked} disabled={busy} onValueChange={() => {
+            if (checked) setDraft({ ...current, allowedProviders: current.allowedProviders.filter(entry => entry !== provider) });
+            else setConfirmingProvider(provider);
+          }} />
+          {confirmingProvider === provider && <CardText><Notice inCard tone="warning" text={`${t("spawn.warning")} ${t(limitKeys[generatedLimit(provider)])}`} action={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+            <Button label={t("review.cancel")} onPress={() => setConfirmingProvider(undefined)} />
+            <Button label={t("spawn.enable", { provider })} onPress={() => {
+              setDraft({ ...current, allowedProviders: [...current.allowedProviders, provider] });
+              setConfirmingProvider(undefined);
+            }} />
+          </View>} /></CardText>}
+        </View>;
       })}
-    </View>
-    {confirmingProvider && <View style={{ gap: 6 }}>
-      <Text style={{ color: colors.statusWarning }}>{t("spawn.warning")} {t(limitKeys[generatedLimit(confirmingProvider)])}</Text>
-      <View style={{ flexDirection: "row", gap: 8 }}>
-        <TeamAction colors={colors} label={t("review.cancel")} icon="X" onPress={() => setConfirmingProvider(undefined)} />
-        <TeamAction colors={colors} label={t("spawn.enable", { provider: confirmingProvider })} icon="Check" onPress={() => {
-          setDraft({ ...current, allowedProviders: [...current.allowedProviders, confirmingProvider] });
-          setConfirmingProvider(undefined);
-        }} />
-      </View>
-    </View>}
-    <View style={{ flexDirection: "row", gap: 8 }}>
-      <TeamAction colors={colors} label={t("spawn.save")} icon="Check" disabled={busy || !draft || !rateValid || !!confirmingProvider} onPress={() => save.mutate()} />
-      <TeamAction colors={colors} label={t("spawn.stopAll")} icon="Square" danger disabled={busy || (!hasMembers && !policy.autoApprove)} onPress={() => stopAll.mutate()} />
-    </View>
-    {!!stopAll.data?.failed.length && <Text style={{ color: colors.statusDanger }}>{t("spawn.stopFailed", { members: stopAll.data.failed.join(", ") })}</Text>}
-    <KernelStopNotice stop={stopAll.data?.kernel} colors={colors} onOpenAgent={onOpenAgent} />
-    {(save.error || stopAll.error) && <Text style={{ color: colors.statusDanger }}>{String(save.error ?? stopAll.error)}</Text>}
-  </View>;
+    </Card>
+    {changed && <LimitActions save={t("spawn.save")} disabled={busy || !rateValid || !!confirmingProvider} busy={save.isPending} onSave={() => save.mutate()} onUndo={() => { setDraft(null); setConfirmingProvider(undefined); save.reset(); }} />}
+    {save.error && <Notice tone="danger" text={String(save.error)} />}
+    <View style={{ flexDirection: "row", paddingVertical: space.sm }}><Button warns label={t("spawn.stopAll")} disabled={busy || (!hasMembers && !policy.autoApprove)} onPress={() => { stopAll.reset(); setStopping(true); }} /></View>
+    {!!stopAll.data?.failed.length && <Notice tone="danger" text={t("spawn.stopFailed", { members: stopAll.data.failed.join(", ") })} />}
+    {stopAll.data?.kernel && <Card><KernelStopNotice stop={stopAll.data.kernel} colors={{ ...colors.raw, foregroundMuted: colors.muted, statusWarning: colors.warning }} onOpenAgent={onOpenAgent} /></Card>}
+    {stopAll.error && <Notice tone="danger" text={String(stopAll.error)} />}
+    <Dialog title={t("spawn.stopAllTitle")} open={stopping} onClose={() => setStopping(false)} cancel={t("review.cancel")}
+      action={{ kind: "danger", label: t("spawn.stopAll"), disabled: busy, onPress: () => { setStopping(false); stopAll.mutate(); } }}>
+      <Text style={{ ...type.body, color: colors.text }}>{memberCount ? t("spawn.stopAllBody", { count: memberCount }) : t("spawn.stopAllNone")} {t("spawn.stopAllOff")}</Text>
+    </Dialog>
+  </Section>;
 }

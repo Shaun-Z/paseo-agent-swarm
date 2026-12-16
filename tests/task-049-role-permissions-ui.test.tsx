@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 // Register plugin/client mocks before product components.
-import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
-import { renderEditor, stepName } from "./helpers/editor";
+import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
+import { chooseFrom, renderEditor, stepName } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { RolePermissions } from "../client/RolePermissions";
 import type { TeamColors } from "../client/TeamControls";
@@ -13,7 +13,7 @@ import { defaultRoleGrants } from "../client/role-permissions";
 import type { SwarmGrant } from "../shared/swarm-grants";
 
 const attrOf = (el: unknown, name: string) => (el as { getAttribute?(name: string): string | null }).getAttribute?.(name) ?? null;
-const isCheckedBox = (box: HTMLElement) => within(box).queryByText("✓") !== null;
+const isCheckedBox = (box: HTMLElement) => attrOf(box, "aria-checked") === "true";
 
 const colors: TeamColors = {
   surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333",
@@ -95,7 +95,6 @@ function StatefulPermissions({
     isOrchestratorRole={isOrchestratorRole}
     sharedRoleMembers={sharedRoleMembers}
     memberIds={memberIds}
-    colors={colors}
     onChange={next => { setGrants(next); onChanged?.(next); }}
   />;
 }
@@ -122,7 +121,7 @@ describe("TASK-049 Role permission editor UI", () => {
     expect(screen.getAllByText(new RegExp(`${translate("permissions.default")}.*${translate("permissions.capabilities.teamMessage.label")}`)).length).toBe(2);
     fireEvent.click(screen.getByText("Orchestrator"));
     expect(screen.getByText(translate("permissions.title"))).toBeDefined();
-    expect(screen.getAllByRole("radio").length).toBe(2);
+    expect(screen.getAllByRole("tab", { name: new RegExp(`^(${translate("permissions.default")}|${translate("permissions.custom")})$`) }).length).toBe(2);
     guided.unmount();
 
     mockRpc.mockImplementation(async name => (name === "research.read" ? state : {}));
@@ -139,66 +138,65 @@ describe("TASK-049 Role permission editor UI", () => {
     expect(screen.getByText(translate("permissions.title"))).toBeDefined();
   });
 
-  it("Default->Custom pre-checks Orchestrator vs non-Orchestrator Swarm defaults with Workspace collapsed & unchecked", () => {
+  it("Default->Custom pre-checks Orchestrator vs non-Orchestrator Swarm defaults with Workspace unchecked", () => {
     const orchChanged = vi.fn();
-    const view1 = renderClient(<StatefulPermissions isOrchestratorRole={true} onChanged={orchChanged} />);
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.custom") }));
+    const view1 = renderEditor(<StatefulPermissions isOrchestratorRole={true} onChanged={orchChanged} />);
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.custom") }));
     expect(orchChanged).toHaveBeenLastCalledWith([
       { capability: "team.message" },
       { capability: "swarm.propose" },
       { capability: "paseo.read" },
     ]);
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.teamMessage.label") }))).toBe(true);
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.swarmPropose.label") }))).toBe(true);
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.paseoRead.label") }))).toBe(true);
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.swarmSpawn.label") }))).toBe(false);
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.teamMessage.label") }))).toBe(true);
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.swarmPropose.label") }))).toBe(true);
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.paseoRead.label") }))).toBe(true);
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.swarmSpawn.label") }))).toBe(false);
 
-    // Expanding Workspace group shows all 5 Workspace checkboxes start unchecked.
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.groups.workspace") }));
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.filesRead.label") }))).toBe(false);
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.shell.label") }))).toBe(false);
+    // All 5 Workspace switches start off.
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.filesRead.label") }))).toBe(false);
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.shell.label") }))).toBe(false);
     view1.unmount();
 
     const otherChanged = vi.fn();
-    renderClient(<StatefulPermissions isOrchestratorRole={false} onChanged={otherChanged} />);
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.custom") }));
+    renderEditor(<StatefulPermissions isOrchestratorRole={false} onChanged={otherChanged} />);
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.custom") }));
     expect(otherChanged).toHaveBeenLastCalledWith([{ capability: "team.message" }]);
   });
 
   it("Custom->Default switches silently when matching Default and asks confirmation when scopes would be discarded", () => {
     const silent = vi.fn();
-    const view1 = renderClient(<StatefulPermissions initial={defaultRoleGrants(true)} isOrchestratorRole={true} onChanged={silent} />);
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.default") }));
+    const view1 = renderEditor(<StatefulPermissions initial={defaultRoleGrants(true)} isOrchestratorRole={true} onChanged={silent} />);
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.default") }));
     expect(silent).toHaveBeenLastCalledWith(undefined);
     expect(screen.queryByText(translate("permissions.confirmDefault"))).toBeNull();
     view1.unmount();
 
     const confirmed = vi.fn();
-    renderClient(
+    renderEditor(
       <StatefulPermissions
         initial={[{ capability: "team.message", scope: ["dev-1"] }, { capability: "files.read", scope: ["src/**"] }]}
         isOrchestratorRole={false}
         onChanged={confirmed}
       />,
     );
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.default") }));
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.default") }));
     expect(confirmed).not.toHaveBeenCalled();
     expect(screen.getByText(translate("permissions.confirmDefault"))).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: translate("review.cancel") }));
     expect(screen.queryByText(translate("permissions.confirmDefault"))).toBeNull();
     expect(confirmed).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.default") }));
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.default") }));
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.useDefault") }));
     expect(confirmed).toHaveBeenLastCalledWith(undefined);
   });
 
   it("warns with member names before Default->Custom on shared Orchestrator and non-Orchestrator Roles", () => {
     const orchChange = vi.fn();
-    const view1 = renderClient(
+    const view1 = renderEditor(
       <StatefulPermissions isOrchestratorRole={true} sharedRoleMembers={["dev-1", "dev-2"]} onChanged={orchChange} />,
     );
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.custom") }));
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.custom") }));
     expect(orchChange).not.toHaveBeenCalled();
     expect(screen.getByText(translate("permissions.sharedRoleWarning", { members: "dev-1, dev-2" }))).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.useCustom") }));
@@ -206,62 +204,62 @@ describe("TASK-049 Role permission editor UI", () => {
     view1.unmount();
 
     const workerChange = vi.fn();
-    renderClient(
+    renderEditor(
       <StatefulPermissions isOrchestratorRole={false} sharedRoleMembers={["dev-1", "dev-2"]} onChanged={workerChange} />,
     );
-    fireEvent.click(screen.getByRole("radio", { name: translate("permissions.custom") }));
+    fireEvent.click(screen.getByRole("tab", { name: translate("permissions.custom") }));
     expect(workerChange).not.toHaveBeenCalled();
     expect(screen.getByText(translate("permissions.sharedRoleApplies", { members: "dev-1, dev-2" }))).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: translate("permissions.useCustom") }));
     expect(workerChange).toHaveBeenLastCalledWith(defaultRoleGrants(false));
   });
 
-  it("renders Swarm/Workspace checkboxes, empty-Workspace spawn note, and Select all / Clear controls", () => {
+  it("renders Swarm/Workspace checkboxes, empty-Workspace spawn note, and Select all / Clear controls", async () => {
     const onChanged = vi.fn();
-    renderClient(
+    renderEditor(
       <StatefulPermissions initial={[{ capability: "team.message" }]} isOrchestratorRole={false} onChanged={onChanged} />,
     );
     expect(screen.getByText(translate("permissions.groups.swarm"))).toBeDefined();
     const workspaceTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.groups.workspace") }) });
     fireEvent.click(workspaceTip);
-    expect(screen.getByText(translate("permissions.workspaceHelp"))).toBeDefined();
+    expect(await screen.findByText(translate("permissions.workspaceHelp"))).toBeDefined();
     fireEvent.click(workspaceTip);
 
     // Checking swarm.spawn auto-expands Workspace limits and shows noWorkspaceGrants warning until one is checked.
-    fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.swarmSpawn.label") }));
+    fireEvent.click(screen.getByRole("switch", { name: translate("permissions.capabilities.swarmSpawn.label") }));
     expect(screen.getByText(translate("permissions.noWorkspaceGrants"))).toBeDefined();
 
-    const boxes = screen.getAllByRole("checkbox");
+    const boxes = screen.getAllByRole("switch");
     expect(boxes.length).toBe(9);
     for (const box of boxes) {
-      expect(attrOf(box, "role")).toBe("checkbox");
+      expect(attrOf(box, "role")).toBe("switch");
     }
     const filesReadLabel = translate("permissions.capabilities.filesRead.label");
     const filesReadTip = screen.getByRole("button", { name: translate("info.more", { label: filesReadLabel }) });
     fireEvent.click(filesReadTip);
-    expect(screen.getByText(translate("permissions.capabilities.filesRead.help"))).toBeDefined();
+    expect(await screen.findByText(translate("permissions.capabilities.filesRead.help"))).toBeDefined();
     fireEvent.click(filesReadTip);
 
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.selectAll") }));
+    const whole = translate("permissions.title");
+    await chooseFrom(whole, translate("permissions.selectAll"));
     expect(onChanged.mock.lastCall?.[0]).toHaveLength(9);
     expect(screen.queryByText(translate("permissions.noWorkspaceGrants"))).toBeNull();
 
     const workspaceLabel = translate("permissions.groups.workspace");
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.clearGroup", { group: workspaceLabel }) }));
+    await chooseFrom(workspaceLabel, translate("permissions.clearGroup", { group: workspaceLabel }));
     expect(onChanged.mock.lastCall?.[0]).toHaveLength(4);
     expect(screen.getByText(translate("permissions.noWorkspaceGrants"))).toBeDefined();
 
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.clearAll") }));
+    await chooseFrom(whole, translate("permissions.clearAll"));
     expect(onChanged.mock.lastCall?.[0]).toEqual([]);
 
-    fireEvent.click(screen.getByRole("button", { name: workspaceLabel }));
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.selectGroup", { group: workspaceLabel }) }));
+    await chooseFrom(workspaceLabel, translate("permissions.selectGroup", { group: workspaceLabel }));
     expect(onChanged.mock.lastCall?.[0]).toHaveLength(5);
   });
 
   it("fine-tunes team.message, paseo.read, globs, and HTTPS hosts including unknown recipient removal", () => {
     const onChanged = vi.fn<(next: SwarmGrant[] | undefined) => void>();
-    renderClient(
+    renderEditor(
       <StatefulPermissions
         initial={[
           { capability: "team.message", scope: ["ghost-id"] },
@@ -276,15 +274,15 @@ describe("TASK-049 Role permission editor UI", () => {
     );
 
     // team.message scope: removing sole unknown recipient drops team.message (never widens to unrestricted).
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") }) }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") })}, `) }));
     expect(screen.getByText(translate("permissions.unknownRecipient"))).toBeDefined();
     fireEvent.click(screen.getByRole("checkbox", { name: "ghost-id" }));
     expect(screen.queryByText(translate("permissions.unknownRecipient"))).toBeNull();
     expect(onChanged.mock.lastCall?.[0]?.some(g => g.capability === "team.message")).toBe(false);
 
     // Re-enabling Team messaging starts with selected members flow and explicit All members clearing.
-    fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.teamMessage.label") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") }) }));
+    fireEvent.click(screen.getByRole("switch", { name: translate("permissions.capabilities.teamMessage.label") }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") })}, `) }));
     fireEvent.click(screen.getByRole("checkbox", { name: "dev-1" }));
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "team.message")).toEqual({
       capability: "team.message",
@@ -293,16 +291,10 @@ describe("TASK-049 Role permission editor UI", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.allMembers") }));
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "team.message")).toEqual({ capability: "team.message" });
 
-    // paseo.read scope: delegation limit note in All listed tools InfoTip, Codex warning in paseo.read InfoTip, tool subset, and unchecking last tool drops grant.
-    const paseoTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.capabilities.paseoRead.label") }) });
-    fireEvent.click(paseoTip);
-    expect(screen.getByText(new RegExp(translate("permissions.capabilities.paseoRead.warning")))).toBeDefined();
-    fireEvent.click(paseoTip);
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.paseoRead.label") }) }));
-    const allToolsTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.allTools") }) });
-    fireEvent.click(allToolsTip);
+    // paseo.read scope: delegation limit note below All listed tools, Codex warning in the row, tool subset, and unchecking last tool drops grant.
+    expect(screen.getByText(translate("permissions.capabilities.paseoRead.warning"))).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.paseoRead.label") })}, `) }));
     expect(screen.getByText(new RegExp(translate("permissions.paseoScope")))).toBeDefined();
-    fireEvent.click(allToolsTip);
     fireEvent.click(screen.getByRole("checkbox", { name: "list_models" }));
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "paseo.read")).toEqual({
       capability: "paseo.read",
@@ -311,35 +303,25 @@ describe("TASK-049 Role permission editor UI", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "list_models" }));
     expect(onChanged.mock.lastCall?.[0]?.some(g => g.capability === "paseo.read")).toBe(false);
 
-    // Expand Workspace limits group, then edit files.read multiline globs & web.fetch hosts preserving invalid lines & showing provider notes.
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.groups.workspace") }));
-    const shellTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.capabilities.shell.label") }) });
-    fireEvent.click(shellTip);
+    // Edit files.read multiline globs & web.fetch hosts preserving invalid lines & showing provider notes.
     expect(screen.queryByText(new RegExp(translate("permissions.capabilities.shell.warning")))).toBeNull();
-    fireEvent.click(shellTip);
-    fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.shell.label") }));
-    fireEvent.click(shellTip);
+    fireEvent.click(screen.getByRole("switch", { name: translate("permissions.capabilities.shell.label") }));
     expect(screen.getByText(new RegExp(translate("permissions.capabilities.shell.warning")))).toBeDefined();
-    fireEvent.click(shellTip);
 
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.filesRead.label") }) }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.filesRead.label") })}, `) }));
     fireEvent.change(screen.getByLabelText(translate("permissions.globs")), { target: { value: "src/**\n../bad" } });
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "files.read")).toEqual({
       capability: "files.read",
       scope: ["src/**", "../bad"],
     });
 
-    const webFetchTip = screen.getByRole("button", { name: translate("info.more", { label: translate("permissions.capabilities.webFetch.label") }) });
-    fireEvent.click(webFetchTip);
     expect(screen.queryByText(new RegExp(translate("permissions.capabilities.webFetch.warning")))).toBeNull();
-    fireEvent.click(webFetchTip);
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.webFetch.label") }) }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.webFetch.label") })}, `) }));
     fireEvent.change(screen.getByLabelText(translate("permissions.hosts")), { target: { value: "https://evil.com/path" } });
     expect(onChanged.mock.lastCall?.[0]?.find(g => g.capability === "web.fetch")).toEqual({
       capability: "web.fetch",
       scope: ["https://evil.com/path"],
     });
-    fireEvent.click(webFetchTip);
     expect(screen.getByText(new RegExp(translate("permissions.capabilities.webFetch.warning")))).toBeDefined();
   });
 
@@ -489,8 +471,7 @@ describe("TASK-049 Role permission editor UI", () => {
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
     fireEvent.click(screen.getByText("Orchestrator"));
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.groups.workspace") }));
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.filesRead.label") }) }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.filesRead.label") })}, `) }));
     expect((screen.getByLabelText(translate("permissions.globs")) as unknown as { value: string }).value).toBe("../secret");
     guided.unmount();
 
@@ -544,10 +525,10 @@ describe("TASK-049 Role permission editor UI", () => {
 
     fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     fireEvent.click(screen.getByText("Orchestrator"));
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") }) }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${translate("permissions.scopeFor", { capability: translate("permissions.capabilities.teamMessage.label") })}, `) }));
     fireEvent.click(screen.getByRole("checkbox", { name: "ghost" }));
 
-    expect(isCheckedBox(screen.getByRole("checkbox", { name: translate("permissions.capabilities.teamMessage.label") }))).toBe(false);
+    expect(isCheckedBox(screen.getByRole("switch", { name: translate("permissions.capabilities.teamMessage.label") }))).toBe(false);
     expect(screen.getByText(translate("permissions.orchestratorCannotMessage"))).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
   });
@@ -602,8 +583,7 @@ describe("TASK-049 Role permission editor UI", () => {
     );
     fireEvent.click(await screen.findByRole("tab", { name: /Roles/ }));
     fireEvent.click(screen.getByText("Orchestrator"));
-    fireEvent.click(screen.getByRole("button", { name: translate("permissions.groups.workspace") }));
-    fireEvent.click(screen.getByRole("checkbox", { name: translate("permissions.capabilities.filesRead.label") }));
+    fireEvent.click(screen.getByRole("switch", { name: translate("permissions.capabilities.filesRead.label") }));
     fireEvent.click(screen.getByRole("button", { name: translate("review.apply") }));
     await waitFor(() => expect(screen.getByText(translate("research.saved"))).toBeDefined());
     expect(screen.queryByText(translate("permissions.reloadSwarmTools", { members: "lead" }))).toBeNull();

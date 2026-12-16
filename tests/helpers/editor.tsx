@@ -38,5 +38,15 @@ export async function chooseAction(key: string) {
   fireEvent.click(screen.getByRole("button", { name: translate("editor.actions") }));
   fireEvent.click(await screen.findByRole("menuitem", { name: translate(key) }));
 }
+/** Opens the menu of `name` and takes an entry. */
+export async function chooseFrom(name: string, entry: string) {
+  fireEvent.click(screen.getByRole("button", { name: translate("editor.more", { name }) }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: entry }));
+}
+/** Types prompt paths into the field behind "Type a path". `title` is the heading of the files. */
+export function typePaths(title: string, label: string, value: string) {
+  if (!screen.queryByLabelText(translate(label))) fireEvent.click(screen.getByRole("button", { name: `${translate("editor.typePath")}: ${translate(title)}` }));
+  fireEvent.change(screen.getByLabelText(translate(label)), { target: { value } });
+}
 /** Confirms the question that an action asks. */
 export const confirmAction = (key: string) => fireEvent.click(screen.getByRole("button", { name: translate(key) }));

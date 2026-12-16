@@ -10,24 +10,24 @@ import { radius, space, type Tone, type, useKit } from "./theme";
 
 type Control = Pick<PressProps, "ref"> & { onPress(): void };
 type ButtonProps = {
-  label: string; kind?: "primary" | "secondary" | "plain" | "danger"; /** The danger color for the words only. The filled `danger` is for the dialog that confirms. */ warns?: boolean; icon?: string; trailingIcon?: string; busy?: boolean; disabled?: boolean;
+  label: string; kind?: "primary" | "secondary" | "plain" | "danger"; /** The danger color for the words only. The filled `danger` is for the dialog that confirms. */ warns?: boolean; /** The words may take two lines. Otherwise they are shortened. */ wrap?: boolean; icon?: string; trailingIcon?: string; busy?: boolean; disabled?: boolean;
   /** What a screen reader says when the label alone is not clear, for example in a list. */
   accessibilityLabel?: string;
 } & Control;
 
 /** At most one `primary` per view or dialog. */
-export function Button({ label, kind = "secondary", icon, trailingIcon, busy, disabled, warns, accessibilityLabel, ...control }: ButtonProps) {
+export function Button({ label, kind = "secondary", icon, trailingIcon, busy, disabled, warns, wrap, accessibilityLabel, ...control }: ButtonProps) {
   const { colors, compact } = useKit(), off = !!disabled || !!busy;
   const filled = !off && (kind === "primary" ? colors.primary : kind === "danger" ? colors.destructive : undefined);
   const ink = off ? colors.muted : filled ? filled.text : warns ? colors.danger : colors.text;
   return <Press {...control} accessibilityLabel={accessibilityLabel ?? label} {...a11yState({ ...(control as { accessibilityState?: object }).accessibilityState, disabled: off, ...(busy !== undefined && { busy }) })} disabled={off}
     style={({ hovered, pressed }) => ({
-      minHeight: compact ? 44 : 36, flexShrink: 1, maxWidth: "100%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.sm, paddingHorizontal: kind === "plain" ? space.sm : space.lg, borderRadius: radius.control,
+      minHeight: compact ? 44 : 36, flexShrink: 1, maxWidth: "100%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.sm, paddingHorizontal: kind === "plain" ? space.sm : space.lg, borderRadius: radius.control, ...(wrap && { paddingVertical: space.sm }),
       backgroundColor: filled ? filled.ground : pressed ? colors.fillPress : hovered ? colors.fillHover : kind === "plain" ? "transparent" : colors.fill,
       opacity: filled && (pressed || hovered) ? 0.88 : 1,
     })}>
     {busy ? <ActivityIndicator size="small" color={ink} /> : icon ? <View style={{ flexShrink: 0 }}><Icon name={icon} size={16} color={ink} /></View> : null}
-    <Text numberOfLines={1} style={{ ...type.strong, flexShrink: 1, color: ink }}>{label}</Text>
+    <Text numberOfLines={wrap ? 2 : 1} style={{ ...type.strong, flexShrink: 1, color: ink }}>{label}</Text>
     {trailingIcon && <View style={{ flexShrink: 0 }}><Icon name={trailingIcon} size={16} color={ink} /></View>}
   </Press>;
 }

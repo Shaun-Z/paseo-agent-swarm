@@ -640,9 +640,9 @@ describe("TASK-031 3 & 4. Codex refusal, proposal limit levels, legacy receipt c
     const spawnView = readFileSync(resolve(__dirname, "../client/SpawnControls.tsx"), "utf8");
     expect(spawnView).toContain("limitPi");
     expect(spawnView).toContain("limitCodex");
-    // The provider checkbox in the spawn policy records the acknowledgement; spawns need no per-member approval.
+    // The provider switch in the spawn policy records the acknowledgement; spawns need no per-member approval.
     expect(spawnView).not.toContain("acknowledgements");
-    expect(spawnView).toContain('accessibilityRole="checkbox"');
+    expect(spawnView).toContain("<SwitchRow label={provider}");
 
     const limitations = readFileSync(resolve(__dirname, "../docs/limitations.md"), "utf8");
     const overview = readFileSync(resolve(__dirname, "../OVERVIEW.md"), "utf8");

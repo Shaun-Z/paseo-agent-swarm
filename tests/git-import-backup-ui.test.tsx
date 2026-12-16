@@ -2,13 +2,12 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockRpc, renderClient, translate } from "./helpers/render-client";
+import { mockRpc, translate } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { GitTeamImport } from "../client/GitTeamImport";
 import { gitTeamChanges } from "../shared/git-team";
 import { ResearchTeamSchema } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
-
-const colors = new Proxy({}, { get: () => "#000000" });
 
 it("selects a new member together with its backup and clears both with the member (REQ-1e)", async () => {
   const before = teamFixture();
@@ -21,7 +20,7 @@ it("selects a new member together with its backup and clears both with the membe
     if (name === "research.git.import") imports.push(input);
     return { file: "team.yaml", team: incoming, changedFiles: [] };
   });
-  renderClient(<GitTeamImport open onClose={() => {}} target={{ workspaceId: "w" }} theme={{ colors } as never} onImported={async () => {}} onBusyChange={() => {}} />);
+  renderEditor(<GitTeamImport open onClose={() => {}} target={{ workspaceId: "w" }} onImported={async () => {}} onBusyChange={() => {}} />);
   fireEvent.change(screen.getByLabelText(translate("research.git.repository")), { target: { value: "https://example.com/team.git" } });
   fireEvent.click(screen.getByLabelText(translate("research.git.fetch")));
   fireEvent.click(await screen.findByLabelText(translate("research.git.compare")));

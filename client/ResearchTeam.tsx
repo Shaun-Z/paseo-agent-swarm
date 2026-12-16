@@ -9,7 +9,7 @@ import { IssueList, useIssueText } from "./editor/Issues";
 import { Review } from "./editor/Review";
 import { Button, IconButton, MenuIconButton } from "./kit/controls";
 import { Dialog } from "./kit/Dialog";
-import { Card, EmptyState, Notice } from "./kit/layout";
+import { Card, EmptyState, Notice, Section } from "./kit/layout";
 import type { MenuEntry } from "./kit/Menu";
 import { CardText, Field, FieldRow } from "./kit/rows";
 import { space, type as text } from "./kit/theme";
@@ -18,15 +18,13 @@ import { MemberPromotion } from "./MemberPromotion";
 import { AutomaticContinue } from "./AutomaticContinue";
 import { ConcurrencyControls } from "./ConcurrencyControls";
 import { SpawnControls } from "./SpawnControls";
-import { KernelStopNotice } from "./KernelStopNotice";
-import { RolePermissionSummary, RolePermissions, SharedRolePermissionWarning } from "./RolePermissions";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ScrollView, Text, View } from "react-native";
 import { researchApplyRpc, researchGeneratedRemoveRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { canonical, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "../shared/research-team";
 import { rolesWithSpawnGrant } from "../shared/swarm-grants";
@@ -34,21 +32,21 @@ import { swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { KernelNotice } from "./KernelNotice";
 import { useProviderIcons } from "./MemberAvatar";
-import { CurrentMemberSettings, SettingsLine } from "./MemberSettings";
 import { TeamConfigTransfer } from "./TeamConfigTransfer";
-import { PromptFilePicker } from "./PromptFilePicker";
-import { GuidanceTip } from "./GuidanceTip";
+import { guidanceText } from "./GuidanceTip";
 import { SwarmProposals } from "./SwarmProposals";
-import { TeamAction } from "./TeamControls";
 import { InfoTip } from "./InfoTip";
 import { useDismissInfoTipOnScroll } from "./InfoTipHost";
+import { GeneratedMembers } from "./editor/Generated";
 import { MembersSection } from "./editor/Members";
+import { PromptDraft, PromptFiles } from "./editor/PromptFiles";
+import { RolesSection } from "./editor/Roles";
 import { EditorTabs } from "./editor/Tabs";
 import { StepFooter, StepHeader, stepsLeft } from "./editor/Steps";
 import { useKit } from "./kit/theme";
 import { GitTeamImport } from "./GitTeamImport";
 import { invalidateTeamQueries } from "./team-cache";
-import { addEditorRole, fillTeamEditorDraft, updateEditorRolePrompt, updateEditorCommonPrompt, createTeamEditorDraft, removeEditorRole, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
+import { fillTeamEditorDraft, updateEditorCommonPrompt, createTeamEditorDraft, renameEditorTeam, serializeTeamEditorDraft, updateEditorCommonPrompts, updateEditorRole, type TeamEditorDraft } from "./team-editor-draft";
 
 import { CREATE_STEPS, type CreateStep, type LocatedIssue, locatedIssues } from "./team-create-flow";
 import { addRoleGrants, defaultRoleGrants, membersWithChangedSwarmTools, unknownRoleRecipients } from "./role-permissions";
@@ -57,28 +55,6 @@ type Target = { workspaceId: string } | { projectId: string };
 type Surface = Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation">;
 type State = RpcOutput<typeof researchReadRpc>;
 type Applied = RpcOutput<typeof researchApplyRpc>;
-function PromptFilesInput({ label, files, onChange, colors, target, packageDirectory }: { label: string; files: string[]; onChange(files: string[]): void; colors: Surface["theme"]["colors"]; target: Target; packageDirectory?: string }) {
-  const { t } = useTranslation(messages);
-  const [value, setValue] = useState(files.join(", "));
-  const own = useRef(JSON.stringify(files));
-  const key = JSON.stringify(files);
-  useEffect(() => { if (key !== own.current) { own.current = key; setValue(files.join(", ")); } }, [key]);
-  return <View style={{ gap: 6 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 1 }}>{label}</Text>
-      <InfoTip label={label} text={t(packageDirectory ? "swarmPackage.hint" : "research.promptHint")} colors={colors} />
-    </View>
-    <PromptFilePicker key={packageDirectory ?? ""} packageDirectory={packageDirectory} target={target} selected={files} onChange={onChange} colors={colors} input={<TextInput accessibilityLabel={label} value={value}
-      onChangeText={text => { const next = text.split(/[,\n]/).map(path => path.trim()).filter(Boolean); own.current = JSON.stringify(next); setValue(text); onChange(next); }}
-      style={{ flex: 1, minWidth: 0, borderWidth: 1, borderColor: colors.border, borderRadius: 9, padding: 10, fontSize: 13, color: colors.foreground, backgroundColor: colors.surface0 }} />} /></View>;
-
-}
-/** What opens in place tells the page, which brings it into view. */
-function Opened({ reveal, children }: { reveal(view: View | null): void; children: ReactNode }) {
-  const view = useRef<View>(null);
-  useEffect(() => { reveal(view.current); }, []);
-  return <View ref={view} style={{ gap: 10, paddingTop: 6 }}>{children}</View>;
-}
 const blankDraft = (workspace: string | null, goal?: string | null) => createTeamEditorDraft({ version: 2, id: "research-team", workspace: workspace ?? "research", goal: goal ?? "", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" }, {}, false);
 const fingerprint = (draft: TeamEditorDraft) => { const { team, bindings } = serializeTeamEditorDraft(draft); return canonical({ team, bindings }); };
 export function useResearch(target: Target) {
@@ -111,7 +87,6 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const removeGenerated = useRpc(researchGeneratedRemoveRpc);
   const cache = useQueryClient();
   const [draft, setDraft] = useState<TeamEditorDraft | null>(null);
-  const [removeId, setRemoveId] = useState<string | null>(null);
   const [savedFingerprint, setSavedFingerprint] = useState<string | null>(null);
   const [liveQueue, setLiveQueueState] = useState<{ workspaceId: string; updates: LiveUpdate[] } | null>(null);
   // Updates this mount pushed right after Apply; the mount retry never repeats them.
@@ -184,7 +159,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       if (!("workspaceId" in target)) throw new Error("A Workspace is required.");
       return removeGenerated({ workspaceId: target.workspaceId, memberId });
     },
-    onSuccess: async () => { setRemoveId(null); await invalidateTeamQueries(cache); },
+    onSuccess: () => invalidateTeamQueries(cache),
   });
   useEffect(() => {
     if (!data?.team || draft?.hasSavedDefinition) return;
@@ -258,17 +233,6 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     await reload.mutateAsync();
     if ("projectId" in target) setDraft(createTeamEditorDraft(ResearchTeamSchema.parse(result.team), {}, false));
   };
-  const card = { borderWidth: 1, borderColor: c.border, borderRadius: 12, padding: 18, gap: 14, backgroundColor: c.surface1 };
-  const input = { borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, fontSize: 13, color: c.foreground, backgroundColor: c.surface0 };
-  const button = (label: string, action: () => void, disabled = false, icon = "Plus", iconOnly = false, primary = false, danger = false) => <TeamAction label={label} onPress={action} disabled={disabled} icon={icon} iconOnly={iconOnly} primary={primary} danger={danger} colors={c} />;
-  const infoLabel = (label: string, text: string) => <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
-    <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 1 }}>{label}</Text>
-    <InfoTip label={label} text={text} colors={c} />
-  </View>;
-  const field = (label: string, value: string, change: (value: string) => void, editable = true, help?: string) => <View style={{ gap: 6 }}>
-    {help ? infoLabel(label, help) : <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text>}
-    <TextInput accessibilityLabel={label} editable={editable} value={value} onChangeText={change} style={input} />
-  </View>;
   // What an action answered stands at the top, so the page goes there.
   const troubles = [save.error, restart.error, reload.error, cancelCreation.error, save.data?.warnings?.length || save.data?.reloadToolMembers.length || save.data?.staleSessionsArchived?.length ? save.data : null];
   useEffect(() => { if (troubles.some(Boolean)) scroll.current?.scrollTo?.({ y: 0, animated: true }); }, troubles);
@@ -279,9 +243,9 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   if (!data) return <Text style={{ color: query.error ? c.statusDanger : c.foregroundMuted }}>{query.error ? String(query.error) : t("loading")}</Text>;
   const closeDialog = () => setDialog(null);
   const transfers = (disabled: boolean, loses?: string, loaded?: () => void) => <>
-    <TeamConfigTransfer action={dialog === "load" || dialog === "export" ? dialog : null} loses={loses} onClose={closeDialog} target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={disabled} theme={surface.theme}
+    <TeamConfigTransfer action={dialog === "load" || dialog === "export" ? dialog : null} loses={loses} onClose={closeDialog} target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={disabled}
       onLoaded={async result => { await loadDraft(result); loaded?.(); }} onBusyChange={setTransferring} />
-    <GitTeamImport open={dialog === "git"} loses={loses} onClose={closeDialog} target={target} workspaceName={draft?.workspace} theme={surface.theme} disabled={disabled} onBusyChange={setTransferring}
+    <GitTeamImport open={dialog === "git"} loses={loses} onClose={closeDialog} target={target} workspaceName={draft?.workspace} disabled={disabled} onBusyChange={setTransferring}
       onImported={async result => { await importDraft(result); loaded?.(); }} />
   </>;
   const warnings = [...(data.bindingWarnings ?? []).map(path => <Notice key={path} tone="warning" text={t("research.runtimeBindingWarning", { path })} />), ...data.errors.map(error => <Notice key={error} tone="danger" text={error} />)];
@@ -319,12 +283,14 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const teamIdEditable = !save.isPending && !save.isSuccess && (data.team ? data.teamIdEditable === true : draft.teamIdEditable);
   const storageErrors = (field: string, roleIndex?: number) => parsed.error?.issues.flatMap(issue => {
     if (issue.code !== "custom" || issue.path[0] !== field || (roleIndex !== undefined && issue.path[1] !== roleIndex)) return [];
-    if (issue.params?.kind === "outsideSwarmPackage") return [<Notice key={issue.path.join(".")} inCard tone="danger" text={t("swarmPackage.outside")} />];
+    if (issue.params?.kind === "outsideSwarmPackage") return [t("swarmPackage.outside")];
     if (issue.params?.kind !== "foreignTeamStorage") return [];
-    return [<Notice key={issue.path.join(".")} inCard tone="danger" text={t("research.ui.foreignTeamStorage", {
-      file: issue.params.file, owner: issue.params.owner, directory: issue.params.directory,
-    })} />];
+    return [t("research.ui.foreignTeamStorage", { file: issue.params.file, owner: issue.params.owner, directory: issue.params.directory })];
   }) ?? [];
+  const storageNotices = (field: string) => {
+    const errors = told("team") ? storageErrors(field) : [];
+    return errors.length > 0 && errors.map((error, index) => <Notice key={index} inCard tone="danger" text={error} />);
+  };
   const proposalWorkspace = "workspaceId" in target && data.team ? target.workspaceId : undefined;
   const hintPreferences = proposalWorkspace && data.team ? {
     workspaceId: proposalWorkspace, dismissedHints: data.dismissedHints,
@@ -338,6 +304,10 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const sharedOrchestratorRoleMembers = draft.members.filter(member => orchestratorRole &&
     member.roleRowKey === orchestratorRole.rowKey && member.rowKey !== orchestrator?.rowKey)
     .map(member => member.name?.trim() || member.id);
+  const memberNames = new Map([...(data.generatedMembers ?? []), ...draft.members].flatMap(member => {
+    const id = ResearchIdSchema.safeParse(member.id);
+    return id.success ? [[id.data, member.name?.trim() || id.data] as const] : [];
+  }));
   const memberIds = [...new Set([...draft.members, ...(data.generatedMembers ?? [])].flatMap(member => {
     const id = ResearchIdSchema.safeParse(member.id);
     return id.success ? [id.data] : [];
@@ -431,31 +401,24 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
       loadedRevision={drafterRevision}
       onResult={(proposed, goal, revision) => { setDrafterRevision(revision); changeDraft(current => fillTeamEditorDraft({ ...current, goal: current.goal || goal }, proposed)); }} />}
-    {visibleSection === "team" && <Card rows>
-      <CardText>
-        {guided && draft.commonPromptText !== undefined ? <>
-          {field(t("drafter.commonPath"), draft.commonPromptPath ?? "", path => changeDraft(current => updateEditorCommonPrompt(current, { path })), true, t("research.promptHint"))}
-          <Text style={{ color: c.foregroundMuted }}>{t("drafter.commonText")}</Text>
-          <TextInput accessibilityLabel={t("drafter.commonText")} multiline value={draft.commonPromptText} onChangeText={text => changeDraft(current => updateEditorCommonPrompt(current, { text }))} style={input} />
-        </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.commonPrompts")} files={draft.commonPromptFiles} colors={c} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))} />}
-        {told("team") && storageErrors("commonPromptFiles")}
-      </CardText>
-      {!!draft.recordFiles?.length && <CardText>
-        {infoLabel(t("research.git.record"), t("research.git.recordsHint"))}
-        <Text selectable style={{ color: c.foreground, fontSize: 12 }}>{draft.recordFiles.join("\n")}</Text>
-        {told("team") && storageErrors("recordFiles")}
-      </CardText>}
-    </Card>}
+    {visibleSection === "team" && (guided && draft.commonPromptText !== undefined
+      ? <PromptDraft title={t("editor.commonPromptFiles")} pathLabel={t("drafter.commonPath")} textLabel={t("drafter.commonText")} path={draft.commonPromptPath ?? ""} text={draft.commonPromptText}
+        onPath={path => changeDraft(current => updateEditorCommonPrompt(current, { path }))} onText={text => changeDraft(current => updateEditorCommonPrompt(current, { text }))}>{storageNotices("commonPromptFiles")}</PromptDraft>
+      : <PromptFiles title={t("editor.commonPromptFiles")} label={t("research.commonPrompts")} files={draft.commonPromptFiles} target={target} packageDirectory={packageDirectory} onChange={files => changeDraft(current => updateEditorCommonPrompts(current, files))}>{storageNotices("commonPromptFiles")}</PromptFiles>)}
+    {visibleSection === "team" && !!draft.recordFiles?.length && <Section title={t("research.git.record")} count={draft.recordFiles.length} tip={t("research.git.recordsHint")}>
+      <Card>
+        <Text selectable style={{ ...text.body, color: kit.text }}>{draft.recordFiles.join("\n")}</Text>
+        {storageNotices("recordFiles")}
+      </Card>
+    </Section>}
     {visibleSection === "team" && hintPreferences && <SpawnControls key={proposalWorkspace} preferences={hintPreferences}
       onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
       saved={data.team?.spawnPolicy} rateStatus={data.spawnRateStatus} roles={data.team?.roles ?? []}
       pendingSpawnRole={pendingSpawnRole && (pendingSpawnRole.name || pendingSpawnRole.id)}
-      beforeAllowSpawn={sharedOrchestratorRoleMembers.length > 0 ? <View style={{ gap: 4 }}>
-        <Text style={{ color: c.statusWarning }}>
-          {t("permissions.sharedRoleSpawnWarning", { members: sharedOrchestratorRoleMembers.join(", ") })}
-        </Text>
-        {orchestratorRole?.grants === undefined && <SharedRolePermissionWarning members={sharedOrchestratorRoleMembers} colors={c} />}
-      </View> : undefined}
+      beforeAllowSpawn={sharedOrchestratorRoleMembers.length > 0 ? <>
+        <Notice inCard standing tone="warning" text={t("permissions.sharedRoleSpawnWarning", { members: sharedOrchestratorRoleMembers.join(", ") })} />
+        {orchestratorRole?.grants === undefined && <Notice inCard standing tone="warning" text={t("permissions.sharedRoleWarning", { members: sharedOrchestratorRoleMembers.join(", ") })} />}
+      </> : undefined}
       onAllowSpawn={orchestratorRole && !busy ? () => {
         changeDraft(current => {
           const role = current.roles.find(role => role.rowKey === orchestratorRole.rowKey);
@@ -464,44 +427,16 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
           }) : current;
         });
       } : undefined}
-      hasMembers={!!data.generatedMembers?.length} colors={c} />}
+      hasMembers={!!data.generatedMembers?.length} memberCount={activeGeneratedMembers.length} />}
     {visibleSection === "team" && proposalWorkspace && data.team && <ConcurrencyControls key={`concurrency:${proposalWorkspace}`}
-      workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} colors={c} />}
+      workspaceId={proposalWorkspace} saved={data.team.concurrency} status={data.concurrencyStatus} />}
     {visibleSection === "team" && proposalWorkspace && data.team && data.automaticContinue !== undefined &&
-      <AutomaticContinue key={`continue:${proposalWorkspace}`} workspaceId={proposalWorkspace} saved={data.automaticContinue} colors={c} />}
-    {visibleSection === "roles" && <>
-    {!draft.roles.length && <View style={{ ...card, alignItems: "center", paddingVertical: 30 }}><Icon name="Layers" size={24} color={c.foregroundMuted} /><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("research.ui.emptyRoles")}</Text></View>}
-    {draft.roles.map((role, index) => {
-      const assignedMembers = draft.members.filter(member => member.roleRowKey === role.rowKey);
-      const sharedMembers = role === orchestratorRole ? sharedOrchestratorRoleMembers : assignedMembers.length > 1
-        ? assignedMembers.map(member => member.name?.trim() || member.id) : [];
-      return <View key={role.rowKey} style={card}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: openRole === role.rowKey }} onPress={() => setOpenRole(openRole === role.rowKey ? null : role.rowKey)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View style={{ flex: 1, gap: 4 }}>
-          <Text style={{ color: c.foreground, fontWeight: "600" }}>{role.name || role.id}</Text>
-          <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>{role.promptFiles.join(", ") || t("research.rolePrompts")}</Text>
-          <RolePermissionSummary grants={role.grants} isOrchestratorRole={role === orchestratorRole} colors={c} />
-        </View><Text style={{ color: c.foregroundMuted }}>{openRole === role.rowKey ? "▾" : "▸"}</Text>
-      </Pressable>
-      {openRole === role.rowKey && <Opened reveal={reveal}>
-      {field(t("research.roleId"), role.id, id => changeDraft(current => updateEditorRole(current, role.rowKey, { id })))}
-      {field(t("role.name"), role.name, name => changeDraft(current => updateEditorRole(current, role.rowKey, { name })))}
-      {guided && role.promptText !== undefined ? <>
-        {field(t("drafter.rolePath"), role.promptPath ?? "", path => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { path })), true, t("research.promptHint"))}
-        <Text style={{ color: c.foregroundMuted }}>{t("drafter.roleText")}</Text>
-        <TextInput accessibilityLabel={t("drafter.roleText")} multiline value={role.promptText} onChangeText={text => changeDraft(current => updateEditorRolePrompt(current, role.rowKey, { text }))} style={input} />
-      </> : <PromptFilesInput packageDirectory={packageDirectory} target={target} label={t("research.rolePrompts")} files={role.promptFiles} colors={c} onChange={promptFiles => changeDraft(current => updateEditorRole(current, role.rowKey, { promptFiles }))} />}
-      <RolePermissions grants={role.grants} isOrchestratorRole={role === orchestratorRole}
-        sharedRoleMembers={sharedMembers} memberIds={memberIds} colors={c}
-        onChange={grants => changeDraft(current => updateEditorRole(current, role.rowKey, { grants }))} />
-      {button(t("role.remove"), () => { setOpenRole(null); changeDraft(current => removeEditorRole(current, role.rowKey)); }, false, "Trash2", true, false, true)}
-      </Opened>}
-      {issuesOf(role.rowKey).filter(issue => issue.kind !== "rolePaths" || !storageErrors("roles", index).length).map((issue, at) => <Notice key={at} inCard tone="danger" text={issueText(issue)} />)}
-      {told("roles") && storageErrors("roles", index)}
-    </View>;
-    })}
-    {button(t("review.addRole"), () => { setOpenRole(draft.nextRowKey); changeDraft(addEditorRole); })}
-    </>}
+      <AutomaticContinue key={`continue:${proposalWorkspace}`} workspaceId={proposalWorkspace} saved={data.automaticContinue} />}
+    {visibleSection === "roles" && <RolesSection draft={draft} guided={guided} change={changeDraft} open={openRole} onOpen={setOpenRole} reveal={reveal} orchestratorRole={orchestratorRole} memberIds={memberIds} memberNames={memberNames} target={target} packageDirectory={packageDirectory}
+      issues={(role, index) => {
+        const paths = storageErrors("roles", index);
+        return [...issuesOf(role.rowKey).filter(issue => issue.kind !== "rolePaths" || !paths.length).map(issueText), ...(told("roles") ? paths : [])];
+      }} />}
     {visibleSection === "members" && <>
     <MembersSection draft={draft} data={data} guided={guided} busy={busy} providerIcons={providerIcons} change={changeDraft} open={openMember} onOpen={setOpenMember}
       issues={member => issuesOf(member.rowKey).map(issueText)} reveal={reveal}
@@ -511,7 +446,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       openAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined} />
     {"workspaceId" in target && data.team && <MemberMigration workspaceId={target.workspaceId}
       sourceOrchestrator={data.team.orchestratorMemberId} specMembers={data.team.members}
-      generatedMembers={data.generatedMembers ?? []} colors={c}
+      generatedMembers={data.generatedMembers ?? []}
       disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}
       onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
       onMoved={async () => {
@@ -519,34 +454,17 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         await reload.mutateAsync();
         setSection("members");
       }} />}
-    {!!data.generatedMembers?.length && <View style={card}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-        <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("generatedMembers.title")}</Text>
-        {hintPreferences && activeGeneratedMembers.length > 0 &&
-          <GuidanceTip preferences={hintPreferences} colors={c}
-            label={t("generatedMembers.title")} hints={[{ id: "promote", text: t("guidance.promote") }]} />}
-      </View>
-      {"workspaceId" in target && data.team && <MemberPromotion workspaceId={target.workspaceId} colors={c}
+    {(!!data.generatedMembers?.length || remove.data?.kernel) && <GeneratedMembers data={data} providerIcons={providerIcons} openAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined}
+      tip={hintPreferences && activeGeneratedMembers.length > 0 ? guidanceText(hintPreferences, [{ id: "promote", text: t("guidance.promote") }]) : undefined}
+      remove={{ busy: remove.isPending, error: remove.error, kernel: remove.data?.kernel, reset: remove.reset, run: remove.mutateAsync }}
+      promote={"workspaceId" in target && data.team && <MemberPromotion workspaceId={target.workspaceId}
         members={activeGeneratedMembers}
         disabled={save.isPending || transferring || remove.isPending || canonical(serializeTeamEditorDraft(draft).team) !== canonical(data.team)}
         onPromoted={async () => {
           await invalidateTeamQueries(cache);
           await reload.mutateAsync();
           setSection("members");
-        }} />}
-      {data.generatedMembers.map(member => <View key={member.id} style={{ gap: 6 }}>
-        <Text style={{ color: c.foreground }}>{member.name ?? member.id} · {member.roleId}</Text>
-        <SettingsLine settings={member.launchSnapshot} saved colors={c} />
-        <CurrentMemberSettings state={data.members.find(state => state.id === member.id)} launchSnapshot={member.launchSnapshot} colors={c} />
-        {removeId === member.id ? <>
-          <Text style={{ color: c.statusWarning }}>{t("generatedMembers.confirmRemoval", { member: member.name ?? member.id })}</Text>
-          {button(t("generatedMembers.remove"), () => remove.mutate(member.id), remove.isPending, "Trash2", false, false, true)}
-          {button(t("review.cancel"), () => setRemoveId(null), remove.isPending, "X", true)}
-        </> : button(t("generatedMembers.remove"), () => { remove.reset(); setRemoveId(member.id); }, remove.isPending, "Trash2", false, false, true)}
-      </View>)}
-      <KernelStopNotice stop={remove.data?.kernel} colors={c} onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined} />
-      {remove.error && <Text accessibilityRole="alert" style={{ color: c.statusDanger }}>{t("generatedMembers.removeError")} {String(remove.error)}</Text>}
-    </View>}
+        }} />} />}
     </>}
     {emptyRoles.length > 0 && <Notice standing tone="warning" text={emptyRoles.map(role => t("research.emptyRolePrompts", { role: role.name || role.id })).join("\n")} />}
     {orchestratorCannotMessage && (visibleSection === "roles" || visibleSection === "review") && <Notice standing tone="warning" text={t("permissions.orchestratorCannotMessage")} />}

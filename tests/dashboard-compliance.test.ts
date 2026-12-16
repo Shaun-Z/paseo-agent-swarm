@@ -40,8 +40,12 @@ describe("#2 every dashboard animation is guarded for web", () => {
 describe("#3 the Git import sheet uses SDK scroll and text inputs", () => {
   const gitImport = () => readFileSync(resolve(__dirname, "../client/GitTeamImport.tsx"), "utf8");
 
-  it("imports ScrollView and TextInput from the plugin SDK", () => {
-    expect(gitImport()).toMatch(/import \{[^}]*\bScrollView\b[^}]*\bTextInput\b[^}]*\} from "@getpaseo\/plugin\/client\/ui"/);
+  it("gets ScrollView and TextInput from the plugin SDK through the dialog and its fields", () => {
+    expect(gitImport()).toMatch(/import \{ Dialog \} from "\.\/kit\/Dialog"/);
+    expect(gitImport()).toMatch(/import \{[^}]*\bField\b[^}]*\} from "\.\/kit\/rows"/);
+    expect(source("../client/kit/Dialog.tsx")).toMatch(/import \{[^}]*\bScrollView\b[^}]*\} from "@getpaseo\/plugin\/client\/ui"/);
+    expect(source("../client/kit/rows.tsx")).toMatch(/import \{[^}]*\bTextInput as DialogInput\b[^}]*\} from "@getpaseo\/plugin\/client\/ui"/);
+    expect(source("../client/kit/rows.tsx")).toContain("dialog ? DialogInput : TextInput");
   });
 
   it("does not fall back to raw react-native scroll or text inputs", () => {

@@ -3,7 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
-import { renderEditor, rowText, stepName, typeValue, valueRow } from "./helpers/editor";
+import { renderEditor, rowText, stepName, typePaths, typeValue, valueRow } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { createTeamEditorDraft, addEditorRole, updateEditorRole, addEditorMember, updateEditorMember } from "../client/team-editor-draft";
 import type { TeamColors } from "../client/TeamControls";
@@ -134,7 +134,7 @@ describe("TASK-040B guided create flow UI", () => {
     // Step 1 (Basics): invalid Team ID & invalid common prompt path produce plain-language issues; Apply disabled, Next allowed.
     fireEvent.change(screen.getByLabelText(translate("research.teamId")), { target: { value: "bad id!" } });
     fireEvent.change(screen.getByLabelText(translate("research.goal")), { target: { value: "Build guided flow" } });
-    fireEvent.change(screen.getByLabelText(translate("research.commonPrompts")), { target: { value: "../outside.md" } });
+    typePaths("editor.commonPromptFiles", "research.commonPrompts", "../outside.md");
     // Nobody is told about a step that they have not left. Apply is only in Review.
     expect(screen.queryByText(/createFlow|Enter a Swarm ID|Check prompt and record/)).toBeNull();
     expect(screen.queryByRole("button", { name: translate("review.apply") })).toBeNull();
@@ -153,7 +153,7 @@ describe("TASK-040B guided create flow UI", () => {
 
     // Add a Role with empty name and bad prompt path -> shows roleName + rolePaths issues on the Role.
     fireEvent.click(screen.getByRole("button", { name: translate("review.addRole") }));
-    fireEvent.change(screen.getByLabelText(translate("research.rolePrompts")), { target: { value: "../bad-role.md" } });
+    typePaths("editor.promptFiles", "research.rolePrompts", "../bad-role.md");
     expect(screen.getByText(translate("createFlow.issues.roleName", { name: "role-1" }))).toBeDefined();
     expect(screen.getByText(translate("createFlow.issues.rolePaths", { name: "role-1" }))).toBeDefined();
 
@@ -207,13 +207,13 @@ describe("TASK-040B guided create flow UI", () => {
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.back") }));
     expect((screen.getByLabelText(translate("research.goal")) as unknown as { value: string }).value).toBe("Build guided flow");
     fireEvent.change(screen.getByLabelText(translate("research.teamId")), { target: { value: "guided-team" } });
-    fireEvent.change(screen.getByLabelText(translate("research.commonPrompts")), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: translate("editor.removeFile", { file: "../outside.md" }) }));
 
     // Next to Roles -> expand role card, fix role name and clear bad prompt path.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));
     fireEvent.click(screen.getByText("role-1"));
     fireEvent.change(screen.getByLabelText(translate("role.name")), { target: { value: "Architect" } });
-    fireEvent.change(screen.getByLabelText(translate("research.rolePrompts")), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: translate("editor.removeFile", { file: "../bad-role.md" }) }));
 
     // Next to Members -> add member (sole Role Architect auto-assigned, first member Orchestrator), fill launch settings.
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") }));

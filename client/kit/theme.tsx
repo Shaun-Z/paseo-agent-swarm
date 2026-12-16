@@ -46,7 +46,7 @@ export function kitPalette(c: KitColors) {
   };
 }
 export type KitPalette = ReturnType<typeof kitPalette>;
-export type Kit = { colors: KitPalette; compact: boolean };
+export type Kit = { colors: KitPalette; compact: boolean; /** Inside a dialog, where text fields and scroll areas have to work with the sheet of a phone. */ dialog?: boolean };
 
 const KitContext = createContext<Kit | null>(null);
 export function KitProvider({ colors, compact, children }: { colors: KitColors; compact: boolean; children: ReactNode }) {

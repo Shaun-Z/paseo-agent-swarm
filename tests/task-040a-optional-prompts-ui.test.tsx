@@ -3,7 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
-import { renderEditor, typeValue } from "./helpers/editor";
+import { renderEditor, typePaths, typeValue } from "./helpers/editor";
 import * as ui from "@getpaseo/plugin/client/ui";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import type { TeamColors } from "../client/TeamControls";
@@ -149,11 +149,10 @@ describe("TASK-040A UI: non-blocking empty Role prompt warning and Apply", () =>
     fireEvent.click(screen.getByRole("tab", { name: /Roles/ }));
     fireEvent.click(screen.getByRole("button", { name: /Anchor/ }));
 
-    const promptInput = screen.getByLabelText(translate("research.rolePrompts"));
-    fireEvent.change(promptInput, { target: { value: "prompts/anchor.md" } });
+    typePaths("editor.promptFiles", "research.rolePrompts", "prompts/anchor.md");
     expect(screen.queryByText(warning)).toBeNull();
 
-    fireEvent.change(promptInput, { target: { value: "" } });
+    typePaths("editor.promptFiles", "research.rolePrompts", "");
     expect(screen.getByText(warning)).toBeDefined();
     expect(attrOf(screen.getByRole("button", { name: translate("review.apply") }), "aria-disabled")).not.toBe("true");
   });

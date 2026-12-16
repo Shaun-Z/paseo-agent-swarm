@@ -1,26 +1,25 @@
 import type { RpcOutput } from "@getpaseo/plugin";
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import { researchExportRpc, researchLoadRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
-import { HostConfigBrowser } from "./HostConfigBrowser";
-import { TeamAction } from "./TeamControls";
-import { InfoTip } from "./InfoTip";
-import { InfoTipHost } from "./InfoTipHost";
+import { useHostConfigBrowser } from "./HostConfigBrowser";
+import { Dialog } from "./kit/Dialog";
+import { Card, Notice } from "./kit/layout";
+import { CheckRow, Field } from "./kit/rows";
+import { space, type, useKit } from "./kit/theme";
 import { invalidateTeamQueries } from "./team-cache";
 
 type Target = { workspaceId: string } | { projectId: string };
 
 /** The two dialogs for definition files. `action` says which one is open; the buttons for them stand elsewhere. `loses` says what loading replaces. */
-export function TeamConfigTransfer({ action, loses, onClose, target, hasFile, fileName, disabled, theme, onLoaded, onBusyChange }: {
+export function TeamConfigTransfer({ action, loses, onClose, target, hasFile, fileName, disabled, onLoaded, onBusyChange }: {
   action: "load" | "export" | null; loses?: string; onClose(): void; target: Target; hasFile: boolean; fileName: string; disabled?: boolean;
-  theme: PluginWorkspacePanelProps["theme"]; onLoaded(result: RpcOutput<typeof researchLoadRpc>): Promise<unknown>; onBusyChange(busy: boolean): void;
+  onLoaded(result: RpcOutput<typeof researchLoadRpc>): Promise<unknown>; onBusyChange(busy: boolean): void;
 }) {
-  const { t } = useTranslation(messages), c = theme.colors;
+  const { t } = useTranslation(messages), { colors } = useKit();
   const load = useRpc(researchLoadRpc), exportFile = useRpc(researchExportRpc);
   const cache = useQueryClient();
   const isWorkspace = "workspaceId" in target;
@@ -37,33 +36,31 @@ export function TeamConfigTransfer({ action, loses, onClose, target, hasFile, fi
     return { action: "export", file: result.file };
   } });
   const selectPath = useCallback((value: string) => { setPath(value); transfer.reset(); }, [transfer.reset]);
-  const busy = !!disabled || transfer.isPending;
+  const busy = !!disabled || transfer.isPending, loading = action === "load";
+  const browser = useHostConfigBrowser({ target, mode: action, suggestedName: fileName, value: path, onSelect: selectPath, disabled: busy });
   const close = () => { if (!busy) { onClose(); setPath(""); setOverwrite(false); transfer.reset(); } };
-  const pathLabel = t(action === "load" ? "research.transfer.sourcePath" : "research.transfer.destinationPath");
-  const transferHelp = t(action === "load" ? (isWorkspace ? "research.transfer.loadHint" : "research.transfer.loadDraftHint") : "research.transfer.exportHint");
-  return <Modal title={t(action === "export" ? "research.transfer.export" : "research.transfer.load")} icon={<Icon name={action === "export" ? "Download" : "FolderOpen"} size={20} color={c.foregroundMuted} />} open={!!action} onOpenChange={open => { if (!open) close(); }}>
-      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, minHeight: 0 }}>
-        <InfoTipHost style={{ padding: 18, gap: 14 }}>
-          {action && <>
-            <HostConfigBrowser key={action} target={target} mode={action} suggestedName={fileName} value={path} onSelect={selectPath} disabled={busy} colors={c} />
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{pathLabel}</Text>
-                <InfoTip label={pathLabel} text={`${transferHelp}\n${t("research.transfer.pathHint")}`} colors={c} />
-              </View>
-              <TextInput accessibilityLabel={pathLabel} value={path} editable={!busy} onChangeText={selectPath} autoCapitalize="none" autoCorrect={false} style={{ borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, color: c.foreground, backgroundColor: c.surface0, fontSize: 12 }} />
-            </View>
-            {action === "load" && !!loses && <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12 }}>{loses}</Text>}
-            {action === "export" && <Pressable accessibilityRole="checkbox" accessibilityLabel={t("research.transfer.overwrite")} accessibilityState={{ checked: overwrite }} disabled={busy} onPress={() => { setOverwrite(value => !value); transfer.reset(); }} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><View style={{ width: 18, height: 18, borderRadius: 5, borderWidth: 1, borderColor: overwrite ? c.accent : c.border, backgroundColor: overwrite ? c.accent : c.surface0, alignItems: "center", justifyContent: "center" }}>{overwrite && <Icon name="Check" size={12} color={c.accentForeground} />}</View><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("research.transfer.overwrite")}</Text></Pressable>}
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6, borderTopWidth: 1, borderColor: c.border, paddingTop: 12 }}>
-              <TeamAction label={t("review.cancel")} icon="X" iconOnly colors={c} onPress={close} disabled={busy} />
-              <TeamAction label={t(action === "load" ? (isWorkspace ? "research.transfer.loadReplace" : "research.transfer.loadDraft") : "research.transfer.export")} icon={action === "load" ? "Upload" : "Download"} primary colors={c} onPress={() => transfer.mutate()} disabled={busy || !path.trim()} />
-            </View>
-            {transfer.isPending && <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text>}
-            {transfer.error && <Text selectable style={{ color: c.statusDanger, fontSize: 12 }}>{String(transfer.error)}</Text>}
-            {transfer.data && <Text selectable style={{ color: c.statusSuccess, fontSize: 12 }}>{t(transfer.data.action === "load" ? "research.transfer.loaded" : "research.transfer.exported", { file: transfer.data.file })}</Text>}
-          </>}
-        </InfoTipHost>
-      </Modal.Content>
-    </Modal>;
+  const pathLabel = t(loading ? "research.transfer.sourcePath" : "research.transfer.destinationPath");
+  return <Dialog long page={browser.directory} title={t(loading ? "editor.loadFile" : "research.transfer.export")} open={!!action} onClose={close} cancel={t(transfer.data ? "editor.close" : "review.cancel")} cancelDisabled={busy}
+    action={{ label: t(!loading ? "research.transfer.export" : isWorkspace ? "research.transfer.loadReplace" : "research.transfer.loadDraft"), disabled: busy || !path.trim(), busy: transfer.isPending || undefined, onPress: () => transfer.mutate() }}
+    head={<View style={{ gap: space.md }}>
+      <Text style={{ ...type.small, color: colors.muted }}>{t(!loading ? "research.transfer.exportHint" : isWorkspace ? "research.transfer.loadHint" : "research.transfer.loadDraftHint")}</Text>
+      {browser.head}
+    </View>}
+    foot={<View style={{ gap: space.md }}>
+      {browser.filename}
+      <View style={{ gap: space.xs }}>
+        <Text style={{ ...type.small, color: colors.muted }}>{pathLabel}</Text>
+        <Field plain label={pathLabel} value={path} disabled={busy} onChange={selectPath} />
+        <Text style={{ ...type.small, color: colors.muted }}>{t("research.transfer.pathHint")}</Text>
+      </View>
+      {!loading && <Card flush><CheckRow label={t("research.transfer.overwrite")} checked={overwrite} disabled={busy} onPress={() => { setOverwrite(value => !value); transfer.reset(); }} /></Card>}
+    </View>}
+    note={(!!loses && loading || transfer.error || transfer.data) && <View style={{ gap: space.sm }}>
+      {/* After the load there is nothing left to warn about. */}
+      {loading && !!loses && !transfer.data && <Notice inCard tone="warning" text={loses} />}
+      {transfer.error && <Notice inCard tone="danger" text={String(transfer.error)} />}
+      {transfer.data && <Notice inCard tone="info" text={t(transfer.data.action === "load" ? "research.transfer.loaded" : "research.transfer.exported", { file: transfer.data.file })} />}
+    </View>}>
+    {browser.list}
+  </Dialog>;
 }

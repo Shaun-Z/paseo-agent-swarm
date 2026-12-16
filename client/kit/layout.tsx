@@ -79,19 +79,20 @@ export function Disclosure({ title, count, children }: { title: string; count?: 
 }
 
 /** The whole row is the switch. `beside` is a control of its own between the words and the knob. */
-export function SwitchRow({ label, hint, value, onValueChange, disabled, beside }: { beside?: ReactNode; label: string; hint?: string; value: boolean; onValueChange(value: boolean): void; disabled?: boolean }) {
+export function SwitchRow({ label, hint, value, onValueChange, disabled, beside, warning }: { beside?: ReactNode; /** Below the hint, for as long as it matters. */ warning?: string; label: string; hint?: string; value: boolean; onValueChange(value: boolean): void; disabled?: boolean }) {
   const { colors } = useKit(), change = () => onValueChange(!value);
   const press = <Press accessibilityRole="switch" accessibilityLabel={label} accessibilityHint={hint} {...a11yState({ checked: value, disabled: !!disabled })} disabled={disabled} onPress={change}
     style={({ hovered, pressed }) => ({ ...(beside && { flex: 1, minWidth: 0 }), minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.sm, paddingHorizontal: space.lg, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
     <View style={{ flex: 1, minWidth: 0 }}>
       <Text style={{ ...type.body, color: disabled ? colors.muted : colors.text }}>{label}</Text>
       {!!hint && <Text style={{ ...type.small, color: colors.muted }}>{hint}</Text>}
+      {!!warning && <Text style={{ ...type.small, color: colors.warning }}>{warning}</Text>}
     </View>
     {!beside && <Knob value={value} disabled={disabled} />}
   </Press>;
   // The knob can be pressed too, but for the keyboard and a screen reader the words are the switch.
   return beside ? <View style={{ flexDirection: "row", alignItems: "center" }}>
-    {press}{beside}
+    {press}<View style={{ marginHorizontal: space.xs }}>{beside}</View>
     <Press accessible={false} aria-hidden tabIndex={-1} disabled={disabled} onPress={change} style={() => ({ minHeight: 48, justifyContent: "center", paddingHorizontal: space.lg })}><Knob value={value} disabled={disabled} /></Press>
   </View> : press;
 }

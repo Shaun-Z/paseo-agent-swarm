@@ -2,18 +2,13 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockRpc, renderClient } from "./helpers/render-client";
+import { mockRpc } from "./helpers/render-client";
+import { renderEditor } from "./helpers/editor";
 import { SpawnControls } from "../client/SpawnControls";
-import type { TeamColors } from "../client/TeamControls";
 import type { ResearchTeam } from "../shared/research-team";
 import { SpawnPolicySchema, type SpawnRateStatus } from "../shared/spawn-policy";
 import { en, ja, ko, zh } from "../shared/messages";
 
-const colors: TeamColors = {
-  surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333",
-  foreground: "#ffffff", foregroundMuted: "#aaaaaa", accent: "#3366ff", accentForeground: "#ffffff",
-  statusSuccess: "#00aa00", statusWarning: "#ccaa00", statusDanger: "#cc0000",
-};
 const role = { id: "anchor", name: "Anchor", promptFiles: ["prompts/anchor.md"], grants: [{ capability: "swarm.spawn" }] } as ResearchTeam["roles"][number];
 const preferences = { workspaceId: "wks", teamId: "research" };
 const base = { autoApprove: true, maxGeneratedMembers: 6, maxDepth: 2, allowedProviders: ["claude"] as const };
@@ -24,8 +19,8 @@ const saveInput = () => mockRpc.mock.calls.find(([name]) => name === "research.s
 
 function render(saved = withRate, status: SpawnRateStatus | undefined = rateStatus) {
   mockRpc.mockImplementation(async (_name, input) => input);
-  return renderClient(<SpawnControls preferences={preferences} saved={saved} rateStatus={status}
-    hasMembers={false} roles={[role]} colors={colors} />);
+  return renderEditor(<SpawnControls preferences={preferences} saved={saved} rateStatus={status}
+    hasMembers={false} roles={[role]} />);
 }
 
 describe("TASK-058 spawn rate UI", () => {

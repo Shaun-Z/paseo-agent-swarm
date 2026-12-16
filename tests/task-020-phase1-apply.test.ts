@@ -1108,7 +1108,7 @@ describe("TASK-042 promotion", () => {
     const source = readFileSync(resolve(__dirname, "../client/MemberPromotion.tsx"), "utf8");
     expect(source).toContain("researchPromotionPreviewRpc");
     expect(source).toContain("researchPromotionConfirmRpc");
-    expect(source).toContain('accessibilityRole="checkbox"');
+    expect(source).toContain("<CheckRow"); // The shared check box.
     expect(source).toContain("promotion.preview");
     expect(source).toContain("promotion.confirm");
     expect(source).toContain("promotion.newSession");
@@ -1218,7 +1218,7 @@ describe("TASK-045 member migration", () => {
     expect(source).toContain("researchMigrationPreviewRpc");
     expect(source).toContain("researchMigrationConfirmRpc");
     expect(source).toContain("researchMigrationTargetsRpc");
-    expect(source).toContain('accessibilityRole="checkbox"');
+    expect(source).toContain("<CheckRow"); // The shared check box.
     expect(source).toContain("migration.sourceScopes");
     expect(source).toContain("migration.archivedSession");
     expect(source).toContain("migration.resume");
