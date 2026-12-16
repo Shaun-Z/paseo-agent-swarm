@@ -36,7 +36,7 @@ Paseo bundles the TypeScript sources. Use `paseo plugin reload paseo-agent-swarm
 
 ## Quick start
 
-1. Open the Workspace's **Agent swarm** panel and choose **Create configuration**, or choose **Agent swarms → New swarm** and then **Create configuration**. Follow **Swarm basics → Roles → Members & Orchestrator → Review & Apply**. To start from a file instead, write a swarm definition under `.agents/swarms/` and use **Reload from file** (see [Swarm definition](docs/swarm-definition.md)).
+1. Open the Workspace's **Agent swarm** panel and choose **Create configuration**, or choose **Agent swarms → New swarm** (or **Create swarm** on a project without a swarm) and then **Create configuration**. Follow **Swarm basics → Roles → Members & Orchestrator → Review & Apply**. To start from a file instead, write a swarm definition under `.agents/swarms/` and use **Reload from file** in the **...** menu (see [Swarm definition](docs/swarm-definition.md)).
 2. Press **Apply**. Apply creates or reuses independent idle member sessions without sending model tasks. Before Apply, Create configuration only opens a draft and does not write files or create sessions.
 3. Open the Orchestrator's conversation and give it a task. It can wake any configured member by sending a native Paseo message. Members can discuss directly with one another and proactively send curated findings or blockers to the Orchestrator.
 

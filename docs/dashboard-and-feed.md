@@ -4,31 +4,32 @@ Where to watch a running swarm. For configuring members see [Configure a swarm](
 
 ## Agent dashboard
 
-**Agent dashboard** shows activity in the current Workspace's swarm. **Overview** shows a constellation of the Workspace’s configured and generated members alongside up to five recent messages. It uses the same deduplicated swarm ledger and native session history as Feed, so recorded exchanges survive member resets. Choose **1h**, **24h** (the default), **7d**, or **All**.
+**Agent dashboard** shows activity in the current Workspace's swarm. The header shows how many members are working and how many need you, **Open Orchestrator** (in **...** on a phone and in Feed), and a **...** menu for **Swarm settings**, **Swarm kernel**, and **Shadow mode**. **Overview** shows:
 
-Arrows show communication direction, with newer exchanges drawn brighter. Swarm-spawned members with a displayed parent orbit it as small satellites. Their spawn links stay visible across ranges, while their communication links are thinner. Each member can also show up to six tiny provider-native subagent dots and an overflow count.
+- **Needs you** for members needing attention.
+- Member cards in definition order, with **On backup** and **Changes wait for Apply** badges when applicable.
+- **Messages** with up to five recent messages, a time-range menu (**1h**, **24h** as default, **7d**, or **All**), and **All messages**.
+- **Who talks to whom** with **Open map** to open the full-window constellation map.
 
-Running subagents pulse, and finished subagents fade and age out of the selected range. **Open dashboard** and **Swarm settings** switch between panels. A Workspace without a swarm shows a configuration entry.
+Overview uses the same deduplicated swarm ledger and native session history as Feed, so recorded exchanges survive member resets.
+
+Arrows on the map show communication direction, with newer exchanges drawn brighter. Swarm-spawned members with a displayed parent orbit it as small satellites. Their spawn links stay visible across ranges, while their communication links are thinner. Each member can also show up to six tiny provider-native subagent dots and an overflow count.
+
+Running subagents pulse, and finished subagents fade and age out of the selected range. **Open dashboard** and **Swarm settings** switch between panels. A Workspace without a swarm shows **Create configuration**.
 
 Each communicating pair has one link. Arrows at both ends show two-way communication.
 
-Tap a member to highlight its neighbours and open details below the graph, including status, model and the latest request. A satellite identifies its spawning member. A parent’s card lists up to 20 native subagents in the selected range, with their latest status and time. **Open chat** opens the native session. **View messages** opens Feed for that member and the selected time range.
+Tap a member card in **Overview** to open its dialog with status, model, Role, launch, backup details and **Switch back** (when on backup), spawning member (for a spawned member), latest request, and up to 20 native subagents in the selected range. Tap a member on the map to mark its connections and show those same details below the map. **Open chat** opens the native session. **View messages** opens Feed for that member and the selected time range.
 
-Select a recent message to open the corresponding direction in Feed. Clear the range chip to see the full exchange. In the embedded graph, tap to select and use two fingers to pan and zoom. Paseo handles one-finger swipes. Use **Expand constellation** to open the graph full-screen with range controls, **Fit**, and member details. One finger drags a member or pans the background, and two fingers pan and zoom.
-
-Use **Close constellation**, platform Back, or web Escape to return to the embedded view, fitted around the same layout. The mouse can drag nodes or the background and zoom with the wheel in either view. **Fit** frames all members.
-
-## Timeline
-
-The Dashboard's **Timeline** merges current and archived sessions of configured members. It defaults to member messages, newest first. **All activity** adds user instructions, local replies, tools and events. Search stays visible; participant, activity and date/time controls expand through **Filters**. Expand a record for full text, tool details and native conversation links. Matching records are displayed 20 at a time. History is observed for the user; it is not forwarded to the Orchestrator.
+Select a message in **Messages** to open the corresponding direction in Feed. Clear the active filter buttons below the Feed toolbar, or clear the range, to see the full exchange. On the full-window map (**Open map**), one finger drags a member or pans the background, and two fingers pan and zoom. The mouse can drag nodes or the background and zoom with the wheel. **Fit** frames all members. Use **Close map**, platform Back, or web Escape to return to **Overview**.
 
 ## Swarm feed
 
-The **Swarm feed** panel opens in the right Explorer sidebar (and optionally as a Workspace tab) to present swarm conversations as a chronological Discord/Slack-style feed. Interactive member sessions receive a launch-only `team_send_message` tool that requires `toMemberId`, `threadId`, a concise `summary`, and optional `replyTo` (`#N`) references, persisting structured records in `.agents/paseo-agent-swarm/<teamId>/feed.jsonl` while delivering via queued native messages. The feed fuses those structured records with causal timeline reconstruction for historical sessions and native `send_agent_prompt` calls, displaying one- or two-line previews (expandable to Markdown), clickable cite links that scroll to and highlight the referenced message, and grouped peer threads.
+The **Swarm feed** panel opens in the right Explorer sidebar (and optionally as a Workspace tab) to present swarm conversations as a chronological Discord/Slack-style feed (**Channel**, **Threads <n>**, **All <n>**). It merges current and archived sessions of configured members with the structured ledger, and is a read-only user view that does not send history into the Orchestrator's conversation. A search field with **Clear search** stays visible, alongside a **Member** menu and a **View** menu (Cozy/Compact and switches for **Orchestrator replies**, **All local replies**, and **System events**). Interactive member sessions receive a launch-only `team_send_message` tool that requires `toMemberId`, `threadId`, a concise `summary`, and optional `replyTo` (`#N`) references, persisting structured records in `.agents/paseo-agent-swarm/<teamId>/feed.jsonl` while delivering via queued native messages. The feed fuses those structured records with causal timeline reconstruction for historical sessions and native `send_agent_prompt` calls, displaying one- or two-line previews (expandable to Markdown, with **Open chat** to open the sender or recipient conversation), clickable cite links that scroll to and highlight the referenced message, and grouped peer threads. Without a swarm, Feed shows **Create configuration**.
 
-The Agent dashboard and Swarm feed panels link to each other in the same Workspace. Wide containers place the active thread beside the channel. The feed offers collapsible peer discussion threads and a Threads index.
+The Agent dashboard and Swarm feed panels link to each other in the same Workspace. Wide containers place the active thread beside the list (with **Close thread**). The feed offers collapsible peer discussion threads.
 
-The tool appends the message with `status: "pending"` before sending. Its result is `accepted` once Paseo accepts the message for the recipient, or `queued` while the message waits in the Swarm outbox for a provider slot. An accepted message may wait for the recipient’s current turn. If the recipient’s last snapshot was running, the result includes a best-effort busy hint. The feed labels accepted outbox messages **Accepted by Paseo**. The persisted `delivered` status records acceptance and provides no read receipt. Failed attempts still reserve their message numbers. Replies can cite accepted, legacy, and pending numbers.
+The tool appends the message with `status: "pending"` before sending. Its result is `accepted` once Paseo accepts the message for the recipient, or `queued` while the message waits in the Swarm outbox for a provider slot. An accepted message may wait for the recipient’s current turn. If the recipient’s last snapshot was running, the result includes a best-effort busy hint. An open message shows **Accepted by Paseo (may wait for the recipient’s current turn)** above its text, and **Queued**, **Expired**, **Delivery unconfirmed**, and **Not delivered** appear as badges. The persisted `delivered` status records acceptance and provides no read receipt. Failed attempts still reserve their message numbers. Replies can cite accepted, legacy, and pending numbers.
 
 A `team_send_message` call ends as accepted, queued or an error, and accepted means only that Paseo took the prompt.
 
@@ -67,7 +68,7 @@ When the provider has a limit and Paseo rejects the prompt outright, the message
 
 ## Message delivery limits
 
-In **General**, set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue.
+In **General** (**Turns at the same time**), set optional per-provider concurrency limits for Swarm messages. A busy recipient keeps its Paseo queue.
 
 ## When a member stops after an error
 
@@ -75,7 +76,7 @@ When a turn of a member ends with an error (usage limit, provider overloaded, ne
 
 After the wait, one message goes out as a test, and the rest follow after a good turn. Under Paseo the plugin holds the messages; after a plugin reload they move again with the first use of the plugin, such as opening the dashboard or a finished turn. Under the kernel, the kernel holds them if its version can hold messages.
 
-When a member stops, the **Agent dashboard** card shows the reason, how long the member has stopped, when it can probably work again (or that this is unknown, or to sign in again), how many messages wait, and any planned or sent `"continue"`; a notice also appears in English. `team_send_message` tells the sender that the recipient cannot work and, if known, for how long, never why. If a message expires while waiting, you get a notice and the sending member gets a line with its next `team_send_message` answer.
+When a member stops, the **Needs you** row in **Agent dashboard** shows the reason, how long the member has stopped, when it can probably work again (or that this is unknown, or to sign in again), how many messages wait, and any planned or sent `"continue"`; a notice also appears in English. `team_send_message` tells the sender that the recipient cannot work and, if known, for how long, never why. If a message expires while waiting, you get a notice and the sending member gets a line with its next `team_send_message` answer.
 
 Do not use the automatic resume (`autoResume`) of the `usage-monitor` plugin beside this feature, whether **Automatic “continue”** is on or off. With the switch on, both would continue the same session. For all caveats and tested scope, see [Known limits and caveats](limitations.md#member-outages).
 
@@ -93,7 +94,7 @@ Under the kernel, if the kernel does not confirm the click, the panel reports an
 
 ### Automatic “continue”
 
-**Automatic “continue”** is **off by default**. When enabled in the **Team** section under **Provider concurrency** (see [Edit a swarm](configure-a-swarm.md#edit-a-swarm)), it continues work without asking and uses quota, also at night. It takes effect at once without **Apply**.
+**Automatic “continue”** is **off by default**. When enabled in **General** below **Turns at the same time** (see [Edit a swarm](configure-a-swarm.md#edit-a-swarm)), it continues work without asking and uses quota, also at night. It takes effect at once without **Apply**.
 
 | Reason | When | How often per outage |
 | --- | --- | --- |
@@ -142,7 +143,15 @@ Structured summaries use one line. Members can cite only structured messages the
 
 ## Agent swarms and All agents
 
-The sidebar's **Agent swarms** screen keeps the project card layout and lists all configured swarms. **All agents** displays native sessions across projects, including activity filters, density controls, closed-session controls and compact tree cards. Its counts describe agent trees. Configured members without sessions are shown in their swarm's Dashboard.
+The sidebar's **Agent swarms** screen shows swarm cards with **Reconnect** and a **...** menu (**Open swarm settings**, **Agent dashboard**, **Swarm kernel**, and **Delete swarm**), and lists projects without a swarm (**Create swarm**).
+
+**All agents** displays native sessions across projects with:
+
+- **All / Working / Awaiting / Idle** filters, a **Density: Normal** menu, a **Show closed** switch, and **Restore hidden** / **Hide closed** buttons.
+- **Waiting for its agents** when a subagent works for an idle agent.
+- A **...** menu on each card for **Hide from this list** and **Archive conversation** (which asks first before archiving).
+
+Its counts describe agent trees. Configured members without sessions are shown in their swarm's Dashboard.
 
 ## Member color and avatar
 

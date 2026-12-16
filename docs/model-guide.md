@@ -30,7 +30,7 @@ For speed, route confidence uses an explicit override when present, and inherite
 
 ## Submit and review updates
 
-Submit knowledge updates through `swarm_propose_model_guide`. **Proposals** shows added, changed, and removed entries with their metric evidence and route overrides in the before and after views. Approving saves version 3 YAML and preserves its comments. Version 1 and 2 guides keep their existing route IDs on read, and scalar v1 metrics become inferred.
+Submit knowledge updates through `swarm_propose_model_guide`. **Proposals** shows added, changed, and removed entries with their metric evidence and route overrides side by side on wide screens (with **Changed** marking differences; cost and speed show as `3 / 5`), and displays an **Out of date** badge if the guide changed after the proposal. Approving saves version 3 YAML and preserves its comments. Version 1 and 2 guides keep their existing route IDs on read, and scalar v1 metrics become inferred.
 
 Conflicting legacy rows are excluded from estimates and retained with their original YAML until a proposal explicitly resolves them. Pending legacy proposals require resubmission. An entry-only proposal can be approved after unrelated edits if every touched entry still matches its baseline and its routes remain available. Changes to global settings use a whole-file baseline.
 

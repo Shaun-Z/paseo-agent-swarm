@@ -48,7 +48,7 @@ A Swarm's records belong to the kernel folder it was enrolled with in Shadow mod
    swarm-kernel --home <kernel-home> serve
    ```
 
-5. Open the **Swarm kernel** Workspace panel. It suggests **Kernel folder**, **Kernel binary**, and (if saved in Shadow) **SHA-256 of the binary**; enter **File with the Operator token** and **File with the Driver token** (owner-only `0600` files outside every Project checkout) yourself, then check and save all five values. Switching to the kernel always requires the SHA-256. In Shadow mode it is optional; see [Shadow mode limits](limitations.md#shadow-mode).
+5. Open the **Swarm kernel** Workspace panel (also reachable from the **...** menu in **Agent swarms** and **Agent dashboard**) and open **Edit the kernel paths**. It suggests **Kernel folder**, **Kernel binary**, and (if saved in Shadow) **SHA-256 of the binary**; enter **File with the Operator token** and **File with the Driver token** (owner-only `0600` files outside every Project checkout) yourself, then check and save all five values. Switching to the kernel always requires the SHA-256. In Shadow mode it is optional; see [Shadow mode limits](limitations.md#shadow-mode).
 
 ## What changes under the kernel
 
@@ -70,7 +70,7 @@ flowchart TD
     approve -->|"Timed out or Cancel the switch"| native["Paseo stays in charge"]
 ```
 
-1. Open **Swarm kernel** and check that the state says Paseo is in charge and the Swarm can be switched (if refused, follow the listed reasons and choose **Check again**).
+1. Open **Swarm kernel** and check the state card: it shows who is in charge and the next action, with steps sorted under **The way to the kernel** (extra actions such as **Open the Shadow panel** are in the **...** menu; if refused, follow the listed reasons and choose **Check again**).
 2. Choose **Switch to the kernel**. Review and confirm the behaviour differences, the note about changing model, mode, and thinking beside the input field, any waiting native messages (messages that cannot be settled as delivered are listed after the switch and never sent again), any messages that wait for stopped members, and any sessions with background commands:
    - Messages can wait for members that stopped after an error and have not shown yet that they can work again. Choose **Cancel** and wait until those members work again, or turn on **Give up these messages**. A given-up message still goes out if its recipient can take it during the switch. Otherwise it ends and is listed in the result. The dialog lists up to 50 messages and counts the rest.
    - For providers that report background commands, sessions wait until those commands finish unless you choose **End background commands when a session reloads**.
@@ -88,7 +88,7 @@ If you run **Stop All** while a switch is waiting for approval (uncommitted), th
 - **Needs your decision:** Uncertain messages, uncertain `archive`/`cleanup` actions, or unresolved earlier actions appear under **Needs your decision**. Uncertain messages and `archive`/`cleanup` actions each require their own terminal approval with the Operator passphrase; decisions from an earlier action need no passphrase (they use a host-local terminal approval, or your click alone when no kernel runs). Nothing there is decided by a timer.
 - **Sessions still to reload:** Sessions waiting on a turn, background commands, or an unclear message appear under **Sessions still to reload** until they reload. Their `team_send_message` calls already go through the kernel.
 - **Remove and Stop All:** Both end members in the kernel; Paseo archives their sessions later, so some may still appear running briefly with links in the panel. The Swarm feed shows no entry for ended members until hand-back.
-- **Ledger growth:** The panel shows the size of the kernel's ledger on this host. During the trial nothing is deleted from it, so it only grows; a deletion rule comes later.
+- **Ledger growth:** **Details** in the panel shows **The kernel's records on this host** with their size. During the trial nothing is deleted from the ledger, so it only grows; a deletion rule comes later.
 
 ## Hand back to Paseo
 
