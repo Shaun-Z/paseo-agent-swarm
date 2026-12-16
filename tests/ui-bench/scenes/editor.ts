@@ -48,6 +48,37 @@ const change = { revision: 2, editedBy: "steward", updatedAt: isoAgo(6), summary
     backup: { launch: { provider: "opencode", model: "deepseek/deepseek-flash", modeId: "build" }, when: { failure: { usageLimitOver: "2h" } } } }, { kind: "added", subject: "file", id: "prompts/performance.md" }],
   issues: [], stale: false };
 
+/** The Security Reviewer with every permission of its own, and one recipient that is no member any more. */
+const custom = (unknown = false) => ({ team: { roles: team(6).roles.map(role => role.id !== "reviewer" ? role : { ...role, grants: [
+  { capability: "team.message", scope: ["lead", "backend", ...(unknown ? ["former-tester"] : [])] }, { capability: "swarm.spawn" }, { capability: "paseo.read" },
+  { capability: "files.read", scope: ["server/**", "docs/security/**"] }, { capability: "shell" }, { capability: "web.fetch", scope: ["owasp.org"] }] }) } });
+const reviewer = [...go("roles"), { label: "Security Reviewer", starts: true }];
+const spawnPolicy = { team: { spawnPolicy: { autoApprove: true, maxGeneratedMembers: 4, maxDepth: 2, allowedProviders: ["claude", "opencode"], rate: { windowMinutes: 60, maxSpawns: 10 } }, concurrency: { perProvider: { claude: 2 }, expiryMinutes: 120 } }, spawned: spawned.length };
+const entry = (name: string, kind = "file", folder = "") => ({ name, path: `${folder}${name}`, kind });
+const promptFolder = ({ directory }: Json) => ({ directory: String(directory ?? ""), parent: directory ? "" : null, truncated: !directory,
+  entries: [entry(".agents", "directory"), entry("prompts", "directory"), entry("server", "directory"), entry("common.md"), entry("security-review.md"), entry("a-rather-long-file-name-that-explains-the-whole-procedure-for-a-release.md")] });
+const longFolder = "/home/dev/projects/storefront/documentation/teams/checkout/definitions/archive/2026/fourth-quarter";
+const hostFolder = () => ({ directory: longFolder, parent: longFolder.slice(0, longFolder.lastIndexOf("/")), projectRoot: "/home/dev/projects/storefront", home: "/home/dev", truncated: true,
+  entries: [...Array.from({ length: 12 }, (_, index) => entry(`release-${index + 1}`, "directory", `${longFolder}/`)), entry("checkout.yaml", "file", `${longFolder}/`), entry("checkout-with-security-review-and-translations.yaml", "file", `${longFolder}/`)] });
+const browse = { "research.prompt-files": promptFolder, "research.browse-host": hostFolder };
+const uuid = "4f2a91c0-1d2e-4f3a-8b4c-5d6e7f809102", hash = "a".repeat(64);
+const promotion = { promotionId: uuid, previewHash: hash, items: spawned.slice(0, 2).map((member, index) => ({ memberId: member.id, keepsSession: index === 0, promptPath: `.agents/paseo-agent-swarm/checkout-release/prompts/${member.id}.md`,
+  role: { id: member.roleId, name: member.name, promptFiles: [], grants: [{ capability: "files.read", scope: ["server/**"] }, { capability: "shell" }] }, member: index ? { ...member, id: "log-reader" } : member })) };
+const migration = (conflicts: string[] = []) => ({ migrationId: uuid, previewHash: conflicts.length ? null : hash, target: { teamId: "payments", workspace: "Payments", file: ".agents/swarms/payments.yaml", workspaceId: "wks_payments" }, orchestratorMemberId: "lead", preselectedOrchestrator: false,
+  items: [{ sourceMemberId: "docs", member: team(6).members[4]! }], roles: [{ sourceRoleId: "docs", role: { id: "docs", name: "Documentation Writer", promptFiles: ["prompts/docs.md"], grants: [{ capability: "team.message", scope: ["lead"] }] }, promptPaths: [".agents/paseo-agent-swarm/payments/prompts/docs.md"], missingRecipients: ["reviewer"], allowedRecipients: ["lead"] }],
+  sourceMembersRemoved: ["docs"], sourceRolesRemoved: ["docs"], sourceScopeChanges: [{ roleId: "reviewer", recipientsRemoved: ["docs"] }], archives: [{ memberId: "docs", agentId: "agent-docs" }], conflicts });
+const targets = { targets: [migration().target, { teamId: "storefront-redesign", workspace: "Storefront redesign for the spring campaign", file: ".agents/swarms/storefront-redesign.yaml", workspaceId: null }], pending: [] };
+const interrupted = { "research.member-migration.targets": { targets: targets.targets, pending: [{ request: { workspaceId: "wks_bench", target: { kind: "existing", teamId: "payments" }, members: [{ memberId: "docs" }], migrationId: uuid, previewHash: hash }, preview: migration(),
+  legacyPromptConflicts: ["prompts/docs.md"], canCancel: true }] } };
+const move: Step[] = [...go("members"), { click: "migration.start" }, { label: "Documentation Writer", nth: 1 }, { label: "Payments (payments)" }, { click: "migration.preview" }];
+const gitChanges = [{ kind: "team", key: "goal", field: [], status: "changed", before: "Ship the new checkout.", after: "Ship the new checkout with saved payment methods." }, { kind: "member", key: "reviewer", field: ["launchSnapshot", "model"], status: "changed", before: "gpt-6.2-sol", after: "claude-opus-5-5" },
+  { kind: "member", key: "reviewer", field: ["backup"], status: "added", before: null, after: "opencode / deepseek/deepseek-flash", allowsMore: true }, { kind: "prompt", key: "prompts/security-review.md", field: [], status: "changed", before: "# Role: Security Reviewer", after: "# Role: Security Reviewer\n\nTry every attack in the catalogue." },
+  { kind: "role", key: "docs", field: [], status: "removed", before: "Documentation Writer", after: null }, { kind: "record", key: "CHANGELOG.md", field: [], status: "added", before: null, after: "# Changelog" }].map((change, index) => ({ ...change, id: `c${index}` }));
+const git = { "research.git.fetch": { sourceId: "s1", commit: "4f2a91c0d1e2f3a4b5c6d7e8f9012345", configFiles: [".agents/swarms/checkout-release.yaml", "examples/small-team.yaml"] }, "research.git.compare": () => ({ planId: "p1", commit: "4f2a91c0d1e2f3a4b5c6d7e8f9012345", configFile: ".agents/swarms/checkout-release.yaml", before: team(6), incoming: team(6), changes: gitChanges }),
+  "research.git.import": { file: ".agents/swarms/checkout-release.yaml", team: team(6), changedFiles: [] } };
+const fetched: Step[] = [openMenu, { click: "research.git.title", starts: true }, { click: "research.git.repository", type: "https://git.example.com/team/storefront" }, { click: "research.git.fetch" }];
+const compared: Step[] = [...fetched, { label: "examples/small-team.yaml" }, { click: "research.git.compare" }];
+
 export const editorScenes: Record<string, Scene> = {
   "panel-no-definition": { surface: "panel:team", data: () => ({ paseo: paseo(), rpc: { ...idle, "research.read": noTeam() } }) },
   "panel-broken-file": { surface: "panel:team", data: () => ({ paseo: paseo(), rpc: { ...idle, "research.read": { ...noTeam(), file: ".agents/swarms/checkout-release.yaml", errors: [".agents/swarms/checkout-release.yaml: members.2.roleId: unknown role"] } } }) },
@@ -85,6 +116,32 @@ export const editorScenes: Record<string, Scene> = {
   "editor-issues": edit([...go("roles"), { label: "Security Reviewer" }, { click: "research.roleId", type: "security reviewer" }]),
   "editor-remove-member": edit([...go("members"), openReviewer, { click: "editor.more", values: { name: "Security Reviewer" } }, { click: "editor.remove", starts: true }]),
   "editor-apply-failed": edit([{ click: "review.apply" }], { "research.apply": () => { throw new Error("The session of Security Reviewer is running a turn. Apply again after it ends."); } }),
+  "editor-role-custom": edit([...reviewer, { click: "permissions.scopeFor", values: { capability: "@permissions.capabilities.teamMessage.label" }, starts: true }], {}, custom()),
+  "editor-role-unknown": edit([...reviewer, { click: "permissions.scopeFor", values: { capability: "@permissions.capabilities.teamMessage.label" }, starts: true }], {}, custom(true)),
+  "editor-role-paths": edit([...reviewer, { click: "permissions.scopeFor", values: { capability: "@permissions.capabilities.filesRead.label" }, starts: true }], {}, custom()),
+  "editor-role-menu": edit([...reviewer, { click: "editor.more", values: { name: "@permissions.title" } }], {}, custom()),
+  "editor-role-question": edit([...reviewer, { click: "permissions.default" }], {}, custom()),
+  "editor-role-type": edit([...reviewer, { click: "editor.typePath", starts: true }]),
+  "editor-remove-role": edit([...reviewer, { click: "editor.more", values: { name: "Security Reviewer" } }, { click: "editor.removeRole", starts: true }]),
+  "editor-limits": edit([...go("general")], {}, spawnPolicy),
+  "editor-limits-changed": edit([...go("general"), { click: "spawn.maxDepth", type: "1" }, { click: "concurrency.cap", values: { provider: "codex" }, type: "3" }, { click: "automaticContinue.switch", starts: true }], { "research.continue.set": () => new Promise(() => {}) }, spawnPolicy),
+  "editor-provider-question": edit([...go("general"), { label: "codex" }], {}, spawnPolicy),
+  "editor-stop-all": edit([...go("general"), { click: "spawn.stopAll" }], {}, spawnPolicy),
+  "editor-generated-open": edit([...go("members"), { label: "Cart regression tests", starts: true }], {}, { spawned: spawned.length }),
+  "editor-generated-remove": edit([...go("members"), { label: "Cart regression tests", starts: true }, { click: "generatedMembers.remove", starts: true }], {}, { spawned: spawned.length }),
+  "editor-promote": edit([...go("members"), { click: "promotion.start" }], {}, { spawned: spawned.length }),
+  "editor-promote-preview": edit([...go("members"), { click: "promotion.start" }, { label: "Cart regression tests", nth: 1 }, { label: "Survey of checkout error logs", nth: 1 }, { click: "promotion.preview" }], { "research.generated-member.promotion-preview": promotion }, { spawned: spawned.length }),
+  "editor-move-preview": edit(move, { "research.member-migration.targets": targets, "research.member-migration.preview": migration() }),
+  "editor-move-conflict": edit(move, { "research.member-migration.targets": targets, "research.member-migration.preview": migration(["The member ID docs already exists in Payments. Choose another ID.", "The session of Documentation Writer is running a turn."]) }),
+  "editor-move-interrupted": edit([...go("members")], interrupted),
+  "editor-move-continue": edit([...go("members"), { click: "migration.continue" }], interrupted),
+  "editor-files": edit([...reviewer, { click: "editor.chooseFiles", starts: true }], browse),
+  "editor-load": edit([openMenu, { click: "editor.loadFile", starts: true }, { label: "checkout.yaml" }], browse),
+  "editor-load-loses": edit([changeGoal, openMenu, { click: "editor.loadFile", starts: true }, { label: "checkout.yaml" }], browse),
+  "editor-load-failed": edit([changeGoal, openMenu, { click: "editor.loadFile", starts: true }, { label: "checkout.yaml" }, { click: "research.transfer.loadReplace" }], { ...browse, "research.load": () => { throw new Error("checkout.yaml line 12: members.2.roleId names a Role that does not exist."); } }),
+  "editor-export": edit([openMenu, { click: "research.transfer.export", starts: true }], browse),
+  "editor-git-source": edit(fetched, git),
+  "editor-git-changes": edit([...compared, { click: "research.git.details", starts: true, nth: 1 }], git),
   "steward-none": edit([...go("steward")]),
   "steward-change": edit([...go("steward"), { click: "steward.showDiff" }], { "research.steward.read": { steward: { agentId: "agent-steward", status: "idle", title: "Steward" }, change } }),
 };

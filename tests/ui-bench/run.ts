@@ -98,8 +98,10 @@ async function take(page: Page, site: string, messages: string[], picture: Pictu
     }
     const find = () => page.evaluate<{ x: number; y: number } | null>(`(() => {
       const step = ${JSON.stringify(step)}, wanted = step.label ?? benchPage.translate(step.click, Object.fromEntries(Object.entries(step.values ?? {}).map(([key, value]) => [key, String(value).startsWith("@") ? benchPage.translate(value.slice(1)) : value])));
-      const hits = [...(document.querySelector("[role=menu]") ?? document).querySelectorAll("[aria-label], [role], button, input, a, div, span")].filter(e => e.getBoundingClientRect().width > 0 && (!step.type || /^(INPUT|TEXTAREA)$/.test(e.tagName))
-        && (e.getAttribute("aria-label") === wanted || (e.childElementCount === 0 && (step.starts ? e.textContent.trim().startsWith(wanted) : e.textContent.trim() === wanted))));
+      const seen = [...(document.querySelector("[role=menu]") ?? document).querySelectorAll("[aria-label], [role], button, input, a, div, span")].filter(e => e.getBoundingClientRect().width > 0 && (!step.type || /^(INPUT|TEXTAREA)$/.test(e.tagName)));
+      const exact = seen.filter(e => (e.getAttribute("aria-label") === wanted || (e.childElementCount === 0 && (step.starts ? e.textContent.trim().startsWith(wanted) : e.textContent.trim() === wanted))));
+      // A name for a screen reader can go on as well, when no text on the page does.
+      const hits = exact.length || !step.starts ? exact : seen.filter(e => (e.getAttribute("aria-label") ?? "").startsWith(wanted));
       const hit = hits[step.nth ?? 0]; if (!hit) return null;
       (${show})(hit); const r = hit.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     // Answers that arrive late move the page, and the graph moves by itself. Press only what stands still.
