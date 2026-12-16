@@ -241,6 +241,9 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
       const x = cameraX! + nodeX! * zoom! + step * 15, y = cameraY! + nodeY! * zoom! + step * 10;
       return { button: 0, buttons: 1, pageX: x, pageY: y, clientX: x, clientY: y };
     };
+    // PanResponder leaves out a move with the same millisecond as the one before, so every event gets its own.
+    let clock = Date.now();
+    const time = vi.spyOn(Date, "now").mockImplementation(() => clock += 16);
     act(() => {
       fireEvent.mouseDown(viewport, at(0));
       for (let step = 1; step <= 5; step++) {
@@ -249,6 +252,7 @@ describe("TASK-062 constellation imperative Animated perf regressions", () => {
       }
       fireEvent.mouseUp(viewport, { ...at(5), buttons: 0 });
     });
+    time.mockRestore();
     expect(numbers(testerWrapper)[0]).toBeGreaterThan(nodeX! + 30);
     expect(constellationCommits).toBe(commitsBeforeDrag);
 

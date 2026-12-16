@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Verifier baseline comparison for UI-S4: exact requests, values, order and conditions equal the immutable
 // baseline recorded on 9976e0d (/tmp/verifier-s4-baseline.json, SHA-256 1de07188...).
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockCopyText, mockPaseo, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
 import { KernelPanel } from "../client/KernelPanel";
@@ -281,6 +281,8 @@ describe("UI-S4 baseline compare: kernel requests, values, order and conditions"
     expect(await dialog.findByText(p("hint.leftBehind", { teams: "alpha, beta" }))).toBeDefined();
     expect(save).not.toHaveBeenCalled();
     expect(dialog.getByRole("button", { name: p("button.saveAnyway") })).toBeDefined();
+    // React Native Web gives a button its new state in an effect, after the page shows it.
+    await act(async () => {});
     fireEvent.click(dialog.getByRole("button", { name: p("button.saveAnyway") }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     const values = { kernelHome: "/new", binaryPath: "/bin/kernel", driverTokenPath: "/d" };

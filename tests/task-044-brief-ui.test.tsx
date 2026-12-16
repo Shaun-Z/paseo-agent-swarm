@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { mockPaseo, mockRpc, mockSettings, translate } from "./helpers/render-client";
 import { renderEditor } from "./helpers/editor";
@@ -147,6 +147,8 @@ describe("TASK-044 Task brief UI, optional empty brief on non-blank project, and
       expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
     });
 
+    // React Native Web gives a button its new state in an effect, after the page shows it.
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
     expect(await screen.findByText("Anchor")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /Anchor/ }));
