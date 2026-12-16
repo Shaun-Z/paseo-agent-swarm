@@ -20,7 +20,7 @@ export function translate(key: string, values: Record<string, unknown> = {}): st
 }
 
 export const defineTranslations = (value: Record<string, unknown>) => ({ ...value, message: (key: string, values?: Record<string, unknown>) => translate(key, values) });
-const translation = { t: translate, i18n: { get language() { return bench.language; } } };
+const translation = { t: translate, get locale() { return bench.language; } };
 export const useTranslation = () => translation;
 
 type Rpc = { name: string; input: { parse(value: unknown): unknown }; output: { safeParse(value: unknown): { success: boolean; data?: unknown; error?: unknown } } };

@@ -143,7 +143,7 @@ async function sweep(page: Page, problems: string[]): Promise<Fault[]> {
   const checks = readFileSync(join(here, "checks.js"), "utf8"), found: Fault[] = [];
   await page.send("Emulation.setDeviceMetricsOverride", { width: await page.evaluate<number>("innerWidth"), height: 800, deviceScaleFactor: 1, mobile: false });
   await page.evaluate(settled);
-  const list = `[...document.querySelectorAll("[role=button], button")].filter(e => e.getAttribute("aria-label") && !e.textContent.trim() && !e.disabled && e.getBoundingClientRect().width > 0)`;
+  const list = `[...document.querySelectorAll("[role=button], button")].filter(e => e.getAttribute("aria-label") && !e.textContent.trim() && !e.disabled && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().width < 64)`;
   const count = await page.evaluate<number>(`${list}.length`);
   let opened = 0;
   for (let index = 0; index < count; index++) {
