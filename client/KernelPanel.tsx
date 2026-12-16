@@ -154,7 +154,7 @@ function SwarmKernel({ state, workspaceId, openShadow, gone, above, below, onOpe
     {above}
     <Card>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-        {who !== "closed" && <Line small tone="muted">{t("kernelPanel.charge.label")}</Line>}<Badge label={t(`kernelPanel.charge.${who}`)} tone={charges[who]} />
+        {who !== "closed" && <Line small tone="muted">{t("kernelPanel.charge.label")}</Line>}<Badge label={t(`kernelPanel.charge.${who}`)} tone={view.attention ? "warning" : charges[who]} />
       </View>
       {view.attention ? <Notice inCard tone="warning" text={sentence} /> : <Line>{sentence}</Line>}
       {run?.running && run.since !== undefined && <Line small tone="muted">{t("kernelPanel.facts.since", { time: time(run.since) })}</Line>}

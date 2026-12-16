@@ -126,15 +126,18 @@ function ShadowWorkspacePanel({ workspaceId }: PluginWorkspacePanelProps) {
     </StepCard>;
   };
   const { connection } = current, words = connection === "connected" || connection === "idle" ? connection : silent.has(connection) ? "silent" : "other";
+  /** Shadow is on, but the last try to reach the kernel failed. What the Swarm does meanwhile can be missing in the report. */
+  const lost = on && (words === "silent" || words === "other") ? words : undefined;
   const badPin = !!pin && !/^[a-f0-9]{64}$/.test(pin);
 
   return <Page title={t("shadow.title")} action={link}>
     {state.isError && <Notice tone="danger" text={t("kernelPanel.readError")} />}
     <Card flush>
       <CardText>
-        <Badge label={t(`shadow.charge.${on ? "on" : current.mode === "off" ? "off" : "unsure"}`)} tone={on ? "good" : current.mode === "off" ? "neutral" : "warning"} />
+        <Badge label={t(`shadow.charge.${on ? "on" : current.mode === "off" ? "off" : "unsure"}`)} tone={on ? lost ? "warning" : "good" : current.mode === "off" ? "neutral" : "warning"} />
         <Line>{t(on ? "shadow.enabled" : current.mode === "off" ? "shadow.off" : "shadow.unavailable")}</Line>
-        {now === "compare" && current.window && <Line>{t("shadow.next")}</Line>}
+        {lost && <Notice inCard standing tone="warning" text={t(`shadow.lost.${lost}`)} />}
+        {now === "compare" && current.window && !lost && <Line>{t("shadow.next")}</Line>}
         {on && !current.window && <Line>{t("shadow.awaitingWindow")}</Line>}
       </CardText>
       <FactRow label={t("shadow.health")} value={t(`shadow.connection.${words}`)} detail={words === "connected" || words === "idle" ? undefined : t("kernelPanel.code", { code: connection })} />

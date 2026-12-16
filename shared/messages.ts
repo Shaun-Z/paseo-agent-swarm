@@ -109,7 +109,8 @@ export const en = {
     step: { waits: "Waits for your command on the host", program: { title: "Kernel program", done: "Saved", now: "Not saved yet", text: "Tell the plugin where the swarm-kernel program is on the daemon host.", change: "A program is saved. Its path is not shown here. Enter another one to replace it." }, tokens: { title: "Start the kernel and activate its tokens", done: "The tokens are active", now: "Not active yet" }, enrol: { title: "Enrol this Swarm", done: "Enrolled", now: "Not enrolled yet", text: "To enrol a Swarm means to register it with the kernel, so that the kernel can keep records about it. Paseo goes on delivering." }, on: { title: "Turn Shadow on", done: "On", now: "Off" }, baseline: { title: "Give the kernel the configuration", done: "The kernel has the approved configuration", now: "Not given yet", text: "This applies the saved Swarm, as Apply does, and then sends it to the kernel as the baseline: the configuration that the kernel decides by." }, compare: { title: "Compare and confirm", done: "Confirmed in this view", now: "No report confirmed in this view", open: "The diagnostics are open", text: "The report compares what the kernel would have decided with what Paseo did. Open it after the Swarm has worked for a while. A switch to the kernel needs your confirmation." } },
     others_one: "{{count}} operation without an unexplained difference",
     others_other: "{{count}} operations without an unexplained difference",
-    othersHint: "Compared, and nothing is missing."
+    othersHint: "Compared, and nothing is missing.",
+    lost: { silent: "The kernel did not answer the last time. The plugin keeps what the Swarm does for up to five minutes and tries again. What is older, or too much to keep, will be missing in the report.", other: "The last try to reach the kernel ended with an error. What the Swarm does meanwhile can be missing in the report." }
   },
   kit: { search: "Search", noMatch: "Nothing matches “{{query}}”.", searchOrType: "Search or type a value", use: "Use “{{text}}”" },
   info: { more: "More information about {{label}}" },
@@ -1484,7 +1485,8 @@ export const ko: Shape<typeof en> = {
     step: { waits: "호스트에서 명령을 실행하기를 기다리는 중", program: { title: "커널 프로그램", done: "저장됨", now: "아직 저장되지 않음", text: "swarm-kernel 프로그램이 데몬 호스트의 어디에 있는지 플러그인에 알려 주세요.", change: "프로그램이 저장되어 있습니다. 경로는 여기에 표시되지 않습니다. 바꾸려면 다른 경로를 입력하세요." }, tokens: { title: "커널을 시작하고 토큰 활성화", done: "토큰이 활성 상태입니다", now: "아직 활성화되지 않음" }, enrol: { title: "이 스웜 등록", done: "등록됨", now: "아직 등록되지 않음", text: "스웜을 등록하면 커널이 스웜을 알게 되어 기록을 남길 수 있습니다. 전달은 Paseo가 계속합니다." }, on: { title: "섀도 모드 켜기", done: "켜짐", now: "꺼짐" }, baseline: { title: "커널에 구성 전달", done: "커널에 승인된 구성이 있습니다", now: "아직 전달하지 않음", text: "‘적용’과 같이 저장된 스웜을 적용한 다음 기준 정책으로 커널에 보냅니다. 기준 정책은 커널이 결정할 때 따르는 구성입니다." }, compare: { title: "비교하고 확인", done: "이 화면에서 확인함", now: "이 화면에서 확인한 보고서가 없음", open: "진단이 열려 있습니다", text: "보고서는 커널이 내렸을 결정과 Paseo가 실제로 한 일을 비교합니다. 스웜이 한동안 작업한 뒤에 여세요. 커널로 전환하려면 사용자의 확인이 필요합니다." } },
     others_one: "설명되지 않은 차이가 없는 작업 {{count}}개",
     others_other: "설명되지 않은 차이가 없는 작업 {{count}}개",
-    othersHint: "비교했으며 누락된 것이 없습니다."
+    othersHint: "비교했으며 누락된 것이 없습니다.",
+    lost: { silent: "지난번에 커널이 응답하지 않았습니다. 플러그인은 스웜의 활동을 최대 5분 동안 보관하고 다시 시도합니다. 그보다 오래되었거나 너무 많아 보관할 수 없는 내용은 보고서에 포함되지 않습니다.", other: "지난번 커널 연결이 오류로 끝났습니다. 그동안의 스웜 활동은 보고서에서 빠질 수 있습니다." }
   },
   kit: { search: "검색", noMatch: "“{{query}}”와 일치하는 항목이 없습니다.", searchOrType: "검색하거나 값 입력", use: "“{{text}}” 사용" },
   info: { more: "{{label}}에 대한 자세한 정보" },
@@ -2856,7 +2858,8 @@ export const ja: Shape<typeof en> = {
     step: { waits: "ホストでのコマンド実行を待っています", program: { title: "カーネルプログラム", done: "保存済み", now: "まだ保存されていません", text: "swarm-kernel プログラムがデーモンホストのどこにあるかを指定します。", change: "プログラムは保存済みです。パスはここに表示されません。置き換えるには別のパスを入力してください。" }, tokens: { title: "カーネルを起動してトークンを有効化", done: "トークンは有効です", now: "まだ有効ではありません" }, enrol: { title: "このスウォームを登録", done: "登録済み", now: "まだ登録されていません", text: "登録とは、スウォームをカーネルに届け出て、カーネルが記録を残せるようにすることです。配信は Paseo が続けます。" }, on: { title: "シャドウモードをオンにする", done: "オン", now: "オフ" }, baseline: { title: "カーネルに構成を渡す", done: "カーネルに承認済みの構成があります", now: "まだ渡していません", text: "「適用」と同じように保存済みのスウォームを適用し、それをベースラインとしてカーネルに送ります。ベースラインとは、カーネルが判断のもとにする構成です。" }, compare: { title: "比較して確認", done: "この表示で確認済み", now: "この表示ではまだレポートを確認していません", open: "診断を開いています", text: "レポートは、カーネルが下したはずの判断と、Paseo が実際に行ったことを比較します。スウォームがしばらく作業した後に開いてください。カーネルへの切り替えには、あなたの確認が必要です。" } },
     others_one: "説明のつかない差異がない操作: {{count}} 件",
     others_other: "説明のつかない差異がない操作: {{count}} 件",
-    othersHint: "比較済みで、欠落はありません。"
+    othersHint: "比較済みで、欠落はありません。",
+    lost: { silent: "前回、カーネルは応答しませんでした。プラグインはスウォームの動作を最長 5 分間保持し、再試行します。それより古いもの、または多すぎて保持できないものは、レポートに含まれません。", other: "前回のカーネルへの接続はエラーで終わりました。その間のスウォームの動作は、レポートに含まれないことがあります。" }
   },
   kit: { search: "検索", noMatch: "「{{query}}」に一致する項目はありません。", searchOrType: "検索または値を入力", use: "「{{text}}」を使用" },
   info: { more: "{{label}}の詳細情報" },
@@ -4228,7 +4231,8 @@ export const zh: Shape<typeof en> = {
     step: { waits: "正在等待您在主机上运行命令", program: { title: "内核程序", done: "已保存", now: "尚未保存", text: "告诉插件 swarm-kernel 程序在守护进程主机上的位置。", change: "已保存一个程序。此处不显示它的路径。输入另一个路径即可替换。" }, tokens: { title: "启动内核并激活其令牌", done: "令牌已激活", now: "尚未激活" }, enrol: { title: "登记此蜂群", done: "已登记", now: "尚未登记", text: "登记蜂群是指在内核中注册它，这样内核才能保存它的记录。消息仍由 Paseo 投递。" }, on: { title: "开启影子模式", done: "已开启", now: "关闭" }, baseline: { title: "向内核提供配置", done: "内核已有获批准的配置", now: "尚未提供", text: "此操作会像“应用”一样应用已保存的蜂群，然后将其作为基线发送给内核。基线是内核做决定时所依据的配置。" }, compare: { title: "比较并确认", done: "已在此视图中确认", now: "此视图中尚未确认报告", open: "诊断已打开", text: "报告将内核本会做出的决定与 Paseo 的实际行为进行比较。请在蜂群工作一段时间后打开。切换到内核需要您的确认。" } },
     others_one: "{{count}} 项操作没有无法解释的差异",
     others_other: "{{count}} 项操作没有无法解释的差异",
-    othersHint: "已比较，没有缺失。"
+    othersHint: "已比较，没有缺失。",
+    lost: { silent: "内核上次没有响应。插件会将蜂群的活动保留最多五分钟并重试。超过五分钟或数量过多的内容不会出现在报告中。", other: "上次连接内核时出错。在此期间蜂群的活动可能不会出现在报告中。" }
   },
   kit: { search: "搜索", noMatch: "没有与“{{query}}”匹配的内容。", searchOrType: "搜索或输入值", use: "使用“{{text}}”" },
   info: { more: "有关{{label}}的更多信息" },

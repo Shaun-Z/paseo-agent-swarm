@@ -1,15 +1,21 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { kernelReloadRpc, type WaitingReload } from "../../shared/kernel-rpc";
 import { Dialog } from "../kit/Dialog";
 import { Card, Notice, Section } from "../kit/layout";
 import { CardText } from "../kit/rows";
 import { Act, Line, numbers, type OpenAgent, SessionLink, useTexts } from "./parts";
 
+/** Whether the question about one session is still the question about the other. */
+const same = (a: WaitingReload, b: WaitingReload) => a.agentId === b.agentId && a.cause === b.cause && a.count === b.count && String(a.own ?? []) === String(b.own ?? []) && String(a.others ?? []) === String(b.others ?? []);
+
 export function ReloadList({ reloads, workspaceId, onOpenAgent, refresh }: { reloads: readonly WaitingReload[]; workspaceId: string; onOpenAgent: OpenAgent; refresh(): void }) {
   const { t } = useTexts();
   const reload = useRpc(kernelReloadRpc);
-  const [asking, setAsking] = useState<WaitingReload>();
+  const [asked, setAsking] = useState<WaitingReload>();
+  // The question ends when its session has left the list or waits for something else. So what is sent is always what is shown.
+  const asking = asked && reloads.find(item => same(item, asked)), over = !!asked && !asking;
+  useEffect(() => { if (over) setAsking(undefined); }, [over]);
   const [busy, setBusy] = useState(false);
   const [answer, setAnswer] = useState<"requested" | "changed" | "error">();
   const request = (item: WaitingReload) => {
