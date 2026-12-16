@@ -62,7 +62,7 @@ The **Agent dashboard** panel shows activity for that Workspace’s swarm. **Ove
 
 Arrows on the map show communication direction, with newer exchanges drawn brighter. Swarm-spawned members with a displayed parent orbit it as small satellites. Their spawn links stay visible across ranges, while their communication links are thinner. Each member can also show up to six tiny provider-native subagent dots and an overflow count.
 
-Running subagents pulse, and finished subagents fade and age out of the selected range. A Workspace without a swarm shows **Create configuration**.
+Running subagents pulse, and finished subagents fade and age out of the selected range. A Workspace without a swarm shows **Create configuration** (or, if any swarm file in the Project has an error, *"A swarm file of this Project cannot be used"* with the file path and **Swarm settings** instead).
 
 The **Swarm feed** combines current and archived sessions of configured members with the structured ledger, with **View** menu switches for **Orchestrator replies**, **All local replies**, and **System events**. It is a read-only user view and does not send history into the Orchestrator's conversation.
 

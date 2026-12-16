@@ -15,7 +15,7 @@ Overview uses the same deduplicated swarm ledger and native session history as F
 
 Arrows on the map show communication direction, with newer exchanges drawn brighter. Swarm-spawned members with a displayed parent orbit it as small satellites. Their spawn links stay visible across ranges, while their communication links are thinner. Each member can also show up to six tiny provider-native subagent dots and an overflow count.
 
-Running subagents pulse, and finished subagents fade and age out of the selected range. **Open dashboard** and **Swarm settings** switch between panels. A Workspace without a swarm shows **Create configuration**.
+Running subagents pulse, and finished subagents fade and age out of the selected range. **Open dashboard** and **Swarm settings** switch between panels. A Workspace without a swarm shows **Create configuration** (or, if any swarm file in the Project has an error, *"A swarm file of this Project cannot be used"* with the file path and **Swarm settings** instead).
 
 Each communicating pair has one link. Arrows at both ends show two-way communication.
 

@@ -16,6 +16,8 @@ Roles, members and prompt paths are explicitly configured through the UI or a sw
 
 All projects use this workflow. Earlier `version: 1` definitions are ignored and remain on disk; there is no legacy editor, automatic conversion or planner flow. New swarm files avoid existing filenames.
 
+If any swarm definition file in the Project has an error (cannot be read, has a wrong entry, or conflicts with another file), even for another Workspace, **Agent swarm** (as well as **New swarm** and **Create swarm** on **Agent swarms**) shows *"A swarm file of this Project cannot be used"* with the file path, and **Create configuration**, **Load from file**, and **Import from Git** are off. Correct the named file (the plugin leaves it as it is), and the page updates by itself; unreadable Agent Profiles do not cause this state. A draft that was already started stays open, but **Apply** is refused until the file is corrected.
+
 ### Draft with the Swarm steward
 
 In the guided flow's first step (**How do you want to start?**), choose **Start blank** or **Draft with an agent**. Drafting uses a multi-line **Task brief** (`goal` in YAML), visible to all members and the drafter, and explicit launch settings. A brief is required only when the Project root has no non-hidden regular file or directory; dotfiles, hidden directories and symlinks do not count. This check lists the top level only.
