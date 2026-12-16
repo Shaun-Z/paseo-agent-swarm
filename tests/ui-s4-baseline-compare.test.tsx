@@ -404,7 +404,7 @@ describe("UI-S4 baseline compare: Shadow requests, values and order", () => {
     ]);
   });
 
-  it("keeps confirm accept and every stages filter request, including cursor", async () => {
+  const prepareConfirmation = async () => {
     const until = Date.now() + 120_000;
     showShadow(shadowState({ enrolled: true, mode: "shadow", baseline: true, window: true }), {
       "shadow.operator.prepare": () => ({ operationId: uuid, expiresAt: Date.now() + 60_000, command: "open diagnostics" }),
@@ -422,53 +422,38 @@ describe("UI-S4 baseline compare: Shadow requests, values and order", () => {
     await screen.findByText("open diagnostics");
     fireEvent.click(button(sh("confirm")));
     await waitFor(() => expect(calls("shadow.operator.diagnostics")).toHaveLength(1));
-    let windowRow = screen.getAllByRole("button").find(el => /, open$/.test(attr(el, "aria-label")));
+    const windowRow = screen.getAllByRole("button").find(el => /, open$/.test(attr(el, "aria-label")));
     await waitFor(() => expect(isDisabled(windowRow)).toBe(false));
     fireEvent.click(windowRow!);
     await waitFor(() => expect(calls("shadow.operator.diagnostics")).toHaveLength(2));
-    // Confirm sends the accept list with the continuation.
-    fireEvent.click(screen.getByRole("switch", { name: p("report.accept", { operation: "direct_send" }) }));
-    fireEvent.click(button(p("report.confirm")));
-    await waitFor(() => expect(calls("kernel.confirm-comparison")).toHaveLength(1));
-    const confirmRequest = calls("kernel.confirm-comparison")[0] as { continuation: string };
-    expect(sanitize(confirmRequest)).toEqual({ workspaceId: "wks", continuation: "<continuation:64>", accept: ["direct_send"] });
-    expect(confirmRequest.continuation).toMatch(/^[a-f0-9]{64}$/);
-    // Stage details on spawn/outcome: all classifications, attempt_id+code, then cursor.
+  };
+  const openStages = async () => {
+    await prepareConfirmation();
+    // Stage details on spawn/outcome.
     fireEvent.click(screen.getByRole("button", { name: /operations without an unexplained difference/i }));
     await screen.findByRole("button", { name: /^spawn(?:,|$)/ });
     fireEvent.click(screen.getByRole("button", { name: /^spawn(?:,|$)/ }));
     await waitFor(() => expect(isDisabled(button(sh("stageDetails")))).toBe(false));
     fireEvent.click(button(sh("stageDetails")));
     await screen.findByText(sh("stageFilters"));
-    const load = async (expectedCount: number) => {
-      await waitFor(() => expect(isDisabled(button(sh("loadStages")))).toBe(false));
-      fireEvent.click(button(sh("loadStages")));
-      await waitFor(() => expect(calls("shadow.operator.stages").length).toBeGreaterThanOrEqual(expectedCount));
-      await waitFor(() => expect(isDisabled(button(sh("loadStages")))).toBe(false));
-    };
+  };
+  const loadStages = async (expectedCount: number) => {
+    await waitFor(() => expect(isDisabled(button(sh("loadStages")))).toBe(false));
+    fireEvent.click(button(sh("loadStages")));
+    await waitFor(() => expect(calls("shadow.operator.stages").length).toBeGreaterThanOrEqual(expectedCount));
+    await waitFor(() => expect(isDisabled(button(sh("loadStages")))).toBe(false));
+  };
+  const pickClassification = async (name: string) => {
     const classification = () => screen.getByRole("button", { name: new RegExp("^" + sh("classification") + ",") });
-    const pick = async (name: string) => {
-      await waitFor(() => expect(isDisabled(classification())).toBe(false));
-      fireEvent.click(classification());
-      await screen.findByRole("menu");
-      fireEvent.click(screen.getAllByRole("menuitemradio").find(el => attr(el, "aria-label").startsWith(name))!);
-      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    };
-    await pick(sh("allClassifications"));
-    await load(1);
-    for (const key of ["match", "expected_difference", "mismatch", "incomplete", "recorded_only"] as const) {
-      await pick(sh(`classificationLabel.${key}`));
-      await load(2 + ["match", "expected_difference", "mismatch", "incomplete", "recorded_only"].indexOf(key));
-    }
-    fireEvent.change(screen.getByLabelText(sh("attemptFilter")), { target: { value: "att1" } });
-    fireEvent.change(screen.getByLabelText(sh("codeFilter")), { target: { value: "some_code" } });
-    await load(7);
-    await waitFor(() => expect(isDisabled(button(sh("moreStages")))).toBe(false));
-    fireEvent.click(button(sh("moreStages")));
-    await waitFor(() => expect(calls("shadow.operator.stages")).toHaveLength(8));
-    const stageRequests = sanitize(calls("shadow.operator.stages")) as Array<Record<string, unknown>>;
+    await waitFor(() => expect(isDisabled(classification())).toBe(false));
+    fireEvent.click(classification());
+    await screen.findByRole("menu");
+    fireEvent.click(screen.getAllByRole("menuitemradio").find(el => attr(el, "aria-label").startsWith(name))!);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  };
+  const expectedStageRequests = (() => {
     const base = { workspaceId: "wks", windowId: win.window_id, continuation: "<continuation:64>" };
-    expect(stageRequests).toEqual([
+    return [
       { ...base, operation: "spawn", stage: "outcome" },
       { ...base, operation: "spawn", stage: "outcome", classification: "match" },
       { ...base, operation: "spawn", stage: "outcome", classification: "expected_difference" },
@@ -477,7 +462,51 @@ describe("UI-S4 baseline compare: Shadow requests, values and order", () => {
       { ...base, operation: "spawn", stage: "outcome", classification: "recorded_only" },
       { ...base, attempt_id: "att1", code: "some_code" },
       { ...base, attempt_id: "att1", code: "some_code", cursor: "snext" },
-    ]);
+    ];
+  })();
+  it("keeps confirm accept with the diagnostics requests and continuation", async () => {
+    await prepareConfirmation();
+    // Confirm sends the accept list with the continuation.
+    fireEvent.click(screen.getByRole("switch", { name: p("report.accept", { operation: "direct_send" }) }));
+    fireEvent.click(button(p("report.confirm")));
+    await waitFor(() => expect(calls("kernel.confirm-comparison")).toHaveLength(1));
+    const confirmRequest = calls("kernel.confirm-comparison")[0] as { continuation: string };
+    expect(sanitize(confirmRequest)).toEqual({ workspaceId: "wks", continuation: "<continuation:64>", accept: ["direct_send"] });
+    expect(confirmRequest.continuation).toMatch(/^[a-f0-9]{64}$/);
+  });
+  it("keeps the all-classifications, match and expected-difference stage requests", async () => {
+    await openStages();
+    await pickClassification(sh("allClassifications"));
+    await loadStages(1);
+    for (const [index, key] of (["match", "expected_difference"] as const).entries()) {
+      await pickClassification(sh(`classificationLabel.${key}`));
+      await loadStages(2 + index);
+    }
+    expect(sanitize(calls("shadow.operator.stages"))).toEqual(expectedStageRequests.slice(0, 3));
+  });
+  it("keeps the mismatch, incomplete and recorded-only stage requests", async () => {
+    await openStages();
+    await pickClassification(sh("allClassifications"));
+    await loadStages(1);
+    for (const [index, key] of (["mismatch", "incomplete", "recorded_only"] as const).entries()) {
+      await pickClassification(sh(`classificationLabel.${key}`));
+      await loadStages(2 + index);
+    }
+    const stageRequests = sanitize(calls("shadow.operator.stages")) as Array<Record<string, unknown>>;
+    expect(stageRequests).toEqual([expectedStageRequests[0], ...expectedStageRequests.slice(3, 6)]);
+  });
+  it("keeps the attempt/code filter, cursor and more-stages requests", async () => {
+    await openStages();
+    await pickClassification(sh("allClassifications"));
+    await loadStages(1);
+    fireEvent.change(screen.getByLabelText(sh("attemptFilter")), { target: { value: "att1" } });
+    fireEvent.change(screen.getByLabelText(sh("codeFilter")), { target: { value: "some_code" } });
+    await loadStages(2);
+    await waitFor(() => expect(isDisabled(button(sh("moreStages")))).toBe(false));
+    fireEvent.click(button(sh("moreStages")));
+    await waitFor(() => expect(calls("shadow.operator.stages")).toHaveLength(3));
+    const stageRequests = sanitize(calls("shadow.operator.stages")) as Array<Record<string, unknown>>;
+    expect(stageRequests).toEqual([expectedStageRequests[0], expectedStageRequests[6], expectedStageRequests[7]]);
   });
 });
 
