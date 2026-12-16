@@ -4994,7 +4994,7 @@ export const zh: Shape<typeof en> = {
     removeError: "无法移除生成成员。",
   },
   modelGuide: {
-    routeOverrides: "路由覆盖设置", maxOutput_one: "最大输出 · {{count}} 个令牌", maxOutput_other: "最大输出 · {{count}} 个令牌",
+    routeOverrides: "路由覆盖设置", maxOutput_one: "最大输出 · {{count}} 个词元", maxOutput_other: "最大输出 · {{count}} 个词元",
     migrationConflicts: "冲突的旧版模型条目", resolvingConflicts: "此提案解决的旧版模型条目",
     staleAfterDays_one: "{{count}} 天后过期", staleAfterDays_other: "{{count}} 天后过期", ignoredRoutes: "已忽略的路由（{{count}}）",
     title: "模型指南更新", pending: "等待审核", stale: "指南已更改。请先请求新的提案，再批准更新。", unavailable: "当前指南不可用",

@@ -114,6 +114,20 @@ describe("Proposals", () => {
     expect(screen.getAllByRole("link")).toHaveLength(2);
   });
 
+  it.each([
+    { name: "a new route", before: ["m-1", "m-9"], after: ["m-1", "m-2", "m-9"], order: ["m-1", "m-2", "m-9"] },
+    { name: "a new first route", before: ["m-1"], after: ["m-2", "m-1"], order: ["m-2", "m-1"] },
+    { name: "a new route in place of a removed one", before: ["m-1"], after: ["m-2"], order: ["m-2", "m-1"] },
+  ])("keeps $name with the other routes", async ({ before, after, order }) => {
+    const of = (models: string[]) => entry({ routes: models.map(model => ({ provider: "pi", model })) });
+    mockRpc.mockResolvedValue({ proposals: [{ kind: "model-guide", id: "p", status: "pending", changes: [{ kind: "changed", before: of(before), after: of(after) }] }] });
+    const { container } = shown(<SwarmProposals preferences={{ workspaceId: "wks" }} />);
+    await screen.findByText(t("modelGuide.title"));
+    const text = container.textContent!, places = [...order.map(model => `${t("modelGuide.route")} pi/${model}`), t("modelGuide.strengths", { tags: "" }).split(" · ")[0]!, t("modelGuide.sources")].map(word => text.indexOf(word));
+    expect(places).not.toContain(-1);
+    expect(places).toEqual([...places].sort((a, b) => a - b));
+  });
+
   it("shows an equal value once on a narrow page, and every value that differs twice", async () => {
     mockRpc.mockResolvedValue({ proposals: [{ kind: "model-guide", id: "p", status: "pending", changes: [{ kind: "changed", before: entry(), after: entry({ costTier: { value: 4, basis: "cited", sourceIndexes: [0] }, notes: "New note" }) }] }] });
     shown(<SwarmProposals preferences={{ workspaceId: "wks" }} />, true);

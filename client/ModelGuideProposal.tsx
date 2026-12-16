@@ -71,9 +71,10 @@ function Sources({ sources }: { sources: Entry["sources"] }) {
   </Press>)}</View>;
 }
 
-/** The parts of two lists that belong together, in the order in which they come. */
+/** The parts of two lists that belong together. What is new stands behind the part that comes before it in its own list, so a new route is with the other routes. */
 function pairs<Item extends { id: string }>({ before = [], after = [], both }: Pair<readonly Item[]>): (Pair<Item> & { id: string })[] {
-  const ids = [...new Set([...before, ...after].map(({ id }) => id))], find = (list: readonly Item[], id: string) => list.find(item => item.id === id);
+  const ids = before.map(({ id }) => id), find = (list: readonly Item[], id: string) => list.find(item => item.id === id);
+  after.forEach(({ id }, index) => { if (!ids.includes(id)) ids.splice(ids.indexOf(after[index - 1]?.id ?? "") + 1, 0, id); });
   return ids.map(id => ({ id, before: find(before, id), after: find(after, id), both }));
 }
 

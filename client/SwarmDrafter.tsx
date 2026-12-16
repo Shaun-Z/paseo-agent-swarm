@@ -36,7 +36,7 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, loadedRevision
     const saved = preferences.status === "ready" && await preferences.save({ launch }, preferences.revision);
     setWarnings(saved ? [] : [t("drafter.preferenceWarning")]);
     return start({ ...target, goal, launch });
-  }, onSuccess: result => { consumed.current = { agentId: result.agentId }; setAgentId(result.agentId); onPending(result.agentId); setWarnings(current => [...current, ...result.warnings ?? []]); } });
+  }, onSuccess: result => { consumed.current = { agentId: result.agentId }; setAgentId(result.agentId); onPending(result.agentId); setWarnings(current => [...current, ...result.warnings ?? []]); }, onSettled: () => onBusyChange?.(false) });
   const query = useQuery({ queryKey: ["research", "draft", target, agentId], queryFn: () => status({ ...target, ...(agentId ? { agentId } : {}) }),
     enabled: !begin.isPending, retry: false, refetchInterval: result => !result.state.data?.pending ? false : result.state.data.running ? 2000 : 8000,
   });
@@ -96,7 +96,11 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, loadedRevision
       }} />} />}
     </Card>}
     {mode === "agent" && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-      <Button kind={wantsDraft ? "primary" : "secondary"} label={t("drafter.start")} icon="Sparkles" disabled={running || stop.isPending || (!goal.trim() && projectContext.data?.briefRequired !== false) || !launch.provider.trim() || !launch.model.trim()} onPress={() => begin.mutate()} />
+      <Button kind={wantsDraft ? "primary" : "secondary"} label={t("drafter.start")} icon="Sparkles" disabled={running || stop.isPending || (!goal.trim() && projectContext.data?.briefRequired !== false) || !launch.provider.trim() || !launch.model.trim()} onPress={() => {
+        // At once, not with the next drawing: "Next" in between would leave this page, and the draft would later replace what was typed on the next one.
+        onBusyChange?.(true);
+        begin.mutate();
+      }} />
       {!!agent && onOpenAgent && <Button label={t("research.history.openConversation")} icon="MessageSquare" onPress={() => onOpenAgent(agent)} />}
       {(query.error || !!result?.errors?.length) && <Button label={t("drafter.check")} icon="RotateCw" onPress={() => { void query.refetch(); }} />}
       {(result?.pending || agentId) && <Button label={t("drafter.cancel")} icon="X" disabled={stop.isPending || begin.isPending} onPress={() => stop.mutate()} />}
