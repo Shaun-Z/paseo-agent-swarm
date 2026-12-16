@@ -91,10 +91,10 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     SettingsSection: ({ children }: { children: ReactNode }) => <View>{children}</View>,
     SettingsCard: ({ children }: { children: ReactNode }) => <View>{children}</View>,
     SettingsRow: ({ label, hint, error }: SettingsRowProps) => <View><Text>{label}</Text>{hint ? <Text>{hint}</Text> : null}{error ? <Text>{error}</Text> : null}</View>,
-    SettingsSelect: ({ label, hint, value, options, onValueChange, disabled }: SettingsSelectProps) => <div>
+    SettingsSelect: ({ label, hint, error, value, options, onValueChange, disabled }: SettingsSelectProps) => <div>
       <select aria-label={label} value={value} disabled={disabled} onChange={event => onValueChange((event.currentTarget as unknown as { value: string }).value)}>
         {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-      </select>{hint ? <Text>{hint}</Text> : null}
+      </select>{hint ? <Text>{hint}</Text> : null}{error ? <Text>{error}</Text> : null}
     </div>,
     copyText: mocks.copyText,
     useToast: () => ({ show: mocks.toastShow, error: mocks.toastError }),
