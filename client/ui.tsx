@@ -35,8 +35,6 @@ export function styles(colors: Colors, compact: boolean) {
     roleCard: { flex: 1, minWidth: 0 },
     roleSpacer: { flex: 1, minWidth: 0 },
     input: { borderWidth: 1, borderColor: colors.border, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 6, color: colors.foreground, backgroundColor: colors.surface0 },
-    commandBox: { alignSelf: "stretch" as const, alignItems: "flex-start" as const, gap: 8, padding: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 6, backgroundColor: colors.surface0 },
-    command: { color: colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18, flexShrink: 1, maxWidth: "100%" as const },
     row: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 6, alignItems: "center" as const },
     button: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 6, backgroundColor: colors.accent },
     buttonText: { color: colors.accentForeground, fontWeight: "600" as const },

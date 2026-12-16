@@ -1,5 +1,4 @@
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
 import { useRef } from "react";
 import { Text, View } from "react-native";
 import { withAlpha } from "../../shared/color";
@@ -7,6 +6,7 @@ import { messages } from "../i18n";
 import { a11yState, webOnly } from "../kit/a11y";
 import { Button, useNameTip } from "../kit/controls";
 import { Press } from "../kit/Press";
+import { StepMark } from "../kit/steps";
 import { hairline, radius, space, type, useKit } from "../kit/theme";
 import { CREATE_STEPS, type CreateStep } from "../team-create-flow";
 
@@ -20,23 +20,13 @@ export function stepsLeft(from: CreateStep, to: CreateStep): CreateStep[] {
 export const stepState = (step: CreateStep, current: CreateStep, left: ReadonlySet<CreateStep>, missing: boolean): StepState =>
   step === current ? "current" : !left.has(step) ? "open" : missing ? "missing" : "done";
 
-/** A state has its own shape, so that it does not depend on the color. */
-function Mark({ number, state }: { number: number; state: StepState }) {
-  const { colors } = useKit(), current = state === "current";
-  const tone = state === "done" ? colors.soft("good") : state === "missing" ? colors.soft("warning") : undefined;
-  return <View style={{ width: 24, height: 24, flexShrink: 0, alignItems: "center", justifyContent: "center", borderRadius: state === "missing" ? radius.menuRow : radius.round, backgroundColor: current ? colors.primary.ground : tone?.ground ?? colors.fill }}>
-    {tone ? <Icon name={state === "done" ? "Check" : "TriangleAlert"} size={14} color={tone.text} />
-      : <Text style={{ ...type.smallStrong, color: current ? colors.primary.text : colors.muted }}>{number}</Text>}
-  </View>;
-}
-
 function StepButton({ number, state, name, label, disabled, onPress }: { number: number; state: StepState; name: string; label: string; disabled: boolean; onPress(): void }) {
   const { colors, compact } = useKit(), ref = useRef<View>(null), tip = useNameTip(label, ref), current = state === "current";
   return <Press ref={ref} accessibilityLabel={label} {...a11yState({ selected: current, disabled })} {...webOnly({ "aria-current": current ? "step" : undefined })}
     disabled={disabled} onPress={() => { tip.close(); onPress(); }} {...(compact && { onHover: tip.onHover, onFocusVisible: tip.onFocusVisible })}
     style={({ hovered, pressed }) => ({ minWidth: compact ? 44 : 0, minHeight: compact ? 44 : 36, flexShrink: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.sm, paddingHorizontal: compact ? 0 : space.sm, borderRadius: radius.control, opacity: disabled ? 0.5 : 1,
       backgroundColor: pressed ? colors.fillPress : hovered ? colors.fill : "transparent" })}>
-    <Mark number={number} state={state} />
+    <StepMark number={number} state={state === "missing" ? "attention" : state === "open" ? "later" : state} />
     {!compact && <Text style={{ ...(current ? type.strong : type.body), flexShrink: 1, color: current ? colors.text : colors.muted }}>{name}</Text>}
   </Press>;
 }

@@ -112,9 +112,9 @@ describe("UI-S3a i18n and source guards", () => {
     expect(layout).toContain('accessibilityRole="switch"');
     expect(layout).toContain("a11yState({ checked: value");
     expect(controls).toContain("alignItems: value ? \"flex-end\" : \"flex-start\"");
-    const steps = read("client/editor/Steps.tsx");
+    const steps = read("client/kit/steps.tsx");
     expect(steps).toContain('name={state === "done" ? "Check" : "TriangleAlert"}');
-    expect(steps).toContain('borderRadius: state === "missing" ? radius.menuRow : radius.round');
+    expect(steps).toContain('borderRadius: state === "attention" ? radius.menuRow : radius.round');
     expect(controls).toContain("borderRadius: radius.round");
   });
 });

@@ -2,7 +2,7 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
-import { mockPaseo, mockSettings, renderClient, translate } from "./helpers/render-client";
+import { mockPaseo, mockSettings, renderClient } from "./helpers/render-client";
 import { ProviderErrorsSettings } from "../client/ProviderErrorsSettings";
 import { en } from "../shared/messages";
 
@@ -11,9 +11,9 @@ const entry = (provider: string, label?: string) => ({ provider, label, enabled:
 const show = (settings: object, providers: object[] = [entry("claude", "Claude"), entry("antigravity-cli"), entry("claude-work", "Claude work"), entry("pi"), entry("omp")]) => {
   mockPaseo.mockReturnValue({ providers: { snapshot: async () => ({ entries: providers }) } });
   mockSettings.mockReturnValue({ status: "ready", values: { sameAs: {} }, revision: "r1", saving: false, saveError: null, save, ...settings });
-  renderClient(<ProviderErrorsSettings {...({} as Parameters<typeof ProviderErrorsSettings>[0])} />);
+  renderClient(<ProviderErrorsSettings {...({ theme: { colors: new Proxy({}, { get: (_target, name) => `color-${String(name)}` }) }, layout: { compact: false } } as unknown as Parameters<typeof ProviderErrorsSettings>[0])} />);
 };
-const select = async (provider: string) => await screen.findByLabelText(translate("providerErrors.row", { provider })) as unknown as { value: string };
+const select = async (provider: string) => await screen.findByLabelText(provider) as unknown as { value: string };
 beforeEach(() => { save.mockClear(); });
 afterEach(() => { mockSettings.mockReset(); });
 
@@ -30,7 +30,7 @@ it("asks only about providers that the plugin does not know, and saves the choic
 
 it("offers Pi as a choice, and shows no choice saved for a provider that the plugin knows by now", async () => {
   show({ values: { sameAs: { pi: "codex" } } });
-  expect(screen.queryByLabelText(translate("providerErrors.row", { provider: "pi" }))).toBeNull();
+  expect(screen.queryByLabelText("pi")).toBeNull();
   fireEvent.change(await select("omp") as never, { target: { value: "pi" } });
   expect(save).toHaveBeenLastCalledWith({ sameAs: { pi: "codex", omp: "pi" } }, "r1");
 });

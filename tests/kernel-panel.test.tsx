@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { onlineManager } from "@tanstack/react-query";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockCopyText, mockRpc, mockSettings, renderClient, translate } from "./helpers/render-client";
 import { KernelPanel } from "../client/KernelPanel";
-import { ConfirmReport } from "../client/ShadowPanel";
-import { styles } from "../client/ui";
+import { ConfirmReport } from "../client/shadow/Diagnostics";
+import { InfoTipHost } from "../client/InfoTipHost";
+import { KitProvider } from "../client/kit/theme";
 import { KernelNotice, KernelPanelLink } from "../client/KernelNotice";
 import { panelView, readableSize, reasonText, resultText, type PanelView } from "../client/kernel-texts";
 import { behaviourDifferences, decisionRefusals, kernelStateRpc, switchRefusals, type DecisionItem, type KernelState, type SwitchCheck } from "../shared/kernel-rpc";
@@ -28,10 +29,17 @@ const show = (state: KernelState, open: object = {}) => {
   answers.set("kernel.state", kernelStateRpc.output.parse(state));
   return renderClient(<KernelPanel {...{ workspaceId: "wks", theme: { colors }, layout: { compact: false }, ...open } as unknown as Parameters<typeof KernelPanel>[0]} />);
 };
-const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+/** A question is a dialog, and its action has the name of the button that opened it. So an open dialog comes first. */
+const button = (name: string) => {
+  const dialog = screen.queryByRole("dialog"), inside = dialog && within(dialog as never).queryByRole("button", { name });
+  return inside || screen.getByRole("button", { name });
+};
+const press = (name: string) => fireEvent.click(button(name));
+/** What only looks or corrects something stands in the menu of the header. */
+const openMenu = async () => { press(p("menu")); return screen.findByRole("menu"); };
 /** An answer is shown a moment before its card takes the next click. */
 const pressNext = async (name: string) => {
-  await waitFor(() => expect((screen.getByRole("button", { name }) as unknown as { disabled?: boolean }).disabled).toBeFalsy());
+  await waitFor(() => expect((button(name) as unknown as { disabled?: boolean }).disabled).toBeFalsy());
   press(name);
 };
 
@@ -85,10 +93,10 @@ describe("the state, with at most one primary button", () => {
     show(state, { openShadow: () => {} });
     const view = panelView(state, check);
     expect(await screen.findByText(p(`state.${view.state}`, { missing: p("setting.kernelHome"), time: state.run?.until ? new Date(state.run.until).toLocaleString() : "" }))).toBeDefined();
-    for (const button of [...view.primary ? [view.primary] : [], ...view.secondary]) {
-      const name = button !== "cancel" ? button : state.run?.to === "native" ? "cancelHandback" : "cancelSwitch";
-      expect(screen.getByRole("button", { name: p(`button.${name}`) })).toBeDefined();
-    }
+    const offered = [...view.primary ? [view.primary] : [], ...view.secondary].map(action => p(`button.${action !== "cancel" ? action : state.run?.to === "native" ? "cancelHandback" : "cancelSwitch"}`));
+    const hidden = offered.filter(name => !screen.queryByRole("button", { name }));
+    const menu = hidden.length ? await openMenu() : undefined;
+    for (const name of hidden) expect(within(menu as never).getByRole("menuitem", { name: new RegExp(`^${name}`) })).toBeDefined();
     expect(mockRpc.mock.calls.every(([name]) => name === "kernel.state" || name === "kernel.check")).toBe(true);
   });
 });
@@ -178,7 +186,7 @@ describe("a switch", () => {
     press(p("button.switch"));
     expect(screen.getByText(p("ask.waiting", { count: 1 }))).toBeDefined();
     expect(screen.getByText(p("ask.out", { count: 1 }))).toBeDefined();
-    const start = () => screen.getByRole("button", { name: p("button.switch") }) as unknown as { disabled?: boolean };
+    const start = () => button(p("button.switch")) as unknown as { disabled?: boolean };
     expect(start().disabled).toBe(true);
     fireEvent.click(screen.getByLabelText(p("ask.giveUp")));
     expect(start().disabled).toBeFalsy();
@@ -293,7 +301,7 @@ describe("a hand-back", () => {
     show(inCharge);
     await screen.findByText(p("state.kernel"));
     press(p("button.handBack"));
-    expect((screen.getByRole("button", { name: p("button.handBack") }) as unknown as { disabled?: boolean }).disabled).toBe(true);
+    expect((button(p("button.handBack")) as unknown as { disabled?: boolean }).disabled).toBe(true);
   });
 
   it("lets the user hand back while the browser believes that it is offline", async () => {
@@ -379,17 +387,18 @@ describe("a command that the user has to run", () => {
     expect(screen.queryByRole("button", { name: p("command.copy") })).toBeNull();
   });
 
-  it.each(["KernelPanel", "ShadowPanel"])("has one component for this in %s", async name => {
-    const source = await readFile(`client/${name}.tsx`, "utf8");
+  it.each([["KernelPanel", "kernel"], ["ShadowPanel", "shadow"]])("has one component for this in %s", async (name, folder) => {
+    const parts = (await readdir(`client/${folder}`)).map(part => `client/${folder}/${part}`);
+    const source = (await Promise.all([`client/${name}.tsx`, ...parts].map(path => readFile(path, "utf8")))).join("\n");
     expect(source.match(/<CommandBox /g)).toHaveLength(4);
     expect(source.match(/<Text[^\n]*>\{[\w.]*commands?\b[^}]*\}<\/Text>/g)).toBeNull();
   });
 
-  it("uses a monospace font, a border and a background, and cuts nothing off", () => {
-    const s = styles(colors as never, true);
-    expect(s.command).toMatchObject({ fontFamily: "monospace", color: "color-foreground", flexShrink: 1 });
-    expect(s.commandBox).toMatchObject({ borderWidth: 1, borderColor: "color-border", backgroundColor: "color-surface0", alignSelf: "stretch" });
-    for (const style of [s.command, s.commandBox]) expect(Object.keys(style)).not.toContain("overflow");
+  it("uses a monospace font and a background, and cuts nothing off", async () => {
+    const source = await readFile("client/CommandBox.tsx", "utf8"), box = source.slice(source.indexOf("export function CommandBox"));
+    expect(box).toMatch(/<Text selectable style=\{\{[^\n]*flexShrink: 1, fontFamily: "monospace", color: colors\.text/);
+    expect(box).toMatch(/<View style=\{\{ alignSelf: "stretch"[^\n]*borderRadius: radius\.control, backgroundColor: colors\.fill/);
+    expect(source).not.toMatch(/overflow|numberOfLines|ellipsize/);
   });
 });
 
@@ -414,8 +423,8 @@ describe("decisions", () => {
     press(p("choice.send_again"));
     expect(calls("kernel.decide")).toEqual([]);
     // What the plugin knows stands directly beside the second click.
-    const question = screen.getByText(p("decide.askTwice")) as unknown as { parentElement: never };
-    expect(within(question.parentElement).getByText(p("fact.paseo_accepted"))).toBeDefined();
+    const question = screen.getByRole("dialog", { name: p("decide.askTwice") });
+    expect(within(question as never).getByText(p("fact.paseo_accepted"))).toBeDefined();
     press(p("choice.send_again"));
     expect(framed(await screen.findByText("approve this"))).toBeDefined();
     answers.set("kernel.decide", { state: "decided" });
@@ -458,7 +467,7 @@ describe("decisions", () => {
     await screen.findByText(p("decide.title"));
     press(p("choice.send_again"));
     press(p("button.cancel"));
-    expect(screen.queryByText(p("decide.askTwice"))).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect([...calls("kernel.decide"), ...calls("kernel.withdraw")]).toEqual([]);
   });
 
@@ -523,7 +532,7 @@ describe("sessions that still have to reload", () => {
     show({ ...inCharge, reloads: [{ memberId: "dev", agentId: "a2", cause: "message_unclear", own: [], others: [8, 9] }] });
     await screen.findByText(p("cause.other_unclear", { numbers: "#8, #9" }));
     press(p("reload.now"));
-    expect(screen.getByText(p("reload.askUnclear", { member: "dev", numbers: "#8, #9" }))).toBeDefined();
+    expect(screen.getByRole("dialog", { name: p("reload.askUnclear", { member: "dev", numbers: "#8, #9" }) })).toBeDefined();
     press(p("reload.now"));
     await waitFor(() => expect(calls("kernel.reload")).toEqual([{ workspaceId: "wks", agentId: "a2", acceptedUnclear: [8, 9] }]));
   });
@@ -531,7 +540,7 @@ describe("sessions that still have to reload", () => {
 
 describe("the confirmation in the Shadow panel", () => {
   const open = vi.fn();
-  const confirm = () => renderClient(<KernelPanelLink.Provider value={open}><ConfirmReport workspaceId="wks" continuation="c" unpaired={["direct_send"]} s={styles(colors as Parameters<typeof styles>[0], true)} /></KernelPanelLink.Provider>);
+  const confirm = () => renderClient(<KernelPanelLink.Provider value={open}><KitProvider colors={colors as never} compact={false}><InfoTipHost><ConfirmReport workspaceId="wks" continuation="c" unpaired={["direct_send"]} /></InfoTipHost></KitProvider></KernelPanelLink.Provider>);
 
   it("sends only what the user accepts one by one, and shows what stays open", async () => {
     answers.set("kernel.state", paseo);
@@ -558,8 +567,9 @@ describe("the kernel paths", () => {
   const field = (name: string) => screen.getByLabelText(p(`setting.${name}`));
   const open = async (state: KernelState) => {
     show(state);
-    await screen.findByRole("button", { name: p("button.paths") });
-    press(p("button.paths"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: p("button.paths") }) ?? screen.queryByRole("button", { name: p("menu") })).toBeTruthy());
+    if (screen.queryByRole("button", { name: p("button.paths") })) press(p("button.paths"));
+    else fireEvent.click(within(await openMenu() as never).getByRole("menuitem", { name: new RegExp(`^${p("button.paths")}`) }));
     await screen.findByLabelText(p("setting.binaryPath"));
   };
 

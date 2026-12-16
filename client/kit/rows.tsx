@@ -120,6 +120,18 @@ export function ChoiceRow({ label, hint, checked, disabled, onPress }: { label: 
   </Press>;
 }
 
+/** A fact: its name at the left, its value at the right. A long value goes below the name. */
+export function FactRow({ label, value, detail, dense }: { label: string; value: string; detail?: string; /** Inside a step or another block that has its own padding. */ dense?: boolean }) {
+  const { colors } = useKit();
+  return <View style={dense ? { gap: space.line } : [inside, { flexDirection: "column", alignItems: "stretch", justifyContent: "center", gap: space.line }]}>
+    <View style={pair}>
+      <Text style={{ ...type.body, flexGrow: 1, flexShrink: 1, color: colors.muted }}>{label}</Text>
+      <Text selectable style={{ ...type.body, flexShrink: 1, color: colors.text }}>{value}</Text>
+    </View>
+    {!!detail && <Text style={{ ...type.small, color: colors.muted }}>{detail}</Text>}
+  </View>;
+}
+
 /** Free content of a card with rows, with the padding of a row. */
 export function CardText({ children }: { children: ReactNode }) {
   return <View style={{ gap: space.sm, paddingVertical: space.md, paddingHorizontal: space.lg }}>{children}</View>;

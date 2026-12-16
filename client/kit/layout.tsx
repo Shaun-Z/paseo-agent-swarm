@@ -12,7 +12,8 @@ import { hairline, radius, space, type, useKit } from "./theme";
 export function Page({ title, subtitle, action, children, ...scroll }: { title: string; subtitle?: string; action?: ReactNode; children: ReactNode } & Pick<ScrollViewProps, "testID">) {
   const { colors, compact } = useKit(), closeLayers = useDismissInfoTipOnScroll();
   return <ScrollView {...scroll} onScroll={closeLayers} scrollEventThrottle={100} style={{ flex: 1, backgroundColor: colors.page }} contentContainerStyle={{ padding: compact ? space.lg : space.xl, gap: space.xl }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.md }}>
+    {/* As high as a button, so that the title stands in one place with and without an action. */}
+    <View style={{ minHeight: compact ? 44 : 36, flexDirection: "row", flexWrap: "wrap", alignItems: "center", alignContent: "center", gap: space.md }}>
       <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 180, gap: space.xs }}>
         <Text accessibilityRole="header" style={{ ...type.page, color: colors.text }}>{title}</Text>
         {!!subtitle && <Text style={{ ...type.body, color: colors.muted }}>{subtitle}</Text>}

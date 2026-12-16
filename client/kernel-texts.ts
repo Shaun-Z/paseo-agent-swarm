@@ -62,7 +62,7 @@ export type PanelView = { state: StateText; primary?: PanelButton; secondary: Pa
 
 /** The one sentence, and the buttons that fit it. `check` is only asked while Paseo is in charge. */
 export function panelView({ charge, enrolled, missing, supported, blocked, run, failed, kernel, decisions }: KernelState,
-  check?: SwitchCheck): PanelView {
+  check?: SwitchCheck, /** The last check gave no answer, and nothing repeats it by itself. */ checkFailed = false): PanelView {
   const silent = decisions.refusal === "kernel_unavailable";
   if (run?.running) {
     const back = run.to === "native", cancel: PanelButton[] = run.committed || !run.step ? [] : ["cancel"];
@@ -94,6 +94,7 @@ export function panelView({ charge, enrolled, missing, supported, blocked, run, 
   if (!supported) return { state: "refused", secondary: [] };
   if (missing.length) return { state: "missing", primary: "paths", secondary: [] };
   if (!enrolled) return { state: "notEnrolled", primary: "shadow", secondary: ["paths"] };
+  if (checkFailed) return { state: "checkFailed", primary: "check", secondary: ["paths"], attention: true };
   if (!check) return { state: "checking", secondary: ["paths"] };
   return check.reasons.length ? { state: "refused", primary: "check", secondary: ["shadow", "paths"] } : { state: "ready", primary: "switch", secondary: ["check", "paths"] };
 }
