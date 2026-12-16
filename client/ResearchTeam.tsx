@@ -28,7 +28,7 @@ import { ScrollView, Text, View } from "react-native";
 import { researchApplyRpc, researchGeneratedRemoveRpc, researchReadRpc, researchResetRpc } from "../shared/research-rpc";
 import { canonical, PackageResearchTeamSchema, ResearchIdSchema, ResearchTeamSchema } from "../shared/research-team";
 import { rolesWithSpawnGrant } from "../shared/swarm-grants";
-import { swarmPackageDirectory } from "../shared/swarm-paths";
+import { namesDefinition, swarmPackageDirectory } from "../shared/swarm-paths";
 import { messages } from "./i18n";
 import { KernelNotice } from "./KernelNotice";
 import { useProviderIcons } from "./MemberAvatar";
@@ -250,7 +250,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const width = { width: "100%", maxWidth: 980, alignSelf: "center" } as const;
   if (!draft) {
     if (data.team || persisted.query.isPending || persisted.query.isFetching) return <Text style={{ ...text.body, color: kit.muted }}>{t("loading")}</Text>;
-    const off = reload.isPending || transferring || persisted.query.isError;
+    // The server refuses every new swarm while a definition of the Project has an error. useResearch reads again every few seconds.
+    const broken = namesDefinition(data.errors), off = reload.isPending || transferring || persisted.query.isError || broken;
     return <ScrollView onScroll={dismissTipOnScroll} style={{ flex: 1, backgroundColor: kit.page }} contentContainerStyle={{ ...width, padding: surface.layout.compact ? space.lg : space.xl, gap: space.lg }}>
       {onBack && <View style={{ flexDirection: "row" }}><IconButton label={t("review.cancel")} icon="ArrowLeft" onPress={onBack} /></View>}
       {warnings}
@@ -259,7 +260,8 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <Button label={t("createDraft.cancelSaved")} icon="X" disabled={cancelCreation.isPending} onPress={() => cancelCreation.mutate()} />
       </View>} />}
       {(reload.error || cancelCreation.error) && <Notice tone="danger" text={String(reload.error ?? cancelCreation.error)} />}
-      <EmptyState title={t("workspaceId" in target ? "editor.emptyTitle" : "editor.newSwarm")} text={t("editor.emptyText")} action={<View style={{ alignItems: "center", gap: space.lg }}>
+      <EmptyState title={t(broken ? "overview.brokenFile" : "workspaceId" in target ? "editor.emptyTitle" : "editor.newSwarm")}
+        text={t(!broken ? "editor.emptyText" : "workspaceId" in target ? "overview.brokenFileHint" : "editor.brokenInProject")} action={<View style={{ alignItems: "center", gap: space.lg }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
           <Button kind="primary" label={t("research.setup.createConfiguration")} icon="Plus" disabled={off} onPress={() => {
             discard(); persisted.activate(); reload.reset(); setCreateFlow(true);
@@ -269,7 +271,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
           <Button label={t("research.git.title")} icon="GitBranch" disabled={off} onPress={() => setDialog("git")} />
           {"workspaceId" in target && !!data.file && <Button label={t("research.transfer.export")} icon="Download" disabled={off} onPress={() => setDialog("export")} />}
         </View>
-        <Text style={{ ...text.small, maxWidth: 440, textAlign: "center", color: kit.muted }}>{t("research.setup.createHint")}</Text>
+        <Text style={{ ...text.small, maxWidth: 440, textAlign: "center", color: kit.muted }}>{t(broken ? "editor.brokenActions" : "research.setup.createHint")}</Text>
       </View>} />
       <Text selectable style={{ ...text.small, color: kit.muted, textAlign: "center" }}>{data.project.root}</Text>
       {transfers(off, undefined, closeDialog)}

@@ -93,7 +93,7 @@ const compared: Step[] = [...fetched, { label: "examples/small-team.yaml" }, { c
 
 export const editorScenes: Record<string, Scene> = {
   "panel-no-definition": { surface: "panel:team", data: () => ({ paseo: paseo(), rpc: { ...idle, "research.read": noTeam() } }) },
-  "panel-broken-file": { surface: "panel:team", data: () => ({ paseo: paseo(), rpc: { ...idle, "research.read": { ...noTeam(), file: ".agents/swarms/checkout-release.yaml", errors: [".agents/swarms/checkout-release.yaml: members.2.roleId: unknown role"] } } }) },
+  "panel-broken-file": { surface: "panel:team", data: () => ({ paseo: paseo(), rpc: { ...idle, "research.read": { ...noTeam(), errors: [".agents/swarms/checkout-release.yaml: members.2.roleId: unknown role"] } } }) },
   "create-1-basics": create("team", false),
   "create-1-agent": create("team", false, [{ click: "drafter.withAgent" }]),
   "create-1-drafting": create("team", false, [], paseo, drafting),
