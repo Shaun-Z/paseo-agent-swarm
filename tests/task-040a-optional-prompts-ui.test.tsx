@@ -6,7 +6,7 @@ import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
 import { renderEditor, typePaths, typeValue } from "./helpers/editor";
 import * as ui from "@getpaseo/plugin/client/ui";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 
 const textOf = (el: unknown) => (el as { textContent: string | null }).textContent ?? "";
 const attrOf = (el: unknown, name: string) => (el as { getAttribute?(name: string): string | null }).getAttribute?.(name) ?? null;

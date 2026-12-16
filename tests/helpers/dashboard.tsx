@@ -5,7 +5,7 @@ import { InfoTipHost } from "../../client/InfoTipHost";
 import { KitProvider } from "../../client/kit/theme";
 import { BackupControl, useBackupMoves } from "../../client/MemberBackups";
 import { type MapPlaces, MemberConstellation } from "../../client/MemberConstellation";
-import type { TeamColors } from "../../client/TeamControls";
+import type { KitColors as TeamColors } from "../../client/kit/theme";
 import { en } from "../../shared/messages";
 import { membersInNeed } from "../../shared/needs-you";
 import type { Member } from "../../shared/research-team";

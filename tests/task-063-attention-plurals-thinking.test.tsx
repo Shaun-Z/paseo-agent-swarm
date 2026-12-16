@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
 import { openMap } from "./helpers/dashboard";
 import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { SessionSettings } from "../shared/member-settings";
 import { memberSessionStatus, memberStatusLabel, memberStatusTone } from "../shared/member-status";
 import { en, ja, ko, zh } from "../shared/messages";

@@ -3,6 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { Text, View } from "react-native";
+import { radius } from "./kit/theme";
 import { type MemberVisual } from "../shared/member-identity";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 
@@ -42,7 +43,7 @@ export function MemberAvatar({
       style={{
         width: size,
         height: size,
-        borderRadius: size / 2,
+        borderRadius: radius.round,
         backgroundColor: visual.avatarBg,
         borderWidth: ringed ? (size >= 22 ? 1.5 : 1) : 0,
         borderColor: ringed ? visual.nameColor : "transparent",

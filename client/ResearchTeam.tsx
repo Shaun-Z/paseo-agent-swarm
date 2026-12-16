@@ -73,8 +73,6 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const toast = useToast();
   const paseo = usePaseo();
   const { colors: kit } = useKit();
-  // The parts that still have the old look stand on the new ground, where the theme's own quiet colors are too weak.
-  const c = useMemo(() => ({ ...surface.theme.colors, foregroundMuted: kit.muted, statusWarning: kit.warning, statusDanger: kit.danger, statusSuccess: kit.good }), [surface.theme.colors, kit]);
   const query = useResearch(target);
   const providerIcons = useProviderIcons();
   const apply = useRpc(researchApplyRpc);
@@ -240,7 +238,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const reveal = (view: View | null) => (scroll.current as unknown as View | null)?.measureInWindow?.((_x, top, _width, height) => view?.measureInWindow?.((_left, y) => {
     if (y < top || y > top + height - 160) scroll.current?.scrollTo({ y: Math.max(0, scrolled.current + y - top - space.lg), animated: true });
   }));
-  if (!data) return <Text style={{ color: query.error ? c.statusDanger : c.foregroundMuted }}>{query.error ? String(query.error) : t("loading")}</Text>;
+  if (!data) return <Text style={{ ...text.body, color: query.error ? kit.danger : kit.muted }}>{query.error ? String(query.error) : t("loading")}</Text>;
   const closeDialog = () => setDialog(null);
   const transfers = (disabled: boolean, loses?: string, loaded?: () => void) => <>
     <TeamConfigTransfer action={dialog === "load" || dialog === "export" ? dialog : null} loses={loses} onClose={closeDialog} target={target} hasFile={!!data.file} fileName={data.file ?? "team.yaml"} disabled={disabled}
@@ -251,7 +249,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const warnings = [...(data.bindingWarnings ?? []).map(path => <Notice key={path} tone="warning" text={t("research.runtimeBindingWarning", { path })} />), ...data.errors.map(error => <Notice key={error} tone="danger" text={error} />)];
   const width = { width: "100%", maxWidth: 980, alignSelf: "center" } as const;
   if (!draft) {
-    if (data.team || persisted.query.isPending || persisted.query.isFetching) return <Text style={{ color: c.foregroundMuted }}>{t("loading")}</Text>;
+    if (data.team || persisted.query.isPending || persisted.query.isFetching) return <Text style={{ ...text.body, color: kit.muted }}>{t("loading")}</Text>;
     const off = reload.isPending || transferring || persisted.query.isError;
     return <ScrollView onScroll={dismissTipOnScroll} style={{ flex: 1, backgroundColor: kit.page }} contentContainerStyle={{ ...width, padding: surface.layout.compact ? space.lg : space.xl, gap: space.lg }}>
       {onBack && <View style={{ flexDirection: "row" }}><IconButton label={t("review.cancel")} icon="ArrowLeft" onPress={onBack} /></View>}
@@ -373,15 +371,15 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     {data.team && data.workspace && data.team.workspace !== data.workspace && !(save.isSuccess && draft.workspace === data.workspace) && <Notice tone="warning" text={t("research.workspaceRenamed", { old: data.team.workspace, new: data.workspace })} />}
     {data.titleConflicts?.map((pair, index) => <Notice key={index} tone="warning" text={t("research.workspaceTitleConflict", pair)} />)}
     {warnings}
-    {data.kernel?.state === "unavailable" && <Card><KernelNotice kernel={data.kernel} color={c.statusWarning} fontSize={text.body.fontSize} /></Card>}
+    {data.kernel?.state === "unavailable" && <Card><KernelNotice kernel={data.kernel} color={kit.warning} /></Card>}
     {!!data.team && persisted.query.isError && <Notice tone="warning" text={t("createDraft.restoreError")} detail={String(persisted.query.error)} />}
     {guided && persisted.error && <Notice tone="warning" text={t("createDraft.saveError")} />}
     {guided && (createStep === "members" || createStep === "review") && catalog.status === "error" && <Notice tone="warning" text={t("drafter.catalogWarning")} />}
     {visibleSection === "review" || !guided && !reviewSection ? <IssueList issues={issues} onOpen={openIssue}
       labelOf={issue => t(guided ? `createFlow.steps.${issue.step}` : issue.step === "team" ? "research.ui.general" : issue.step === "roles" ? "research.roles" : "research.members")} />
       : general.length > 0 && <Notice tone="danger" text={general.map(issueText).join("\n")} />}
-    {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} colors={c} />}
-    {visibleSection === "steward" && proposalWorkspace && <StewardPanel workspaceId={proposalWorkspace} cwd={data.project.root} colors={c}
+    {visibleSection === "proposals" && hintPreferences && <SwarmProposals preferences={hintPreferences} />}
+    {visibleSection === "steward" && proposalWorkspace && <StewardPanel workspaceId={proposalWorkspace} cwd={data.project.root}
       onOpenAgent={surface.navigation ? agentId => surface.navigation?.openAgent({ agentId }) : undefined} onApplied={stewardApplied} />}
     {visibleSection === "team" && <Card rows>
       <FieldRow plain label={t("research.teamId")} value={draft.id} locked={teamIdEditable ? undefined : t("editor.idLocked")} onChange={id => changeDraft(current => packageDirectory
@@ -393,7 +391,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         <Field label={t("research.goal")} value={draft.goal} lines={4} onChange={goal => setDraft({ ...draft, goal })} />
       </CardText>
       {data.file && <CardText>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}><Text style={{ ...text.body, color: kit.text }}>{t("research.ui.teamDefinition")}</Text><InfoTip label={t("research.ui.teamDefinition")} text={t("research.ui.fileHint")} colors={c} /></View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}><Text style={{ ...text.body, color: kit.text }}>{t("research.ui.teamDefinition")}</Text><InfoTip label={t("research.ui.teamDefinition")} text={t("research.ui.fileHint")} colors={kit.raw} /></View>
         <Text selectable style={{ ...text.small, color: kit.muted }}>{data.file}</Text>
       </CardText>}
     </Card>}

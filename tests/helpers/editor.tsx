@@ -3,7 +3,7 @@ import type { ReactElement } from "react";
 import { renderClient, translate } from "./render-client";
 import { InfoTipHost } from "../../client/InfoTipHost";
 import { KitProvider } from "../../client/kit/theme";
-import type { TeamColors } from "../../client/TeamControls";
+import type { KitColors as TeamColors } from "../../client/kit/theme";
 
 const palette: TeamColors = {
   surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333", foreground: "#ffffff", foregroundMuted: "#aaaaaa",

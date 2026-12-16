@@ -9,7 +9,7 @@ import { renderEditor } from "./helpers/editor";
 import { InfoTip } from "../client/InfoTip";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { RolePermissions } from "../client/RolePermissions";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { en, ja, ko, zh } from "../shared/messages";
 
 const colors: TeamColors = {

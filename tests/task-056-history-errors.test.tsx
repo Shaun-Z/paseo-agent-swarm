@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
 import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { teamHistorySources, useTeamHistory, type TeamHistorySource } from "../client/useTeamHistory";
 import { en, ja, ko, zh } from "../shared/messages";
 

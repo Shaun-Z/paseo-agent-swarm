@@ -14,7 +14,7 @@ import { addEditorMember, addEditorRole, createTeamEditorDraft, serializeTeamEdi
 import { changeLaunchProvider } from "../shared/research-team";
 import { continuousLaunchGaps, withContinuousDefaults } from "../shared/continuous-launch";
 import { launchCatalogChoices, launchDropdown } from "../client/launch-dropdown";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { CreateDraftState, DraftMemberBackup } from "../shared/create-draft";
 
 const colors: TeamColors = {

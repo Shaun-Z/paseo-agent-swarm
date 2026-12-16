@@ -8,7 +8,7 @@ import { CreateDraftBadge } from "../client/CreateDraftBadge";
 import { CREATE_DRAFTS_KEY } from "../client/team-cache";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { TeamScreen } from "../client/TeamScreen";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { en, ja, ko, zh } from "../shared/messages";
 
 const colors: TeamColors = {

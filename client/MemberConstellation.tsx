@@ -2,7 +2,7 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  AccessibilityInfo, Animated, Modal, PanResponder, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, Text, View,
+  Animated, Modal, PanResponder, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, Text, View,
   type GestureResponderEvent, type ViewStyle,
 } from "react-native";
 import {
@@ -19,10 +19,10 @@ import { messages } from "./i18n";
 import { InfoTipHost } from "./InfoTipHost";
 import { Button, IconButton } from "./kit/controls";
 import { Card } from "./kit/layout";
-import { space, type as textStyle, useKit } from "./kit/theme";
+import { type KitColors, radius, space, type as textStyle, useKit } from "./kit/theme";
 import { MemberAvatar } from "./MemberAvatar";
-import type { TeamColors } from "./TeamControls";
 import { ConstellationMotion } from "./constellation-motion";
+import { useReducedMotion } from "./useReducedMotion";
 
 export type ConstellationNode = {
   id: string;
@@ -119,7 +119,7 @@ export function MemberConstellation({
   const [camera] = useState(() => new Animated.ValueXY({ x: 0, y: 0 }));
   const [scale] = useState(() => new Animated.Value(1));
   const [pulse] = useState(() => new Animated.Value(1));
-  const [reducedMotion, setReducedMotion] = useState<boolean>();
+  const reducedMotion = useReducedMotion();
   const [hovered, setHovered] = useState<string | null>(null);
   const [zoomedIn, setZoomedIn] = useState(false);
   const [, redraw] = useState(0);
@@ -191,7 +191,7 @@ export function MemberConstellation({
     animation.start(() => { if (fitAnimation.current === animation) fitAnimation.current = undefined; });
   }
 
-  function radius(id: string) {
+  function radiusOf(id: string) {
     const { graph, lead } = current.current;
     return nodeRadius(graph.neighbours.get(id)?.size ?? 0, id === lead, graph.satelliteParents.has(id));
   }
@@ -202,7 +202,7 @@ export function MemberConstellation({
     if (!width || !height || !scene.current.positions.size) return;
     let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
     for (const [id, position] of [...scene.current.positions, ...rest.current ?? []]) {
-      const r = radius(id);
+      const r = radiusOf(id);
       const halfLabel = Math.max(r, LABEL.width / 2);
       left = Math.min(left, position.x - halfLabel - 12);
       right = Math.max(right, position.x + halfLabel + 12);
@@ -218,7 +218,7 @@ export function MemberConstellation({
   /** The details lie over the lower part of the map. The member that they are about stays in sight above them. */
   function reveal(top: number) {
     const body = current.current.selected ? scene.current.positions.get(current.current.selected) : undefined;
-    const hidden = body ? cameraValue.current.y + (body.y + radius(body.id) + LABEL.gap + LABEL.height) * cameraValue.current.scale - (top - surfaceTop.current) : 0;
+    const hidden = body ? cameraValue.current.y + (body.y + radiusOf(body.id) + LABEL.gap + LABEL.height) * cameraValue.current.scale - (top - surfaceTop.current) : 0;
     if (hidden > 0) paint({ ...cameraValue.current, y: cameraValue.current.y - hidden - space.sm }, true);
   }
 
@@ -263,7 +263,7 @@ export function MemberConstellation({
     let closest: string | null = null, distance = Infinity;
     for (const [id, body] of scene.current.positions) {
       const delta = Math.hypot(position.x - body.x, position.y - body.y);
-      const targetRadius = Math.max(radius(id), minimumScreenRadius / cameraValue.current.scale);
+      const targetRadius = Math.max(radiusOf(id), minimumScreenRadius / cameraValue.current.scale);
       if (delta <= targetRadius && delta < distance) { closest = id; distance = delta; }
     }
     return closest;
@@ -412,10 +412,6 @@ export function MemberConstellation({
   }, [reducedMotion]);
 
   useEffect(() => {
-    let active = true;
-    const setPreference = (value: boolean) => { if (active) setReducedMotion(value); };
-    void AccessibilityInfo.isReduceMotionEnabled().then(setPreference, () => setPreference(false));
-    const preference = AccessibilityInfo.addEventListener("reduceMotionChanged", setPreference);
     const x = camera.x.addListener(({ value }) => { cameraValue.current.x = value; });
     const y = camera.y.addListener(({ value }) => { cameraValue.current.y = value; });
     let zoomed = false;
@@ -428,8 +424,6 @@ export function MemberConstellation({
       setZoomedIn(close);
     });
     return () => {
-      active = false;
-      preference?.remove();
       stopFrames();
       clearTimeout(pressAgain.current);
       fitAnimation.current?.stop();
@@ -520,7 +514,7 @@ export function MemberConstellation({
           paint({ ...view, x: view.x + (width - previous.width) / 2, y: view.y + (height - previous.height) / 2 });
         }
       }}
-      style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: kit.card, borderRadius: 14,
+      style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: kit.card, borderRadius: radius.card,
         ...(Platform.OS === "web" ? { touchAction: "none", userSelect: "none" } : {}),
       } as ViewStyle}>
       <Pressable accessibilityRole="button" accessibilityLabel={t("research.constellation.clearSelection")}
@@ -557,7 +551,7 @@ export function MemberConstellation({
         {nodes.map(node => {
           const position = motion.current?.nodes.get(node.id);
           if (!position) return null;
-          const r = radius(node.id);
+          const r = radiusOf(node.id);
           const satellite = graph.satelliteParents.has(node.id);
           const agents = nativeSubagents.get(node.id);
           const opacity = highlighted && !highlighted.has(node.id) ? 0.24 : 1;
@@ -577,23 +571,23 @@ export function MemberConstellation({
                 gesture.current = null;
                 onSelect(node.id);
               }}
-              style={{ position: "absolute", left: -r, top: -r, width: r * 2, height: r * 2, borderRadius: r,
+              style={{ position: "absolute", left: -r, top: -r, width: r * 2, height: r * 2, borderRadius: radius.round,
                 backgroundColor: satellite ? withAlpha(node.visual.avatarBg, 0.57) : colors.surface0,
                 alignItems: "center", justifyContent: "center", opacity,
                 borderWidth: running ? 0 : unread ? 1 : selected === node.id ? 3 : satellite ? 1 : 2, borderColor: ring }}>
               {running && <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0,
-                borderWidth: selected === node.id ? 3 : 2, borderColor: ring, borderRadius: r, opacity: pulse }} />}
+                borderWidth: selected === node.id ? 3 : 2, borderColor: ring, borderRadius: radius.round, opacity: pulse }} />}
               {!satellite && <NodeAvatar visual={node.visual} size={r * 2 - 8} showOrchestratorRing={false} />}
-              {needsYou.has(node.id) && <View testID={`constellation-needs-you-${node.id}`} style={{ position: "absolute", left: -8, top: -8, width: MARK, height: MARK, alignItems: "center", justifyContent: "center", borderRadius: 9, backgroundColor: kit.card }}>
+              {needsYou.has(node.id) && <View testID={`constellation-needs-you-${node.id}`} style={{ position: "absolute", left: -8, top: -8, width: MARK, height: MARK, alignItems: "center", justifyContent: "center", borderRadius: radius.round, backgroundColor: kit.card }}>
                 <Icon name="TriangleAlert" size={14} color={kit.warning} />
               </View>}
-              {node.id === lead && <View style={{ position: "absolute", right: -2, top: -3, borderRadius: 7, padding: 2, backgroundColor: colors.surface0 }}>
+              {node.id === lead && <View style={{ position: "absolute", right: -2, top: -3, borderRadius: radius.round, padding: space.line, backgroundColor: colors.surface0 }}>
                 <Icon name="Crown" size={11} color={colors.accent} />
               </View>}
             </Pressable>
             {(!satellite || selected === node.id || hovered === node.id || zoomedIn) &&
               <View style={{ position: "absolute", left: -LABEL.width / 2, top: r + LABEL.gap, width: LABEL.width, alignItems: "center" }}>
-                <Text numberOfLines={2} testID={`constellation-label-${node.id}`} style={{ ...textStyle.small, maxWidth: LABEL.width, paddingHorizontal: space.xs, borderRadius: 4, backgroundColor: kit.card,
+                <Text numberOfLines={2} testID={`constellation-label-${node.id}`} style={{ ...textStyle.small, maxWidth: LABEL.width, paddingHorizontal: space.xs, borderRadius: space.xs, backgroundColor: kit.card,
                   fontWeight: selected === node.id ? "600" : "400", textAlign: "center", color: satellite || opacity < 1 ? kit.muted : kit.text }}>{node.name}</Text>
               </View>}
           </View>;
@@ -626,18 +620,18 @@ function Arrow({ bind, color, opacity }: { bind(view: View | null): void; color:
   }} />;
 }
 
-function NativeSubagentDots({ parentId, group, radius, dimmed, pulse, colors, rangeWindow, now }: {
+function NativeSubagentDots({ parentId, group, radius: distance, dimmed, pulse, colors, rangeWindow, now }: {
   parentId: string;
   group: OverviewSubagentGroup;
   radius: number;
   dimmed: boolean;
   pulse: Animated.Value;
-  colors: TeamColors;
+  colors: KitColors;
   rangeWindow: ReturnType<typeof overviewWindow>;
   now: number;
 }) {
   const { t } = useTranslation(messages);
-  const orbit = radius + 9;
+  const orbit = distance + 9;
   const overflow = group.count - group.dots.length;
   return <Fragment>
     {group.dots.map((agent, index) => {
@@ -646,13 +640,13 @@ function NativeSubagentDots({ parentId, group, radius, dimmed, pulse, colors, ra
       const running = agent.status === "running";
       const alpha = 0.58 * communicationOpacity(Number.isFinite(timestamp) ? timestamp : null, rangeWindow, now);
       return <Animated.View key={subagentKey(agent.parentAgentId, agent.id)} testID={`constellation-subagent-${parentId}-${agent.id}`}
-        style={{ position: "absolute", left: -2.5, top: -2.5, width: 5, height: 5, borderRadius: 2.5,
+        style={{ position: "absolute", left: -2.5, top: -2.5, width: 5, height: 5, borderRadius: radius.round,
           backgroundColor: colors.foregroundMuted, opacity: running && !dimmed ? pulse : (running ? 0.7 : alpha) * (dimmed ? 0.3 : 1),
           transform: moveStyle({ x: Math.cos(angle) * orbit, y: Math.sin(angle) * orbit }),
         }} />;
     })}
     {overflow > 0 && <View testID={`constellation-native-overflow-${parentId}`} accessibilityLabel={t("research.constellation.moreSubagents", { count: overflow })}
-      style={{ position: "absolute", top: -7, left: 0, minWidth: 20, paddingHorizontal: 3, borderRadius: 8,
+      style={{ position: "absolute", top: -7, left: 0, minWidth: 20, paddingHorizontal: 3, borderRadius: radius.menuRow,
         borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface2, opacity: dimmed ? 0.3 : 1,
         transform: moveStyle({ x: orbit + 14, y: -orbit / 2 }),
       }}>

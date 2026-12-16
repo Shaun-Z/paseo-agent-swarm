@@ -3,6 +3,7 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { createContext, useContext } from "react";
 import { Text } from "react-native";
 import { messages } from "./i18n";
+import { type } from "./kit/theme";
 import type { researchReadRpc } from "../shared/research-rpc";
 
 /** Opens the kernel panel of the same Workspace. The entry file provides it. */
@@ -16,10 +17,10 @@ export function useKernelNotice(kernel: Kernel): string | undefined {
   return [t("concurrency.kernelUnavailable"), ...(kernel.confirmedAt === undefined ? [] : [t("concurrency.kernelConfirmed", { time: new Date(kernel.confirmedAt).toLocaleString() })])].join(" ");
 }
 
-export function KernelNotice({ kernel, color, fontSize }: { kernel: Kernel; color: string; fontSize?: number }) {
+export function KernelNotice({ kernel, color }: { kernel: Kernel; color: string }) {
   const { t } = useTranslation(messages);
   const open = useContext(KernelPanelLink), words = useKernelNotice(kernel);
   if (!words) return null;
-  const text = <Text accessibilityRole="alert" style={{ color, fontSize }}>{words}</Text>;
-  return open ? <>{text}<Text accessibilityRole="link" onPress={open} style={{ color, fontSize, textDecorationLine: "underline" }}>{t("kernelPanel.button.open")}</Text></> : text;
+  const text = <Text accessibilityRole="alert" style={{ ...type.body, color }}>{words}</Text>;
+  return open ? <>{text}<Text accessibilityRole="link" onPress={open} style={{ ...type.body, color, textDecorationLine: "underline" }}>{t("kernelPanel.button.open")}</Text></> : text;
 }

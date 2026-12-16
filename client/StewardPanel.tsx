@@ -1,19 +1,23 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { useRpc, useSettings, useTranslation } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Text, TextInput, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Text, View } from "react-native";
 import type { Member } from "../shared/research-team";
-import { foldDiff, lineDiff } from "../shared/line-diff";
-import { memberStatusLabel } from "../shared/member-status";
 import { researchStewardApproveRpc, researchStewardDiscardRpc, researchStewardEditRpc, researchStewardReadRpc, researchStewardStartRpc,
   researchStewardStopRpc, type StewardChangeView } from "../shared/steward";
 import { drafterPreferences } from "../shared/swarm-draft";
+import { backupConditionText } from "./backup-text";
+import { MemberStatus } from "./dashboard/MemberDetails";
 import { messages } from "./i18n";
 import { InfoTip } from "./InfoTip";
-import { backupConditionText } from "./backup-text";
+import { Badge, Button } from "./kit/controls";
+import { Dialog } from "./kit/Dialog";
+import { Diff } from "./kit/Diff";
+import { Card, Notice, Section } from "./kit/layout";
+import { CardText, ExpandRow, Field } from "./kit/rows";
+import { space, type, useKit } from "./kit/theme";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
-import { TeamAction, type TeamColors } from "./TeamControls";
 import { invalidateTeamQueries } from "./team-cache";
 
 type Applied = RpcOutput<typeof researchStewardApproveRpc>;
@@ -26,23 +30,27 @@ export function useSteward(workspaceId: string | undefined, poll = false) {
     retry: false, refetchInterval: poll ? 5000 : 30_000 });
 }
 
-function Diff({ before, after, colors: c }: { before: string; after: string; colors: TeamColors }) {
-  const { t } = useTranslation(messages);
-  const blocks = useMemo(() => foldDiff(lineDiff(before, after)), [before, after]);
-  return <View style={{ borderWidth: 1, borderColor: c.border, borderRadius: 8, padding: 8, backgroundColor: c.surface0 }}>
-    {blocks.map((block, index) => block.kind === "skip"
-      ? <Text key={index} style={{ color: c.foregroundMuted, fontSize: 11 }}>{t("steward.unchanged", { count: block.count })}</Text>
-      : <Text key={index} selectable style={{ fontFamily: "monospace", fontSize: 11,
-        color: block.kind === "added" ? c.statusSuccess : block.kind === "removed" ? c.statusDanger : c.foregroundMuted }}>
-        {`${block.kind === "added" ? "+" : block.kind === "removed" ? "-" : " "} ${block.text}`}</Text>)}
+const actions = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm } as const;
+const Faults = ({ errors }: { errors: readonly unknown[] }) => <>{errors.filter(Boolean).map((error, index) => <Notice key={index} inCard tone="danger" text={String(error)} />)}</>;
+
+function OutlineRow({ entry }: { entry: StewardChangeView["outline"][number] }) {
+  const { t } = useTranslation(messages), { colors } = useKit();
+  return <View style={{ gap: space.line, paddingVertical: space.xs }}>
+    <View style={{ ...actions, rowGap: space.line }}>
+      <Badge dot={false} label={t(`steward.${entry.kind}`)} tone={entry.kind === "added" ? "good" : entry.kind === "removed" ? "danger" : "neutral"} />
+      <Text selectable style={{ ...type.body, flexShrink: 1, color: colors.text }}>{`${t(`steward.${entry.subject}`)} `}<Text style={{ fontWeight: type.strong.fontWeight }}>{entry.id}</Text></Text>
+    </View>
+    {!!entry.detail && <Text selectable style={{ ...type.small, color: colors.muted }}>{entry.detail}</Text>}
+    {entry.backup && <Text selectable style={{ ...type.small, color: colors.muted }}>{backupConditionText(entry.backup, t)}</Text>}
+    {entry.allowsMore && <View style={{ paddingTop: space.xs }}><Notice inCard standing tone="warning" text={t("backup.allowsMore")} /></View>}
   </View>;
 }
 
-function ChangeReview({ workspaceId, change, colors: c, onApplied }: { workspaceId: string; change: StewardChangeView; colors: TeamColors; onApplied(result: Applied): void }) {
-  const { t } = useTranslation(messages);
+function ChangeReview({ workspaceId, change, onApplied }: { workspaceId: string; change: StewardChangeView; onApplied(result: Applied): void }) {
+  const { t } = useTranslation(messages), { colors } = useKit();
   const cache = useQueryClient();
   const edit = useRpc(researchStewardEditRpc), approve = useRpc(researchStewardApproveRpc), discard = useRpc(researchStewardDiscardRpc);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(false), [asked, setAsked] = useState<number>();
   const [definitionText, setDefinitionText] = useState(change.definitionText);
   const [files, setFiles] = useState(change.files.map(file => ({ path: file.path, text: file.text })));
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -57,67 +65,68 @@ function ChangeReview({ workspaceId, change, colors: c, onApplied }: { workspace
     onSuccess: async () => { setEditing(false); await refresh(); } });
   const apply = useMutation({ mutationFn: () => approve({ workspaceId, revision: change.revision }),
     onSuccess: async result => { await invalidateTeamQueries(cache); await refresh(); onApplied(result); } });
-  const drop = useMutation({ mutationFn: () => discard({ workspaceId, revision: change.revision }), onSuccess: refresh });
-  const busy = save.isPending || apply.isPending || drop.isPending;
-  const input = { borderWidth: 1, borderColor: c.border, borderRadius: 9, padding: 10, fontSize: 12, color: c.foreground, backgroundColor: c.surface0, fontFamily: "monospace", minHeight: 120 };
-  const toggle = (key: string) => setOpen(current => ({ ...current, [key]: !current[key] }));
-  const section = (key: string, title: string, before: string | null, after: string, onChange: (text: string) => void) => <View key={key} style={{ gap: 6 }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-      <Text selectable style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>{title}</Text>
-      {before === null && <Text style={{ color: c.statusSuccess, fontSize: 11 }}>{t("steward.newFile")}</Text>}
-      {!editing && <TeamAction label={t(open[key] ? "steward.hideDiff" : "steward.showDiff")} icon={open[key] ? "ChevronUp" : "ChevronDown"} colors={c} onPress={() => toggle(key)} />}
-    </View>
-    {editing ? <TextInput accessibilityLabel={title} multiline value={after} onChangeText={onChange} autoCapitalize="none" autoCorrect={false} style={input} />
-      : open[key] && <Diff before={before ?? ""} after={after} colors={c} />}
-  </View>;
-  return <View style={{ gap: 12 }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-      <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "600" }}>{t("steward.change", { revision: change.revision })}</Text>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(change.editedBy === "user" ? "steward.byUser" : "steward.bySteward")} · {new Date(change.updatedAt).toLocaleString()}</Text>
-    </View>
-    <Text selectable style={{ color: c.foreground, fontSize: 13 }}>{change.summary}</Text>
-    {!!change.rationale && <Text selectable style={{ color: c.foregroundMuted, fontSize: 12 }}>{change.rationale}</Text>}
-    {change.stale && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("steward.stale")}</Text>}
-    {change.issues.length > 0 && <View style={{ gap: 4 }}>
-      <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "600" }}>{t("steward.issues")}</Text>
-      {change.issues.map(issue => <Text key={issue} selectable style={{ color: c.statusDanger, fontSize: 12 }}>• {issue}</Text>)}
-    </View>}
-    {change.outline.length > 0 && <View style={{ gap: 3 }}>
-      {change.outline.map((entry, index) => <Text key={index} style={{ fontSize: 12,
-        color: entry.kind === "added" ? c.statusSuccess : entry.kind === "removed" ? c.statusDanger : c.statusWarning }}>
-        {`${t(`steward.${entry.kind}`)} · ${t(`steward.${entry.subject}`)} ${entry.id}${entry.detail ? ` — ${entry.detail}` : ""}`}
-        {entry.backup && `\n${backupConditionText(entry.backup, t)}`}
-        {entry.allowsMore && <Text style={{ color: c.statusWarning }}>{`\n${t("backup.allowsMore")}`}</Text>}</Text>)}
-    </View>}
-    {section("definition", t("steward.definition", { file: change.file }), change.currentDefinitionText, definitionText, setDefinitionText)}
-    {files.map((file, index) => section(`file:${file.path}`, file.path, change.files.find(entry => entry.path === file.path)?.current ?? null, file.text,
-      text => setFiles(current => current.map((entry, position) => position === index ? { ...entry, text } : entry))))}
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-      {editing ? <>
-        <TeamAction label={t("steward.saveEdits")} icon="Save" primary colors={c} disabled={busy} onPress={() => save.mutate()} />
-        <TeamAction label={t("steward.cancelEdit")} icon="X" colors={c} disabled={busy} onPress={() => {
-          setEditing(false); setDefinitionText(change.definitionText); setFiles(change.files.map(file => ({ path: file.path, text: file.text })));
-        }} />
-      </> : <>
-        <TeamAction label={t("steward.approve")} icon="Check" primary colors={c} disabled={busy || change.stale || change.issues.length > 0} onPress={() => apply.mutate()} />
-        <TeamAction label={t("steward.edit")} icon="Pencil" colors={c} disabled={busy} onPress={() => setEditing(true)} />
-        <TeamAction label={t("steward.discard")} icon="Trash2" danger colors={c} disabled={busy} onPress={() => drop.mutate()} />
-      </>}
-    </View>
-    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("steward.refine")}</Text>
-    {[save.error, apply.error, drop.error].filter(Boolean).map((error, index) => <Text key={index} selectable style={{ color: c.statusDanger, fontSize: 12 }}>{String(error)}</Text>)}
-  </View>;
+  const drop = useMutation({ mutationFn: (revision: number) => discard({ workspaceId, revision }), onSuccess: refresh });
+  const busy = save.isPending || apply.isPending || drop.isPending, broken = change.issues.length > 0;
+  const texts = [
+    { key: "definition", title: t("steward.definition", { file: change.file }), before: change.currentDefinitionText, text: definitionText, change: setDefinitionText },
+    ...files.map((file, index) => ({ key: `file:${file.path}`, title: file.path, before: change.files.find(entry => entry.path === file.path)?.current ?? null, text: file.text,
+      change: (text: string) => setFiles(current => current.map((entry, position) => position === index ? { ...entry, text } : entry)) })),
+  ];
+  return <><Card rows>
+    {(change.stale || broken) && <CardText>
+      {change.stale && <Notice inCard tone="warning" text={t("steward.stale")} />}
+      {broken && <Notice inCard tone="danger" title={t("steward.issues")} text={change.issues.join("\n")} />}
+    </CardText>}
+    <CardText>
+      <View>
+        <Text accessibilityRole="header" style={{ ...type.card, color: colors.text }}>{t("steward.change", { revision: change.revision })}</Text>
+        <Text style={{ ...type.small, color: colors.muted }}>{t(change.editedBy === "user" ? "steward.byUser" : "steward.bySteward")} · {new Date(change.updatedAt).toLocaleString()}</Text>
+      </View>
+      <Text selectable style={{ ...type.body, color: colors.text }}>{change.summary}</Text>
+      {!!change.rationale && <Text selectable style={{ ...type.body, color: colors.muted }}>{change.rationale}</Text>}
+    </CardText>
+    {change.outline.length > 0 && <CardText>{change.outline.map((entry, index) => <OutlineRow key={index} entry={entry} />)}</CardText>}
+    {texts.map(({ key, title, before, text, change: onChange }) => editing ? <CardText key={key}>
+      <View style={actions}><Text selectable style={{ ...type.strong, flexShrink: 1, color: colors.text }}>{title}</Text>{before === null && <Badge dot={false} tone="good" label={t("steward.newFile")} />}</View>
+      <Field plain mono label={title} lines={10} value={text} onChange={onChange} />
+    </CardText> : <ExpandRow key={key} label={title} mark={before === null ? { label: t("steward.newFile"), tone: "good" } : undefined} open={!!open[key]} onPress={() => setOpen(current => ({ ...current, [key]: !current[key] }))}>
+      <View style={{ paddingHorizontal: space.lg, paddingBottom: space.md }}><Diff before={before ?? ""} after={text} /></View>
+    </ExpandRow>)}
+    <CardText>
+      <Faults errors={[save.error, apply.error, drop.error]} />
+      <View style={actions}>
+        {editing ? <>
+          <Button kind="primary" label={t("steward.saveEdits")} icon="Save" disabled={busy} onPress={() => save.mutate()} />
+          <Button label={t("steward.cancelEdit")} disabled={busy} onPress={() => {
+            setEditing(false); setDefinitionText(change.definitionText); setFiles(change.files.map(file => ({ path: file.path, text: file.text })));
+          }} />
+        </> : <>
+          <Button kind="primary" label={t("steward.approve")} icon="Check" disabled={busy || change.stale || broken} onPress={() => apply.mutate()} />
+          <Button label={t("steward.edit")} icon="Pencil" disabled={busy} onPress={() => setEditing(true)} />
+          <Button warns label={t("steward.discard")} icon="Trash2" disabled={busy} onPress={() => setAsked(change.revision)} />
+        </>}
+      </View>
+      {!editing && (change.stale || broken) && <Text style={{ ...type.small, color: colors.muted }}>{t(change.stale ? "steward.offStale" : "steward.offIssues")}</Text>}
+      <Text style={{ ...type.small, color: colors.muted }}>{t("steward.refine")}</Text>
+    </CardText>
+  </Card>
+    {/* A new revision can arrive while the question is open. The answer is only about the one that was asked for, so the server refuses it then. */}
+    <Dialog title={t("steward.discardTitle", { revision: asked ?? change.revision })} open={asked !== undefined} onClose={() => setAsked(undefined)} cancel={t("review.cancel")}
+      action={{ kind: "danger", label: t("steward.discard"), disabled: busy, onPress: () => { if (asked === undefined) return; setAsked(undefined); drop.mutate(asked); } }}>
+      <Text style={{ ...type.body, color: colors.text }}>{t("steward.discardBody")}</Text>
+    </Dialog>
+  </>;
 }
 
-export function StewardPanel({ workspaceId, cwd, colors: c, onOpenAgent, onApplied }: {
-  workspaceId: string; cwd: string; colors: TeamColors; onOpenAgent?(agentId: string): void; onApplied(result: Applied): void;
+export function StewardPanel({ workspaceId, cwd, onOpenAgent, onApplied }: {
+  workspaceId: string; cwd: string; onOpenAgent?(agentId: string): void; onApplied(result: Applied): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTranslation(messages), { colors } = useKit();
   const cache = useQueryClient();
   const query = useSteward(workspaceId, true);
   const preferences = useSettings(drafterPreferences);
   const startRpc = useRpc(researchStewardStartRpc), stopRpc = useRpc(researchStewardStopRpc);
-  const [launch, setLaunch] = useState<Member["launchSnapshot"]>({ provider: "", model: "" });
+  const [launch, setLaunch] = useState<Member["launchSnapshot"]>({ provider: "", model: "" }), [asking, setAsking] = useState(false);
   const edited = useRef(false);
   useEffect(() => {
     if (!edited.current && preferences.status === "ready" && preferences.values.launch) setLaunch(preferences.values.launch);
@@ -128,33 +137,48 @@ export function StewardPanel({ workspaceId, cwd, colors: c, onOpenAgent, onAppli
     return startRpc({ workspaceId, launch });
   }, onSuccess: async result => { await refresh(); onOpenAgent?.(result.agentId); } });
   const stop = useMutation({ mutationFn: () => stopRpc({ workspaceId }), onSuccess: refresh });
-  const card = { borderWidth: 1, borderColor: c.border, borderRadius: 12, padding: 18, gap: 12, backgroundColor: c.surface1 };
-  const steward = query.data?.steward;
-  return <View style={{ gap: 14 }}>
-    <View style={card}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "600" }}>{t("steward.title")}</Text>
-        <InfoTip label={t("steward.title")} text={t("steward.help")} colors={c} />
+  const steward = query.data?.steward, waiting = query.data?.change;
+  const main = waiting ? "secondary" : "primary", missing = !launch.provider.trim() ? "steward.needsProvider" : !launch.model.trim() ? "steward.needsModel" : undefined;
+  const about = <>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+      <Text accessibilityRole="header" style={{ ...type.card, flexShrink: 1, color: colors.text }}>{t("steward.title")}</Text>
+      <InfoTip label={t("steward.title")} text={t("steward.help")} colors={colors.raw} />
+      {steward && <View style={{ marginLeft: "auto", flexShrink: 0 }}><MemberStatus status={steward.status} /></View>}
+    </View>
+    <Text style={{ ...type.body, color: colors.muted }}>{t("steward.about")}</Text>
+  </>;
+  const session = <View style={{ gap: space.md }}>
+    <Card>
+      {about}
+      {!steward && query.data && <Text style={{ ...type.body, color: colors.text }}>{t("steward.none")}</Text>}
+      <Faults errors={[start.error, stop.error, query.error]} />
+      {stop.data?.warnings.map(warning => <Notice key={warning} inCard tone="warning" text={warning} />)}
+      {steward && <View style={{ ...actions, paddingTop: space.xs }}>
+        {onOpenAgent && <Button kind={main} label={t("steward.open")} icon="MessageSquare" onPress={() => onOpenAgent(steward.agentId)} />}
+        <Button warns label={t("steward.stop")} icon="Square" disabled={stop.isPending} onPress={() => setAsking(true)} />
+      </View>}
+    </Card>
+    {!steward && query.data && <>
+      <MemberLaunchEditor value={launch} cwd={cwd} onChange={value => { edited.current = true; setLaunch(value); }} />
+      <View style={actions}>
+        <Button kind={main} label={t("steward.start")} icon="Sparkles" disabled={start.isPending || !!missing} onPress={() => start.mutate()} />
+        {missing && <Text style={{ ...type.small, flexShrink: 1, color: colors.muted }}>{t(missing)}</Text>}
       </View>
-      {steward ? <>
-        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("steward.status", { status: t(memberStatusLabel(steward.status)) })}</Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          {onOpenAgent && <TeamAction label={t("steward.open")} icon="MessageSquare" primary colors={c} onPress={() => onOpenAgent(steward.agentId)} />}
-          <TeamAction label={t("steward.stop")} icon="Square" danger colors={c} disabled={stop.isPending} onPress={() => stop.mutate()} />
-        </View>
-      </> : <>
-        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("steward.none")}</Text>
-        <MemberLaunchEditor value={launch} cwd={cwd} onChange={value => { edited.current = true; setLaunch(value); }} />
-        <TeamAction label={t("steward.start")} icon="Sparkles" primary colors={c} disabled={start.isPending || !launch.provider.trim() || !launch.model.trim()} onPress={() => start.mutate()} />
-      </>}
-      {[start.error, stop.error, query.error].filter(Boolean).map((error, index) => <Text key={index} selectable style={{ color: c.statusDanger, fontSize: 12 }}>{String(error)}</Text>)}
-      {stop.data?.warnings.map(warning => <Text key={warning} style={{ color: c.statusWarning, fontSize: 12 }}>{warning}</Text>)}
-    </View>
-    <View style={card}>
-      {query.data?.changeError && <Text selectable style={{ color: c.statusDanger, fontSize: 12 }}>{query.data.changeError}</Text>}
-      {query.data?.change
-        ? <ChangeReview key={query.data.change.file} workspaceId={workspaceId} change={query.data.change} colors={c} onApplied={onApplied} />
-        : <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("steward.noChange")}</Text>}
-    </View>
+    </>}
+    <Dialog title={t("steward.stopTitle")} open={asking} onClose={() => setAsking(false)} cancel={t("review.cancel")}
+      action={{ kind: "danger", label: t("steward.stop"), onPress: () => { setAsking(false); stop.mutate(); } }}>
+      <Text style={{ ...type.body, color: colors.text }}>{t("steward.stopBody")}</Text>
+      {waiting && <Text style={{ ...type.body, color: colors.text }}>{t("steward.stopKeeps")}</Text>}
+    </Dialog>
+  </View>;
+  const change = waiting || query.data?.changeError ? <Section key="change" title={t("steward.review")}>
+    {query.data?.changeError && <Notice tone="danger" text={query.data.changeError} />}
+    {waiting && <ChangeReview key={waiting.file} workspaceId={workspaceId} change={waiting} onApplied={onApplied} />}
+  </Section> : null;
+  // The change comes first while there is one. The keys keep what the user typed below when it goes away.
+  return <View style={{ gap: space.xl }}>
+    {change}
+    <View key="session">{session}</View>
+    {!change && query.data && <Text style={{ ...type.body, paddingHorizontal: space.xs, color: colors.muted }}>{t("steward.noChange")}</Text>}
   </View>;
 }

@@ -1,13 +1,13 @@
 import { createContext, type ReactNode, type RefObject, useCallback, useContext, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type StyleProp, Text, useWindowDimensions, View, type ViewProps, type ViewStyle } from "react-native";
 import { focusElement } from "./kit/a11y";
+import { type KitColors, radius, space, type } from "./kit/theme";
 import { MenuLayer, type OpenMenu } from "./kit/MenuLayer";
-import type { TeamColors } from "./TeamControls";
 
 type Tip = {
   id: string;
   text: string;
-  colors: TeamColors;
+  colors: KitColors;
   anchor: View;
   tapped: boolean;
   controlAlign?: "start" | "end";
@@ -34,18 +34,17 @@ export function useDismissInfoTipOnScroll() {
   return useContext(InfoTipContext)?.dismiss;
 }
 
-export function InfoTipBubble({ text, colors, style, onLayout, control }: {
+export function InfoTipBubble({ text, colors, style, onLayout }: {
   text: string;
-  colors: TeamColors;
+  colors: KitColors;
   style: ViewStyle;
   onLayout?: ViewProps["onLayout"];
-  control?: boolean;
 }) {
-  return <View pointerEvents="none" onLayout={onLayout}
-    style={{ position: "absolute", ...(control ? { paddingHorizontal: 9, paddingVertical: 6 } : { padding: 8 }),
-      borderRadius: 6, borderWidth: 1, borderColor: colors.border,
+  return <View testID="info-tip" pointerEvents="none" onLayout={onLayout}
+    style={{ position: "absolute", padding: space.sm,
+      borderRadius: radius.menuRow, borderWidth: 1, borderColor: colors.border,
       backgroundColor: colors.surface2, ...style }}>
-    <Text style={{ color: colors.foreground, fontSize: control ? 11 : 12 }}>{text}</Text>
+    <Text style={{ ...type.small, color: colors.foreground }}>{text}</Text>
   </View>;
 }
 
@@ -87,8 +86,8 @@ function PositionedTip({ tip, host }: { tip: Tip; host: RefObject<View | null> }
   const horizontalStyle = control
     ? { left: 0, transform: [{ translateX: left }], minWidth: Math.min(90, maxWidth), maxWidth }
     : { left, width: tipWidth };
-  return <InfoTipBubble text={tip.text} colors={tip.colors} control={control}
-    style={{ zIndex: 1000, top, ...horizontalStyle }}
+  return <InfoTipBubble text={tip.text} colors={tip.colors}
+    style={{ top, ...horizontalStyle }}
     onLayout={({ nativeEvent: { layout } }) => setSize({ width: layout.width, height: layout.height })} />;
 }
 

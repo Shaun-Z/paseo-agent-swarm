@@ -31,7 +31,7 @@ type RowProps = {
   /** The group has an avatar for all of its messages. */ inGroup?: boolean; expanded: boolean; highlighted: boolean;
 };
 
-const under = { position: "absolute", top: 0, bottom: 0, left: 0, right: 0, zIndex: 0 } as const;
+const under = { position: "absolute", top: 0, bottom: 0, left: 0, right: 0 } as const;
 const line = { flexDirection: "row", alignItems: "center", minWidth: 0 } as const;
 
 /** One message of the Feed. The press area lies below the content, so that a quote, a link or an action is a control of its own. */
@@ -72,7 +72,7 @@ function CompactLine(props: RowProps) {
   const quote = cites && <QuoteMark words={wide ? target ? context.nameOf(target.from) : "?" : undefined} size={small} onPress={target && (() => context.onJumpToMessage(target.id))}
     name={target ? t("research.feed.citeTooltip", { sender: context.nameOf(target.from) }) : t("research.feed.citeMissing")} />;
   const thread = anchor && <Press accessibilityLabel={threadName(t, anchor)} onPress={() => context.onOpenThread!(anchor.id)}
-    style={({ hovered, pressed }) => ({ ...line, zIndex: 2, flexShrink: 0, minHeight: small, minWidth: small, justifyContent: "center", gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillPress : hovered ? colors.fillHover : colors.fill })}>
+    style={({ hovered, pressed }) => ({ ...line, flexShrink: 0, minHeight: small, minWidth: small, justifyContent: "center", gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillPress : hovered ? colors.fillHover : colors.fill })}>
     <Icon name="MessageSquare" size={14} color={anchor.hasBlocker ? colors.danger : colors.muted} />
     <Text style={{ ...type.smallStrong, color: anchor.hasBlocker ? colors.danger : colors.text }}>{anchor.hasBlocker ? `${anchor.hiddenCount} · ${t("research.feed.tags.blocker")}` : anchor.hiddenCount}</Text>
   </Press>;
@@ -86,31 +86,31 @@ function CompactLine(props: RowProps) {
     </View>
   </>;
   return <View style={{ position: "relative", minWidth: 0, borderBottomWidth: hairline, borderColor: withAlpha(colors.text, 0.1), backgroundColor: highlighted ? withAlpha(colors.raw.accent, 0.03) : "transparent" }}>
-    <OpenPress name={name} expanded={false} onPress={() => context.onToggleExpand(message.id)} style={{ borderRadius: 0 }} />
-    {wide ? <View pointerEvents="box-none" style={{ ...line, zIndex: 1, gap: space.sm, minHeight: 36, paddingHorizontal: space.lg, paddingVertical: space.xs }}>
+    <OpenPress name={name} expanded={false} onPress={() => context.onToggleExpand(message.id)} />
+    {wide ? <View pointerEvents="box-none" style={{ ...line, gap: space.sm, minHeight: 36, paddingHorizontal: space.lg, paddingVertical: space.xs }}>
       <Through style={{ flexShrink: 1, maxWidth: "45%" }}>{who}</Through>{quote}<Through style={{ flex: 1, minWidth: 80 }}>{text}</Through><Through>{states}{rest}</Through>{thread}
-    </View> : <View pointerEvents="box-none" style={{ zIndex: 1, gap: space.line, paddingHorizontal: space.lg, paddingVertical: space.sm }}>
+    </View> : <View pointerEvents="box-none" style={{ gap: space.line, paddingHorizontal: space.lg, paddingVertical: space.sm }}>
       <View pointerEvents="box-none" style={{ ...line, gap: space.sm }}><Through style={{ flex: 1, minWidth: 0 }}>{who}</Through>{quote}{thread}</View>
       <View pointerEvents="box-none" style={{ ...line, gap: space.sm }}><Through style={{ flex: 1, minWidth: 80 }}>{text}</Through><Through>{states}</Through></View>
       {(message.fileCount > 0 || archived) && <Through>{rest}</Through>}
     </View>}
-    {highlighted && <Ring style={{ borderRadius: 0 }} />}
+    {highlighted && <Ring />}
   </View>;
 }
 function QuoteMark({ words, name, size, onPress }: { words?: string; name: string; size: number; onPress?(): void }) {
   const { colors } = useKit(), ref = useRef<View>(null), tip = useNameTip(name, ref);
   return <Press ref={ref} accessibilityLabel={name} {...a11yState({ disabled: !onPress })} disabled={!onPress} onPress={() => { tip.close(); onPress?.(); }} onHover={tip.onHover} onFocusVisible={tip.onFocusVisible}
-    style={({ hovered, pressed }) => ({ ...line, zIndex: 2, flexShrink: 0, maxWidth: 160, minHeight: size, minWidth: size, justifyContent: "center", gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillPress : hovered ? colors.fillHover : colors.fill })}>
+    style={({ hovered, pressed }) => ({ ...line, flexShrink: 0, maxWidth: 160, minHeight: size, minWidth: size, justifyContent: "center", gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillPress : hovered ? colors.fillHover : colors.fill })}>
     <Icon name="CornerUpLeft" size={14} color={colors.muted} />
     {words && <Text numberOfLines={1} style={{ ...type.small, flexShrink: 1, color: colors.muted }}>{words}</Text>}
   </Press>;
 }
 /** Content that lets a press through to the area below it. */
 const Through = ({ children, style }: { children: ReactNode; style?: ViewStyle }) => <View pointerEvents="none" style={[line, { gap: space.sm, flexShrink: 0 }, style]}>{children}</View>;
-function Ring({ style }: { style: ViewStyle }) {
-  return <View pointerEvents="none" testID="feed-highlight" style={[under, { zIndex: 3, borderWidth: 2, borderColor: useKit().colors.raw.accent }, style]} />;
+function Ring({ style }: { style?: ViewStyle }) {
+  return <View pointerEvents="none" testID="feed-highlight" style={[under, { borderWidth: 2, borderColor: useKit().colors.raw.accent }, style]} />;
 }
-function OpenPress({ name, expanded, onPress, style }: { name: string; expanded: boolean; onPress(): void; style: ViewStyle }) {
+function OpenPress({ name, expanded, onPress, style }: { name: string; expanded: boolean; onPress(): void; style?: ViewStyle }) {
   const { colors } = useKit();
   return <Press accessibilityLabel={name} {...a11yState({ expanded })} onPress={onPress}
     style={({ hovered, pressed }) => [under, { backgroundColor: pressed ? colors.fillHover : hovered ? withAlpha(colors.text, 0.03) : "transparent" }, style]}>{null}</Press>;
@@ -126,15 +126,15 @@ function Bubble(props: RowProps) {
     try { await copyText(message.body); toast.show(t("research.feed.copied"), { variant: "success" }); } catch (error) { toast.error(String(error)); }
   };
   const soft = withAlpha(colors.raw.accent, colors.dark ? 0.2 : 0.12), lit = withAlpha(colors.raw.accent, 0.03), action = (label: string, onPress: () => void, icon?: string) => <Button kind="plain" label={label} icon={icon} onPress={onPress} />;
-  const avatar = !inGroup && <View pointerEvents="none" style={{ zIndex: 1, flexShrink: 0, alignSelf: "flex-end" }}><MemberAvatar visual={visual} size={AVATAR} showOrchestratorRing={false} /></View>;
+  const avatar = !inGroup && <View pointerEvents="none" style={{ flexShrink: 0, alignSelf: "flex-end" }}><MemberAvatar visual={visual} size={AVATAR} showOrchestratorRing={false} /></View>;
   return <View style={{ position: "relative", flexDirection: "row", justifyContent: right ? "flex-end" : "flex-start", gap: space.sm, minWidth: 0, ...(!inGroup && { paddingHorizontal: compact ? space.lg : space.xl, marginTop: space.md }) }}>
     {/* The room beside an open message closes it too. For the keyboard and a screen reader the message itself is the control. */}
     {expanded && <Press accessible={false} aria-hidden tabIndex={-1} onPress={toggle} style={() => under}>{null}</Press>}
     {!right && avatar}
-    <View style={{ position: "relative", zIndex: 1, flexShrink: 1, minWidth: 0, maxWidth: right ? "88%" : 760, ...(expanded && !right && { flexGrow: 1 }), borderRadius: radius.card, borderWidth: blocker ? 1 : hairline,
+    <View style={{ position: "relative", flexShrink: 1, minWidth: 0, maxWidth: right ? "88%" : 760, ...(expanded && !right && { flexGrow: 1 }), borderRadius: radius.card, borderWidth: blocker ? 1 : hairline,
       borderColor: blocker ? colors.danger : withAlpha(colors.text, 0.1), backgroundColor: right ? soft : highlighted ? lit : colors.card, gap: space.xs, paddingVertical: space.sm, paddingHorizontal: space.md }}>
       <OpenPress name={name} expanded={expanded} onPress={toggle} style={{ borderRadius: radius.card }} />
-      {(!grouped || expanded) && <View pointerEvents="none" style={{ ...line, zIndex: 1, flexWrap: "wrap", columnGap: space.xs }}>
+      {(!grouped || expanded) && <View pointerEvents="none" style={{ ...line, flexWrap: "wrap", columnGap: space.xs }}>
         <View style={{ ...line, gap: space.xs, flexShrink: 1 }}>
           <Text style={{ ...type.smallStrong, flexShrink: 1, color: colors.text }}>{sender}</Text>
           {visual.isOrchestrator && <Icon name="Crown" size={12} color={colors.muted} />}
@@ -142,7 +142,7 @@ function Bubble(props: RowProps) {
         {recipient && <Text style={{ ...type.small, color: colors.muted }}>{recipient}</Text>}
       </View>}
       {cites && <Quote target={target} inferred={message.citeConfidence === "inferred"} context={context} onPress={() => context.onJumpToMessage(message.replyToId!)} />}
-      {expanded ? <View style={{ zIndex: 2, minWidth: 0, gap: space.sm }}>
+      {expanded ? <View style={{ minWidth: 0, gap: space.sm }}>
         {accepted && <Text style={{ ...type.small, color: colors.muted }}>{accepted}</Text>}
         <Markdown>{message.body}</Markdown>
         {!!message.details && <Text selectable style={{ ...type.small, color: colors.muted }}>{message.details}</Text>}
@@ -151,8 +151,8 @@ function Bubble(props: RowProps) {
           {action(t("research.feed.copy"), () => { void copy(); }, "Copy")}
           {navigation && <OpenChat message={message} context={context} open={agentId => navigation.openAgent({ agentId })} />}
         </View>
-      </View> : <View pointerEvents="none" style={{ zIndex: 1, minWidth: 0 }}><Text style={{ ...type.body, color: colors.text }}>{message.summary}</Text></View>}
-      <View pointerEvents="none" style={{ ...line, zIndex: 1, flexWrap: "wrap", columnGap: space.sm, rowGap: space.xs }}>
+      </View> : <View pointerEvents="none" style={{ minWidth: 0 }}><Text style={{ ...type.body, color: colors.text }}>{message.summary}</Text></View>}
+      <View pointerEvents="none" style={{ ...line, flexWrap: "wrap", columnGap: space.sm, rowGap: space.xs }}>
         {trouble && <Badge {...trouble} />}
         {message.tags.map(tag => <Badge key={tag} dot={false} label={t(`research.feed.tags.${tag}`)} tone={tag === "blocker" ? "danger" : "neutral"} />)}
         {message.fileCount > 0 && <Text style={{ ...type.small, color: colors.muted }}>{t("research.feed.fileCount", { count: message.fileCount })}</Text>}
@@ -163,7 +163,7 @@ function Bubble(props: RowProps) {
         </View>
       </View>
       {anchor && <Press accessibilityLabel={threadName(t, anchor)} onPress={() => context.onOpenThread!(anchor.id)}
-        style={({ hovered, pressed }) => ({ ...line, zIndex: 2, flexWrap: "wrap", alignContent: "center", columnGap: space.sm, minHeight: compact ? 44 : 36, marginHorizontal: -space.xs, paddingHorizontal: space.xs, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
+        style={({ hovered, pressed }) => ({ ...line, flexWrap: "wrap", alignContent: "center", columnGap: space.sm, minHeight: compact ? 44 : 36, marginHorizontal: -space.xs, paddingHorizontal: space.xs, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
         <Avatars ids={anchor.participants} visualOf={context.visualOf} />
         <Text style={{ ...type.smallStrong, color: colors.accent }}>{t("research.feed.threadCount", { count: anchor.hiddenCount })}</Text>
         {anchor.hasBlocker && <Badge dot={false} tone="danger" label={t("research.feed.tags.blocker")} />}
@@ -192,7 +192,7 @@ export function Avatars({ ids, visualOf, size = 20 }: { ids: readonly string[]; 
 
 function Quote({ target, inferred, context, onPress }: { target?: FeedMessage; inferred: boolean; context: FeedRowContext; onPress(): void }) {
   const { t } = useTranslation(messages), { colors } = useKit();
-  const block: ViewStyle = { zIndex: 2, minWidth: 0, paddingVertical: space.xs, paddingHorizontal: space.sm, borderLeftWidth: 3, borderLeftColor: target ? context.visualOf(target.from).citeBar : colors.muted, borderRadius: space.xs };
+  const block: ViewStyle = { minWidth: 0, paddingVertical: space.xs, paddingHorizontal: space.sm, borderLeftWidth: 3, borderLeftColor: target ? context.visualOf(target.from).citeBar : colors.muted, borderRadius: space.xs };
   if (!target) return <View pointerEvents="none" style={[block, { backgroundColor: colors.fill }]}><Text style={{ ...type.small, color: colors.muted }}>{t("research.feed.citeMissing")}</Text></View>;
   const sender = context.nameOf(target.from);
   return <Press accessibilityLabel={t("research.feed.citeTooltip", { sender })} onPress={onPress} style={({ hovered, pressed }) => [block, { backgroundColor: pressed ? colors.fillHover : hovered ? withAlpha(colors.text, 0.08) : colors.fill }]}>

@@ -6,7 +6,7 @@ import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-cl
 import { renderEditor } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { SwarmProposals } from "../client/SwarmProposals";
-import type { TeamColors } from "../client/TeamControls";
+import { type KitColors as TeamColors, KitProvider } from "../client/kit/theme";
 import { en, ja, ko, zh } from "../shared/messages";
 
 const colors: TeamColors = {
@@ -135,10 +135,7 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained mo
     });
 
     renderClient(
-      <SwarmProposals
-        preferences={{ workspaceId: "wks" }}
-        colors={colors}
-      />,
+      <KitProvider colors={colors} compact={false}><SwarmProposals preferences={{ workspaceId: "wks" }} /></KitProvider>,
     );
 
     expect(await screen.findByText(translate("modelGuide.title"))).toBeDefined();
@@ -162,10 +159,7 @@ describe("TASK-042 step 1 UI: removed member-proposal entry points & retained mo
     mockRpc.mockImplementation(async name => (name === "research.proposals" ? { proposals: [] } : {}));
 
     renderClient(
-      <SwarmProposals
-        preferences={{ workspaceId: "wks" }}
-        colors={colors}
-      />,
+      <KitProvider colors={colors} compact={false}><SwarmProposals preferences={{ workspaceId: "wks" }} /></KitProvider>,
     );
 
     expect(await screen.findByText(translate("proposals.empty"))).toBeDefined();

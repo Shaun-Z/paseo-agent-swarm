@@ -1,19 +1,22 @@
 import { SwarmDashboard } from "./dashboard/SwarmDashboard";
-import { Button } from "./kit/controls";
-import { EmptyState, Notice, Page } from "./kit/layout";
-import { KitProvider } from "./kit/theme";
+import { a11yState } from "./kit/a11y";
+import { Button, MenuIconButton, useNameTip } from "./kit/controls";
+import { Dialog } from "./kit/Dialog";
+import { EmptyState, Notice, Page, Section } from "./kit/layout";
+import type { MenuEntry } from "./kit/Menu";
+import { Press } from "./kit/Press";
+import { KitProvider, radius, space, type, useKit } from "./kit/theme";
 import { useResearch } from "./ResearchTeam";
 import { currentLiveUpdates, PendingLiveSync } from "./LiveSettingsSync";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
   Easing,
   Platform,
-  Pressable,
   ScrollView,
   Text,
   View,
@@ -21,13 +24,14 @@ import {
 import { z } from "zod";
 import { withAlpha } from "../shared/color";
 import { dashboardBadgeColors } from "../shared/dashboard-status";
-import { buildAgentForest, canArchive, canDismiss, dismissibleIds, filterForest, type ActivityFilter, type AgentForest, titleParts, type AgentNode } from "../shared/agent-tree";
+import { buildAgentForest, canArchive, canDismiss, dismissibleIds, isHidden, filterForest, type ActivityFilter, type AgentForest, titleParts, type AgentNode } from "../shared/agent-tree";
 import {
   DASHBOARD_DENSITIES,
   DEFAULT_DENSITY,
   densityLayout,
   type DashboardDensityLayout,
 } from "../shared/dashboard-density";
+import { memberStatusLabel } from "../shared/member-status";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { providerIcon } from "../shared/provider-icons";
 import {
@@ -38,6 +42,7 @@ import {
   type ProviderSubagent,
 } from "../shared/subagents";
 import { messages } from "./i18n";
+import { useReducedMotion } from "./useReducedMotion";
 import { useProviderSubagentEvents } from "./useProviderSubagentEvents";
 import { InfoTipHost, useDismissInfoTipOnScroll } from "./InfoTipHost";
 
@@ -50,25 +55,18 @@ export const DEFAULT_STATE = { showClosed: false, dismissed: [] as string[], den
 
 export type DashboardState = z.infer<typeof stateSchema>;
 
-type Colors = PluginWorkspacePanelProps["theme"]["colors"];
-type TreeProps = {
+type Pulse = { flow: Animated.Value; glow: Animated.Value; packet: Animated.Value; /** Nothing moves: no signal, no flash and no pulse. */ still: boolean };
+type TreeProps = Pulse & {
   node: AgentNode;
-  colors: Colors;
-  compact: boolean;
   layout: DashboardDensityLayout;
   icons: Map<string, string | undefined>;
-  flow: Animated.Value;
-  glow: Animated.Value;
-  packet: Animated.Value;
   phase?: Animated.AnimatedModulo<number>;
   open?: (id: string) => void;
   caption: (node: AgentNode) => string;
-  waitingLabel: string;
-  hideLabel: string;
   dismiss?: (id: string) => void;
-  archive: { label: string; errorLabel: string; pending: boolean; errorId: string | null; run: (id: string) => void };
-  subagentLabel: (count: number) => string;
-  expandedSubagents: Record<string, boolean>;
+  archive: { pending: boolean; errorId: string | null; ask: (node: AgentNode) => void };
+  /** Whether the sub-agents of a node are shown. Brief folds them at first, the other levels show them. */
+  shows: (id: string) => boolean;
   toggleSubagents: (id: string) => void;
 };
 
@@ -77,639 +75,127 @@ function shortModel(model: string): string {
   return base.replace(/^claude-/, "");
 }
 
-function Logo({
-  node,
-  icons,
-  colors,
-  size,
-}: {
-  node: AgentNode;
-  icons: TreeProps["icons"];
-  colors: Colors;
-  size: number;
-}) {
-  const icon = providerIcon(
-    node.agent.provider,
-    icons.get(node.agent.provider),
-  );
-  const svgSize = size >= 24 ? size - 10 : Math.max(9, size - 5);
-  return (
-    <View
-      style={{
-        width: size,
-        height: size,
-        borderRadius: size / 3,
-        backgroundColor: colors.surface2,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      {icon.kind === "svg" ? (
-        <Icon
-          icon={{ svg: icon.svg }}
-          size={svgSize}
-          color={colors.foreground}
-        />
-      ) : (
-        <Text
-          style={{
-            color: colors.foreground,
-            fontWeight: "700",
-            fontSize: size / 2,
-          }}
-        >
-          {icon.letter}
-        </Text>
-      )}
-    </View>
-  );
+function Logo({ node, icons, size }: { node: AgentNode; icons: TreeProps["icons"]; size: number }) {
+  const { colors } = useKit(), icon = providerIcon(node.agent.provider, icons.get(node.agent.provider));
+  return <View style={{ width: size, height: size, flexShrink: 0, borderRadius: size / 3, backgroundColor: colors.fill, alignItems: "center", justifyContent: "center" }}>
+    {icon.kind === "svg" ? <Icon icon={{ svg: icon.svg }} size={Math.round(size * 0.65)} color={colors.text} />
+      : <Text style={{ ...type.smallStrong, color: colors.text }}>{icon.letter}</Text>}
+  </View>;
 }
 
-function Badge({
-  node,
-  colors,
-  flow,
-  waitingLabel,
-  layout,
-}: Pick<TreeProps, "node" | "colors" | "flow" | "waitingLabel" | "layout">) {
-  if (node.waiting)
-    return (
-      <Text
-        style={{
-          color: colors.foregroundMuted,
-          fontSize: layout.captionFontSize,
-          lineHeight: layout.autoWidth ? 12 : undefined,
-          fontWeight: "700",
-        }}
-      >
-        {waitingLabel}
-      </Text>
-    );
-  if (!node.badge) return null;
-  if (node.badge === "running") {
-    const dotSize = layout.showChips ? 8 : layout.autoWidth ? 6 : 7;
-    return (
-      <Animated.View
-        style={{
-          width: dotSize,
-          height: dotSize,
-          borderRadius: dotSize / 2,
-          backgroundColor: colors.statusWarning,
-          opacity: flow.interpolate({
-            inputRange: [0, 0.5, 1],
-            outputRange: [0.45, 1, 0.45],
-          }),
-        }}
-      />
-    );
-  }
-  const badgeSize = layout.showChips ? 17 : layout.autoWidth ? 13 : 15;
-  const badgeFontSize = layout.showChips ? 11 : layout.autoWidth ? 9 : 10;
-  const badgeLineHeight = layout.showChips ? 14 : layout.autoWidth ? 11 : 12;
-  const badgeColors = dashboardBadgeColors(node.badge, colors);
-  return (
-    <View
-      style={{
-        width: badgeSize,
-        height: badgeSize,
-        borderRadius: Math.ceil(badgeSize / 2),
-        backgroundColor: badgeColors.background,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      <Text
-        style={{
-          color: badgeColors.foreground,
-          fontSize: badgeFontSize,
-          fontWeight: "800",
-          lineHeight: badgeLineHeight,
-        }}
-      >
-        {node.badge === "attention" ? "!" : node.badge === "question" ? "?" : "✓"}
-      </Text>
-    </View>
-  );
-}
-
-function Card(
-  props: TreeProps & {
-    root?: boolean;
-    collapseRoot?: boolean;
-    subagentCount?: number;
-    subagentCountLabel?: string;
-    subagentsExpanded?: boolean;
-    onToggleSubagents?: () => void;
-  },
-) {
-  const {
-    node,
-    colors,
-    compact,
-    layout,
-    open,
-    caption,
-    flow,
-    glow,
-    icons,
-    root,
-    collapseRoot,
-    phase,
-    waitingLabel,
-    subagentCount = 0,
-    subagentCountLabel,
-    subagentsExpanded = false,
-    onToggleSubagents,
-  } = props;
-  const collapsed = Boolean(root && collapseRoot);
-  const subagentPill =
-    !collapsed && subagentCount > 0 && onToggleSubagents ? (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={subagentCountLabel}
-        accessibilityState={{ expanded: subagentsExpanded }}
-        onPress={onToggleSubagents}
-        style={{
-          backgroundColor: subagentsExpanded ? colors.accent : colors.surface2,
-          borderRadius: 6,
-          paddingHorizontal: 4,
-          paddingVertical: 1,
-          borderWidth: 1,
-          borderColor: colors.accent,
-        }}
-      >
-        <Text
-          style={{
-            color: subagentsExpanded ? colors.accentForeground : colors.accent,
-            fontSize: layout.captionFontSize,
-            lineHeight: 11,
-            fontWeight: "700",
-          }}
-        >
-          +{subagentCount}
-        </Text>
-      </Pressable>
-    ) : null;
-
-  const briefLabel = node.role || node.title;
-  const title = titleParts(node.title);
-  const titleContent = (fontSize: number) => <>{title.name}{title.id !== null ? <Text style={{ color: withAlpha(colors.foregroundMuted, 0.55), fontSize: Math.round(fontSize * 0.85) }}>{" " + title.id}</Text> : null}</>;
-  const briefBadgeSpace = node.waiting
-    ? 42
-    : node.badge === "running"
-      ? 10
-      : node.badge
-        ? 17
-        : 0;
-  const briefTitleMaxWidth =
-    layout.maxWidth -
-    (layout.padding + 2) * 2 -
-    2 -
-    layout.logoSize -
-    layout.gap -
-    briefBadgeSpace;
-  const showBriefModel = Boolean(node.model && briefLabel.length < 11);
-
-  const content = layout.autoWidth ? (
-    collapsed ? (
-      <>
-        <Logo node={node} icons={icons} colors={colors} size={layout.logoSize} />
-        <Badge
-          node={node}
-          colors={colors}
-          flow={flow}
-          waitingLabel={waitingLabel}
-          layout={layout}
-        />
-      </>
-    ) : (
-      <>
-        <Logo node={node} icons={icons} colors={colors} size={layout.logoSize} />
-        <Text
-          numberOfLines={1}
-          style={{
-            flexShrink: 0,
-            maxWidth: briefTitleMaxWidth,
-            color: colors.foreground,
-            fontSize: layout.titleFontSize,
-            lineHeight: 14,
-            fontWeight: "700",
-          }}
-        >
-          {node.role ? briefLabel : titleContent(layout.titleFontSize)}
-        </Text>
-        {showBriefModel && node.model ? (
-          <Text
-            numberOfLines={1}
-            style={{
-              flexShrink: 1,
-              minWidth: 0,
-              color: colors.foregroundMuted,
-              fontSize: layout.captionFontSize,
-              lineHeight: 12,
-            }}
-          >
-            {shortModel(node.model)}
-          </Text>
-        ) : null}
-        <View style={{ flexShrink: 0 }}>
-          <Badge
-            node={node}
-            colors={colors}
-            flow={flow}
-            waitingLabel={waitingLabel}
-            layout={layout}
-          />
-        </View>
-      </>
-    )
-  ) : !layout.showChips ? (
-    collapsed ? (
-      <>
-        <Logo node={node} icons={icons} colors={colors} size={layout.logoSize} />
-        {node.model ? (
-          <Text
-            numberOfLines={1}
-            style={{
-              color: colors.foregroundMuted,
-              fontSize: layout.captionFontSize,
-              textAlign: "center",
-              maxWidth: "100%",
-            }}
-          >
-            {shortModel(node.model)}
-          </Text>
-        ) : null}
-        <View style={{ position: "absolute", right: 4, top: 4 }}>
-          <Badge
-            node={node}
-            colors={colors}
-            flow={flow}
-            waitingLabel={waitingLabel}
-            layout={layout}
-          />
-        </View>
-      </>
-    ) : (
-      <>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: layout.gap,
-          }}
-        >
-          <Logo
-            node={node}
-            icons={icons}
-            colors={colors}
-            size={layout.logoSize}
-          />
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              color: colors.foreground,
-              fontSize: layout.titleFontSize,
-              fontWeight: "700",
-            }}
-          >
-            {titleContent(layout.titleFontSize)}
-          </Text>
-          <Badge
-            node={node}
-            colors={colors}
-            flow={flow}
-            waitingLabel={waitingLabel}
-            layout={layout}
-          />
-        </View>
-        {[node.model, layout.showMode ? node.mode : null].some(Boolean) ? (
-          <Text
-            numberOfLines={1}
-            style={{
-              color: colors.foregroundMuted,
-              fontSize: layout.captionFontSize,
-            }}
-          >
-            {[node.model, layout.showMode ? node.mode : null]
-              .filter(Boolean)
-              .join(" · ")}
-          </Text>
-        ) : null}
-      </>
-    )
-  ) : collapsed ? (
-    <>
-      <Logo node={node} icons={icons} colors={colors} size={layout.logoSize} />
-      {node.model ? (
-        <Text
-          numberOfLines={2}
-          style={{
-            color: colors.foregroundMuted,
-            fontSize: layout.captionFontSize,
-            textAlign: "center",
-            maxWidth: "100%",
-          }}
-        >
-          {node.model}
-        </Text>
-      ) : null}
-      <View style={{ position: "absolute", right: 6, top: 6 }}>
-        <Badge
-          node={node}
-          colors={colors}
-          flow={flow}
-          waitingLabel={waitingLabel}
-          layout={layout}
-        />
-      </View>
-    </>
-  ) : (
-    <>
-      <Logo node={node} icons={icons} colors={colors} size={layout.logoSize} />
-      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-        {layout.showCaption ? (
-          <Text
-            numberOfLines={1}
-            style={{
-              color: colors.foregroundMuted,
-              fontSize: layout.captionFontSize,
-              fontWeight: "700",
-              letterSpacing: 0.8,
-              textTransform: "uppercase",
-              paddingRight: 18,
-            }}
-          >
-            {caption(node)}
-          </Text>
-        ) : null}
-        <Text
-          numberOfLines={1}
-          style={{
-            color: colors.foreground,
-            fontSize: layout.titleFontSize,
-            fontWeight: "700",
-          }}
-        >
-          {titleContent(layout.titleFontSize)}
-        </Text>
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            gap: 4,
-            marginTop: 3,
-          }}
-        >
-          {[
-            node.model,
-            layout.showEffort ? node.effort : null,
-            layout.showMode ? node.mode : null,
-          ].map((chip, i) =>
-            chip ? (
-              <View
-                key={i}
-                style={{
-                  backgroundColor: colors.surface2,
-                  borderWidth: i === 2 ? 1 : 0,
-                  borderColor: colors.accent,
-                  borderRadius: 5,
-                  paddingHorizontal: 5,
-                  paddingVertical: 2,
-                  maxWidth: "100%",
-                  opacity: i === 1 && node.effortDefault ? 0.55 : 1,
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: i === 2 ? colors.accent : colors.foregroundMuted,
-                    fontSize: layout.captionFontSize,
-                  }}
-                >
-                  {chip}
-                </Text>
-              </View>
-            ) : null,
-          )}
-        </View>
-      </View>
-      <View style={{ position: "absolute", right: 9, top: 9 }}>
-        <Badge
-          node={node}
-          colors={colors}
-          flow={flow}
-          waitingLabel={waitingLabel}
-          layout={layout}
-        />
-      </View>
-    </>
-  );
-
-  const fixedWidth = collapsed
-    ? layout.collapsedRootWidth
-    : compact
-      ? root
-        ? layout.rootWidth.compact
-        : layout.childWidth.compact
-      : root
-        ? layout.rootWidth.regular
-        : layout.childWidth.regular;
-
-  const style = {
-    ...(layout.autoWidth && !collapsed
-      ? {
-          minWidth: layout.minWidth,
-          maxWidth: layout.maxWidth,
-          paddingHorizontal: layout.padding + 2,
-          paddingVertical: layout.paddingVertical,
-        }
-      : {
-          width: fixedWidth,
-          paddingHorizontal: collapsed
-            ? layout.collapsedPadding
-            : layout.padding,
-          paddingVertical: collapsed
-            ? layout.collapsedPadding
-            : layout.paddingVertical,
-        }),
-    minHeight: layout.minHeight,
-    flexDirection: layout.autoWidth
-      ? ("row" as const)
-      : collapsed
-        ? ("column" as const)
-        : layout.showChips
-          ? ("row" as const)
-          : ("column" as const),
-    alignItems: layout.autoWidth
-      ? ("center" as const)
-      : collapsed
-        ? ("center" as const)
-        : undefined,
-    justifyContent: collapsed
-      ? ("center" as const)
-      : !layout.autoWidth && !layout.showChips
-        ? ("center" as const)
-        : undefined,
-    gap: collapsed
-      ? layout.collapsedGap
-      : !layout.autoWidth && !layout.showChips
-        ? 3
-        : layout.gap,
-    borderWidth: 1,
-    borderStyle:
-      !layout.showChips && node.waiting ? ("dashed" as const) : undefined,
-    borderColor: node.live
-      ? colors.statusDanger
-      : node.delegating
-        ? colors.statusWarning
-        : root
-          ? colors.accent
-          : colors.border,
-    borderRadius: layout.borderRadius,
-    backgroundColor: colors.surface1,
-    shadowColor: colors.statusDanger,
-    shadowOpacity: node.live ? layout.glowOpacity : 0,
-    shadowRadius: layout.glowRadius,
-    shadowOffset: { width: 0, height: 0 },
-    // A role with no session yet: dimmed, and nothing to open.
-    opacity: node.waiting ? 0.45 : node.kind === "subagent" ? 0.85 : 1,
+/** The state in a word. An agent that does nothing itself says when one that it started works. */
+function useStateWord() {
+  const { t } = useTranslation(messages);
+  return (node: AgentNode): string => {
+    if (node.waiting) return t("waiting");
+    if (node.badge) return t(`research.status.${({ question: "question", attention: "error", running: "running", done: "unread" } as const)[node.badge]}`);
+    if (node.delegating) return t("agentDelegates");
+    if (node.agent.subagent) return t("research.constellation.finished");
+    return node.agent.archivedAt ? t("agentArchived") : t(memberStatusLabel(node.agent.status));
   };
-  const hideButton = props.dismiss && canDismiss(node) ? (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={props.hideLabel}
-      onPress={(event) => { event.stopPropagation(); props.dismiss?.(node.agent.id); }}
-      style={{ position: "absolute", top: -7, left: -7, width: 16, height: 16, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}
-    >
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 14 }}>×</Text>
-    </Pressable>
-  ) : null;
-  const archiving = props.archive;
-  const archiveButton = canArchive(node) ? (
-    <>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={archiving.label}
-        disabled={archiving.pending}
-        onPress={(event) => { event.stopPropagation(); archiving.run(node.agent.id); }}
-        style={{ position: "absolute", bottom: -8, right: 6, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface1, opacity: archiving.pending ? 0.5 : 1 }}
-      >
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 13, textDecorationLine: "underline" }}>{archiving.label}</Text>
-      </Pressable>
-      {archiving.errorId === node.agent.id ? (
-        <Text numberOfLines={1} style={{ position: "absolute", top: "100%", right: 0, marginTop: 6, color: colors.statusDanger, fontSize: 11 }}>{archiving.errorLabel}</Text>
-      ) : null}
-    </>
-  ) : null;
-  const card =
-    open && !node.waiting && node.kind !== "subagent" ? (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={node.title}
-        onPress={() => open(node.agent.id)}
-        style={style}
-      >
-        {content}
-        {hideButton}
-        {archiveButton}
-      </Pressable>
-    ) : (
-      <View accessibilityLabel={node.title} style={style}>
-        {content}
-        {hideButton}
-        {archiveButton}
-      </View>
-    );
-  if (!node.live) {
-    return subagentPill ? (
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        {card}
-        {subagentPill}
-      </View>
-    ) : (
-      card
-    );
+}
+
+const MARK = 16;
+/** Every state has a shape of its own: a sign in a full circle, a dot in a ring, an empty ring or a broken one. */
+function StateMark({ node, flow, still }: Pick<TreeProps, "node" | "flow" | "still">) {
+  const { colors } = useKit(), { badge } = node, circle = { width: MARK, height: MARK, flexShrink: 0, borderRadius: radius.round, alignItems: "center", justifyContent: "center" } as const;
+  if (badge === "running" || (!badge && node.delegating)) {
+    const ink = badge ? colors.good : colors.muted;
+    return <View style={{ ...circle, borderWidth: 1, borderColor: ink }}>
+      <Animated.View style={{ width: 8, height: 8, borderRadius: radius.round, backgroundColor: ink, opacity: still || !badge ? 1 : flow.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.45, 1, 0.45] }) }} />
+    </View>;
   }
-  const peak = (layout.arrival + 1) / 2;
-  const ping =
-    phase?.interpolate({
-      inputRange: [0, layout.arrival, peak, 1],
-      outputRange: [1, 1, layout.arrivalFlash.scale, 1],
-    }) ?? 1;
-  const flash =
-    phase?.interpolate({
-      inputRange: [0, layout.arrival, peak, 1],
-      outputRange: [0, 0, layout.arrivalFlash.opacity, 0],
-    }) ?? 0;
-  const flashInset = layout.autoWidth ? -1 : -2;
-  const glowColor = withAlpha(colors.statusDanger, 0.65);
-  const liveCard = (
-    <Animated.View style={{ transform: [{ scale: ping }] }}>
-      <Animated.View
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          top: -1,
-          bottom: -1,
-          left: -1,
-          right: -1,
-          borderRadius: layout.borderRadius,
-          borderWidth: 1,
-          borderColor: glowColor,
-          backgroundColor: glowColor,
-          shadowColor: colors.statusDanger,
-          shadowOpacity: layout.arrivalFlash.opacity,
-          shadowRadius: Math.max(2, layout.glowRadius * 0.6),
-          shadowOffset: { width: 0, height: 0 },
-          elevation: 4,
-          opacity: glow.interpolate({
-            inputRange: [0, 1],
-            outputRange: [layout.glowOpacity * 0.32, layout.glowOpacity * 1.28],
-          }),
-          transform: [
-            {
-              scale: glow.interpolate({
-                inputRange: [0, 1],
-                outputRange: [
-                  1,
-                  1 + (layout.arrivalFlash.scale - 1) * (2 / 3),
-                ],
-              }),
-            },
-          ],
-        }}
-      />
-      <Animated.View
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          top: flashInset,
-          bottom: flashInset,
-          left: flashInset,
-          right: flashInset,
-          borderRadius: layout.borderRadius,
-          backgroundColor: glowColor,
-          shadowColor: colors.statusDanger,
-          shadowOpacity: Math.min(1, layout.glowOpacity * 5.6),
-          shadowRadius: layout.glowRadius * 1.4,
-          elevation: 8,
-          opacity: flash,
-        }}
-      />
-      {card}
-    </Animated.View>
-  );
-  return subagentPill ? (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      {liveCard}
-      {subagentPill}
+  if (badge) {
+    const { background, foreground } = dashboardBadgeColors(badge, colors.raw);
+    return <View style={{ ...circle, backgroundColor: background }}><Text style={{ ...type.smallStrong, color: foreground }}>{badge === "attention" ? "!" : badge === "question" ? "?" : "✓"}</Text></View>;
+  }
+  return <View style={{ ...circle, borderWidth: 1, borderColor: colors.muted, borderStyle: node.waiting ? "dashed" : "solid" }}>
+    {isHidden(node.agent) && <View style={{ width: 8, height: 2, backgroundColor: colors.muted }} />}
+  </View>;
+}
+
+function SubagentToggle({ count, open, brief, onPress }: { count: number; open: boolean; brief: boolean; onPress(): void }) {
+  const { t } = useTranslation(messages), { colors, compact } = useKit(), label = t("subagentCount", { count });
+  return <Press accessibilityLabel={label} {...a11yState({ expanded: open })} onPress={onPress}
+    style={({ hovered, pressed }) => ({ minHeight: compact ? 44 : 24, flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.menuRow, backgroundColor: pressed ? colors.fillPress : hovered || (brief && !open) ? colors.fillHover : "transparent" })}>
+    <Text style={{ ...type.smallStrong, color: colors.text }}>{brief ? `+${count}` : label}</Text>
+    <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.muted} />
+  </Press>;
+}
+
+function Card(props: TreeProps & { root?: boolean; collapseRoot?: boolean; subagents?: number }) {
+  const { node, layout, open, caption, flow, glow, icons, root, collapseRoot, phase, still, dismiss, archive, subagents = 0 } = props;
+  const { t } = useTranslation(messages), { colors, compact } = useKit(), stateWord = useStateWord();
+  const pressable = useRef<View>(null), collapsed = Boolean(root && collapseRoot), tip = useNameTip(node.title, pressable);
+  const brief = layout.autoWidth, word = stateWord(node), title = titleParts(node.title), small = { ...type.small, color: colors.muted } as const;
+  const ink = node.waiting ? colors.muted : colors.text;
+  const name = <>{title.name}{title.id !== null && <Text style={{ fontWeight: "400", color: colors.muted }}>{" " + title.id}</Text>}</>;
+  const mark = <StateMark node={node} flow={flow} still={still} />;
+  const state = <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, maxWidth: "100%" }}>{mark}<Text style={{ ...small, flexShrink: 1 }}>{word}</Text></View>;
+  const logo = <Logo node={node} icons={icons} size={layout.logoSize} />;
+  // The line of facts below the name, as far as the level shows them.
+  const effort = layout.showEffort && node.effort, mode = layout.showMode && node.mode;
+  const facts = [node.model, effort && (node.effortDefault ? `${effort} (${t("agentDefault")})` : effort), mode].filter(Boolean).join(" · ");
+  const briefName = node.role || node.title;
+  const content = collapsed ? brief ? <>{logo}{mark}</> : <>
+    {logo}{mark}<Text style={{ ...small, textAlign: "center" }}>{word}</Text>
+    {node.model && <Text numberOfLines={layout.showChips ? 2 : 1} style={{ ...small, maxWidth: "100%", textAlign: "center" }}>{layout.showChips ? node.model : shortModel(node.model)}</Text>}
+  </> : brief ? <>
+    {logo}
+    <Text numberOfLines={1} style={{ ...type.smallStrong, flexShrink: 1, color: ink }}>{node.role ? briefName : name}</Text>
+    {node.model && briefName.length < 11 && <Text numberOfLines={1} style={{ ...small, flexShrink: 9 }}>{shortModel(node.model)}</Text>}
+    {mark}
+  </> : <>
+    {logo}
+    <View style={{ flex: 1, minWidth: 0, gap: space.line }}>
+      {layout.showCaption && <Text numberOfLines={1} style={small}>{caption(node)}</Text>}
+      <Text numberOfLines={2} style={{ ...type.strong, color: ink }}>{name}</Text>
+      {state}
+      {!!facts && <Text numberOfLines={layout.showChips ? 3 : 2} style={small}>{facts}</Text>}
     </View>
-  ) : (
-    liveCard
-  );
+  </>;
+
+  const width = compact ? "compact" : "regular", high = Math.max(layout.minHeight, compact ? 44 : 0);
+  const inside = {
+    minHeight: high, flexGrow: 1, flexShrink: 1, minWidth: 0, flexDirection: collapsed && !brief ? "column" : "row", alignItems: brief || collapsed ? "center" : "flex-start", justifyContent: collapsed ? "center" : "flex-start",
+    gap: collapsed ? layout.collapsedGap : layout.gap, paddingHorizontal: collapsed ? layout.collapsedPadding : layout.padding, paddingVertical: collapsed ? layout.collapsedPadding : layout.paddingVertical,
+  } as const;
+  const label = [node.title, word, node.model].filter(Boolean).join(", ");
+  const opens = open && !node.waiting && node.kind !== "subagent";
+  const entries: MenuEntry[] = [
+    ...(dismiss && canDismiss(node) ? [{ id: "hide", label: t("hideAgent"), icon: "EyeOff", onPress: () => dismiss(node.agent.id) }] : []),
+    ...(canArchive(node) ? [{ id: "archive", label: t("archiveAgent"), icon: "Archive", disabled: archive.pending ? t("loading") : undefined, onPress: () => archive.ask(node) }] : []),
+  ];
+  const toggle = subagents > 0 && <SubagentToggle count={subagents} open={props.shows(node.agent.id)} brief={brief || collapsed} onPress={() => props.toggleSubagents(node.agent.id)} />;
+  const card = <View style={{
+    ...(brief && !collapsed ? { minWidth: layout.minWidth, maxWidth: layout.maxWidth } : { width: collapsed ? layout.collapsedRootWidth : (root ? layout.rootWidth : layout.childWidth)[width] }),
+    borderWidth: 1, borderStyle: node.waiting ? "dashed" : "solid", borderRadius: layout.borderRadius, backgroundColor: colors.raw.surface0, overflow: "hidden",
+    borderColor: node.badge === "attention" ? colors.danger : node.badge === "question" ? colors.warning : node.live ? colors.good : withAlpha(colors.muted, 0.35),
+  }}>
+    <View style={{ flexDirection: "row", alignItems: brief ? "center" : "flex-start" }}>
+      {opens ? <Press ref={pressable} accessibilityLabel={label} onPress={() => { tip.close(); open(node.agent.id); }} onHover={tip.onHover} onFocusVisible={tip.onFocusVisible}
+        style={({ hovered, pressed }) => ({ ...inside, backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>{content}</Press>
+        : <View accessible accessibilityLabel={label} accessibilityRole="text" style={inside}>{content}</View>}
+      {entries.length > 0 && <MenuIconButton small label={t("screen.actionsFor", { name: node.title })} entries={entries} />}
+    </View>
+    {archive.errorId === node.agent.id && <Text accessibilityRole="alert" style={{ ...type.small, color: colors.danger, paddingHorizontal: layout.padding, paddingBottom: space.sm }}>{t("archiveFailed")}</Text>}
+    {!brief && !collapsed && toggle && <View style={{ flexDirection: "row", paddingHorizontal: space.xs, paddingBottom: space.xs }}>{toggle}</View>}
+  </View>;
+  const beside = (brief || collapsed) && toggle;
+  const whole = node.live ? <LiveCard glow={glow} layout={layout} phase={phase} still={still}>{card}</LiveCard> : card;
+  return beside ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>{whole}{beside}</View> : whole;
+}
+
+/** A quiet light around a card whose agent works. It answers when a signal arrives. */
+function LiveCard({ glow, layout, phase, still, children }: Pick<TreeProps, "glow" | "layout" | "phase" | "still"> & { children: ReactNode }) {
+  const { colors } = useKit(), peak = (layout.arrival + 1) / 2, light = withAlpha(colors.good, 0.5);
+  const arrives = (rest: number, top: number) => still ? rest : phase?.interpolate({ inputRange: [0, layout.arrival, peak, 1], outputRange: [rest, rest, top, rest] }) ?? rest;
+  const around = (by: number) => ({ position: "absolute", top: -by, bottom: -by, left: -by, right: -by, borderRadius: layout.borderRadius + by, backgroundColor: light }) as const;
+  return <Animated.View style={{ transform: [{ scale: arrives(1, layout.arrivalFlash.scale) }] }}>
+    <Animated.View pointerEvents="none" style={{ ...around(2), opacity: still ? layout.glowOpacity * 2 : glow.interpolate({ inputRange: [0, 1], outputRange: [layout.glowOpacity, layout.glowOpacity * 3] }) }} />
+    {!still && <Animated.View pointerEvents="none" style={{ ...around(3), opacity: arrives(0, layout.arrivalFlash.opacity) }} />}
+    {children}
+  </Animated.View>;
 }
 
 function Dashes({
@@ -771,61 +257,31 @@ function Dashes({
   );
 }
 
-const TREE_PAD_X = 16;
+const TREE_PAD_X = space.lg;
 
-function treeDepth(
-  node: AgentNode,
-  collapseSubagents: boolean,
-  expandedSubagents: Record<string, boolean>,
-): number {
-  const children =
-    collapseSubagents && !expandedSubagents[node.agent.id]
-      ? node.children.filter((child) => child.kind !== "subagent")
-      : node.children;
-  if (!children.length) return 0;
-  return (
-    1 +
-    Math.max(
-      ...children.map((child) =>
-        treeDepth(child, collapseSubagents, expandedSubagents),
-      ),
-    )
-  );
-}
-
-function expandedTreeWidth(
-  node: AgentNode,
-  compact: boolean,
-  layout: DashboardDensityLayout,
-  expandedSubagents: Record<string, boolean>,
-): number {
-  const rootWidth = compact
-    ? layout.rootWidth.compact
-    : layout.rootWidth.regular;
-  const childWidth = compact
-    ? layout.childWidth.compact
-    : layout.childWidth.regular;
-  return (
-    rootWidth +
-    treeDepth(node, layout.collapseSubagents, expandedSubagents) *
-      (layout.stem + layout.branch + childWidth)
-  );
+/** The nodes below this one that are drawn. */
+const shownChildren = (node: AgentNode, shows: TreeProps["shows"]) => shows(node.agent.id) ? node.children : node.children.filter(child => child.kind !== "subagent");
+const treeDepth = (node: AgentNode, shows: TreeProps["shows"]): number => {
+  const children = shownChildren(node, shows);
+  return children.length ? 1 + Math.max(...children.map(child => treeDepth(child, shows))) : 0;
+};
+function expandedTreeWidth(node: AgentNode, compact: boolean, layout: DashboardDensityLayout, shows: TreeProps["shows"]): number {
+  const width = compact ? "compact" : "regular";
+  return layout.rootWidth[width] + treeDepth(node, shows) * (layout.stem + layout.branch + layout.childWidth[width]);
 }
 
 function CommandPacket({
   phase,
   junction,
   center,
-  colors,
   layout,
 }: {
   phase: Animated.AnimatedModulo<number>;
   junction: number;
   center: number;
-  colors: Colors;
   layout: DashboardDensityLayout;
 }) {
-  const { stem, branch, arrival, signalDotSize, glowRadius } = layout;
+  const { colors } = useKit(), { stem, branch, arrival, signalDotSize } = layout;
   const distance = stem + Math.abs(center - junction) + branch;
   const first = (arrival * stem) / distance;
   const second = (arrival * (stem + Math.abs(center - junction))) / distance;
@@ -848,13 +304,8 @@ function CommandPacket({
         top: -half,
         width: signalDotSize,
         height: signalDotSize,
-        borderRadius: Math.ceil(signalDotSize / 2),
-        backgroundColor: colors.foreground,
-        shadowColor: colors.statusDanger,
-        shadowOpacity: 1,
-        shadowRadius: Math.max(2, Math.round(glowRadius * 0.6)),
-        shadowOffset: { width: 0, height: 0 },
-        elevation: 5,
+        borderRadius: radius.round,
+        backgroundColor: colors.good,
         opacity: phase.interpolate({
           inputRange: [0, 0.02, arrival, arrival + 0.01, 1],
           outputRange: [0, 1, 1, 0, 0],
@@ -879,23 +330,23 @@ function CommandPacket({
 }
 
 function Connector({
-  colors,
   flow,
+  still,
   layout,
   junction,
   children,
   centers,
   phases,
 }: {
-  colors: Colors;
   flow: Animated.Value;
+  still: boolean;
   layout: DashboardDensityLayout;
   junction: number;
   children: AgentNode[];
   centers: Record<string, number>;
   phases: Record<string, Animated.AnimatedModulo<number>>;
 }) {
-  const { stem, branch } = layout;
+  const { colors } = useKit(), { stem, branch } = layout;
   const positioned = children.filter(
     (child) => centers[child.agent.id] !== undefined,
   );
@@ -922,7 +373,7 @@ function Connector({
             top: min + 8,
             height: Math.max(0, max - min - 16),
             borderLeftWidth: 1,
-            borderColor: colors.border,
+            borderColor: withAlpha(colors.muted, 0.45),
           }}
         />
       )}
@@ -930,7 +381,7 @@ function Connector({
         const center = centers[child.agent.id]!;
         const delta = center - junction;
         const straight = Math.abs(delta) < 1 || positioned.length === 1;
-        const radius = Math.min(8, Math.abs(delta));
+        const corner = Math.min(radius.menuRow, Math.abs(delta));
         const above = delta < 0;
         return (
           <View
@@ -951,7 +402,7 @@ function Connector({
                   right: 0,
                   top: center,
                   borderTopWidth: 1,
-                  borderColor: colors.border,
+                  borderColor: withAlpha(colors.muted, 0.45),
                   borderStyle: child.waiting ? "dashed" : "solid",
                 }}
               />
@@ -961,14 +412,14 @@ function Connector({
                   position: "absolute",
                   left: 0,
                   right: 0,
-                  top: above ? center : center - radius,
-                  height: radius,
+                  top: above ? center : center - corner,
+                  height: corner,
                   borderLeftWidth: 1,
-                  borderColor: colors.border,
+                  borderColor: withAlpha(colors.muted, 0.45),
                   borderStyle: child.waiting ? "dashed" : "solid",
                   ...(above
-                    ? { borderTopWidth: 1, borderTopLeftRadius: radius }
-                    : { borderBottomWidth: 1, borderBottomLeftRadius: radius }),
+                    ? { borderTopWidth: 1, borderTopLeftRadius: corner }
+                    : { borderBottomWidth: 1, borderBottomLeftRadius: corner }),
                 }}
               />
             )}
@@ -984,7 +435,7 @@ function Connector({
                       width: 2,
                     }}
                   >
-                    <Dashes flow={flow} layout={layout} color={colors.statusDanger} vertical reverse={above} />
+                    <Dashes flow={flow} layout={layout} color={withAlpha(colors.good, 0.7)} vertical reverse={above} />
                   </View>
                 )}
                 <View
@@ -996,7 +447,7 @@ function Connector({
                     height: 2,
                   }}
                 >
-                  <Dashes flow={flow} layout={layout} color={colors.statusDanger} />
+                  <Dashes flow={flow} layout={layout} color={withAlpha(colors.good, 0.7)} />
                 </View>
               </>
             )}
@@ -1013,10 +464,10 @@ function Connector({
             height: 2,
           }}
         >
-          <Dashes flow={flow} layout={layout} color={colors.statusDanger} />
+          <Dashes flow={flow} layout={layout} color={withAlpha(colors.good, 0.7)} />
         </View>
       )}
-      {positioned
+      {!still && positioned
         .filter((child) => child.live)
         .map((child) => (
           <CommandPacket
@@ -1024,7 +475,6 @@ function Connector({
             phase={phases[child.agent.id]!}
             junction={junction}
             center={centers[child.agent.id]!}
-            colors={colors}
             layout={layout}
           />
         ))}
@@ -1033,29 +483,10 @@ function Connector({
 }
 
 function Tree(props: TreeProps & { root?: boolean; collapseRoot?: boolean }) {
-  const {
-    node,
-    colors,
-    flow,
-    packet,
-    layout,
-    subagentLabel,
-    expandedSubagents,
-    toggleSubagents,
-  } = props;
-  const subagents = useMemo(
-    () => node.children.filter((child) => child.kind === "subagent"),
-    [node.children],
-  );
-  const collapseSubagents = layout.collapseSubagents && subagents.length > 0;
-  const subagentsExpanded = Boolean(expandedSubagents[node.agent.id]);
-  const visibleChildren = useMemo(
-    () =>
-      collapseSubagents && !subagentsExpanded
-        ? node.children.filter((child) => child.kind !== "subagent")
-        : node.children,
-    [collapseSubagents, subagentsExpanded, node.children],
-  );
+  const { node, flow, packet, still, layout, shows } = props, { colors } = useKit();
+  const subagents = useMemo(() => node.children.filter((child) => child.kind === "subagent").length, [node.children]);
+  const shown = shows(node.agent.id);
+  const visibleChildren = useMemo(() => shown ? node.children : node.children.filter((child) => child.kind !== "subagent"), [shown, node.children]);
   const [height, setHeight] = useState(0);
   const [heights, setHeights] = useState<Record<string, number>>({});
   useEffect(() => {
@@ -1096,17 +527,7 @@ function Tree(props: TreeProps & { root?: boolean; collapseRoot?: boolean }) {
   const rowPadY = layout.autoWidth ? 3 : layout.showChips ? 6 : 4;
   return (
     <View style={{ flexDirection: "row", alignItems: "center" }}>
-      <Card
-        {...props}
-        subagentCount={collapseSubagents ? subagents.length : 0}
-        subagentCountLabel={
-          collapseSubagents ? subagentLabel(subagents.length) : undefined
-        }
-        subagentsExpanded={subagentsExpanded}
-        onToggleSubagents={
-          collapseSubagents ? () => toggleSubagents(node.agent.id) : undefined
-        }
-      />
+      <Card {...props} subagents={subagents} />
       {visibleChildren.length > 0 && (
         <View onLayout={(event) => setHeight(event.nativeEvent.layout.height)}>
           <View
@@ -1117,12 +538,12 @@ function Tree(props: TreeProps & { root?: boolean; collapseRoot?: boolean }) {
               top: "50%",
               width: layout.stem,
               height: 1,
-              backgroundColor: colors.border,
+              backgroundColor: withAlpha(colors.muted, 0.45),
             }}
           />
           <Connector
-            colors={colors}
             flow={flow}
+            still={still}
             layout={layout}
             junction={height / 2}
             children={visibleChildren}
@@ -1213,7 +634,9 @@ export function useDashboardData(showClosed: boolean) {
   const flow = useRef(new Animated.Value(0)).current;
   const glow = useRef(new Animated.Value(0)).current;
   const packet = useRef(new Animated.Value(0)).current;
+  const still = useReducedMotion() !== false;
   useEffect(() => {
+    if (still) { packet.setValue(0); return; }
     const animation = Animated.loop(
       Animated.timing(packet, {
         toValue: 1,
@@ -1224,8 +647,9 @@ export function useDashboardData(showClosed: boolean) {
     );
     animation.start();
     return () => animation.stop();
-  }, [packet]);
+  }, [packet, still]);
   useEffect(() => {
+    if (still) { glow.setValue(0); return; }
     const animation = Animated.loop(
       Animated.sequence([
         Animated.timing(glow, {
@@ -1244,8 +668,9 @@ export function useDashboardData(showClosed: boolean) {
     );
     animation.start();
     return () => animation.stop();
-  }, [glow]);
+  }, [glow, still]);
   useEffect(() => {
+    if (still) { flow.setValue(0); return; }
     const animation = Animated.loop(
       Animated.timing(flow, {
         toValue: 1,
@@ -1255,7 +680,7 @@ export function useDashboardData(showClosed: boolean) {
     );
     animation.start();
     return () => animation.stop();
-  }, [flow]);
+  }, [flow, still]);
   useEffect(() => {
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const coalesce = (fn: () => void) => {
@@ -1348,7 +773,7 @@ export function useDashboardData(showClosed: boolean) {
     () => new Map(providerEntries.map((p) => [p.provider, p.iconSvg])),
     [providerEntries],
   );
-  return { paseo, agents, workspaces, archived, live, flow, glow, packet, defaultEfforts, icons };
+  return { paseo, agents, workspaces, archived, live, flow, glow, packet, still, defaultEfforts, icons };
 }
 
 export type DashboardData = ReturnType<typeof useDashboardData>;
@@ -1359,8 +784,6 @@ export function AgentDashboardView(props: {
   workspaceIds: string[];
   state: DashboardState;
   setState: (next: DashboardState) => void;
-  colors: Colors;
-  compact: boolean;
   open?: (id: string) => void;
   embedded?: boolean;
   /** Called with the dismissible session ids whenever they change. */
@@ -1369,8 +792,8 @@ export function AgentDashboardView(props: {
   activityFilter?: ActivityFilter;
   reportForest?: (forest: AgentForest) => void;
 }) {
-  const { data, workspaceIds, state, setState, colors } = props;
-  const { paseo, agents, workspaces, archived, live, flow, glow, packet, defaultEfforts, icons } = data;
+  const { data, workspaceIds, state, setState } = props, { colors, compact } = useKit();
+  const { paseo, agents, workspaces, archived, live, flow, glow, packet, still, defaultEfforts, icons } = data;
   const { t } = useTranslation(messages);
   const unarchivedIds = useMemo(() => {
     const scope = new Set(workspaceIds);
@@ -1425,41 +848,26 @@ export function AgentDashboardView(props: {
     reportClosed?.(closedIds);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [closedKey]);
-  const pad = props.compact || props.embedded ? 16 : 24;
+  const pad = compact || props.embedded ? space.lg : space.xxl;
   const [panelWidth, setPanelWidth] = useState(0);
-  const [expandedSubagents, setExpandedSubagents] = useState<
-    Record<string, boolean>
-  >({});
-  const toggleSubagents = (id: string) =>
-    setExpandedSubagents((current) => ({ ...current, [id]: !current[id] }));
+  // Brief folds the sub-agents at first. What the user opens there does not fold them in the other levels, and the other way round.
+  const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set()), [asked, setAsked] = useState<AgentNode>();
   const layout = useMemo(() => densityLayout(state.density), [state.density]);
+  const toggleKey = (id: string) => `${layout.collapseSubagents}:${id}`;
+  const shows = useCallback((id: string) => layout.collapseSubagents === toggled.has(`${layout.collapseSubagents}:${id}`), [layout, toggled]);
   const widestTree = useMemo(
-    () =>
-      forest.trees.reduce(
-        (max, node) =>
-          Math.max(
-            max,
-            expandedTreeWidth(
-              node,
-              props.compact,
-              layout,
-              expandedSubagents,
-            ),
-          ),
-        0,
-      ),
-    [forest.trees, props.compact, layout, expandedSubagents],
+    () => forest.trees.reduce((max, node) => Math.max(max, expandedTreeWidth(node, compact, layout, shows)), 0),
+    [forest.trees, compact, layout, shows],
   );
   const collapseRoot =
     panelWidth > 0 && widestTree > panelWidth - (pad + TREE_PAD_X) * 2;
   const treeProps = {
-    colors,
-    compact: props.compact,
     layout,
     icons,
     flow,
     glow,
     packet,
+    still,
     open: props.open,
     caption: (node: AgentNode) =>
       node.role ||
@@ -1472,19 +880,10 @@ export function AgentDashboardView(props: {
               ? `${t("subagent")} · ${node.agent.subagentType}`
               : t("subagent")
             : node.agent.provider),
-    waitingLabel: t("waiting"),
-    hideLabel: t("hideAgent"),
-    archive: {
-      label: t("archiveAgent"),
-      errorLabel: t("archiveFailed"),
-      pending: archived.isPending,
-      errorId: archived.isError ? archived.variables ?? null : null,
-      run: (id: string) => archived.mutate(id),
-    },
+    archive: { pending: archived.isPending, errorId: archived.isError ? archived.variables ?? null : null, ask: setAsked },
     dismiss: state.showClosed ? (id: string) => setState({ ...state, dismissed: state.dismissed.includes(id) ? state.dismissed : [...state.dismissed, id] }) : undefined,
-    subagentLabel: (count: number) => t("subagentCount", { count }),
-    expandedSubagents,
-    toggleSubagents,
+    shows,
+    toggleSubagents: (id: string) => setToggled(current => { const next = new Set(current), key = toggleKey(id); if (!next.delete(key)) next.add(key); return next; }),
   };
   const dismissTipOnScroll = useDismissInfoTipOnScroll();
   const content = (
@@ -1492,11 +891,9 @@ export function AgentDashboardView(props: {
           {agents.isLoading || workspaces.isLoading ? (
             <Loading />
           ) : agents.error || workspaces.error ? (
-            <Text style={{ color: colors.statusDanger }}>
-              {t("dashboardError")}
-            </Text>
+            <Notice inCard tone="danger" text={t("dashboardError")} />
           ) : !forest.trees.length && !forest.solo.length ? (
-            <Text style={{ color: colors.foregroundMuted }}>
+            <Text style={{ ...type.body, color: colors.muted }}>
               {t("emptyDashboard")}
             </Text>
           ) : (
@@ -1505,8 +902,8 @@ export function AgentDashboardView(props: {
                 <View
                   style={{
                     paddingHorizontal: TREE_PAD_X,
-                    paddingVertical: 12,
-                    gap: 26,
+                    paddingVertical: space.md,
+                    gap: space.xxl,
                     alignItems: "flex-start",
                   }}
                 >
@@ -1522,33 +919,10 @@ export function AgentDashboardView(props: {
                 </View>
               )}
               {forest.solo.length > 0 && (
-                <View
-                  style={{
-                    gap: 12,
-                    width:
-                      panelWidth > 0
-                        ? Math.max(0, panelWidth - pad * 2)
-                        : undefined,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: "700",
-                      textTransform: "uppercase",
-                      letterSpacing: 1,
-                    }}
-                  >
-                    {t("soloAgents")}
-                  </Text>
-                  <View
-                    style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}
-                  >
-                    {forest.solo.map((node) => (
-                      <Card key={node.agent.id} {...treeProps} node={node} />
-                    ))}
-                  </View>
+                <View style={{ width: panelWidth > 0 ? Math.max(0, panelWidth - pad * 2) : undefined }}>
+                  <Section title={t("soloAgents")}><View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.md }}>
+                    {forest.solo.map((node) => <Card key={node.agent.id} {...treeProps} node={node} />)}
+                  </View></Section>
                 </View>
               )}
             </>
@@ -1568,20 +942,24 @@ export function AgentDashboardView(props: {
         onLayout={(event) => setPanelWidth(event.nativeEvent.layout.width)}
       >
         {props.embedded ? (
-          <View style={{ flexGrow: 1, flexShrink: 0, padding: pad, gap: 16 }}>{content}</View>
+          <View style={{ flexGrow: 1, flexShrink: 0, padding: pad, gap: space.lg }}>{content}</View>
         ) : (
           <ScrollView
             onScroll={dismissTipOnScroll}
             style={{ flexGrow: 1, flexShrink: 0 }}
             contentContainerStyle={{
               padding: pad,
-              gap: 24,
+              gap: space.xxl,
             }}
           >
             {content}
           </ScrollView>
         )}
       </ScrollView>
+      <Dialog title={t("archiveTitle", { name: asked?.title ?? "" })} open={!!asked} onClose={() => setAsked(undefined)} cancel={t("review.cancel")}
+        action={{ kind: "danger", label: t("archiveAgent"), onPress: () => { if (!asked) return; setAsked(undefined); archived.mutate(asked.agent.id); } }}>
+        <Text style={{ ...type.body, color: colors.text }}>{t("archiveBody")}</Text>
+      </Dialog>
     </>
   );
 }

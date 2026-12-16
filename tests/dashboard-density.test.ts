@@ -18,9 +18,9 @@ describe("dashboard density", () => {
     expect(brief.minHeight).toBeLessThanOrEqual(24);
   });
 
-  it("makes normal cards 150px wide", () => {
-    expect(normal.rootWidth.regular).toBe(150);
-    expect(normal.childWidth.regular).toBe(150);
+  it("makes normal cards 200px wide", () => {
+    expect(normal.rootWidth.regular).toBe(200);
+    expect(normal.childWidth.regular).toBe(200);
   });
 
   it("keeps detailed identical to the original card", () => {

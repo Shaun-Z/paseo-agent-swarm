@@ -246,7 +246,7 @@ describe("UI-S5a baseline compare: same lists, filters, stored state, jumps, unr
     cleanup();
     renderClient(<Panel teamValue={null} errors={["data warning"]} />);
     expect(screen.getByText(f("noTeam"))).toBeDefined();
-    expect(screen.getByRole("button", { name: t("research.create") })).toBeDefined();
+    expect(screen.getByRole("button", { name: t("research.setup.createConfiguration") })).toBeDefined();
     expect(screen.getByText("data warning")).toBeDefined();
   });
 });

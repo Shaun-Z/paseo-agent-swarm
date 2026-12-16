@@ -2,9 +2,10 @@ import { Icon, TextInput as DialogInput } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { a11yState } from "./a11y";
+import { Badge } from "./controls";
 import { type MenuEntry, type MenuExtra, useMenu } from "./Menu";
 import { Press } from "./Press";
-import { radius, space, type, useKit } from "./theme";
+import { radius, space, type Tone, type, useKit } from "./theme";
 
 const inside = { minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.sm, paddingHorizontal: space.lg } as const;
 // The value stands at the right. When both do not fit in one line, it goes below the label and is never cut.
@@ -31,13 +32,13 @@ export function MenuRow({ label, value, placeholder, detail, swatch, entries, ex
   </Press>;
 }
 
-export function Field({ label, value, placeholder, disabled, lines, plain, number, onChange, onSubmit }: {
-  label: string; value: string; placeholder?: string; disabled?: boolean; lines?: number; number?: boolean; onSubmit?(): void; /** For an ID or a duration: no capital letters. */ plain?: boolean; onChange(value: string): void;
+export function Field({ label, value, placeholder, disabled, lines, plain, mono, number, onChange, onSubmit }: {
+  label: string; /** The content of a file. */ mono?: boolean; value: string; placeholder?: string; disabled?: boolean; lines?: number; number?: boolean; onSubmit?(): void; /** For an ID or a duration: no capital letters. */ plain?: boolean; onChange(value: string): void;
 }) {
   const { colors, compact, dialog } = useKit(), [focused, setFocused] = useState(false), Input = dialog ? DialogInput : TextInput;
   return <Input accessibilityLabel={label} {...(number && { keyboardType: "number-pad" as const })} onSubmitEditing={onSubmit} multiline={!!lines} editable={!disabled} value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={colors.muted} autoCorrect={false} autoCapitalize={plain ? "none" : undefined}
     onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-    style={{ ...type.body, minWidth: 0, width: "100%", minHeight: lines ? lines * type.body.lineHeight + 2 * space.sm : compact ? 44 : 36, ...(lines && { textAlignVertical: "top" }), paddingHorizontal: space.md, paddingVertical: lines ? space.sm : space.xs, borderRadius: radius.control, borderWidth: 1,
+    style={{ ...(mono ? type.mono : type.body), minWidth: 0, width: "100%", minHeight: lines ? lines * type.body.lineHeight + 2 * space.sm : compact ? 44 : 36, ...(lines && { textAlignVertical: "top" }), paddingHorizontal: space.md, paddingVertical: lines ? space.sm : space.xs, borderRadius: radius.control, borderWidth: 1,
       borderColor: focused ? colors.focus : "transparent", backgroundColor: colors.fill, color: disabled ? colors.muted : colors.text, outlineWidth: focused ? 1 : 0, outlineStyle: "solid", outlineColor: colors.focus }} />;
 }
 
@@ -62,16 +63,17 @@ export function FieldRow({ label, value, placeholder, locked, plain, number, nam
 }
 
 /** A row that opens more rows below it in the same card. */
-export function ExpandRow({ label, value, name, leading, detail, warning, open, onPress, children }: { label: string; value?: string; /** For a screen reader, when the label alone is not clear. */ name?: string; leading?: ReactNode; detail?: string; warning?: string; open: boolean; onPress(): void; children: ReactNode }) {
+export function ExpandRow({ label, value, mark, name, leading, detail, warning, open, onPress, children }: { label: string; /** A word about the row, at the right. */ mark?: { label: string; tone: Tone }; value?: string; /** For a screen reader, when the label alone is not clear. */ name?: string; leading?: ReactNode; detail?: string; warning?: string; open: boolean; onPress(): void; children: ReactNode }) {
   const { colors } = useKit();
   return <View>
-    <Press accessibilityLabel={[name ?? label, value, detail, warning].filter(Boolean).join(", ")} {...a11yState({ expanded: open })} onPress={onPress}
+    <Press accessibilityLabel={[name ?? label, value, mark?.label, detail, warning].filter(Boolean).join(", ")} {...a11yState({ expanded: open })} onPress={onPress}
       style={({ hovered, pressed }) => [inside, { ...(leading ? { gap: space.md } : {}), backgroundColor: pressed ? colors.fillHover : hovered ? colors.fill : "transparent" }]}>
       {leading}
       <View style={{ flex: 1, minWidth: 0 }}>
         <View style={pair}>
           <Text style={{ ...(leading ? type.strong : type.body), flexGrow: 1, flexShrink: 1, color: colors.text }}>{label}</Text>
           {!!value && <Text style={{ ...type.body, flexShrink: 1, color: colors.muted }}>{value}</Text>}
+          {mark && <Badge dot={false} {...mark} />}
         </View>
         {!!detail && <Text style={{ ...type.small, color: colors.muted }}>{detail}</Text>}
         {!!warning && <Text style={{ ...type.small, color: colors.warning }}>{warning}</Text>}

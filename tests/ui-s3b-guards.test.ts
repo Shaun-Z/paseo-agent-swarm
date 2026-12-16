@@ -152,8 +152,8 @@ describe("UI-S3b source and language guards", () => {
       expect(source, `${file} node import`).not.toMatch(/from\s+["']node:/);
       expect(source, `${file} paseo client import`).not.toMatch(/from\s+["']@getpaseo\/client/);
     }
-    // Steward/Proposals still use the old building blocks until S5.
-    expect(read("client/TeamControls.tsx")).toContain("export function TeamAction");
+    // S5 removed the old building blocks.
+    expect(readdirSync(join(root, "client"))).not.toContain("TeamControls.tsx");
   });
 
   it("9.7-9.9 uses one file browser, kit Dialog and no action menu inside dialogs", () => {

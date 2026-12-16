@@ -12,7 +12,8 @@ import { InfoTipHost, useDismissInfoTipOnScroll } from "../client/InfoTipHost";
 import { SpawnControls } from "../client/SpawnControls";
 import { TeamConfigTransfer } from "../client/TeamConfigTransfer";
 import { TeamPanel } from "../client/TeamPanel";
-import { TeamAction, type TeamColors } from "../client/TeamControls";
+import { IconButton } from "../client/kit/controls";
+import { type KitColors as TeamColors, KitProvider } from "../client/kit/theme";
 import type { ResearchTeam } from "../shared/research-team";
 import { SpawnPolicySchema } from "../shared/spawn-policy";
 import { en, ja, ko, zh } from "../shared/messages";
@@ -331,20 +332,20 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     expect(dialog.contains?.(screen.getByText(/\.json, \.yaml, \.yml\./))).toBe(true);
   });
 
-  it("hosts TeamAction icon-only tooltips as final host child, shares single bubble with InfoTip, closes on press, and falls back inline", async () => {
+  it("hosts icon-only tooltips as final host child, shares single bubble with InfoTip, and closes on press", async () => {
     const onLoad = vi.fn();
     const onExport = vi.fn();
 
     const hosted = renderClient(
-      <InfoTipHost>
+      <KitProvider colors={colors} compact={false}><InfoTipHost>
         <View testID="toolbar-surface">
           <View testID="action-row">
-            <TeamAction label="Load file" icon="FolderOpen" iconOnly tooltipAlign="start" colors={colors} onPress={onLoad} />
-            <TeamAction label="Export file" icon="Download" iconOnly tooltipAlign="end" colors={colors} onPress={onExport} />
+            <IconButton label="Load file" icon="FolderOpen" onPress={onLoad} />
+            <IconButton label="Export file" icon="Download" onPress={onExport} />
             <InfoTip label="Help tip" text="Tip body" colors={colors} />
           </View>
         </View>
-      </InfoTipHost>,
+      </InfoTipHost></KitProvider>,
     );
 
     const hostEl = domOf(hosted.container).firstElementChild!;
@@ -353,25 +354,25 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     const exportBtn = screen.getByRole("button", { name: "Export file" });
     const tipBtn = screen.getByRole("button", { name: translate("info.more", { label: "Help tip" }) });
 
-    // Tapping icon-only TeamAction invokes onPress without opening tooltip.
+    // Tapping an icon button invokes onPress without opening tooltip.
     fireEvent.click(loadBtn);
     expect(onLoad).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("Load file")).toBeNull();
 
-    // Hovering TeamAction renders hosted bubble as host's last child, outside action row.
+    // Hovering it renders hosted bubble as host's last child, outside action row.
     fireEvent.mouseEnter(loadBtn);
     const hostedBubble = domOf(await screen.findByText("Load file")).parentElement!;
     expect(rowEl.contains?.(hostedBubble)).toBe(false);
     expect(hostEl.lastElementChild).toBe(hostedBubble);
     expect(hostedBubble.className).toContain("pointerEvents");
 
-    // Opening InfoTip replaces TeamAction tooltip (single bubble at a time).
+    // Opening InfoTip replaces its tooltip (single bubble at a time).
     fireEvent.click(tipBtn);
     expect(await screen.findByText("Tip body")).toBeDefined();
     expect(screen.queryByText("Load file")).toBeNull();
 
-    // Focusing second TeamAction replaces open InfoTip tooltip, then press closes it and fires onExport.
-    fireEvent.focus(exportBtn);
+    // Focusing the second button replaces open InfoTip tooltip, then press closes it and fires onExport.
+    act(() => (exportBtn as unknown as { focus(): void }).focus());
     expect(await screen.findByText("Export file")).toBeDefined();
     expect(screen.queryByText("Tip body")).toBeNull();
     fireEvent.click(exportBtn);
@@ -379,19 +380,14 @@ describe("TASK-053 InfoTipHost overlay and placement", () => {
     expect(screen.queryByText("Export file")).toBeNull();
     hosted.unmount();
 
-    // Without InfoTipHost, icon-only TeamAction renders its tooltip inside the action row.
-    renderClient(
-      <View testID="inline-action-row">
-        <TeamAction label="Reload" icon="RotateCw" iconOnly colors={colors} onPress={() => {}} />
-      </View>,
-    );
-    const inlineRow = domOf(screen.getByTestId("inline-action-row"));
+    // Without InfoTipHost there is no place for a tooltip. The button keeps its name and works.
+    const onReload = vi.fn();
+    renderClient(<KitProvider colors={colors} compact={false}><IconButton label="Reload" icon="RotateCw" onPress={onReload} /></KitProvider>);
     const reloadBtn = screen.getByRole("button", { name: "Reload" });
     fireEvent.mouseEnter(reloadBtn);
-    const inlineBubble = domOf(screen.getByText("Reload")).parentElement!;
-    expect(inlineRow.contains?.(inlineBubble)).toBe(true);
-    fireEvent.mouseLeave(reloadBtn);
     expect(screen.queryByText("Reload")).toBeNull();
+    fireEvent.click(reloadBtn);
+    expect(onReload).toHaveBeenCalledTimes(1);
   });
 
   it("merges Spawn policy descriptive hints into one InfoTip without dismiss X while keeping inline warnings visible", async () => {

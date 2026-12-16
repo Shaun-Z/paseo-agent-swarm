@@ -6,7 +6,7 @@ import { renderClient } from "./helpers/render-client";
 import { DeliveryTimeline } from "../client/ConcurrencyControls";
 import { FeedMessageRow } from "../client/feed/FeedMessageRow";
 import { KitProvider } from "../client/kit/theme";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { buildMemberVisuals } from "../shared/member-identity";
 import { en } from "../shared/messages";
 import type { FeedMessage } from "../shared/team-feed";

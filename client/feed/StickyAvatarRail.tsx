@@ -12,7 +12,7 @@ export const AVATAR = 28;
 export function StickyAvatarRail({ visual, scrollY, viewportHeight, groupTop, groupHeight, pointerEvents }: {
   visual: MemberVisual; scrollY: Animated.Value; viewportHeight: number; groupTop: number; groupHeight: number; pointerEvents?: "none";
 }) {
-  const rail: ViewStyle = { position: "relative", zIndex: 1, width: AVATAR, marginRight: space.sm, flexShrink: 0, alignItems: "center", justifyContent: "flex-end" };
+  const rail: ViewStyle = { position: "relative", width: AVATAR, marginRight: space.sm, flexShrink: 0, alignItems: "center", justifyContent: "flex-end" };
   const avatar = <MemberAvatar visual={visual} size={AVATAR} showOrchestratorRing={false} />;
   if (Platform.OS === "web") return <View pointerEvents={pointerEvents} style={rail}>
     <View style={[{ alignItems: "center" }, { position: "sticky", bottom: STICKY_AVATAR_BOTTOM_INSET } as unknown as ViewStyle]}>{avatar}</View>

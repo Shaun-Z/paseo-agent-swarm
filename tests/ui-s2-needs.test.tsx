@@ -9,7 +9,7 @@ import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-cl
 import { SwarmDashboard } from "../client/dashboard/SwarmDashboard";
 import { KernelPanelLink } from "../client/KernelNotice";
 import { launchInUse } from "../client/MemberBackups";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { BACKUP_MOVE_REFUSALS } from "../shared/research-rpc";
 import { membersInNeed, needsOf } from "../shared/needs-you";
 import { en } from "../shared/messages";

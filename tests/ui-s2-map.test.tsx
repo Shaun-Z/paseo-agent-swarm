@@ -13,7 +13,7 @@ import { SwarmDashboard } from "../client/dashboard/SwarmDashboard";
 import { MemberConstellation, type MapPlaces } from "../client/MemberConstellation";
 import { KernelPanelLink } from "../client/KernelNotice";
 import { KitProvider } from "../client/kit/theme";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { deriveConstellation, LABEL, nodeRadius } from "../shared/constellation";
 import { en } from "../shared/messages";
 import type { MemberVisual } from "../shared/member-identity";

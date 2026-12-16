@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockRpc, renderClient, translate } from "./helpers/render-client";
 import { GuidanceTip, type HintPreferences } from "../client/GuidanceTip";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { HintId } from "../shared/research-rpc";
 
 const colors = {} as TeamColors;

@@ -15,7 +15,7 @@ import { ChoiceRow } from "../client/kit/rows";
 import { SwitchRow } from "../client/kit/layout";
 import { createTeamEditorDraft, addEditorMember, addEditorRole, updateEditorMember, updateEditorRole } from "../client/team-editor-draft";
 import { teamFixture } from "./fixtures/research";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { DraftMemberBackup } from "../shared/create-draft";
 
 const colors: TeamColors = {

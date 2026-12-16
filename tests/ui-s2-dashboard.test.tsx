@@ -9,7 +9,7 @@ import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-cl
 import { AgentDashboard } from "../client/AgentDashboard";
 import { SwarmDashboard } from "../client/dashboard/SwarmDashboard";
 import { KernelPanelLink } from "../client/KernelNotice";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { en } from "../shared/messages";
 import type { StructuredFeedMessage } from "../shared/team-feed";
 

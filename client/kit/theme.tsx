@@ -14,6 +14,8 @@ export const type = {
   strong: { fontSize: 14, lineHeight: 20, fontWeight: "600" },
   small: { fontSize: 12, lineHeight: 16, fontWeight: "400" },
   smallStrong: { fontSize: 12, lineHeight: 16, fontWeight: "600" },
+  /** The lines of a file. */
+  mono: { fontSize: 12, lineHeight: 18, fontWeight: "400", fontFamily: "monospace" },
 } satisfies Record<string, TextStyle>;
 /** `line` is only for a title and its own second line. */
 export const space = { line: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24 } as const;

@@ -3,10 +3,10 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useContext, useEffect, useId, useRef, useState } from "react";
 import { Pressable, useWindowDimensions, View } from "react-native";
 import { messages } from "./i18n";
+import { type KitColors, radius } from "./kit/theme";
 import { InfoTipBubble, InfoTipContext } from "./InfoTipHost";
-import type { TeamColors } from "./TeamControls";
 
-export function InfoTip({ label, text, colors }: { label: string; text: string; colors: TeamColors }) {
+export function InfoTip({ label, text, colors }: { label: string; text: string; colors: KitColors }) {
   const { t } = useTranslation(messages);
   const { width, height } = useWindowDimensions();
   const host = useContext(InfoTipContext);
@@ -49,7 +49,7 @@ export function InfoTip({ label, text, colors }: { label: string; text: string; 
   const above = position && height - position.y < 180 && position.y > 180;
 
   return <View ref={ref} collapsable={false} onPointerDown={keepTap} onTouchStart={keepTap}
-    style={{ position: "relative", alignSelf: "center", flexShrink: 0, zIndex: !host && visible ? 30 : 0 }}>
+    style={{ position: "relative", alignSelf: "center", flexShrink: 0 }}>
     <Pressable accessibilityRole="button" accessibilityLabel={t("info.more", { label })} accessibilityHint={text}
       accessibilityState={{ expanded: visible }} hitSlop={4}
       onHoverIn={() => { hovered.current = true; open(false); }}
@@ -59,7 +59,7 @@ export function InfoTip({ label, text, colors }: { label: string; text: string; 
       onPress={() => { if (tip?.tapped) close(); else open(true); }}
       // It takes the room of 24 px, and a finger can hit 32.
       style={{ width: 32, height: 32, margin: -4, alignItems: "center", justifyContent: "center" }}>
-      <View style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", borderRadius: 12,
+      <View style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", borderRadius: radius.round,
         backgroundColor: visible ? colors.surface2 : "transparent" }}>
         <Icon name="Info" size={16} color={visible ? colors.accent : colors.foregroundMuted} />
       </View>

@@ -7,7 +7,7 @@ import { renderEditor, typeValue } from "./helpers/editor";
 import { AgentDashboard } from "../client/AgentDashboard";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { TeamScreen } from "../client/TeamScreen";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { en, ja, ko, zh } from "../shared/messages";
 import { teamFixture } from "./fixtures/research";
 

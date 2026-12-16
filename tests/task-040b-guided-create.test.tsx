@@ -6,7 +6,7 @@ import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
 import { renderEditor, rowText, stepName, typePaths, typeValue, valueRow } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { createTeamEditorDraft, addEditorRole, updateEditorRole, addEditorMember, updateEditorMember } from "../client/team-editor-draft";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 
 const attrOf = (el: unknown, name: string) => (el as { getAttribute?(name: string): string | null }).getAttribute?.(name) ?? null;
 

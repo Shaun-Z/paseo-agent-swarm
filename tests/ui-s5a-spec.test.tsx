@@ -396,7 +396,7 @@ describe("11.11-11.14 days, threads, empty states and Clear filters", () => {
     expect(screen.queryByText("User asks for release")).toBeNull();
   });
 
-  it("has five distinct empty texts, Clear filters keeps View options, and no swarm is a kit EmptyState with Configure swarm", async () => {
+  it("has five distinct empty texts, Clear filters keeps View options, and no swarm is a kit EmptyState with Create configuration", async () => {
     // 1 loading
     renderClient(<Panel items={[]} historyExtra={{ loading: true }} />);
     expect(screen.getByText(t("research.history.loading"))).toBeDefined();
@@ -444,10 +444,10 @@ describe("11.11-11.14 days, threads, empty states and Clear filters", () => {
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     expect(owns("User asks for release")).toBe(true);
     cleanup();
-    // No swarm: kit EmptyState with noTeam text and Configure swarm action.
+    // No swarm: kit EmptyState with noTeam text and Create configuration action.
     renderClient(<Panel teamValue={null} errors={["data warning"]} />);
     expect(screen.getByText(f("noTeam"))).toBeDefined();
-    expect(screen.getByRole("button", { name: t("research.create") })).toBeDefined();
+    expect(screen.getByRole("button", { name: t("research.setup.createConfiguration") })).toBeDefined();
     expect(screen.getByText("data warning")).toBeDefined();
   });
 });

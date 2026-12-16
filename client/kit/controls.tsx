@@ -48,18 +48,18 @@ export function useNameTip(label: string, ref: React.RefObject<View | null>) {
   return { close: () => closeTip?.(id), onHover: (inside: boolean) => { hovered.current = inside; tip(); }, onFocusVisible: (inside: boolean) => { focused.current = inside; tip(); } };
 }
 
-type IconButtonProps = { label: string; icon: string; disabled?: boolean } & Control;
+type IconButtonProps = { label: string; icon: string; disabled?: boolean; /** In a place with many of them. On a phone it has the usual size. */ small?: boolean } & Control;
 /** A button without a word. Its name is shown as a tip. */
-export function IconButton({ label, icon, disabled, ref: given, ...control }: Omit<IconButtonProps, "ref"> & { ref?: React.RefObject<View | null> }) {
-  const { colors, compact } = useKit(), own = useRef<View>(null), ref = given ?? own, tip = useNameTip(label, ref), size = compact ? 44 : 36;
+export function IconButton({ label, icon, disabled, small, ref: given, ...control }: Omit<IconButtonProps, "ref"> & { ref?: React.RefObject<View | null> }) {
+  const { colors, compact } = useKit(), own = useRef<View>(null), ref = given ?? own, tip = useNameTip(label, ref), size = compact ? 44 : small ? 24 : 36;
   return <Press {...control} ref={ref} accessibilityLabel={label} disabled={disabled} {...a11yState({ ...(control as { accessibilityState?: object }).accessibilityState, disabled: !!disabled })}
     onPress={() => { tip.close(); control.onPress(); }} onHover={tip.onHover} onFocusVisible={tip.onFocusVisible}
     style={({ hovered: over, pressed }) => ({ width: size, height: size, alignItems: "center", justifyContent: "center", borderRadius: radius.control, backgroundColor: pressed ? colors.fillPress : over ? colors.fill : "transparent" })}>
-    <Icon name={icon} size={18} color={disabled ? colors.muted : colors.text} />
+    <Icon name={icon} size={small ? 16 : 18} color={disabled ? colors.muted : colors.text} />
   </Press>;
 }
-export function MenuIconButton({ label, icon = "Ellipsis", entries }: { label: string; icon?: string; entries: readonly MenuEntry[] }) {
-  return <IconButton label={label} icon={icon} {...useMenu(label, entries).control} />;
+export function MenuIconButton({ label, icon = "Ellipsis", small, entries }: { label: string; icon?: string; small?: boolean; entries: readonly MenuEntry[] }) {
+  return <IconButton label={label} icon={icon} small={small} {...useMenu(label, entries).control} />;
 }
 
 export function Badge({ label, tone = "neutral", dot = true }: { label: string; tone?: Tone; /** A state has a dot. A word that only sorts things has none. */ dot?: boolean }) {

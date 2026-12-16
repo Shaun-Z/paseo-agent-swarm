@@ -10,7 +10,7 @@ import { renderEditor, rowText, valueRow } from "./helpers/editor";
 import { KitProvider } from "../client/kit/theme";
 import { InfoTipHost } from "../client/InfoTipHost";
 import { MemberLaunchEditor } from "../client/MemberLaunchEditor";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 
 const colors: TeamColors = {
   surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333", foreground: "#ffffff", foregroundMuted: "#aaaaaa",

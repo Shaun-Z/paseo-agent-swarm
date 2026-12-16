@@ -5,7 +5,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockPaseo, mockRpc, mockToastError, renderClient, translate } from "./helpers/render-client";
 import { TeamScreen } from "../client/TeamScreen";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { messages } from "../client/i18n";
 
 const colors: TeamColors = {

@@ -7,7 +7,7 @@ import { mockPaseo, mockRpc, translate } from "./helpers/render-client";
 import { chooseFrom, renderEditor, stepName } from "./helpers/editor";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { RolePermissions } from "../client/RolePermissions";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { createTeamEditorDraft } from "../client/team-editor-draft";
 import { defaultRoleGrants } from "../client/role-permissions";
 import type { SwarmGrant } from "../shared/swarm-grants";

@@ -9,7 +9,7 @@ import { CreateDraftBadge } from "../client/CreateDraftBadge";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import { createTeamEditorDraft, fillTeamEditorDraft } from "../client/team-editor-draft";
 import { TeamScreen } from "../client/TeamScreen";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { CreateDraftState } from "../shared/create-draft";
 import { teamFixture } from "./fixtures/research";
 

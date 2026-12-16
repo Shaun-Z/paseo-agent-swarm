@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
 import { chooseMapRange, openMap } from "./helpers/dashboard";
 import { SwarmDashboard as ResearchGraph } from "../client/dashboard/SwarmDashboard";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { StructuredFeedMessage } from "../shared/team-feed";
 import { en, ja, ko, zh } from "../shared/messages";
 

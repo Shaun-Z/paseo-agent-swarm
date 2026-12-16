@@ -81,7 +81,8 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel, openPanel
   const hiddenSections = agentSections.filter((section) => !shownSections.includes(section));
   // Shown sections fill the columns, each into the lightest one; a section's weight comes from its reported (filtered) forest.
   const countNodes = (node: AgentNode): number => 1 + node.children.reduce((sum, child) => sum + countNodes(child), 0);
-  const sectionColumns: (typeof shownSections)[] = Array.from({ length: columns }, () => []);
+  // No more columns than projects to show, so one project has the full width.
+  const sectionColumns: (typeof shownSections)[] = Array.from({ length: Math.max(1, Math.min(columns, shownSections.length)) }, () => []);
   const sectionWeights = sectionColumns.map(() => 0);
   for (const section of shownSections) {
     const forest = forestByProject[section.project.id];
@@ -260,8 +261,6 @@ function TeamScreenContent({ theme, layout, navigation, openTeamPanel, openPanel
         workspaceIds={ids}
         state={dashState}
         setState={setDashState}
-        colors={theme.colors}
-        compact={layout.compact}
         open={navigation ? (id: string) => navigation.openAgent({ agentId: id }) : undefined}
         embedded
         activityFilter={activityFilter}

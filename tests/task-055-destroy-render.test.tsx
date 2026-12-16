@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient } from "./helpers/render-client";
 import { TeamScreen } from "../client/TeamScreen";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 
 const colors: TeamColors = {
   surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333",

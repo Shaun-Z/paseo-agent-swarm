@@ -8,7 +8,7 @@ import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-cl
 import { closeMap, inMessages, MapUnderTest, openMap, openMember } from "./helpers/dashboard";
 import { SwarmDashboard } from "../client/dashboard/SwarmDashboard";
 import { KernelPanelLink } from "../client/KernelNotice";
-import type { TeamColors } from "../client/TeamControls";
+import type { KitColors as TeamColors } from "../client/kit/theme";
 import { contrastRatio, mixColors, parseRgb } from "../shared/color";
 import { deriveConstellation } from "../shared/constellation";
 import { en } from "../shared/messages";

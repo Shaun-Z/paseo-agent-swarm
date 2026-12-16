@@ -488,7 +488,7 @@ export function TeamFeedPanel({
 
   if (!team || !feed) return <View style={{ padding: compact ? space.lg : space.xl, gap: space.sm }}>
     {data.errors.map(error => <Notice key={error} tone="danger" text={error} />)}
-    <EmptyState title={t("feedTitle")} text={t("research.feed.noTeam")} action={openConfiguration && <Button kind="primary" label={t("research.create")} onPress={openConfiguration} />} />
+    <EmptyState title={t("feedTitle")} text={t("research.feed.noTeam")} action={openConfiguration && <Button kind="primary" label={t("research.setup.createConfiguration")} onPress={openConfiguration} />} />
   </View>;
 
   const wide = panelWidth >= 840;
@@ -605,7 +605,7 @@ export function TeamFeedPanel({
                 >
                   <StickyAvatarRail visual={visuals.get(group.senderId, nameOf(group.senderId))} scrollY={activeScrollY}
                     viewportHeight={isThreadList ? threadViewportHeight : mainViewportHeight} groupTop={groupRect.y} groupHeight={groupRect.height} pointerEvents={singleExpanded ? "none" : undefined} />
-                  <View style={{ position: "relative", zIndex: 1, flex: 1, minWidth: 0, gap: space.xs }}>
+                  <View style={{ position: "relative", flex: 1, minWidth: 0, gap: space.xs }}>
                     {group.items.map(entry => (
                       <View key={entry.message.id} onLayout={event => handleGroupItemLayout(group.id, entry.message.id, event.nativeEvent.layout.y, isThreadList)} style={{ minWidth: 0 }}>
                         {row(entry, { grouped: entry.grouped, inGroup: true })}
@@ -620,7 +620,7 @@ export function TeamFeedPanel({
         </ScrollView>
 
         {!isThreadList && items.length > 0 && (!atEnd || news) && <Press accessibilityLabel={news ?? t("research.feed.jumpBottom")} onPress={jumpToBottom}
-          style={({ hovered, pressed }) => ({ position: "absolute", right: compact ? space.lg : space.xl, bottom: space.lg, zIndex: 2, minWidth: 44, height: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.sm,
+          style={({ hovered, pressed }) => ({ position: "absolute", right: compact ? space.lg : space.xl, bottom: space.lg, minWidth: 44, height: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.sm,
             paddingHorizontal: news ? space.lg : 0, borderRadius: radius.round, borderWidth: hairline, borderColor: withAlpha(colors.text, 0.16), backgroundColor: news ? colors.primary.ground : hovered || pressed ? colors.raw.surface2 : colors.raw.surface0,
             boxShadow: `0px 4px 12px ${withAlpha(colors.dark ? colors.raw.surface0 : colors.text, colors.dark ? 0.6 : 0.16)}` })}>
           {news && <Text style={{ ...type.strong, color: colors.primary.text }}>{news}</Text>}
