@@ -457,7 +457,8 @@ describe("3.1-3.8 menu", () => {
     render(<Dialog title="Confirm" open onClose={closed} cancel="Cancel" action={{ label: "Go", onPress: () => {} }}><MenuButton label="Choice" entries={list(2, i => ({ checked: i === 0 })).entries} /></Dialog>);
     await waitFor(() => expect(focusName()).toBe("Cancel"));
     fireEvent.click(screen.getByRole("button", { name: "Choice" }));
-    await screen.findByRole("menu");
+    const menu = await screen.findByRole("menu");
+    await waitFor(() => expect(document.activeElement).toBe(menu));
     pressKey("Escape");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(closed).not.toHaveBeenCalled();

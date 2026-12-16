@@ -605,10 +605,10 @@ describe("the kernel paths", () => {
     // Another folder asks again.
     fireEvent.change(field("kernelHome"), { target: { value: "/newer" } });
     expect(screen.queryByText(warning)).toBeNull();
-    press(p("button.save"));
+    await pressNext(p("button.save"));
     expect(await screen.findByText(warning)).toBeDefined();
     expect(save).not.toHaveBeenCalled();
-    press(p("button.saveAnyway"));
+    await pressNext(p("button.saveAnyway"));
     await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ kernelHome: "/newer", binaryPath: "/bin/kernel" }, "r1"));
   });
 

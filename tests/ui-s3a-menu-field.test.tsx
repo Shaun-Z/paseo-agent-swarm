@@ -132,6 +132,7 @@ describe("UI-S3a 8.6 menu field, Enter and Use", () => {
     await waitFor(() => expect(rowText("role.model")).toBe("Model M"));
     fireEvent.click(valueRow("role.model"));
     const field = await screen.findByRole("textbox", { name: translate("kit.searchOrType") });
+    await waitFor(() => expect(active()?.getAttribute("role")).toBe("menu"));
     expect(active()).not.toBe(field);
     expect(active()?.getAttribute("role")).toBe("menu");
   });
