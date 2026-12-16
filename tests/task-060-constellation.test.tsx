@@ -378,7 +378,7 @@ describe("TASK-060 interactive constellation Overview", () => {
     // Select Lead -> View messages opens Feed filtered to Lead (both sent & received) in 24h range
     fireEvent.click(screen.getByTestId("constellation-node-lead"));
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
-    expect(await screen.findByRole("button", { name: "All (2)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 2" })).toBeDefined();
     expect(screen.getByText("Sent to tester")).toBeDefined();
     expect(screen.getByText("Reply to lead")).toBeDefined();
     expect(screen.queryByText("Old lead msg")).toBeNull();
@@ -386,7 +386,7 @@ describe("TASK-060 interactive constellation Overview", () => {
 
     // Clearing the 24h chip keeps Lead filter and reveals Old lead msg while preserving unrelated exclusion
     fireEvent.click(screen.getByRole("button", { name: "Clear 24h range" }));
-    expect(await screen.findByRole("button", { name: "All (3)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 3" })).toBeDefined();
     expect(screen.getByText("Old lead msg")).toBeDefined();
     expect(screen.queryByText("Unrelated tester-reviewer")).toBeNull();
   });

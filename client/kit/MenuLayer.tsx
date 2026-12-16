@@ -1,6 +1,6 @@
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { BackHandler, Platform, Pressable, Text, type TextInput as NativeInput, useWindowDimensions, View } from "react-native";
 import { withAlpha } from "../../shared/color";
 import { messages } from "../i18n";
@@ -13,6 +13,12 @@ export type MenuEntry = {
   id: string; label: string; icon?: string; detail?: string;
   /** A dot of this color before the label. */
   swatch?: string;
+  /** A small picture before the label, for example an avatar of 20. */
+  leading?: ReactNode;
+  /** A sign after the label, with the word that a screen reader says for it. */
+  mark?: { icon: string; label: string };
+  /** `checked` is on or off by itself, and not one of several values. */
+  toggle?: boolean;
   /** For a choice: whether this is the current one. */
   checked?: boolean;
   /** The reason why the entry cannot be used now. It is shown instead of `detail`. */
@@ -156,15 +162,18 @@ export function MenuLayer({ menu, host, close }: { menu: OpenMenu; host: RefObje
     const off = entry.disabled !== undefined, ink = off ? colors.muted : entry.danger ? colors.danger : colors.text, detail = entry.disabled ?? entry.detail;
     return <View key={entry.id} accessible={false} onLayout={entry.checked ? ({ nativeEvent: { layout } }) => { checkedRow.current = layout; showChecked(); } : undefined}>
       {index > 0 && (entry.separated || shown[index - 1] === again || entry.danger && !shown[index - 1]!.danger) && <View style={{ height: hairline, marginVertical: space.xs, marginHorizontal: space.sm, backgroundColor: withAlpha(colors.text, 0.12) }} />}
-      <Press ref={node => { rows.current[index] = node; }} accessibilityRole={(choice && !entry.action && Platform.OS === "web" ? "menuitemradio" : "menuitem") as "menuitem"} accessibilityLabel={detail ? `${entry.label}, ${detail}` : entry.label}
+      <Press ref={node => { rows.current[index] = node; }} accessibilityRole={(choice && !entry.action && Platform.OS === "web" ? entry.toggle ? "menuitemcheckbox" : "menuitemradio" : "menuitem") as "menuitem"} accessibilityLabel={[entry.label, entry.mark?.label, detail].filter(Boolean).join(", ")}
         {...a11yState({ ...(choice && !entry.action && { checked: !!entry.checked }), disabled: off })} disabled={off} tabIndex={off ? 0 : -1} onPress={() => choose(entry)}
         onHover={inside => { if (inside && !search) focusRow(index); }}
         style={({ hovered, pressed, focused }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.sm, paddingVertical: space.xs, borderRadius: radius.menuRow,
           backgroundColor: pressed ? colors.fillPress : hovered || focused ? colors.fill : "transparent" })}>
         {(icons || entry === again) && <View style={{ width: 20, alignItems: "center" }}>{entry.icon && <Icon name={entry.icon} size={16} color={ink} />}</View>}
         {entry.swatch && <View style={{ width: 16, height: 16, borderRadius: radius.round, backgroundColor: entry.swatch }} />}
+        {entry.leading}
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={{ ...type.body, color: ink }}>{entry.label}</Text>
+          {entry.mark ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <Text style={{ ...type.body, flexShrink: 1, color: ink }}>{entry.label}</Text><Icon name={entry.mark.icon} size={14} color={colors.muted} />
+          </View> : <Text style={{ ...type.body, color: ink }}>{entry.label}</Text>}
           {!!detail && <Text style={{ ...type.small, color: colors.muted }}>{detail}</Text>}
         </View>
         {choice && <View style={{ width: 16 }}>{entry.checked && <Icon name="Check" size={16} color={colors.accent} />}</View>}

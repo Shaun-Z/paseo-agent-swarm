@@ -1,15 +1,10 @@
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { Animated, Platform, Text, View, type ViewStyle } from "react-native";
-import { withAlpha } from "../shared/color";
-import { STICKY_AVATAR_BOTTOM_INSET, stickyAvatarRange } from "../shared/feed-layout";
+import { Text, View } from "react-native";
 import { type MemberVisual } from "../shared/member-identity";
 import { providerCatalogEntries } from "../shared/provider-catalog";
-
-type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
 /** Shared provider snapshot icons map (reuses Dashboard's ["dashboard", "providers"] query cache). */
 export function useProviderIcons(): ReadonlyMap<string, string | undefined> {
@@ -71,80 +66,6 @@ export function MemberAvatar({
           {visual.monogram}
         </Text>
       )}
-    </View>
-  );
-}
-
-/**
- * Full-height left rail for an Agent message/group: rests at bottom-left, rides upward along
- * the viewport bottom edge on scroll up, and stops at the top-left of the bubble group.
- */
-export function StickyAvatarRail({
-  visual,
-  size,
-  scrollY,
-  viewportHeight,
-  groupTop,
-  groupHeight,
-  bottomInset = STICKY_AVATAR_BOTTOM_INSET,
-  pointerEvents,
-}: {
-  visual: MemberVisual;
-  size: number;
-  scrollY: Animated.Value;
-  viewportHeight: number;
-  groupTop: number;
-  groupHeight: number;
-  bottomInset?: number;
-  pointerEvents?: "auto" | "none" | "box-none" | "box-only";
-}) {
-  const railStyle: ViewStyle = {
-    position: "relative",
-    zIndex: 1,
-    width: size,
-    marginRight: 6,
-    flexShrink: 0,
-    alignItems: "center",
-    justifyContent: "flex-end",
-  };
-
-  if (Platform.OS === "web") {
-    return (
-      <View pointerEvents={pointerEvents} style={railStyle}>
-        <View style={[{ alignItems: "center" }, { position: "sticky", bottom: bottomInset } as unknown as ViewStyle]}>
-          <MemberAvatar visual={visual} size={size} />
-        </View>
-      </View>
-    );
-  }
-
-  const range = stickyAvatarRange({
-    groupTop,
-    groupHeight,
-    avatarSize: size,
-    viewportHeight,
-    bottomInset,
-  });
-
-  if (!range) {
-    return (
-      <View pointerEvents={pointerEvents} style={railStyle}>
-        <MemberAvatar visual={visual} size={size} />
-      </View>
-    );
-  }
-
-  const translateY = scrollY.interpolate({
-    inputRange: range.inputRange,
-    outputRange: range.outputRange,
-    extrapolate: "clamp",
-  });
-
-  return (
-    <View pointerEvents={pointerEvents} style={railStyle}>
-      <Animated.View style={{ transform: [{ translateY }] }}>
-        <MemberAvatar visual={visual} size={size} />
-      </Animated.View>
     </View>
   );
 }

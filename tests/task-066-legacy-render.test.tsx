@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { renderClient } from "./helpers/render-client";
 import { DeliveryTimeline } from "../client/ConcurrencyControls";
-import { FeedMessageRow } from "../client/FeedMessageRow";
+import { FeedMessageRow } from "../client/feed/FeedMessageRow";
+import { KitProvider } from "../client/kit/theme";
 import type { TeamColors } from "../client/TeamControls";
 import { buildMemberVisuals } from "../shared/member-identity";
 import { en } from "../shared/messages";
@@ -66,25 +67,21 @@ describe("TASK-066 legacy delivered UI compatibility", () => {
       threadId: "sync-patch",
     };
 
-    renderClient(
-      <FeedMessageRow
+    const row = (expanded: boolean) => (
+      <KitProvider colors={colors} compact={false}><FeedMessageRow
         message={message}
-        byId={new Map([[message.id, message]])}
-        nameOf={id => id}
-        visualOf={id => visuals.get(id, id)}
-        activeIds={new Set(["agent-lead"])}
+        context={{ byId: new Map([[message.id, message]]), nameOf: id => id, visualOf: id => visuals.get(id, id), activeIds: new Set(["agent-lead"]), onToggleExpand: vi.fn(), onJumpToMessage: vi.fn() }}
         density="normal"
         align="left"
-        expanded={false}
+        expanded={expanded}
         highlighted={false}
-        colors={colors}
-        onToggleExpand={vi.fn()}
-        onJumpToMessage={vi.fn()}
-      />,
+      /></KitProvider>
     );
-
-    expect(
-      screen.getByText(`${en.concurrency.delivered} · Sync patch`),
-    ).toBeDefined();
+    // The normal state says nothing while the message is closed, and the full sentence stands above the open text.
+    const view = renderClient(row(false));
+    expect(screen.getByText("Sync patch")).toBeDefined();
+    expect(screen.queryByText(en.concurrency.delivered)).toBeNull();
+    view.rerender(row(true));
+    expect(screen.getByText(en.concurrency.delivered)).toBeDefined();
   });
 });

@@ -255,7 +255,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     await closeMap();
     expect(inMessages().getAllByText("Same message summary")).toHaveLength(1);
     fireEvent.click(inMessages().getByText("Same message summary"));
-    expect(await screen.findByRole("button", { name: "All (1)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 1" })).toBeDefined();
   });
 
   function renderBoundaryFixture() {
@@ -311,7 +311,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     expect(inMessages().queryByText("Null timestamp timeline message")).toBeNull();
     await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
-    expect(await screen.findByRole("button", { name: "All (4)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 4" })).toBeDefined();
   });
 
   it("enforces inclusive 1h boundary, includes future timestamps, and excludes 1h+1ms and null timestamps", async () => {
@@ -325,7 +325,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     expect(inMessages().queryByText("Null timestamp timeline message")).toBeNull();
     await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
-    expect(await screen.findByRole("button", { name: "All (2)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 2" })).toBeDefined();
   });
 
   it("enforces inclusive 7d boundary, excludes 7d+1ms/null timestamps, and caps Recent at newest 5", async () => {
@@ -341,7 +341,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     expect(screen.queryByText("Null timestamp timeline message")).toBeNull();
     await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
-    expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 6" })).toBeDefined();
   });
 
   it("includes older, future, and undated messages in All", async () => {
@@ -352,7 +352,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     await chooseRange("all");
     await openMember("lead");
     fireEvent.click(screen.getByRole("button", { name: "View messages" }));
-    expect(await screen.findByRole("button", { name: "All (8)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 8" })).toBeDefined();
   });
 
   it("persists range in tab state and loads legacy saved tab state without a range field as 24h", async () => {
@@ -449,7 +449,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     fireEvent.click(recentPairItem);
 
     // Feed shows the 2 in-range messages for Anchor -> Tester (not the 3 older ones, not the other pair)
-    expect(await screen.findByRole("button", { name: "All (2)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 2" })).toBeDefined();
     expect(screen.getByText("In-range one")).toBeDefined();
     expect(screen.getByText("In-range two")).toBeDefined();
     expect(screen.queryByText("Old three")).toBeNull();
@@ -458,7 +458,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     // Clearing the applied range chip in Feed reveals all 5 messages for Anchor -> Tester, leaving Overview timeRange at 24h
     const clearRangeBtn = screen.getByRole("button", { name: "Clear 24h range" });
     fireEvent.click(clearRangeBtn);
-    expect(await screen.findByRole("button", { name: "All (5)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 5" })).toBeDefined();
     expect(screen.getByText("Old three")).toBeDefined();
     expect(screen.getByText("Old four")).toBeDefined();
     expect(screen.getByText("Old five")).toBeDefined();
@@ -475,7 +475,7 @@ describe("TASK-059 Overview merged team ledger & range", () => {
     renderClient(<StatefulGraph data={makeState()} />);
     await inMessages().findByText("In-range one");
     fireEvent.click(screen.getByRole("tab", { name: "Swarm feed" }));
-    expect(await screen.findByRole("button", { name: "All (6)" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "All 6" })).toBeDefined();
     expect(screen.getByText("Old three")).toBeDefined();
     expect(screen.getByText("Other pair msg")).toBeDefined();
   });

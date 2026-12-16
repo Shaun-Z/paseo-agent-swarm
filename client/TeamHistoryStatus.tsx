@@ -1,30 +1,16 @@
-import type { RpcOutput } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Pressable, Text } from "react-native";
-import type { researchReadRpc } from "../shared/research-rpc";
 import { messages } from "./i18n";
-import type { TeamColors } from "./TeamControls";
+import { Button } from "./kit/controls";
+import { Notice } from "./kit/layout";
 import type { useTeamHistory } from "./useTeamHistory";
 
-export function TeamHistoryStatus({ history, data, colors, fontSize }: {
-  history: ReturnType<typeof useTeamHistory>;
-  data: Pick<RpcOutput<typeof researchReadRpc>, "team" | "generatedMembers">;
-  colors: TeamColors;
-  fontSize?: number;
-}) {
+/** Which sessions could not be read, so that nobody takes the shown messages for all of them. */
+export function TeamHistoryStatus({ history, nameOf }: { history: ReturnType<typeof useTeamHistory>; nameOf(memberId: string): string }) {
   const { t } = useTranslation(messages);
-  const members = [...(data.team?.members ?? []), ...(data.generatedMembers ?? [])];
-  const nameOf = (id: string) => members.find(member => member.id === id)?.name ?? id;
-  const unavailableNames = [...new Set(history.unavailable.map(({ memberId }) => nameOf(memberId)))].join(", ");
+  const unavailable = [...new Set(history.unavailable.map(({ memberId }) => nameOf(memberId)))].join(", ");
   return <>
-    {history.unavailable.length > 0 && <Text style={{ color: colors.foregroundMuted, fontSize }}>
-      {t("research.history.unavailable", { count: history.unavailable.length, members: unavailableNames })}
-    </Text>}
-    {history.liveErrors.map(({ agentId, memberId, error }) => <Text key={agentId} style={{ color: colors.statusDanger, fontSize }}>
-      {nameOf(memberId)}: {error}
-    </Text>)}
-    {history.liveErrors.length > 0 && <Pressable accessibilityRole="button" onPress={history.retry}>
-      <Text style={{ color: colors.accent, fontSize }}>{t("research.retryMessages")}</Text>
-    </Pressable>}
+    {history.unavailable.length > 0 && <Notice tone="info" text={t("research.history.unavailable", { count: history.unavailable.length, members: unavailable })} />}
+    {history.liveErrors.map(({ agentId, memberId, error }, index) => <Notice key={agentId} tone="danger" text={`${nameOf(memberId)}: ${error}`}
+      action={index === history.liveErrors.length - 1 && <Button label={t("research.retryMessages")} onPress={history.retry} />} />)}
   </>;
 }

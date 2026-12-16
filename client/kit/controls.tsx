@@ -62,23 +62,23 @@ export function MenuIconButton({ label, icon = "Ellipsis", entries }: { label: s
   return <IconButton label={label} icon={icon} {...useMenu(label, entries).control} />;
 }
 
-export function Badge({ label, tone = "neutral" }: { label: string; tone?: Tone }) {
+export function Badge({ label, tone = "neutral", dot = true }: { label: string; tone?: Tone; /** A state has a dot. A word that only sorts things has none. */ dot?: boolean }) {
   const { ground, text } = useKit().colors.soft(tone);
   return <View style={{ flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: space.xs, paddingHorizontal: space.sm, paddingVertical: space.xs, borderRadius: radius.round, backgroundColor: ground }}>
-    <View style={{ width: 6, height: 6, borderRadius: radius.round, backgroundColor: text }} />
+    {dot && <View style={{ width: 6, height: 6, borderRadius: radius.round, backgroundColor: text }} />}
     <Text style={{ ...type.smallStrong, color: text }}>{label}</Text>
   </View>;
 }
 
 /** Two to five views of one surface. */
-export function Segmented<Value extends string>({ label, value, options, onChange }: { label: string; value: Value; options: readonly { value: Value; label: string; /** Something waits in this view. It is said in words and shown as a dot. */ waiting?: string }[]; onChange(value: Value): void }) {
+export function Segmented<Value extends string>({ label, value, options, onChange }: { label: string; /** None while something else than these views is shown. */ value: Value | undefined; options: readonly { value: Value; label: string; /** Something waits in this view. It is said in words and shown as a dot. */ waiting?: string }[]; onChange(value: Value): void }) {
   const { colors, compact } = useKit();
   return <View accessibilityRole="tablist" accessibilityLabel={label} style={{ flexDirection: "row", alignSelf: compact ? "stretch" : "flex-start", maxWidth: "100%", padding: 2, borderRadius: radius.control, backgroundColor: colors.fill }}>
     {options.map(option => {
       const selected = option.value === value;
       return <Press key={option.value} accessibilityRole="tab" accessibilityLabel={option.waiting ? `${option.label}, ${option.waiting}` : option.label} {...a11yState({ selected })} onPress={() => onChange(option.value)}
         style={({ hovered, pressed }) => ({ minHeight: compact ? 40 : 32, flexGrow: compact ? 1 : 0, flexShrink: 1, flexDirection: "row", gap: space.xs, alignItems: "center", justifyContent: "center", paddingHorizontal: compact ? space.sm : space.lg, borderRadius: radius.menuRow,
-          backgroundColor: selected ? (colors.dark ? colors.fillPress : colors.card) : pressed ? colors.fillHover : hovered ? colors.fill : "transparent" })}>
+          backgroundColor: selected ? (colors.dark ? colors.fillPress : colors.card) : pressed ? colors.fill : hovered ? withAlpha(colors.text, 0.04) : "transparent" })}>
         <Text numberOfLines={1} style={{ ...type.strong, fontWeight: selected ? "600" : "400", color: selected ? colors.text : colors.muted }}>{option.label}</Text>
         {option.waiting && <View style={{ width: 8, height: 8, flexShrink: 0, borderRadius: radius.round, backgroundColor: colors.accent }} />}
       </Press>;

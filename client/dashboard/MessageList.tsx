@@ -5,6 +5,7 @@ import { Text, View } from "react-native";
 import type { MemberVisual } from "../../shared/member-identity";
 import type { FeedMessage } from "../../shared/team-feed";
 import { OverviewRangeSchema, type OverviewRange } from "../../shared/team-overview";
+import { timeOf } from "../feed/format";
 import { messages } from "../i18n";
 import { Button, MenuButton } from "../kit/controls";
 import { Card, Section } from "../kit/layout";
@@ -13,12 +14,6 @@ import { space, type, useKit } from "../kit/theme";
 import { MemberAvatar } from "../MemberAvatar";
 
 type Directed = FeedMessage & { to: string };
-const clock = { hour: "2-digit", minute: "2-digit" } as const;
-const timeOf = (timestamp: number | null, now: number) => {
-  if (timestamp === null) return "";
-  const date = new Date(timestamp);
-  return date.toDateString() === new Date(now).toDateString() ? date.toLocaleTimeString([], clock) : date.toLocaleString([], { month: "short", day: "numeric", ...clock });
-};
 
 const SHOWN = 5;
 /** The height of a message row. Its summary mostly needs two lines on a phone and one elsewhere. */

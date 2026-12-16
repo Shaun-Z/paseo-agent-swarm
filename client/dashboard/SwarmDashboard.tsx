@@ -21,6 +21,7 @@ import { useBackupMoves } from "../MemberBackups";
 import { type MapPlaces, MemberConstellation } from "../MemberConstellation";
 import { DEFAULT_FEED_STATE, FeedTabStateSchema, type OverviewFeedFilter, TeamFeedPanel, useTeamFeedMessages } from "../TeamFeedPanel";
 import { useOverviewSubagents } from "../useOverviewSubagents";
+import { TeamHistoryStatus } from "../TeamHistoryStatus";
 import { teamHistorySources, useTeamHistory } from "../useTeamHistory";
 import { MemberCards } from "./MemberCards";
 import { MemberDetails, type MemberView } from "./MemberDetails";
@@ -163,20 +164,17 @@ function Dashboard({ workspaceId, data, definition, theme, layout, navigation, t
   if (section === "feed") return <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.page }}>
     <View style={{ padding, paddingBottom: space.md }}>{header}</View>
     <View style={{ flex: 1, minHeight: 0 }}>
-      <TeamFeedPanel workspaceId={workspaceId} theme={theme} layout={layout} navigation={navigation} data={data} history={history} team={team} source={source} filterWindow={filterWindow}
+      <TeamFeedPanel workspaceId={workspaceId} navigation={navigation} data={data} history={history} team={team} source={source} filterWindow={filterWindow}
         feedState={tabState} onFeedStateChange={next => setTabState({ ...tabState, ...next })} overviewFilter={feedFilter} onClearOverviewFilter={() => setFeedFilter(null)}
         onClearOverviewRange={() => setFeedFilter(filter => filter && ({ ...filter, timeRange: "all" }))} openConfiguration={openConfiguration} />
     </View>
   </View>;
 
   const wide = contentWidth >= 1040, shown = views.find(view => view.member.id === opened), marked = views.find(view => view.member.id === selected);
-  const unavailable = [...new Set(history.unavailable.map(({ memberId }) => nameOf(memberId)))].join(", ");
   const members = <Section title={t("research.members")} count={views.length}><MemberCards members={views} columns={contentWidth >= 600 ? 2 : 1} onOpen={openMember} /></Section>;
   const messageList = <MessageList messages={recent} now={now} range={range} setRange={setRange} hasOlder={hasOlderMessages} loading={history.loading || source.loading}
     nameOf={nameOf} visualOf={(id, name) => visuals.get(id, name)} onAll={() => setSection("feed")} onOpen={message => openFeed({ kind: "pair", from: message.from, to: message.to, timeRange: range })}>
-    {history.unavailable.length > 0 && <Notice tone="info" text={t("research.history.unavailable", { count: history.unavailable.length, members: unavailable })} />}
-    {history.liveErrors.map(({ agentId, memberId, error }, index) => <Notice key={agentId} tone="danger" text={`${nameOf(memberId)}: ${error}`}
-      action={index === history.liveErrors.length - 1 && <Button label={t("research.retryMessages")} onPress={history.retry} />} />)}
+    <TeamHistoryStatus history={history} nameOf={nameOf} />
   </MessageList>;
   const connections = <Section title={t("overview.connections")}><Card rows>
     <Row title={t("research.graph")} trailing={<Button label={t("overview.openMap")} onPress={() => setMapOpen(true)} />}

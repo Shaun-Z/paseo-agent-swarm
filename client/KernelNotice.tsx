@@ -8,14 +8,18 @@ import type { researchReadRpc } from "../shared/research-rpc";
 /** Opens the kernel panel of the same Workspace. The entry file provides it. */
 export const KernelPanelLink = createContext<(() => void) | undefined>(undefined);
 
-/** Says that the kernel does not answer, and how old the shown state is. Empty while Paseo serves the swarm. */
-export function KernelNotice({ kernel, color, fontSize }: {
-  kernel: RpcOutput<typeof researchReadRpc>["kernel"]; color: string; fontSize?: number;
-}) {
+type Kernel = RpcOutput<typeof researchReadRpc>["kernel"];
+/** Says that the kernel does not answer, and how old the shown state is. Nothing while messages work. */
+export function useKernelNotice(kernel: Kernel): string | undefined {
   const { t } = useTranslation(messages);
-  const open = useContext(KernelPanelLink);
-  if (kernel?.state !== "unavailable") return null;
-  const text = <Text accessibilityRole="alert" style={{ color, fontSize }}>{[t("concurrency.kernelUnavailable"),
-    ...(kernel.confirmedAt === undefined ? [] : [t("concurrency.kernelConfirmed", { time: new Date(kernel.confirmedAt).toLocaleString() })])].join(" ")}</Text>;
+  if (kernel?.state !== "unavailable") return undefined;
+  return [t("concurrency.kernelUnavailable"), ...(kernel.confirmedAt === undefined ? [] : [t("concurrency.kernelConfirmed", { time: new Date(kernel.confirmedAt).toLocaleString() })])].join(" ");
+}
+
+export function KernelNotice({ kernel, color, fontSize }: { kernel: Kernel; color: string; fontSize?: number }) {
+  const { t } = useTranslation(messages);
+  const open = useContext(KernelPanelLink), words = useKernelNotice(kernel);
+  if (!words) return null;
+  const text = <Text accessibilityRole="alert" style={{ color, fontSize }}>{words}</Text>;
   return open ? <>{text}<Text accessibilityRole="link" onPress={open} style={{ color, fontSize, textDecorationLine: "underline" }}>{t("kernelPanel.button.open")}</Text></> : text;
 }
