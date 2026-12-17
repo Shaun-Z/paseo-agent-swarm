@@ -240,6 +240,8 @@ describe("UI-S2 7.7 map geometry, labels and needs mark", () => {
   });
 
   it("gives every name an opaque ground in the map colour and draws it above the lines; names wrap to two lines", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
     vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(true);
     vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({ remove: () => {} } as never);
     messages = [{ seq: 1, deliveryId: "d1", fromMemberId: "lead", fromAgentId: "agent-lead", toMemberId: "alpha", toAgentId: "agent-alpha", summary: "Hi", body: "Hi", timestamp: NOW }];

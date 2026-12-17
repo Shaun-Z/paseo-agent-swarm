@@ -3,7 +3,7 @@
 // stored tab state and order/calm.
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useEffect, useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The helper registers the plugin/client mocks; import it before product components.
 import { mockPaseo, mockRpc, renderClient, translate } from "./helpers/render-client";
 import { AgentDashboard } from "../client/AgentDashboard";
@@ -68,6 +68,10 @@ beforeEach(() => {
       refetch: async () => ({ agentId: id, epoch: "e1", startCursor: null, endCursor: null, hasOlder: false, hasNewer: false, entries: timeline(id) }),
       subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
     } }) } });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 function View({ data, compact = false, palette = dark, saved, onState }: {
@@ -401,6 +405,8 @@ describe("UI-S2 7.5 messages", () => {
 
 describe("UI-S2 7.6 connections and map opening", () => {
   it("shows Who talks to whom with counts and opens the full-window map; zero messages keeps the button", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
     feed = [ledgerMsg(1, "lead", "alpha", "One", NOW - 10 * 60_000), ledgerMsg(2, "alpha", "beta", "Two", NOW - 5 * 60_000)];
     show(swarm());
     expect(await screen.findByText(en.overview.connections)).toBeDefined();
