@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 import { StyleSheet, type TextStyle } from "react-native";
-import { isDarkColor, mixColors, readableOn, textOnFill, withAlpha } from "../../shared/color";
+import { darken, isDarkColor, mixColors, readableOn, relativeLuminance, textOnFill, withAlpha } from "../../shared/color";
 
 export type KitColors = PluginTheme["colors"];
 export type Tone = "neutral" | "good" | "warning" | "danger";
@@ -27,7 +27,10 @@ const FILL_HOVER = 0.1;
 export function kitPalette(c: KitColors) {
   const dark = isDarkColor(c.surface0);
   const page = dark ? c.surface0 : c.surface2, card = dark ? c.surface1 : c.surface0;
-  const plain = [page, card, c.surface0, c.surface1, c.surface2];
+  // Darker than the card in every theme, and a little below the page too: at the page's own color it would look like a hole in the card.
+  const below = darken(card, dark ? 0.3 : 0.07);
+  const sunken = !dark && (relativeLuminance(below) ?? 0) > (relativeLuminance(page) ?? 1) ? darken(page, 0.03) : below;
+  const plain = [page, card, sunken, c.surface0, c.surface1, c.surface2];
   // Controls lay a quiet fill over these grounds, and text must stay readable on that too.
   const grounds = [...plain, ...plain.map(ground => mixColors(c.foreground, ground, FILL_HOVER) ?? ground)];
   const ink = (color: string) => readableOn(color, grounds, c.foreground);
@@ -35,7 +38,7 @@ export function kitPalette(c: KitColors) {
   /** The soft ground of a badge and a text that is readable on it. */
   const soft = (tone: Tone) => {
     const color = toneOf[tone], share = 0.12;
-    return { ground: withAlpha(color, share), text: readableOn(color, [page, card, c.surface2].map(under => mixColors(color, under, share) ?? under), c.foreground) };
+    return { ground: withAlpha(color, share), text: readableOn(color, [page, card, sunken, c.surface2].map(under => mixColors(color, under, share) ?? under), c.foreground) };
   };
   return {
     dark, page, card, border: c.border, text: c.foreground, muted: ink(c.foregroundMuted),
@@ -44,11 +47,14 @@ export function kitPalette(c: KitColors) {
     destructive: { ground: c.statusDanger, text: textOnFill(c.statusDanger, [c.surface0, c.foreground]) },
     /** A quiet fill for controls, and the same while the pointer is on them or presses them. */
     fill: withAlpha(c.foreground, 0.06), fillHover: withAlpha(c.foreground, FILL_HOVER), fillPress: withAlpha(c.foreground, 0.14),
+    /** The ground of what opens inside a card, so that it lies below the closed rows. */
+    sunken,
     soft, focus: ink(c.accent), raw: c,
   };
 }
 export type KitPalette = ReturnType<typeof kitPalette>;
-export type Kit = { colors: KitPalette; compact: boolean; /** Inside a dialog, where text fields and scroll areas have to work with the sheet of a phone. */ dialog?: boolean };
+export type Kit = { colors: KitPalette; compact: boolean; /** Inside a dialog, where text fields and scroll areas have to work with the sheet of a phone. */ dialog?: boolean;
+  /** Below the name of an entry that is open in a list (`OpenEntry`): right there, or in one of its sections. */ inside?: "entry" | "section" };
 
 const KitContext = createContext<Kit | null>(null);
 export function KitProvider({ colors, compact, children }: { colors: KitColors; compact: boolean; children: ReactNode }) {

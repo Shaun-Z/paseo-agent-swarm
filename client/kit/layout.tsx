@@ -1,5 +1,5 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { Children, type ReactNode, useState } from "react";
+import { Children, isValidElement, type ReactNode, type Ref, useMemo, useState } from "react";
 import { ScrollView, type ScrollViewProps, Text, View } from "react-native";
 import { withAlpha } from "../../shared/color";
 import { InfoTip } from "../InfoTip";
@@ -7,7 +7,7 @@ import { useDismissInfoTipOnScroll } from "../InfoTipHost";
 import { a11yState } from "./a11y";
 import { Knob } from "./controls";
 import { Press } from "./Press";
-import { hairline, radius, space, type, useKit } from "./theme";
+import { hairline, KitValue, radius, space, type, useKit } from "./theme";
 
 export function Page({ title, subtitle, action, children, ...scroll }: { title: string; subtitle?: string; action?: ReactNode; children: ReactNode } & Pick<ScrollViewProps, "testID">) {
   const { colors, compact } = useKit(), closeLayers = useDismissInfoTipOnScroll();
@@ -24,28 +24,55 @@ export function Page({ title, subtitle, action, children, ...scroll }: { title: 
   </ScrollView>;
 }
 
-export function Section({ title, count, tip, action, children }: { title: string; count?: number; /** What the section is for, beside the title. */ tip?: string; action?: ReactNode; children: ReactNode }) {
-  const { colors } = useKit();
-  return <View style={{ gap: space.sm }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.xs }}>
-      <Text accessibilityRole="header" style={{ ...type.smallStrong, flexShrink: 1, color: colors.muted }}>{title}</Text>
-      {count !== undefined && <Text style={{ ...type.small, color: colors.muted }}>{count}</Text>}
-      {!!tip && <View style={{ marginVertical: -space.xs }}><InfoTip label={title} text={tip} colors={colors.raw} /></View>}
-      {/* A button is taller than the title. Without the margin the titles of two sections side by side do not line up. */}
-      {action && <View style={{ marginLeft: "auto", marginVertical: -space.sm }}>{action}</View>}
-    </View>
-    {children}
+export function Section({ title, count, tip, action, part, children }: { title: string; /** A part of the section above it. Below an open entry it stands one level lower. */ part?: boolean; count?: number; /** What the section is for, beside the title. */ tip?: string; action?: ReactNode; children: ReactNode }) {
+  const { colors, inside } = useKit(), group = inside && !part;
+  const head = <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.xs, ...(inside && { paddingLeft: space.lg, paddingRight: space.sm }) }}>
+    <Text accessibilityRole="header" style={{ ...(group ? type.strong : type.smallStrong), flexShrink: 1, color: group ? colors.text : colors.muted }}>{title}</Text>
+    {count !== undefined && <Text style={{ ...type.small, color: colors.muted }}>{count}</Text>}
+    {!!tip && <View style={{ marginVertical: -space.xs }}><InfoTip label={title} text={tip} colors={colors.raw} /></View>}
+    {/* A button is taller than the title. Without the margin the titles of two sections side by side do not line up. */}
+    {action && <View style={{ marginLeft: "auto", marginVertical: -space.sm }}>{action}</View>}
   </View>;
+  if (!inside) return <View style={{ gap: space.sm }}>{head}{children}</View>;
+  return <View style={{ minWidth: 0, paddingBottom: space.sm }}><Line kind={part ? "row" : "group"} /><View style={{ paddingTop: space.lg, paddingBottom: space.xs }}>{head}</View><Inside where="section">{children}</Inside></View>;
 }
 
-/** One subject. Never put a card into a card; use rows and `Disclosure`. `rows` draws a line between the children, `flush` leaves the padding to them. */
-export function Card({ children, rows, flush, grow }: { children: ReactNode; rows?: boolean; flush?: boolean; grow?: boolean }) {
-  const { colors } = useKit(), list = Children.toArray(children);
-  return <View style={{ minWidth: 0, flexGrow: grow ? 1 : 0, borderRadius: radius.card, borderWidth: hairline, borderColor: withAlpha(colors.text, 0.1), backgroundColor: colors.card, overflow: "hidden", ...(!rows && !flush && { padding: space.lg, gap: space.sm }) }}>
-    {rows ? list.map((child, index) => <View key={index}>{index > 0 && <Line />}{child}</View>) : children}
+/** One subject. Never draw a card in a card: below an open entry (`OpenEntry`) the same parts stand without a frame. `rows` draws a line between the children, `flush` leaves the padding to them. */
+export function Card({ children, rows, open, flush, grow, more }: { children: ReactNode; rows?: boolean; /** The row that is an `OpenEntry`, counted from 0. */ open?: number; flush?: boolean; grow?: boolean; /** It follows another card of the same section. Below an open entry a line sets it apart. */ more?: boolean }) {
+  const { colors, inside } = useKit(), list = Children.toArray(children);
+  const content = rows ? list.map((child, index) => <View key={isValidElement(child) ? child.key : index}>{index > 0 && <Line kind={index - 1 === open ? "entry" : "row"} />}{child}</View>) : children;
+  const padding = !rows && !flush && { padding: space.lg, gap: space.sm };
+  // The title above it has the space already.
+  if (inside) return <View style={{ minWidth: 0, ...(inside === "entry" && { paddingBottom: space.sm }) }}>{more && <View style={{ paddingVertical: space.sm }}><Line kind="group" /></View>}<View style={{ ...padding, ...(padding && inside === "section" && { paddingTop: space.xs }) }}>{content}</View></View>;
+  return <View style={{ minWidth: 0, flexGrow: grow ? 1 : 0, borderRadius: radius.card, borderWidth: hairline, borderColor: withAlpha(colors.text, 0.1), backgroundColor: colors.card, overflow: "hidden", ...padding }}>{content}</View>;
+}
+
+/** Between rows; between the groups of an open entry; and, over the full width, where the open part starts and ends. */
+function Line({ kind }: { kind: "row" | "group" | "entry" }) {
+  const { colors, inside } = useKit();
+  return <View style={{ height: hairline, ...(kind !== "entry" && { marginLeft: space.lg, ...(inside && { marginRight: space.lg }) }), backgroundColor: withAlpha(colors.text, kind === "entry" ? 0.18 : kind === "group" ? 0.14 : inside ? 0.07 : 0.1) }} />;
+}
+
+/** A row of a `Card` that is open in place. Its name stays where the closed row has it, and all that belongs to it follows on a ground of its own. */
+export function OpenEntry({ head, headRef, children }: { head: ReactNode; headRef?: Ref<View>; children: ReactNode }) {
+  const { colors } = useKit();
+  return <View>
+    {/* As high as a closed row with a name and one more line. */}
+    <View ref={headRef} style={{ minHeight: 62, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.lg, paddingVertical: space.sm }}>{head}</View>
+    <Line kind="entry" />
+    <View style={{ backgroundColor: colors.sunken }}><Inside where="entry">{children}</Inside></View>
   </View>;
 }
-const Line = () => <View style={{ height: hairline, marginLeft: space.lg, backgroundColor: withAlpha(useKit().colors.text, 0.1) }} />;
+function Inside({ where, children }: { where: "entry" | "section"; children: ReactNode }) {
+  const outer = useKit(), kit = useMemo(() => ({ ...outer, inside: where }), [outer, where]);
+  return <KitValue value={kit}>{children}</KitValue>;
+}
+
+/** Buttons below the card of a section. */
+export function SectionActions({ children }: { children: ReactNode }) {
+  const { inside } = useKit();
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm, ...(inside && { paddingHorizontal: space.lg, paddingVertical: space.sm }) }}>{children}</View>;
+}
 
 /** The trailing part is its own control and lies beside the pressable text, not inside it. */
 export function Row({ title, detail, leading, trailing, onPress, disabled, selectable }: { title: string; detail?: string; leading?: ReactNode; trailing?: ReactNode; onPress?(): void; disabled?: boolean; selectable?: boolean }) {

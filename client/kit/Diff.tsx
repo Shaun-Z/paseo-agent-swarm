@@ -11,7 +11,7 @@ const sign = { added: "+", removed: "\u2212", same: "" } as const;
 export function Diff({ before, after }: { before: string; after: string }) {
   const { t } = useTranslation(messages), { colors } = useKit();
   const blocks = useMemo(() => foldDiff(lineDiff(before, after)), [before, after]), grounds = { added: colors.soft("good"), removed: colors.soft("danger") };
-  return <View style={{ paddingVertical: space.sm, borderRadius: radius.control, backgroundColor: colors.fill, overflow: "hidden" }}>
+  return <View style={{ paddingVertical: space.sm, borderRadius: radius.control, backgroundColor: colors.sunken, overflow: "hidden" }}>
     {blocks.map((block, index) => {
       if (block.kind === "skip") return <Text key={index} style={{ ...type.small, paddingHorizontal: space.md, paddingVertical: space.xs, color: colors.muted }}>{t("steward.unchanged", { count: block.count })}</Text>;
       const tone = block.kind === "same" ? undefined : grounds[block.kind];

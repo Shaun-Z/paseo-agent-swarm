@@ -9,7 +9,7 @@ import { researchBackupQuotaRpc } from "../shared/research-rpc";
 import { providerCatalogEntries } from "../shared/provider-catalog";
 import { messages } from "./i18n";
 import { Button } from "./kit/controls";
-import { Card, Notice, Section, SwitchRow } from "./kit/layout";
+import { Card, Notice, Section, SectionActions, SwitchRow } from "./kit/layout";
 import { CardText, Field } from "./kit/rows";
 import { space, type, useKit } from "./kit/theme";
 import { MemberLaunchEditor } from "./MemberLaunchEditor";
@@ -92,7 +92,7 @@ export function MemberBackupEditor({ value, primary, cwd, issues, onChange, disa
       {sameLaunch && <Notice inCard tone="danger" text={sameLaunch} />}
       {allowsMore && <Notice inCard tone="warning" text={t("backup.allowsMore")} />}
     </CardText>} />
-    <Card rows>
+    <Card rows more>
       <View>
         <SwitchRow label={t("backup.automatic")} hint={when ? undefined : t("backup.noAutomatic")} value={!!when} disabled={disabled} onValueChange={on => setWhen(on ? { failure: { ...BACKUP_DEFAULT_FAILURE } } : undefined)} />
         {when && (notApplied || noCondition) && <View style={{ gap: space.sm, paddingHorizontal: space.lg, paddingBottom: space.md }}>
@@ -117,6 +117,6 @@ export function MemberBackupEditor({ value, primary, cwd, issues, onChange, disa
         {small(t("backup.handoff"))}
       </CardText>
     </Card>
-    <View style={{ flexDirection: "row" }}><Button warns label={t("backup.remove")} icon="Trash2" disabled={disabled} onPress={() => onChange(undefined)} /></View>
+    <SectionActions><Button warns label={t("backup.remove")} icon="Trash2" disabled={disabled} onPress={() => onChange(undefined)} /></SectionActions>
   </Section>;
 }

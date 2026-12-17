@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { messages } from "../i18n";
 import { Button, IconButton } from "../kit/controls";
-import { Card, Row, Section } from "../kit/layout";
+import { Card, Row, Section, SectionActions } from "../kit/layout";
 import { CardText, Field } from "../kit/rows";
 import { space, type, useKit } from "../kit/theme";
 import { PromptFilePicker } from "../PromptFilePicker";
@@ -33,10 +33,10 @@ export function PromptFiles({ title, label, files, onChange, target, packageDire
       </CardText>}
       {children && <CardText>{children}</CardText>}
     </Card>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+    <SectionActions>
       <Button label={t("editor.chooseFiles")} accessibilityLabel={`${t("editor.chooseFiles")}: ${title}`} icon="FolderOpen" onPress={() => { setTyped(null); setBrowsing(true); }} />
       {typed === null && <Button label={t("editor.typePath")} accessibilityLabel={`${t("editor.typePath")}: ${title}`} icon="Pencil" onPress={() => setTyped("")} />}
-    </View>
+    </SectionActions>
     <PromptFilePicker key={packageDirectory ?? ""} open={browsing} onClose={() => setBrowsing(false)} packageDirectory={packageDirectory} target={target} selected={files} onChange={set} />
   </Section>;
 }

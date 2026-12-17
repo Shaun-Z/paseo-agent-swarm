@@ -143,7 +143,7 @@ export function RolePermissions({ grants, isOrchestratorRole, sharedRoleMembers,
     </Section>
     {grants && (Object.keys(permissionGroups) as (keyof typeof permissionGroups)[]).map(group => {
       const set = permissionGroups[group] as readonly Capability[], label = t(`permissions.groups.${group}`);
-      return <Section key={group} title={label} tip={group === "workspace" ? t("permissions.workspaceHelp") : undefined} action={bulk(set, label)}>
+      return <Section part key={group} title={label} tip={group === "workspace" ? t("permissions.workspaceHelp") : undefined} action={bulk(set, label)}>
         <Card rows>
           {group === "workspace" && spawnEnabled && !grants.some(grant => set.includes(grant.capability)) && <CardText><Notice inCard standing tone="warning" text={t("permissions.noWorkspaceGrants")} /></CardText>}
           {set.map(row)}

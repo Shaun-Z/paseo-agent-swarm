@@ -13,16 +13,19 @@ import type { MenuEntry } from "../client/kit/Menu";
 import { placeMenu } from "../client/kit/menu-place";
 import { shortenMiddle } from "../client/kit/text";
 import { type KitColors, kitPalette, KitProvider } from "../client/kit/theme";
-import { contrastRatio, mixColors, parseRgb, readableOn, textOnFill } from "../shared/color";
+import { contrastRatio, mixColors, parseRgb, readableOn, relativeLuminance, textOnFill } from "../shared/color";
 
 const theme = (changes: Partial<KitColors>): KitColors => ({
   surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", border: "#e4e4e7", foreground: "#18181b", foregroundMuted: "#71717a",
   accent: "#20744a", accentForeground: "#ffffff", statusSuccess: "#16a34a", statusWarning: "#d97706", statusDanger: "#dc2626", ...changes,
 } as KitColors);
 const dark = { surface0: "#181b1a", surface1: "#1e2120", surface2: "#272a29", border: "#333333", foreground: "#fafafa", foregroundMuted: "#a1a1aa" };
+/** The other dark themes of Paseo 0.21, read in its web app: surface0, surface1, surface2. */
+const darkThemes = [["#18181b", "#1f1f22", "#27272a"], ["#161820", "#1c1e27", "#252731"], ["#1f1f1e", "#262523", "#2f2d2b"], ["#282c34", "#2f333d", "#383c48"], ["#222222", "#262626", "#2f2e2c"], ["#000000", "#0a0a0a", "#181818"]];
 const themes: Record<string, KitColors> = {
   light: theme({}),
   dark: theme(dark),
+  ...Object.fromEntries(darkThemes.map(([surface0, surface1, surface2]) => [`dark ${surface0}`, theme({ ...dark, surface0, surface1, surface2 })])),
   "pale accent and statuses": theme({ accent: "#b9f6ca", accentForeground: "#ffffff", statusSuccess: "#c8f7c5", statusWarning: "#fff3b0", statusDanger: "#ffc9c9", foregroundMuted: "#cccccc" }),
   "dark accent on dark": theme({ ...dark, accent: "#102a5c", accentForeground: "#0a0a0a", statusSuccess: "#0c3d1c", statusWarning: "#4a2f00", statusDanger: "#4d0000", foregroundMuted: "#3a3a3a" }),
   sepia: theme({ surface0: "#f4ecd8", surface1: "#efe5cc", surface2: "#e6dabc", foreground: "#433422", foregroundMuted: "#9c8a6d", accent: "#c98a2b", statusWarning: "rgba(200, 120, 0, 0.6)" }),
@@ -36,11 +39,21 @@ const onto = (text: string, ground: string, under: string) => {
 describe("colors", () => {
   it.each(Object.entries(themes))("%s: every text is readable on every ground it can stand on", (_, colors) => {
     const kit = kitPalette(colors);
-    for (const ground of [kit.page, kit.card]) {
+    for (const ground of [kit.page, kit.card, kit.sunken]) {
       for (const text of [kit.text, kit.muted, kit.accent, kit.good, kit.warning, kit.danger]) for (const fill of ["rgba(0, 0, 0, 0)", kit.fill, kit.fillHover])
         expect(onto(text, fill, ground), `${text} on ${fill} over ${ground}`).toBeGreaterThanOrEqual(4.45);
       for (const tone of ["neutral", "good", "warning", "danger"] as const) expect(onto(kit.soft(tone).text, kit.soft(tone).ground, ground), tone).toBeGreaterThanOrEqual(4.45);
     }
+  });
+  it.each(Object.entries(themes))("%s: what opens in a card lies on a darker ground, and a field stands out on it", (_, colors) => {
+    const kit = kitPalette(colors);
+    expect(relativeLuminance(kit.sunken)!).toBeLessThan(relativeLuminance(kit.card)!);
+    // Nothing is below a black page. Elsewhere a ground above the page's would look like a hole in the card.
+    const page = relativeLuminance(kit.page)!;
+    if (page > 0 && relativeLuminance(kit.card)! > page) expect(relativeLuminance(kit.sunken)!).toBeLessThanOrEqual(page);
+    const field = mixColors(colors.foreground, kit.sunken, 0.06)!;
+    expect(contrastRatio(field, kit.sunken)!).toBeGreaterThan(1.05);
+    expect(contrastRatio(field, kit.sunken)!).toBeGreaterThanOrEqual(contrastRatio(mixColors(colors.foreground, kit.card, 0.06)!, kit.card)! * 0.97);
   });
   it("leaves a readable color alone and gives the foreground for one that it cannot judge", () => {
     expect(readableOn("#20744a", "#ffffff", "#18181b")).toBe("#20744a");

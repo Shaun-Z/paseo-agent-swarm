@@ -14,7 +14,7 @@ export function Dialog({ title, open, onClose, cancel, cancelDisabled, action, s
   title: string; open: boolean; onClose(): void; cancel: string; cancelDisabled?: boolean; action?: Action; /** Beside the main action. */ second?: Action;
   /** The content may be longer than the window. It scrolls, and the actions stay in view. */ long?: boolean; /** Another value starts at the top again. */ page?: string; /** Above and below the scrolling content. On a phone there is no room for that, so both scroll with it, before the content. */ head?: ReactNode; foot?: ReactNode; /** Warnings, errors and results. They stand above the actions, also on a phone, because they must be seen. */ note?: ReactNode; /** The last part of the content. It comes into view when `lastIs` gets another value. */ last?: ReactNode; lastIs?: unknown; children: ReactNode;
 }) {
-  const outer = useKit(), kit = useMemo<Kit>(() => ({ ...outer, dialog: true }), [outer]), closeMenu = useRef<() => boolean>(() => false), shownTitle = useRef(title);
+  const outer = useKit(), kit = useMemo<Kit>(() => ({ ...outer, dialog: true, inside: undefined }), [outer]), closeMenu = useRef<() => boolean>(() => false), shownTitle = useRef(title);
   if (open) shownTitle.current = title; // The dialog fades out with the title that it had.
   // Escape first closes a menu that is open in the dialog. While Cancel is off, the dialog stays.
   const close = () => { if (!closeMenu.current() && !cancelDisabled) onClose(); };

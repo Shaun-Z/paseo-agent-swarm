@@ -63,6 +63,11 @@ export function hueDistance(a: string, b: string, minSaturation = 0.35): number 
   return Math.min(diff, 360 - diff);
 }
 
+/** Mixes `share` of black into a color. For a format that cannot be parsed, it gives a black veil over whatever lies below. */
+export function darken(color: string, share: number): string {
+  return mixColors("#000000", color, share) ?? withAlpha("#000000", share);
+}
+
 /** Applies opacity to hex or comma-separated RGB colors; other formats pass through. */
 export function withAlpha(color: string, alpha: number): string {
   if (Number.isNaN(alpha)) return color;

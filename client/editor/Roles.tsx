@@ -1,13 +1,13 @@
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { messages } from "../i18n";
 import { Button, MenuIconButton } from "../kit/controls";
 import { Dialog } from "../kit/Dialog";
-import { Card, Notice, Section } from "../kit/layout";
+import { Card, Notice, OpenEntry, Section } from "../kit/layout";
 import { Press } from "../kit/Press";
-import { FieldRow } from "../kit/rows";
+import { CardText, FieldRow } from "../kit/rows";
 import { space, type, useKit } from "../kit/theme";
 import { RolePermissions, usePermissionSummary } from "../RolePermissions";
 import { addEditorRole, removeEditorRole, type TeamEditorDraft, updateEditorRole, updateEditorRolePrompt } from "../team-editor-draft";
@@ -28,20 +28,11 @@ export function RolesSection(props: Props) {
   const { draft, change, open, onOpen } = props, { t } = useTranslation(messages), { colors } = useKit();
   const [removing, setRemoving] = useState<number | null>(null);
   const asked = draft.roles.find(({ rowKey }) => rowKey === removing), users = draft.members.filter(member => member.roleRowKey === removing), close = () => setRemoving(null);
-  // Closed Roles that follow each other share a card, as members do.
-  const parts: ReactNode[] = [];
-  let closed: ReactNode[] = [];
-  const flush = () => { if (closed.length) parts.push(<Card key={`closed-${parts.length}`} rows>{closed}</Card>); closed = []; };
-  draft.roles.forEach((role, index) => {
-    if (role.rowKey !== open) { closed.push(<ClosedRole key={role.rowKey} {...props} role={role} index={index} />); return; }
-    flush();
-    parts.push(<OpenRole key={role.rowKey} {...props} role={role} index={index} onRemove={() => setRemoving(role.rowKey)} />);
-  });
-  flush();
   return <>
     <Section title={t("research.roles")} count={draft.roles.length}>
       <View style={{ gap: space.lg }}>
-        {draft.roles.length ? parts : <Card><Text style={{ ...type.body, color: colors.muted }}>{t("research.ui.emptyRoles")}</Text></Card>}
+        {draft.roles.length ? <Card rows open={draft.roles.findIndex(({ rowKey }) => rowKey === open)}>{draft.roles.map((role, index) => role.rowKey !== open ? <ClosedRole key={role.rowKey} {...props} role={role} index={index} />
+          : <OpenRole key={role.rowKey} {...props} role={role} index={index} onRemove={() => setRemoving(role.rowKey)} />)}</Card> : <Card><Text style={{ ...type.body, color: colors.muted }}>{t("research.ui.emptyRoles")}</Text></Card>}
         <View style={{ flexDirection: "row" }}><Button label={t("review.addRole")} icon="Plus" onPress={() => { onOpen(draft.nextRowKey); change(addEditorRole); }} /></View>
       </View>
     </Section>
@@ -75,14 +66,13 @@ function OpenRole({ draft, guided, change, role, index, orchestratorRole, issues
   const shared = (isOrchestratorRole ? users.filter(member => member.rowKey !== draft.orchestratorRowKey) : users.length > 1 ? users : []).map(nameOf);
   const line = useRef<View>(null);
   useEffect(() => { reveal(line.current); }, []);
-  return <View style={{ gap: space.lg }}>
-    <View ref={line} style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingLeft: space.xs }}>
+  return <OpenEntry headRef={line} head={<>
       <Text accessibilityRole="header" style={{ ...type.card, flex: 1, minWidth: 0, color: colors.text }}>{name}</Text>
       <MenuIconButton label={t("editor.more", { name })} entries={[{ id: "remove", label: t("editor.removeRole"), icon: "Trash2", danger: true, onPress: onRemove }]} />
       <Button label={t("editor.done")} accessibilityLabel={`${t("editor.done")}: ${name}`} onPress={() => onOpen(null)} />
-    </View>
-    {problems.length > 0 && <Card>{problems.map(text => <Notice key={text} inCard tone="danger" text={text} />)}</Card>}
+    </>}>
     <Card rows>
+      {problems.length > 0 && <CardText>{problems.map(text => <Notice key={text} inCard tone="danger" text={text} />)}</CardText>}
       <FieldRow label={t("role.name")} value={role.name} onChange={name => update({ name })} />
       <FieldRow plain label={t("research.roleId")} value={role.id} onChange={id => update({ id })} />
     </Card>
@@ -90,5 +80,5 @@ function OpenRole({ draft, guided, change, role, index, orchestratorRole, issues
       onPath={path => change(current => updateEditorRolePrompt(current, role.rowKey, { path }))} onText={text => change(current => updateEditorRolePrompt(current, role.rowKey, { text }))} />
       : <PromptFiles title={t("editor.promptFiles")} label={t("research.rolePrompts")} files={role.promptFiles} target={target} packageDirectory={packageDirectory} onChange={promptFiles => update({ promptFiles })} />}
     <RolePermissions grants={role.grants} isOrchestratorRole={isOrchestratorRole} sharedRoleMembers={shared} memberIds={memberIds} memberNames={memberNames} onChange={grants => update({ grants })} />
-  </View>;
+  </OpenEntry>;
 }

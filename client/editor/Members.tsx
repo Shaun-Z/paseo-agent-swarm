@@ -1,7 +1,7 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { researchReadRpc } from "../../shared/research-rpc";
 import { buildMemberVisuals, hueScheme, MEMBER_HUES } from "../../shared/member-identity";
@@ -10,7 +10,7 @@ import { Crown } from "../dashboard/MemberDetails";
 import { messages } from "../i18n";
 import { Badge, Button, MenuIconButton } from "../kit/controls";
 import { Dialog } from "../kit/Dialog";
-import { Card, Notice, Section } from "../kit/layout";
+import { Card, Notice, OpenEntry, Section } from "../kit/layout";
 import type { MenuEntry } from "../kit/Menu";
 import { Press } from "../kit/Press";
 import { CardText, Field, FieldRow, MenuRow } from "../kit/rows";
@@ -44,18 +44,6 @@ export function MembersSection(props: Props) {
   const orchestrator = draft.members.find(member => member.rowKey === draft.orchestratorRowKey), asked = question && draft.members.find(member => member.rowKey === question.rowKey);
   const name = asked ? nameOf(asked) : "", close = () => setQuestion(null);
 
-  // Closed members that follow each other share a card. An open one stands between them as its own part of the page.
-  const parts: ReactNode[] = [];
-  let closed: ReactNode[] = [];
-  const flush = () => { if (closed.length) parts.push(<Card key={`closed-${parts.length}`} rows>{closed}</Card>); closed = []; };
-  draft.members.forEach((member, index) => {
-    const visual = visuals.get(member.id, nameOf(member));
-    if (member.rowKey !== open) { closed.push(<ClosedMember key={member.rowKey} {...props} member={member} visual={visual} />); return; }
-    flush();
-    parts.push(<OpenMember key={member.rowKey} {...props} member={member} index={index} visual={visual} askNewRole={() => setNewRole({ rowKey: member.rowKey, name: "" })} ask={kind => setQuestion({ kind, rowKey: member.rowKey })} />);
-  });
-  flush();
-
   return <>
     <Section title={t("research.members")} count={draft.members.length}>
       <View style={{ gap: space.lg }}>
@@ -66,7 +54,11 @@ export function MembersSection(props: Props) {
             return now ? { ...current, orchestratorRowKey: now.rowKey, orchestratorMemberId: now.id } : current;
           }),
         }))} /></Card> : <Card><Text style={{ ...type.body, color: colors.muted }}>{t("research.ui.emptyMembers")}</Text></Card>}
-        {parts}
+        {draft.members.length > 0 && <Card rows open={draft.members.findIndex(({ rowKey }) => rowKey === open)}>{draft.members.map((member, index) => {
+          const visual = visuals.get(member.id, nameOf(member));
+          return member.rowKey !== open ? <ClosedMember key={member.rowKey} {...props} member={member} visual={visual} />
+            : <OpenMember key={member.rowKey} {...props} member={member} index={index} visual={visual} askNewRole={() => setNewRole({ rowKey: member.rowKey, name: "" })} ask={kind => setQuestion({ kind, rowKey: member.rowKey })} />;
+        })}</Card>}
         <View style={{ flexDirection: "row" }}><Button label={t("research.addMember")} icon="Plus" onPress={() => { onOpen(draft.nextRowKey); change(current => addEditorMember(current, guided)); }} /></View>
       </View>
     </Section>
@@ -128,19 +120,18 @@ function OpenMember({ draft, data, guided, busy, providerIcons, change, member, 
     ...(state ? [{ id: "reset", label: t("research.resetMember"), icon: "RotateCcw", ...(reset.disabled && { disabled: t("editor.busy") }), onPress: () => ask("reset") }] : []),
     { id: "remove", label: t("editor.remove"), icon: "Trash2", danger: true, onPress: () => ask("remove") },
   ];
-  return <View style={{ gap: space.lg }}>
-    <View ref={line} style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingLeft: space.xs }}>
-      <MemberAvatar visual={visual} size={32} showOrchestratorRing={false} />
+  return <OpenEntry headRef={line} head={<>
+      <View style={{ marginRight: space.xs }}><MemberAvatar visual={visual} size={32} showOrchestratorRing={false} /></View>
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}><Text accessibilityRole="header" style={{ ...type.card, flexShrink: 1, color: colors.text }}>{name}</Text>{visual.isOrchestrator && <Crown />}</View>
       <MenuIconButton label={t("editor.more", { name })} entries={actions} />
       <Button label={t("editor.done")} accessibilityLabel={`${t("editor.done")}: ${name}`} onPress={() => onOpen(null)} />
-    </View>
-    {(problems.length > 0 || state?.error || state?.pending) && <Card>
-      {state?.error && <Notice inCard tone="danger" text={state.error} />}
-      {problems.map(text => <Notice key={text} inCard tone="danger" text={text} />)}
-      {state?.pending && <Notice inCard tone="warning" text={t("research.ui.pending")} />}
-    </Card>}
+    </>}>
     <Card rows>
+      {(problems.length > 0 || state?.error || state?.pending) && <CardText>
+        {state?.error && <Notice inCard tone="danger" text={state.error} />}
+        {problems.map(text => <Notice key={text} inCard tone="danger" text={text} />)}
+        {state?.pending && <Notice inCard tone="warning" text={t("research.ui.pending")} />}
+      </CardText>}
       <FieldRow label={t("editor.name")} value={member.name ?? member.id} onChange={name => update({ name })} />
       <FieldRow plain label={t("editor.memberId")} value={member.id} locked={member.saved ? t("editor.idLocked") : undefined} onChange={id => update({ id })} />
       <MenuRow label={t("editor.role")} value={role && (role.name || role.id)} placeholder={t("editor.chooseRole")} entries={[
@@ -164,5 +155,5 @@ function OpenMember({ draft, data, guided, busy, providerIcons, change, member, 
         </CardText>} />
     </Section>
     <MemberBackupEditor value={member.backup} primary={member.launchSnapshot} cwd={data.project.root} disabled={busy} notApplied={state?.conditionsNotApplied} issues={backupIssues(index)} onChange={backup => update({ backup })} />
-  </View>;
+  </OpenEntry>;
 }

@@ -21,6 +21,9 @@ const manyModels = () => { const base = paseo(), many = Array.from({ length: 40 
   return { ...base, providers: { ...base.providers, snapshot: async () => ({ entries: providers.map(entry => entry.provider === "codex" ? { ...entry, models: [...many.slice(0, 30), ...entry.models, ...many.slice(30)] } : entry) }) } }; };
 const noCatalog = () => { const base = paseo(); return { ...base, providers: { ...base.providers, snapshot: async () => { throw new Error("The host did not answer."); } } }; };
 const openReviewer: Step = { label: "Security Reviewer", starts: true }, modelRow: Step = { click: "role.model", starts: true }, typeModel: Step = { click: "kit.searchOrType", type: "my-team/fine-tuned-7b" };
+/** A Role whose prompt text the drafter wrote. */
+const withPromptText = (): TeamEditorDraft => { const draft = createTeamEditorDraft(team(4), {}, false);
+  return { ...draft, roles: draft.roles.map(role => role.name === "Security Reviewer" ? { ...role, promptText: "# Security Reviewer\n\nRead every change of the checkout before it is merged.\nReport a finding with the file, the line and an example.", promptPath: "prompts/reviewer.md" } : role) }; };
 const openMenu: Step = { click: "editor.actions" }, changeGoal: Step = { click: "research.goal", type: "Ship the new checkout this week." };
 const drafting = { pendingDrafter: "agent-steward", rpc: { "research.draft.status": { status: "running", running: true, pending: true, agentId: "agent-steward" } } };
 const tabNames = { general: "research.ui.general", roles: "research.roles", members: "research.members", steward: "steward.tab" };
@@ -101,6 +104,7 @@ export const editorScenes: Record<string, Scene> = {
   "create-1-cancel": create("team", false, [openMenu, { click: "editor.cancelCreation", starts: true }], paseo, drafting),
   "create-2-roles": create("roles", false),
   "create-2-roles-open": create("roles", true, [{ label: "Security Reviewer" }]),
+  "create-2-roles-text": create("roles", withPromptText, [{ label: "Security Reviewer" }]),
   "create-3-members": create("members", false),
   "create-3-members-open": create("members", true, [openReviewer]),
   "create-3-members-window": create("members", true, [openReviewer]),
@@ -120,6 +124,10 @@ export const editorScenes: Record<string, Scene> = {
   "editor-members": edit([...go("members")]),
   "editor-parts": edit([{ click: "editor.part", starts: true, phone: true }], { "research.steward.read": { steward: { agentId: "agent-steward", status: "idle", title: "Steward" }, change } }),
   "editor-member-backup": edit([...go("members"), openReviewer]),
+  "editor-member-first": edit([...go("members"), { label: "Release Lead", starts: true }]),
+  "editor-member-last": edit([...go("members"), { label: "Search and Indexing Specialist", starts: true }]),
+  "editor-member-error": edit([...go("members"), openReviewer], {}, { members: { reviewer: { error: "The session of this member is gone.", pending: true, conditionsNotApplied: true } } }),
+  "editor-role-last": edit([...go("roles"), { label: "Documentation Writer" }]),
   "editor-member-spawned": edit([...go("members")], {}, { spawned: spawned.length }),
   "editor-tip": edit([...go("general"), { click: "info.more", values: { label: "@research.ui.teamDefinition" }, hover: true }]),
   "editor-menu": edit([openMenu]),
