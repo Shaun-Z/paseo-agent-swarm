@@ -17,6 +17,7 @@ All of these must hold; otherwise stop and report what is wrong:
 - `npm run typecheck` and `npm test` pass.
 - There are commits since the last tag (`git describe --tags --abbrev=0`). If there is no tag yet, this is the first release; use the whole history for the notes.
 - `OVERVIEW.md` and `docs/limitations.md` still describe the shipped behaviour. If a commit since the last release changed behaviour that they describe, update them first and get the user's OK on the wording.
+- For each newly supported Paseo version, check which usage sources refresh by hand (in Paseo's source, the built-in usage sources of the server). `READ_BY_ITSELF` in `shared/member-backup.ts` may name only accounts that Paseo reads again by itself.
 
 ## 2. Record the version
 

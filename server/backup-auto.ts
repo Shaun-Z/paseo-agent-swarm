@@ -2,14 +2,14 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { clearTimeout, setTimeout } from "node:timers";
 import { failureDue, quotaDue, type UsedWindow } from "../shared/backup-decision";
-import { QUOTA_FRESH_MS } from "../shared/member-backup";
+import { QUOTA_FRESH_MS, quotaReading } from "../shared/member-backup";
 import { PROBE_GAP_MS, type Outage, type OutageReason } from "../shared/member-outage";
 import { canonical, type Member, type ResearchTeam } from "../shared/research-team";
 import { changeMoves, moveMember, SessionNotCreated, tell } from "./backup-move";
 import { recordGeneratedEvent } from "./generated-events";
 import { generatedHash } from "./generated-layer";
 import { sessionUse } from "./member-continue";
-import { readUsage } from "./member-backup";
+import { forgetQuotaGaps, noteQuotaGap, readUsage } from "./member-backup";
 import { openMoves, type MemberMove, type MoveCause } from "./member-moves";
 import { openOutages } from "./member-outage";
 import { queueKey, type QueueScope } from "./provider-queue";
@@ -32,6 +32,8 @@ const SETTLE_MS = 1_000;
 /** At most one question about the usage in this time, for the whole host. */
 const READ_GAP_MS = 2 * minute;
 const BUSY_MS = minute;
+/** When to look once more after a reading that does not count. It is longer than Paseo keeps a copy, so the second one is another one. */
+const AGAIN_MS = 6 * minute;
 /** Paseo keeps usage data for this long, so an earlier look at the backup's account shows nothing new. */
 const BLOCKED_MS = 5 * minute;
 /** How long to wait after the first and the second session that Paseo did not create. The third one is the last. */
@@ -50,9 +52,16 @@ type Due = { cause: string; session: Session; quota?: NonNullable<MemberMove["au
   /** After three sessions that Paseo did not create. */
   giveUp?(): Promise<void> };
 
+/** `again`: no reading counted after this turn, and then the plugin looks a second and last time. */
+type Turn = Session & { at: number; again?: number };
+
 let active = false;
+/** Another value after each stop, for what was asked before it. */
+let run = 0;
 /** The last completed turn of each member with a condition for quota, until a reading of its account was looked at. Only a turn uses quota, so nothing else asks. */
-const ended = new Map<string, Map<string, Session & { at: number }>>();
+const ended = new Map<string, Map<string, Turn>>();
+/** Since when no reading of an account counted, so that a member with one short turn after the other is told about too. */
+const unread = new Map<string, number>();
 /** Paseo's last usage list, for all Swarms of this host. */
 let reading: { at: number; usage: ReturnType<typeof readUsage> } | undefined;
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -127,6 +136,28 @@ export async function turnCompleted(scope: QueueScope, paseo: Api, session: Sess
   const key = queueKey(scope);
   ended.set(key, (ended.get(key) ?? new Map()).set(session.memberId, { ...session, at: Date.now() }));
   wakeSwitches(scope, paseo);
+}
+
+/**
+ * After Apply: say at once if a condition for quota cannot act, because a wrong setup would show only after a turn. It decides nothing and
+ * switches nothing. Never throws.
+ */
+export async function checkQuotaReadings(scope: QueueScope, paseo: Api, team: ResearchTeam) {
+  const runtime = active ? await readResearchRuntime(scope.root, scope.teamId).catch(() => null) : null;
+  const rows = runtime?.workspaceId === scope.workspaceId ? runtime.members.filter(row => mayBeDue(runtime, scope, { memberId: row.id, agentId: row.agentId }, "quota")) : [];
+  const providers = new Set(rows.flatMap(({ id }) => team.members.find(member => member.id === id)?.launchSnapshot.provider ?? []));
+  if (!providers.size) return;
+  const answer = usageAfter(paseo, -Infinity), asked = run;
+  if (typeof answer === "number") return;
+  const usage = await answer;
+  // No list at all, for example a slow one, says nothing about the accounts. The look after the next turn tells the user if it stays so.
+  if (run !== asked || !usage) return;
+  for (const provider of providers) {
+    const { gap } = quotaReading(usage, provider, Date.now());
+    if (gap) unread.set(provider, unread.get(provider) ?? Date.now());
+    else unread.delete(provider);
+    noteQuotaGap(provider, gap);
+  }
 }
 
 /** A usage list that is newer than the end of the turn, or the time until Paseo may be asked again. */
@@ -221,20 +252,36 @@ async function switchAfterFailure(scope: QueueScope, paseo: Api, own: Own, membe
 }
 
 /** Whether the primary's account has little left after this turn, and the switch then. Undefined: nothing more to do for this turn. */
-async function lookAtQuota(scope: QueueScope, paseo: Api, own: Own, turn: Session & { at: number }, fenced: boolean): Promise<number | undefined> {
+async function lookAtQuota(scope: QueueScope, paseo: Api, own: Own, turn: Turn, fenced: boolean): Promise<number | undefined> {
   const { memberId, provider } = turn, member = own.team.members.find(({ id }) => id === memberId);
   const runtime = await readResearchRuntime(scope.root, scope.teamId).catch(() => null), quota = boundRow(runtime, scope, memberId)?.appliedBackup?.when?.quota;
   if (!member || !quota || !mayBeDue(runtime, scope, turn, "quota")) return;
+  if (turn.again !== undefined) {
+    if (turn.again > Date.now()) return turn.again - Date.now();
+    // The turn that uses the session now asks for itself.
+    if (["busy", "changed"].includes(await sessionUse(paseo, scope, turn, true))) return;
+  }
   const { windows, causes } = await openMoves(scope), saved = windows.find(entry => entry.memberId === memberId), before = saved?.used ?? [];
   const open = causes.find(entry => entry.memberId === memberId && entry.cause.startsWith(QUOTA) && !entry.used);
   // The user knows it, and Apply looks again at once. Until then nobody has to ask for the usage.
   if (open?.unapplied && await unapplied(scope, own.team, own.file, member, runtime)) return LONGEST_TIMER_MS;
   // A member that has just moved uses the backup's account, and this one may share it. So an earlier reading does not count.
-  const switched = Math.max(...causes.map(({ at }) => at ?? -Infinity)), answer = usageAfter(paseo, Math.max(turn.at, switched + 1));
+  const switched = Math.max(...causes.map(({ at }) => at ?? -Infinity)), answer = usageAfter(paseo, Math.max(turn.at, switched + 1, turn.again ?? -Infinity)), asked = run;
   if (typeof answer === "number") return answer;
   const usage = await answer;
   const decision = usage && quotaDue(usage, provider, quota, before, saved?.returned ? saved.withQuota ?? true : false, Date.now());
-  if (!decision) return;
+  if (run !== asked) return;
+  if (!decision) {
+    const now = Date.now(), since = unread.get(provider) ?? now, last = turn.again !== undefined;
+    unread.set(provider, since);
+    // A reading that is missing once, for example just after a reset, is nothing to tell the user about.
+    if (last || now - since >= AGAIN_MS) noteQuotaGap(provider, quotaReading(usage, provider, now).gap ?? "none");
+    if (last) return;
+    turn.again = now + AGAIN_MS;
+    return AGAIN_MS;
+  }
+  unread.delete(provider);
+  noteQuotaGap(provider, undefined);
   const keep = (used: typeof before) => changeMoves(scope, book => {
     book.windows = [...book.windows.filter(entry => entry.memberId !== memberId), ...(used.length ? [{ memberId, used }] : [])];
     if (!decision.due) book.causes = book.causes.filter(entry => entry.memberId !== memberId || !entry.cause.startsWith(QUOTA) || entry.used);
@@ -308,10 +355,13 @@ export function registerSwitches() {
   active = true;
   return () => {
     active = false;
+    run++;
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     failures.clear();
     ended.clear();
+    unread.clear();
+    forgetQuotaGaps();
     reading = undefined;
   };
 }

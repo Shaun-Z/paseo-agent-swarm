@@ -10,7 +10,7 @@ import type { DraftMemberBackup } from "../shared/create-draft";
 
 const primary = { provider: "test", model: "m", modeId: "ask" };
 
-function setup(quotaProviders: string[] = []) {
+function setup(quotaProviders: string[] = [], byHand?: string[]) {
   mockPaseo.mockReturnValue({
     providers: {
       subscribe: () => () => {},
@@ -24,7 +24,7 @@ function setup(quotaProviders: string[] = []) {
   const calls: string[] = [];
   mockRpc.mockImplementation(async name => {
     calls.push(name);
-    return name === "research.backup.quota" ? { available: true, providers: quotaProviders } : {};
+    return name === "research.backup.quota" ? { available: true, providers: quotaProviders, ...(byHand && { byHand }) } : {};
   });
   return calls;
 }
@@ -98,6 +98,13 @@ describe("backup launch editor (REQ-1e)", () => {
       expect(seen.at(-1)!.when!.quota!.remainingAtMost).toBe(typed);
       expect((inputs.at(-1) as unknown as { value: string }).value).toBe(typed);
     }
+    expect(screen.queryByText(translate("backup.quotaUnavailable"))).toBeNull();
+  });
+
+  it.each([["that counts now", ["test"]], ["that does not count", []]])("says how long the condition works after a refresh by hand, for a reading %s", async (_what, providers) => {
+    setup(providers, ["test"]);
+    renderEditor(<Harness seen={[]} initial={{ launch: { provider: "other", model: "m" }, when: { quota: { remainingAtMost: 10 } } }} />);
+    expect(await screen.findByText(translate("backup.quotaByHand"))).toBeTruthy();
     expect(screen.queryByText(translate("backup.quotaUnavailable"))).toBeNull();
   });
 

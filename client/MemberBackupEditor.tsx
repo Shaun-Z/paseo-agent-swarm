@@ -86,7 +86,7 @@ export function MemberBackupEditor({ value, primary, cwd, issues, onChange, disa
   const named = (kind: string) => issues.filter(issue => issue.params?.kind === kind).map(issueText).find(Boolean);
   const sameLaunch = named("backupSameLaunch"), noCondition = named("backupNoCondition");
   const quotaUnreadable = quotaOn && quota.data?.available === true && !quota.data.providers.includes(primary.provider.trim());
-  const quotaNote = quotaOn && quota.status === "success" && !quota.data.available ? t("backup.quotaUnknown") : quotaUnreadable ? t("backup.quotaUnavailable") : undefined;
+  const quotaNote = quotaOn && quota.status === "success" && !quota.data.available ? t("backup.quotaUnknown") : quotaOn && quota.data?.byHand?.includes(primary.provider.trim()) ? t("backup.quotaByHand") : quotaUnreadable ? t("backup.quotaUnavailable") : undefined;
   return <Section title={t("backup.title")} tip={`${t("backup.hint")}\n\n${t("backup.launchHint")}`}>
     <MemberLaunchEditor value={backup.launch} cwd={cwd} onChange={launch => onChange({ ...backup, launch })} after={(allowsMore || sameLaunch) && <CardText>
       {sameLaunch && <Notice inCard tone="danger" text={sameLaunch} />}

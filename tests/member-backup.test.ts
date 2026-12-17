@@ -121,7 +121,7 @@ describe("modes and quota readings", () => {
     expect(quotaWindows(usage, "codex")).toBeUndefined();
     expect(quotaWindows(usage, "pi")).toBeUndefined();
     expect(quotaWindows(usage, "opencode")).toBeUndefined();
-    expect(readableQuotaProviders(usage)).toEqual(["claude"]);
+    expect(readableQuotaProviders(usage, Date.now())).toEqual(["claude"]);
   });
 });
 

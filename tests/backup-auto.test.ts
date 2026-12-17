@@ -7,6 +7,7 @@ import { checkSwitches, registerSwitches } from "../server/backup-auto";
 import { lookAtMoves, moveMember, registerMoves } from "../server/backup-move";
 import { setAutomaticContinue } from "../server/member-continue";
 import { hostFiles } from "../server/generated-layer";
+import { noteQuotaGap } from "../server/member-backup";
 import { openMoves } from "../server/member-moves";
 import { confirmMemberPromotion, previewMemberPromotion } from "../server/member-promotion";
 import { createSpawnMemberTool } from "../server/swarm-spawn";
@@ -1368,5 +1369,168 @@ describe("the automatic switch for little remaining quota (REQ-1e)", () => {
     t.later(2 * minute); t.left({ five: [5, 3] }); clock.fast = true;
     await t.done();
     await vi.waitFor(async () => expect(await t.moved()).toBe(true), { timeout: 5_000 });
+  });
+
+  describe("when a reading does not count (F13)", () => {
+    /** As Paseo gives it: one time for the whole list, the oldest of all accounts, also of one that the list does not name. */
+    const listed = (t: Ready, age: number, { others = [] as object[], primary = "claude", windows = { five: [5, 3] } as Record<string, [number, number]> } = {}) => {
+      t.left(windows);
+      const { providers } = t.usage.value as { providers: { providerId: string }[] };
+      t.usage.value = { fetchedAt: new Date(Date.now() - age).toISOString(), providers: [...providers.map(entry => entry.providerId === "claude" ? { ...entry, providerId: primary } : entry), ...others] };
+    };
+    const ends = async (t: Ready, memberId = "coder-a") => { await t.done(memberId); await t.look(); };
+    const row = async (t: Ready, id = "coder-a") => (await readResearch({ workspaceId: "wks" }, t.f.ctx)).members.find(member => member.id === id)!.quotaGap;
+    const apply = (t: Ready, team = t.team) => applyResearch({ workspaceId: "wks", team, bindings: {} }, t.f.ctx);
+    /** A list that came and does not name the primary's account. */
+    const without = (t: Ready) => { t.left({}); t.usage.value = { ...t.usage.value as object, providers: [old] }; };
+    const settled = () => new Promise(resolve => setTimeout(resolve, 20));
+    const old = { providerId: "antigravity", status: "available", windows: [{ id: "g", label: "G", remainingPct: 70 }] };
+
+    it.each([["named in the list", [old]], ["missing from the list", []]])("switches although another account was read 10 hours ago, %s", async (_what, others) => {
+      const t = await ready();
+      t.later(2 * minute); listed(t, 10 * hour, { others });
+      await ends(t);
+      expect([await t.moved(), t.usage.reads, await row(t)]).toEqual([true, 1, undefined]);
+    });
+
+    it("reads once more about 6 minutes after the turn, then says so in the dashboard, and does not ask again", async () => {
+      const t = await ready(), gone = { five: [5, 3], week: [40, -0.1] } as Record<string, [number, number]>;
+      t.later(2 * minute); listed(t, 0, { windows: gone });
+      await ends(t);
+      expect([await t.moved(), t.usage.reads, await row(t)]).toEqual([false, 1, undefined]);
+      t.later(6 * minute - 1); await t.look();
+      expect([t.usage.reads, await row(t)]).toEqual([1, undefined]);
+      t.later(1); await t.look();
+      expect([t.usage.reads, await row(t), await row(t, "coder-b"), await row(t, "lead")]).toEqual([2, "old", "old", undefined]);
+      for (let round = 0; round < 3; round++) { t.later(hour); await t.look(); await row(t); }
+      expect([t.usage.reads, await t.moved(), t.told]).toEqual([2, false, []]);
+      // The next turn that gets a reading takes the notice away.
+      expect(await turn(t, { five: [50, 3] })).toBe(false);
+      expect(await row(t)).toBeUndefined();
+    });
+
+    it("switches with the second reading, and then reads nothing more", async () => {
+      const t = await ready();
+      t.later(2 * minute); t.usage.value = undefined;
+      await ends(t);
+      t.later(6 * minute); t.left({ five: [5, 3] }); await t.look();
+      expect([await t.moved(), t.usage.reads, t.creates.length, await row(t)]).toEqual([true, 2, 1, undefined]);
+    });
+
+    it("looks for the second reading by itself", async () => {
+      const t = await ready();
+      t.later(2 * minute);
+      await ends(t);
+      expect([...clock.planned.values()].at(-1)).toBe(6 * minute);
+    });
+
+    it.each<[string, (t: Ready) => unknown]>([["was used", t => t.input(t.old, "other")], ["runs", t => { t.agent(t.old).status = "running"; }]])("does not read again for a session that %s since", async (_what, change) => {
+      const t = await ready();
+      t.later(2 * minute);
+      await ends(t);
+      await change(t);
+      t.later(6 * minute); t.left({ five: [5, 3] }); await t.look(); await t.look();
+      expect([await t.moved(), t.usage.reads, await row(t)]).toEqual([false, 1, undefined]);
+    });
+
+    it("also says so for a member with one short turn after the other", async () => {
+      const t = await ready();
+      for (let round = 0; round < 4; round++) { t.later(2 * minute); await ends(t); }
+      expect(await row(t)).toBe("none");
+    });
+
+    it.each([["1 minute", minute, [true, undefined]], ["16 minutes", 16 * minute, [false, "byHand"]]])("follows the strict rule for an account that Paseo may read only by hand: a list of %s", async (_what, age, expected) => {
+      const setting = await setup({ when: low, primary: "agy" }), t = { ...setting, old: (await setting.bound()).agentId };
+      t.later(2 * minute); listed(t, age, { primary: "agy" });
+      await ends(t);
+      t.later(6 * minute); if (!await t.moved()) listed(t, age, { primary: "agy" });
+      await t.look();
+      expect([await t.moved(), await row(t)]).toEqual(expected);
+    });
+
+    it("says so at once after Apply, and neither switches nor reads for a dashboard", async () => {
+      const t = await ready();
+      await row(t);
+      expect(t.usage.reads).toBe(0);
+      without(t);
+      await apply(t);
+      await vi.waitFor(async () => expect(await row(t)).toBe("none"));
+      expect(t.usage.reads).toBe(1);
+      t.later(2 * minute); t.left({ five: [5, 3] });
+      await apply(t);
+      await vi.waitFor(async () => expect(await row(t)).toBeUndefined());
+      await t.look();
+      expect([t.usage.reads, await t.moved()]).toEqual([2, false]);
+    });
+
+    it("says nothing after Apply when no list came, and only after the next turn and its second look", async () => {
+      const t = await ready();
+      await apply(t); await settled();
+      expect([t.usage.reads, await row(t)]).toEqual([1, undefined]);
+      t.later(10 * minute);
+      await ends(t);
+      expect(await row(t)).toBeUndefined();
+      t.later(6 * minute); await t.look();
+      expect([t.usage.reads, await row(t)]).toEqual([3, "none"]);
+      // A missing list takes nothing back either.
+      t.later(2 * minute); await apply(t); await settled();
+      expect(await row(t)).toBe("none");
+    });
+
+    it("reads nothing at Apply without a condition for quota", async () => {
+      const t = await ready(all);
+      await apply(t); await settled();
+      expect(t.usage.reads).toBe(0);
+    });
+
+    it("says nothing where the condition would not act: changed conditions, the kernel, the backup", async () => {
+      const t = await ready();
+      without(t);
+      await apply(t);
+      await vi.waitFor(async () => expect(await row(t)).toBe("none"));
+      await t.edit({ quota: { remainingAtMost: 20 } });
+      expect(await row(t)).toBeUndefined();
+      await t.edit(low);
+      expect(await row(t)).toBe("none");
+      fence.on = true;
+      expect(await row(t)).toBeUndefined();
+      fence.on = false;
+      await moveMember({ workspaceId: "wks", memberId: "coder-a", to: "backup", agentId: t.old, launch: t.team.members.find(({ id }) => id === "coder-a")!.backup!.launch, confirmed: true }, t.f.ctx);
+      // Also if a condition of another member finds no reading of the account that the backup uses.
+      noteQuotaGap("opencode", "old");
+      expect([await t.moved(), await row(t), await row(t, "coder-b")]).toEqual([true, undefined, "none"]);
+    });
+
+    it("does not use a reading after a turn that comes after a stop of the plugin", async () => {
+      const t = await ready();
+      t.later(2 * minute); t.left({ five: [5, 3] });
+      const { value } = t.usage;
+      let answer: (() => void) | undefined;
+      Object.assign(t.f.ctx.paseo.providers, { listUsage: () => new Promise(resolve => { answer = () => resolve(value); }) });
+      await t.done();
+      const looking = t.look();
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      t.restart(); answer!();
+      await looking;
+      expect([await t.moved(), t.creates]).toEqual([false, []]);
+    });
+
+    it("forgets everything at a stop of the plugin, also an answer that comes after it", async () => {
+      const t = await ready();
+      t.later(2 * minute);
+      await ends(t);
+      t.restart();
+      t.later(6 * minute); await t.look();
+      expect([t.usage.reads, await row(t)]).toEqual([1, undefined]);
+      let answer = () => {};
+      Object.assign(t.f.ctx.paseo.providers, { listUsage: () => new Promise(resolve => { answer = () => resolve({ fetchedAt: new Date().toISOString(), providers: [old] }); }) });
+      await apply(t); await settled();
+      t.restart(); answer(); await settled();
+      expect(await row(t)).toBeUndefined();
+      await apply(t); await settled(); answer();
+      await vi.waitFor(async () => expect(await row(t)).toBe("none"));
+      t.restart();
+      expect(await row(t)).toBeUndefined();
+    });
   });
 });

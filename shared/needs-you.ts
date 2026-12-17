@@ -3,10 +3,10 @@ import type { OutageReason } from "./member-outage";
 
 /** Where a move that the user started stands, as far as it still concerns the user. While it runs, there is nothing to do. */
 export type MoveNews = "running" | "asks" | "refused" | "failed" | "unhandled";
-type State = { status: string; error: string | null; outage?: object; onBackup?: { reason?: OutageReason; retryAfterMs?: number } };
+type State = { status: string; error: string | null; outage?: object; onBackup?: { reason?: OutageReason; retryAfterMs?: number }; quotaGap?: string };
 
 /** Why a member needs the user. The first reason is the one that its row names. */
-export type Need = "outage" | "error" | "asks" | "attention" | "missing" | "unavailable" | "primary" | "move";
+export type Need = "outage" | "error" | "asks" | "attention" | "missing" | "unavailable" | "primary" | "move" | "quota";
 
 /** A member whose state is not known yet needs nobody. */
 export function needsOf(state: State | undefined, move?: MoveNews): Need[] {
@@ -20,6 +20,8 @@ export function needsOf(state: State | undefined, move?: MoveNews): Need[] {
   else if (status === "unavailable" ? !state.outage : tone === "statusWarning") needs.push(status === "unavailable" ? "unavailable" : "attention");
   if (state.onBackup?.retryAfterMs === 0) needs.push("primary");
   if (answered) needs.push("move");
+  // Nothing has stopped yet, so it comes last.
+  if (state.quotaGap) needs.push("quota");
   return needs;
 }
 

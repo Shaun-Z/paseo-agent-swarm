@@ -45,13 +45,14 @@ function NeedRow({ member, needs, states, moves, kernel, nameOf, visualOf, openC
     unavailable: { title: t("overview.attention", { member: name }), detail: t("overview.attentionHint") },
     primary: { title: t("overview.onBackup", { member: name }) },
     move: { title: t(moved === "asks" ? "overview.moveAsks" : moved === "unhandled" ? "overview.moveUnhandled" : "overview.moveFailed", { member: name }) },
+    quota: { title: t("overview.quotaGap", { member: name }), detail: state?.quotaGap && t(`overview.quota.${state.quotaGap}`, { provider: member.launchSnapshot.provider }) },
   };
   const of = (need: Need) => need === "outage" ? outageInfo! : said[need];
   // A launch matters here only if the member stopped, works on its backup, or is being moved.
   const launches = state && member.backup && (outage || state.onBackup || state.moving || moved);
   const agentId = state?.agentId, tryAgain = canTryAgain(outage), move = launches && canMove(member, state, kernel);
-  const settings = needs.includes("missing") && openSettings;
-  const chat = agentId && openChat && (needs.some(need => need === "error" || need === "asks" || need === "attention" || need === "unavailable") || !tryAgain && !move);
+  const settings = (needs.includes("missing") || needs.includes("quota")) && openSettings;
+  const chat = agentId && openChat && (needs.some(need => need === "error" || need === "asks" || need === "attention" || need === "unavailable") || !tryAgain && !move && needs.some(need => need !== "quota"));
   return <View testID={`needs-you-${member.id}`} style={{ flexDirection: "row", gap: space.md, padding: space.lg }}>
     <MemberAvatar visual={visualOf(member.id)} size={32} showOrchestratorRing={false} />
     <View style={{ flex: 1, minWidth: 0, gap: space.sm }}>

@@ -53,9 +53,10 @@ describe("the remaining quota", () => {
   it("does nothing without one fresh reading of exactly this account", () => {
     const account = { providerId: "claude", status: "available", windows: [five(1)] };
     const read = (minutes: number) => new Date(now - minutes * minute).toISOString();
-    expect(judge([five(1)], { usage: { fetchedAt: read(15) } })?.due).toBeDefined();
-    expect(judge([five(1)], { usage: { fetchedAt: read(15.1) } })).toBeUndefined();
-    expect(judge([five(1)], { usage: { fetchedAt: undefined } })).toBeUndefined();
+    const unknown = (fetchedAt?: string) => judge([], { provider: "custom", usage: { fetchedAt, providers: [{ ...account, providerId: "custom" }] } });
+    expect(unknown(read(15))?.due).toBeDefined();
+    expect(unknown(read(15.1))).toBeUndefined();
+    expect(unknown()).toBeUndefined();
     expect(judge([five(1)], { provider: "claude-work" })).toBeUndefined();
     expect(judge([], { usage: { providers: [account, account] } })).toBeUndefined();
     expect(judge([], { usage: { providers: [{ ...account, status: "error" }] } })).toBeUndefined();
@@ -120,7 +121,8 @@ describe("the remaining quota", () => {
   it("says which windows have something left, only from a fresh reading", () => {
     const at = (fetched: number) => ({ fetchedAt: new Date(fetched).toISOString(), providers: [{ providerId: "claude", status: "available", windows: [five(0), week(1), { id: "unknown" }] }] });
     expect(windowsWithQuota(at(now), "claude", now)).toEqual(["week"]);
-    expect(windowsWithQuota(at(now - hour), "claude", now)).toBeUndefined();
+    const { providers: [entry] } = at(now);
+    expect(windowsWithQuota({ providers: [{ ...entry!, fetchedAt: new Date(now - hour).toISOString() }] }, "claude", now)).toBeUndefined();
     expect(windowsWithQuota(at(now), "codex", now)).toBeUndefined();
   });
   it("names an already-used low window when it resets later than the fresh cause", () => {

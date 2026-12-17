@@ -1,5 +1,5 @@
 import { teamForWorkspaceTitle } from "./team-workspaces";
-import { wakeSwitches } from "./backup-auto";
+import { checkQuotaReadings, wakeSwitches } from "./backup-auto";
 import { activeLaunch, conditionsApplied, onBackup, readResearchRuntime, readResearchRuntimeFile, withActiveLaunches } from "./team-runtime";
 export { readResearchRuntime, readResearchRuntimeFile } from "./team-runtime";
 import { clearStoredCreateDraft } from "./create-draft-store";
@@ -34,6 +34,7 @@ import { projectFileInfo, projectImportText, writeProjectFile } from "./project-
 import { teamConcurrencyStatus } from "./team-messenger";
 import { automaticContinue } from "./member-continue";
 import { asideSessions, movesOrNone } from "./member-moves";
+import { quotaGap } from "./member-backup";
 import { kernelOutageViews, outageViews } from "./member-outage";
 import { kernelConcurrency, kernelSide } from "./kernel-messages";
 import type { SwitchedSwarm, SwitchedSwarms } from "./primary/switched";
@@ -296,8 +297,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       !await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
     const fromFile = async () => outageViews({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id },
       memberId => runtime?.members.find(entry => entry.id === memberId)?.agentId);
-    const outages = await (kernelState || await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file })
-      ? kernelOutageViews(switched, fromFile) : fromFile()).catch(() => undefined);
+    const fenced = !!kernelState || !!await nativeFence(paseo, { projectId: project.id, workspaceId: workspace.id, teamId: team.id, definition: own.file });
+    const outages = await (fenced ? kernelOutageViews(switched, fromFile) : fromFile()).catch(() => undefined);
     unreadableOutages = outages?.unreadable;
     continues = await automaticContinue({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id });
     const moves = await movesOrNone({ root: await realpath(project.root), projectId: project.id, workspaceId: workspace.id, teamId: team.id });
@@ -324,6 +325,8 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
       const outage = agent && outages?.views.get(member.id);
       const status = memberSessionStatus(agent);
       const backup = onBackup(member, runtime), away = moves?.away.find(item => item.memberId === member.id), moving = moves?.find(member.id)?.to;
+      // Only where the condition would act. The other states have their own texts.
+      const gap = agent && !fenced && !backup && !moving && member.backup?.when?.quota && conditionsApplied(member, runtime) ? quotaGap(agent.provider) : undefined;
       members.push({ id: member.id, agentId: agent?.id ?? null, pending,
         // A member that runs or asks something is shown as such. Its record stays until the turn ends.
         status: outage?.state === "unavailable" && status !== "running" && status !== "question" ? "unavailable" : status,
@@ -332,6 +335,7 @@ export async function readResearch(target: RpcInput<typeof researchReadRpc>, { p
           ...(away.readyAt !== undefined && { retryAfterMs: Math.max(0, away.readyAt - Date.now()) }) }) } } : {}),
         ...(moving ? { moving } : {}),
         ...(member.backup?.when && !conditionsApplied(member, runtime) ? { conditionsNotApplied: true as const } : {}),
+        ...(gap ? { quotaGap: gap } : {}),
         sessionSettings: agent ? sessionSettingsOf(agent) : null, settingsChanged: !!agent && sessionSettingsDiffer(activeLaunch(member, runtime), agent),
         error: null, ...(staleSessionIds.length ? { staleSessionIds } : {}),
         ...(liveUpdate ? { liveUpdate } : {}),
@@ -618,7 +622,9 @@ export async function applyResearchUnlocked(context: Awaited<ReturnType<typeof r
   }
   const coordinator = directory.members.find(member => member.id === team.orchestratorMemberId)!;
   // A member that is out can have got its conditions, or a session that matches the definition, only now.
-  wakeSwitches({ root: await realpath(root), projectId: project.id, workspaceId, teamId: team.id }, paseo);
+  const scope = { root: await realpath(root), projectId: project.id, workspaceId, teamId: team.id };
+  wakeSwitches(scope, paseo);
+  void checkQuotaReadings(scope, paseo, team);
   if (options.observePlacement) options.observePlacement(directory.members.map(member => ({ member_id: member.id,
     agent_ref: member.agentId, provider: team.members.find(candidate => candidate.id === member.id)!.launchSnapshot.provider, live: true })));
   return { workspaceId, workspace: workspaceLabel(leadWorkspace), orchestratorAgentId: coordinator.agentId, file: join(project.root, file),

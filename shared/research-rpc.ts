@@ -4,6 +4,7 @@ import { SpawnPolicySchema, SpawnRateStatusSchema } from "./spawn-policy";
 import { GeneratedFeedEventSchema } from "./swarm-spawn";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { QUOTA_GAPS } from "./member-backup";
 import { OutageReasonSchema, OutageViewSchema } from "./member-outage";
 import { AgentProfileSchema, LaunchSchema, MemberSchema, PackageResearchTeamSchema, ResearchIdSchema, ResearchRoleSchema, ResearchTeamSchema } from "./research-team";
 import { SessionSettingsSchema } from "./member-settings";
@@ -46,6 +47,8 @@ export const MemberStateSchema = z.object({
   moving: z.enum(["backup", "primary"]).optional(),
   /** The definition has conditions for an automatic switch that the user has not applied. They do nothing. */
   conditionsNotApplied: z.literal(true).optional(),
+  /** The applied condition for remaining quota cannot act, because Paseo has no reading of the account that counts. */
+  quotaGap: z.enum(QUOTA_GAPS).optional(),
 });
 export const researchProposalsRpc = defineRpc({ name: "research.proposals", input: z.object({ workspaceId: z.string() }), output: z.object({
   proposals: z.array(ModelGuideViewSchema),
@@ -158,9 +161,12 @@ export const researchReleaseRpc = defineRpc({ name: "research.member.release", i
 /** Let the plugin send "continue" by itself after an outage, or stop it. */
 export const researchContinueSetRpc = defineRpc({ name: "research.continue.set", input: z.object({ workspaceId: z.string(), on: z.boolean() }),
   output: z.object({ on: z.boolean() }) });
-/** Providers whose remaining quota this host can read, for the backup editor. `available` is false when usage could not be read at all. */
+/**
+ * Providers whose remaining quota this host can read now, for the backup editor. `available` is false when usage could not be read at all.
+ * `byHand`: Paseo may read them only when the user asks, so a condition works only for a while after that.
+ */
 export const researchBackupQuotaRpc = defineRpc({ name: "research.backup.quota", input: z.object({}),
-  output: z.object({ available: z.boolean(), providers: z.array(z.string()) }) });
+  output: z.object({ available: z.boolean(), providers: z.array(z.string()), byHand: z.array(z.string()).optional() }) });
 /** Why a move between the primary and the backup launch did not start, or ended before it took effect. Nothing changed then. */
 export const BACKUP_MOVE_REFUSALS = ["running", "background", "no_session", "changed", "moving", "kernel"] as const;
 /**

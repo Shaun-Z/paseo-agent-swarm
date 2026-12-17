@@ -14,8 +14,8 @@ const [first] = teamFixture().members;
 const launchSnapshot = { provider: "claude", model: "opus", modeId: "plan" };
 const member = (id: string, backup = true) => ({ ...first!, id, launchSnapshot, ...(backup && { backup: { launch: { ...launchSnapshot, provider: "opencode", model: "flash" } } }) });
 const out = { state: "unavailable", reason: "usage_limit", forMs: 0 };
-const show = (id: string, state: object, { kernel = false, backup = true, when }: { kernel?: boolean; backup?: boolean; when?: object } = {}) =>
-  renderClient(<ShowNeedsYou members={[when ? { ...member(id), backup: { ...member(id).backup!, when } } : member(id, backup)] as never} kernel={kernel}
+const show = (id: string, state: object, { kernel = false, backup = true, when, ...open }: { kernel?: boolean; backup?: boolean; when?: object; openChat?(agentId: string): void; openSettings?(): void } = {}) =>
+  renderClient(<ShowNeedsYou {...open} members={[when ? { ...member(id), backup: { ...member(id).backup!, when } } : member(id, backup)] as never} kernel={kernel}
     states={[{ id, agentId: `${id}-agent`, status: "idle", pending: false, error: null, sessionSettings: null, settingsChanged: false, ...state } as never]} />);
 // A member that can go on shows its backup in the member dialog, not in "Needs you".
 const text = () => ((screen.queryByTestId("needs-you") ?? screen.getByTestId("member-backup-a")) as unknown as { textContent: string }).textContent;
@@ -133,4 +133,22 @@ it("puts both moves into the Feed, from the member itself", async () => {
 it("says that conditions do nothing until they are applied", () => {
   show("a", { outage: out, conditionsNotApplied: true });
   expect(text()).toContain(en.backup.notApplied);
+});
+
+it("says why the quota condition does nothing, with a way to the settings and not to the conversation", async () => {
+  const opened: string[] = [], options = { when: { quota: { remainingAtMost: 10 } }, openChat: () => opened.push("chat"), openSettings: () => opened.push("settings") };
+  const chat = () => screen.queryByText(en.research.constellation.openChat);
+  for (const quotaGap of ["none", "old", "byHand"] as const) {
+    const { unmount } = show("a", { quotaGap }, options);
+    expect(text()).toContain(translate("overview.quotaGap", { member: "A" }));
+    expect(text()).toContain(translate(`overview.quota.${quotaGap}`, { provider: "claude" }));
+    expect(chat()).toBeNull();
+    fireEvent.click(screen.getByText(en.research.ui.openConfiguration));
+    unmount();
+  }
+  expect(opened).toEqual(["settings", "settings", "settings"]);
+  // What else is wrong with the member comes first, and brings its own way on.
+  show("a", { quotaGap: "old", status: "error", error: "Gone" }, options);
+  expect(text().indexOf("Gone")).toBeLessThan(text().indexOf(translate("overview.quota.old", { provider: "claude" })));
+  expect(chat()).not.toBeNull();
 });

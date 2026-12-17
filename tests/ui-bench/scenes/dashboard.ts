@@ -18,6 +18,7 @@ const backup: Options = { members: { reviewer: { onBackup: { since: isoAgo(75), 
   sessionSettings: { provider: "opencode", model: "deepseek/deepseek-flash", modeId: "build", thinkingOptionId: "high", effectiveThinkingOptionId: "high" } } } };
 const stopped: Options = { members: { reviewer: { status: "unavailable", outage: { state: "unavailable", reason: "usage_limit", forMs: minutes(18), retryAfterMs: minutes(130), waiting: 2 } } } };
 const ready: Options = { members: { reviewer: { onBackup: { since: isoAgo(320), reason: "usage_limit", retryAfterMs: 0 }, pending: true } } };
+const quota: Options = { members: { reviewer: { quotaGap: "old" }, frontend: { quotaGap: "byHand" }, docs: { quotaGap: "none" } } };
 const longNames: Options = { team: { workspace: "Checkout release with saved payment methods for returning customers", members: [
   ["lead", "Release Lead and Coordinator of All Payment Teams", "lead"], ["backend", "Backend Engineer for Payments and Settlements", "backend"],
   ["frontend", "Frontend-Engineer-for-Checkout-and-Accessibility", "frontend"], ["docs", "Schreiberin der Zahlungsverkehrsdokumentation", "frontend"],
@@ -45,6 +46,7 @@ export const dashboardScenes: Record<string, Scene> = {
   "dashboard-quiet": { surface: "panel:agent-dashboard", data: dashboard(3, {}, { feed: { teamId: "checkout-release", messages: [], events: [] } }) },
   "dashboard-stopped": { surface: "panel:agent-dashboard", data: dashboard(5, stopped) },
   "dashboard-ready": { surface: "panel:agent-dashboard", data: dashboard(5, ready) },
+  "dashboard-quota": { surface: "panel:agent-dashboard", data: dashboard(8, quota) },
   "dashboard-asks": { surface: "panel:agent-dashboard", data: dashboard(5, stopped, { move: { status: "confirm", provider: "opencode", percentLeft: 4 } }), steps: [{ click: "backup.switch" }] },
   "dashboard-long": { surface: "panel:agent-dashboard", data: dashboard(4, longNames) },
   "dashboard-menu": { surface: "panel:agent-dashboard", data: dashboard(8), steps: [{ click: "screen.actionsFor", values: { name: "Checkout release" }, menu: true }] },

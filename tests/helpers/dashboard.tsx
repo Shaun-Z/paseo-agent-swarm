@@ -37,16 +37,17 @@ const palette: TeamColors = {
   surface0: "#000000", surface1: "#111111", surface2: "#222222", border: "#333333", foreground: "#ffffff", foregroundMuted: "#aaaaaa",
   accent: "#3366ff", accentForeground: "#ffffff", statusSuccess: "#00aa00", statusWarning: "#ccaa00", statusDanger: "#cc0000",
 };
+type Opens = Partial<Pick<ComponentProps<typeof NeedsYou>, "openChat" | "openSettings">>;
 /** "Needs you" as the dashboard builds it. A member that needs nobody shows its backup as the member dialog does. */
-export function ShowNeedsYou({ states, members, kernel = false }: { states: readonly MemberState[]; members?: readonly Member[]; kernel?: boolean }) {
-  return <KitProvider colors={palette} compact={false}><InfoTipHost><Rows states={states} kernel={kernel}
+export function ShowNeedsYou({ states, members, kernel = false, ...open }: { states: readonly MemberState[]; members?: readonly Member[]; kernel?: boolean } & Opens) {
+  return <KitProvider colors={palette} compact={false}><InfoTipHost><Rows {...open} states={states} kernel={kernel}
     members={members ?? states.map(({ id }) => ({ id, name: id, roleId: "r", launchSnapshot: { provider: "claude", model: "opus" } }) as Member)} /></InfoTipHost></KitProvider>;
 }
-function Rows({ states, members, kernel }: { states: readonly MemberState[]; members: readonly Member[]; kernel: boolean }) {
+function Rows({ states, members, kernel, ...open }: { states: readonly MemberState[]; members: readonly Member[]; kernel: boolean } & Opens) {
   const moves = useBackupMoves("wks", kernel), byId = new Map(states.map(state => [state.id, state])), nameOf = (id: string) => id.toUpperCase();
   const rows = membersInNeed(members, byId, id => moves.newsOf(id, byId.get(id)?.agentId));
   return <>
-    <NeedsYou workspaceId="wks" rows={rows} states={byId} moves={moves} kernel={kernel} nameOf={nameOf}
+    <NeedsYou {...open} workspaceId="wks" rows={rows} states={byId} moves={moves} kernel={kernel} nameOf={nameOf}
       visualOf={id => ({ id, name: id, isUser: false, isOrchestrator: false, monogram: "A", avatarBg: "#333333", avatarFg: "#ffffff", nameColor: "#ffffff" }) as never} />
     {members.filter(member => !rows.some(row => row.member.id === member.id)).map(member => <BackupControl key={member.id} member={member} name={nameOf(member.id)} state={byId.get(member.id)!} kernel={kernel} moves={moves} />)}
   </>;
