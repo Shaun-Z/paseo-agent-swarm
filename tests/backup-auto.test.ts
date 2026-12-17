@@ -1532,5 +1532,68 @@ describe("the automatic switch for little remaining quota (REQ-1e)", () => {
       t.restart();
       expect(await row(t)).toBeUndefined();
     });
+
+    it("drops a late successful answer after a stop with no switch and no row", async () => {
+      const t = await ready();
+      t.later(2 * minute); t.left({ five: [5, 3] });
+      const { value } = t.usage;
+      let answer: (() => void) | undefined;
+      Object.assign(t.f.ctx.paseo.providers, { listUsage: () => new Promise(resolve => { answer = () => resolve(value); }) });
+      await t.done();
+      const looking = t.look();
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      t.restart(); answer!();
+      await looking;
+      expect([await t.moved(), t.creates, await row(t)]).toEqual([false, [], undefined]);
+    });
+
+    it("stops retrying after a usable reading that is not low, without a row", async () => {
+      const t = await ready();
+      t.later(2 * minute);
+      await ends(t);
+      expect([t.usage.reads, await row(t)]).toEqual([1, undefined]);
+      t.later(6 * minute); t.left({ five: [50, 3] }); await t.look();
+      expect([t.usage.reads, await t.moved(), await row(t)]).toEqual([2, false, undefined]);
+      t.later(hour); await t.look();
+      expect([t.usage.reads, await row(t)]).toEqual([2, undefined]);
+    });
+
+    it("takes the row away when Apply removes the quota condition, without another reading", async () => {
+      const t = await ready();
+      t.left({});
+      await apply(t);
+      await vi.waitFor(async () => expect(await row(t)).toBe("none"));
+      const reads = t.usage.reads;
+      await apply(t, t.build({ failure: { usageLimitOver: "2h" } }));
+      await settled();
+      expect([await row(t), t.usage.reads]).toEqual([undefined, reads]);
+    });
+
+    it("records nothing after Apply when Paseo gives no list, then reports after the next turn and its second look", async () => {
+      const t = await ready();
+      Object.assign(t.f.ctx.paseo.providers, { listUsage: async () => { throw new Error("Usage is off"); } });
+      await apply(t); await settled(); await settled();
+      expect(await row(t)).toBeUndefined();
+      t.later(10 * minute); await t.done(); await t.look();
+      expect(await row(t)).toBeUndefined();
+      t.later(6 * minute); await t.look();
+      expect(await row(t)).toBe("none");
+    });
+
+    it("keeps an existing row when a later Apply gets no list, and clears it with a list that counts", async () => {
+      const t = await ready();
+      t.left({});
+      await apply(t);
+      await vi.waitFor(async () => expect(await row(t)).toBe("none"));
+      t.later(3 * minute);
+      const original = t.f.ctx.paseo.providers.listUsage;
+      Object.assign(t.f.ctx.paseo.providers, { listUsage: async () => { throw new Error("Usage is off"); } });
+      await apply(t); await settled();
+      expect(await row(t)).toBe("none");
+      Object.assign(t.f.ctx.paseo.providers, { listUsage: original });
+      t.later(2 * minute); t.left({ five: [50, 3] });
+      await apply(t);
+      await vi.waitFor(async () => expect(await row(t)).toBeUndefined());
+    });
   });
 });
