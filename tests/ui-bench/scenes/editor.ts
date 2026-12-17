@@ -124,7 +124,7 @@ export const editorScenes: Record<string, Scene> = {
   "editor-members": edit([...go("members")]),
   "editor-parts": edit([{ click: "editor.part", starts: true, phone: true }], { "research.steward.read": { steward: { agentId: "agent-steward", status: "idle", title: "Steward" }, change } }),
   "editor-member-backup": edit([...go("members"), openReviewer]),
-  "editor-member-first": edit([...go("members"), { label: "Release Lead", starts: true }]),
+  "editor-member-first": edit([...go("members"), { label: "Release Lead · claude", starts: true }]),
   "editor-member-last": edit([...go("members"), { label: "Search and Indexing Specialist", starts: true }]),
   "editor-member-error": edit([...go("members"), openReviewer], {}, { members: { reviewer: { error: "The session of this member is gone.", pending: true, conditionsNotApplied: true } } }),
   "editor-role-last": edit([...go("roles"), { label: "Documentation Writer" }]),
