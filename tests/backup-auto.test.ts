@@ -235,7 +235,8 @@ describe("the automatic switch after a failure (REQ-1e)", () => {
     clock.fast = true;
     await t.fail(texts.unknownReset);
     await vi.waitFor(async () => expect(await t.moved()).toBe(true), { timeout: 5_000 });
-    expect((await t.moves()).away).toMatchObject([{ memberId: "coder-a", readyAt: start + 5 * hour + RESET_MARGIN_MS }]);
+    // The record of the move follows the binding of the new session.
+    await vi.waitFor(async () => expect((await t.moves()).away).toMatchObject([{ memberId: "coder-a", readyAt: start + 5 * hour + RESET_MARGIN_MS }]), { timeout: 5_000 });
   });
 
   it("says nothing about a primary that the member has left, and nothing while somebody uses the session", async () => {
