@@ -9,9 +9,9 @@ import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
 import { z } from "zod";
 import type { researchConcurrencySetRpc, researchFeedRpc } from "../shared/research-rpc";
-import { THREAD_ID_PATTERN } from "../shared/message-digest";
+import { FEED_TAGS, THREAD_ID_PATTERN, type FeedTag } from "../shared/message-digest";
 import { MEMBER_LABEL, TEAM_LABEL, type ResearchTeam } from "../shared/research-team";
-import { FeedTagSchema, StructuredFeedMessageSchema, TEAM_SEND_MESSAGE_TOOL, type StructuredFeedMessage } from "../shared/team-feed";
+import { StructuredFeedMessageSchema, TEAM_SEND_MESSAGE_TOOL, type StructuredFeedMessage } from "../shared/team-feed";
 import { allowsSwarmTool, memberRole } from "../shared/swarm-grants";
 import { teamFeedFile } from "../shared/team-storage";
 import { allPages } from "./pagination";
@@ -38,14 +38,22 @@ import { nativeOutcome, observedDefinitionChange, shadowRuntime } from "./shadow
 
 type Api = PluginHandlerContext["paseo"];
 
+/**
+ * Some models fill every optional argument with "". A blank one counts as left out. The pattern or length that the
+ * model sees has to allow it too, because Paseo and the agent's own client check a call before the plugin gets it.
+ * The tag is a pattern and not an enum with "", which some model providers refuse in a tool schema.
+ */
+const blankIsAbsent = (value: string) => value.trim() || undefined;
+const BLANK_OR_TAG = new RegExp(`^\\s*(?:(?:${FEED_TAGS.join("|")})\\s*)?$`);
+
 const ToolInputSchema = z.object({
   toMemberId: z.string().trim().min(1).describe("Recipient member ID (not agentId or roleId)."),
   threadId: z.string().trim().regex(THREAD_ID_PATTERN, "Use a short alphanumeric/hyphen/underscore thread slug.").describe("Short thread slug; reuse the incoming thread ID when replying, or pick a short kebab-case slug for a new topic."),
-  threadTitle: z.string().trim().min(1).max(80).optional().describe("Optional short human-readable title when starting a new thread."),
-  replyTo: z.string().trim().regex(/^#[1-9]\d*$/, "Use #N format such as #3.").optional().describe("Optional #N of a swarm message you sent or received."),
+  threadTitle: z.string().trim().max(80).transform(blankIsAbsent).optional().describe("Optional short human-readable title when starting a new thread."),
+  replyTo: z.string().regex(/^\s*(?:#[1-9]\d*\s*)?$/, "Use #N format such as #3.").transform(blankIsAbsent).optional().describe("Optional #N of a swarm message you sent or received."),
   summary: z.string().trim().min(1).max(160).regex(/^[^\r\n]*$/, "Use a single-line summary.").describe("Required concise single-line summary shown in the swarm chat feed."),
   body: z.string().trim().min(1).max(65_536).describe("Full message content delivered to the recipient."),
-  tag: FeedTagSchema.optional().describe("Optional semantic tag: task, question, update, report, blocker, or decision."),
+  tag: z.string().regex(BLANK_OR_TAG, `Use one of ${FEED_TAGS.join(", ")}.`).transform(value => blankIsAbsent(value) as FeedTag | undefined).optional().describe("Optional semantic tag: task, question, update, report, blocker, or decision."),
 });
 
 // A pending record precedes its terminal marker. Legacy records are delivered by default.
