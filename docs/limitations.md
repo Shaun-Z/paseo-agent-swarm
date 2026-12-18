@@ -111,7 +111,8 @@ What the plugin does not guarantee. Each item is a current behaviour; for how a 
 
 ### Backup launches
 
-- Backup launches, quota checks, and manual or automatic switching were verified with automated tests using simulated providers only (nothing has run on a Paseo daemon, with a real provider, or with real usage data yet).
+- On Paseo daemon 0.21.0 with real Codex, Pi, and Paseo usage data, live checks cover **Switch to backup** by button, **Switch back**, refusing the old session after a switch, automatic switching on `runtimeLostAfter` and low Codex weekly quota (once per window, including with another account's reading out of date), keeping a member on its backup across a plugin reload and a second **Apply**, and unapplied conditions doing nothing.
+- Not checked live (automated tests and simulated errors only): `usageLimitOver` and `signedOutAfter`, Claude, OpenCode, and agy as primary launches, native clients (such as the phone app), and accounts refreshed by hand beyond the editor text.
 - Saved `backup.when` conditions act only after **Apply** or Steward approval (including after an update from a version without automatic switches).
 - A member can reach its usage limit before a low quota reading is seen: quota is read after a turn, at most once every 2 minutes per host, and Paseo keeps its own copy for some minutes (failure conditions then apply). After a plugin start, the quota condition waits for the next turn that ends.
 - Quota is read only after a turn, from a reading that can be about 15 minutes old for Claude (since Paseo 0.21) and about 5 minutes old for the other providers. A provider that goes on with paid credits when a window is empty can therefore spend some before the switch. Codex does this without an error, also when the 5-hour window is full again but the weekly one is empty. A threshold well above 0 lowers that risk.
