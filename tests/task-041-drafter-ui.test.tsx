@@ -3,7 +3,8 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 // Register plugin client/UI mocks before importing UI components.
 import { mockPaseo, mockRpc, mockSettings, translate } from "./helpers/render-client";
-import { renderEditor, rowText, typeValue } from "./helpers/editor";
+import { renderEditor, rowText, stepName, typeValue } from "./helpers/editor";
+import { createTeamEditorDraft, fillTeamEditorDraft } from "../client/team-editor-draft";
 import { ResearchTeamEditor } from "../client/ResearchTeam";
 import type { KitColors as TeamColors } from "../client/kit/theme";
 import type { SwarmDraft } from "../shared/swarm-draft";
@@ -119,6 +120,9 @@ const GENERATED_DRAFT: SwarmDraft = {
   commonPromptText: "Keep updates factual and concise.",
   rationale: "Pairs a common specialist orchestrator with an independent reviewer.",
 };
+
+/** Every launch is on offer, so Apply is possible. */
+const ADOPTED_DRAFT: SwarmDraft = { ...GENERATED_DRAFT, members: GENERATED_DRAFT.members.map(member => ({ ...member, launch: { provider: "test", model: "m", modeId: "auto" } })) };
 
 describe("TASK-041 drafter UI integration", () => {
   it("shows 'Draft with an agent' only on Step 1 of guided creation and never on existing swarms or later steps", async () => {
@@ -313,7 +317,7 @@ describe("TASK-041 drafter UI integration", () => {
       if (name === "research.read") return emptyReadState("research");
       if (name === "research.draft.status") {
         return {
-          status: "done",
+          status: "done", pending: true, running: false,
           agentId: "finished-agent-2",
           goal: "Reloaded finished swarm",
           draft: GENERATED_DRAFT,
@@ -357,7 +361,7 @@ describe("TASK-041 drafter UI integration", () => {
       if (name === "research.draft.status") {
         if (!draftCompleted) return { status: "idle" };
         return {
-          status: "done",
+          status: "done", pending: true, running: false,
           agentId: "drafter-42",
           goal: "Drafted QA swarm",
           draft: GENERATED_DRAFT,
@@ -435,7 +439,7 @@ describe("TASK-041 drafter UI integration", () => {
       if (name === "research.read") return emptyReadState("research");
       if (name === "research.draft.status") {
         return {
-          status: "done",
+          status: "done", pending: true, running: false,
           agentId: "drafter-42",
           goal: "Drafted QA swarm",
           draft: GENERATED_DRAFT,
@@ -468,6 +472,7 @@ describe("TASK-041 drafter UI integration", () => {
     );
 
     expect(await screen.findByLabelText(translate("drafter.commonPath"))).toBeDefined();
+    await waitFor(() => expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true"));
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Roles
     fireEvent.click(screen.getByRole("button", { name: translate("createFlow.next") })); // Members
 
@@ -582,5 +587,87 @@ describe("TASK-041 drafter UI integration", () => {
     await new Promise(resolve => setTimeout(resolve, 25));
     expect(attrOf(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).not.toBe("true");
     expect(screen.queryByText(translate("drafter.running"))).toBeNull();
+  });
+
+  // The server answers `pending: true` for every status of a live Steward, also after its draft: Apply adopts it.
+  const steward = (status: string) => ({ status, pending: true, running: status === "running", agentId: "steward-1", goal: "Drafted QA swarm",
+    ...(status === "done" ? { draft: ADOPTED_DRAFT, revision: 1, launchIssues: [] } : {}), ...(status === "failed" ? { errors: ["The Steward is waiting for permission."] } : {}) });
+  const resumed = (step: "team" | "roles") => ({ state: { step, pendingDrafter: "steward-1", ...(step === "roles" ? { drafterRevision: 1 } : {}),
+    draft: fillTeamEditorDraft(createTeamEditorDraft({ version: 2, id: "qa", workspace: "research", goal: "Drafted QA swarm", commonPromptFiles: [], roles: [], members: [], orchestratorMemberId: "" }, {}, false), ADOPTED_DRAFT) } });
+  function openCreation(status: () => unknown, rpc: Record<string, (input: unknown) => unknown> = {}) {
+    setupPaseo();
+    mockSettings.mockReset();
+    mockRpc.mockReset();
+    mockRpc.mockImplementation(async (name, input) => rpc[name] ? rpc[name]!(input) : name === "research.read" ? emptyReadState("research") : name === "research.draft.status" ? status() : {});
+    return renderEditor(<ResearchTeamEditor target={{ workspaceId: "wks" }} theme={{ colors } as never} layout={{ compact: false, width: 1000, height: 800 } as never} />);
+  }
+  const next = () => screen.getByRole("button", { name: translate("createFlow.next") });
+  const isOff = (el: unknown) => attrOf(el, "aria-disabled") === "true";
+  const rolesStep = () => screen.getByRole("button", { name: new RegExp(translate("createFlow.steps.roles")) });
+  const callsOf = (name: string) => mockRpc.mock.calls.filter(call => call[0] === name).map(call => call[1]);
+
+  it("goes on after the Steward submitted its draft, and Apply still adopts it", async () => {
+    openCreation(() => steward("done"), { "research.apply": () => ({ workspaceId: "wks", orchestratorAgentId: "a", file: ".agents/swarms/research.yaml", emptyPromptRoles: [] }) });
+    expect(await screen.findByLabelText(translate("drafter.commonPath"))).toBeDefined();
+    await waitFor(() => expect(isOff(next())).toBe(false));
+    expect(isOff(rolesStep())).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: translate("editor.actions") }));
+    // Another start stays closed while a Steward is there to adopt, so it cannot be left behind.
+    for (const key of ["editor.loadFile", "research.git.title", "research.ui.reloadFile"])
+      expect(isOff(await screen.findByRole("menuitem", { name: `${translate(key)}, ${translate("editor.drafting")}` }))).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: translate("editor.actions") }));
+    fireEvent.click(next());
+    expect(await screen.findByRole("button", stepName(2))).toBeDefined();
+    expect(screen.getByRole("button", { name: /Common Specialist/ })).toBeDefined();
+    await waitFor(() => expect(isOff(next())).toBe(false));
+    fireEvent.click(next());
+    fireEvent.click(next());
+    await waitFor(() => expect(isOff(screen.getByRole("button", { name: translate("review.apply") }))).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: translate("review.apply") }));
+    await waitFor(() => expect(callsOf("research.apply")).toEqual([expect.objectContaining({ stewardAgentId: "steward-1" })]));
+    expect(callsOf("research.draft.cancel")).toEqual([]);
+  });
+
+  it.each(["running", "waiting", "failed"])("waits while the Steward is %s", async status => {
+    openCreation(() => steward(status));
+    const notice = status === "failed" ? "The Steward is waiting for permission." : translate(`drafter.${status}`);
+    expect(await screen.findByText(notice)).toBeDefined();
+    expect(isOff(next())).toBe(true);
+    expect(isOff(rolesStep())).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: translate("editor.actions") }));
+    expect(isOff(await screen.findByRole("menuitem", { name: `${translate("editor.loadFile")}, ${translate("editor.drafting")}` }))).toBe(true);
+  });
+
+  it.each(["team", "roles"] as const)("resumes a finished draft on the step %s: waits for the first answer, then goes on", async step => {
+    let answer!: (value: unknown) => void;
+    const first = new Promise(resolve => { answer = resolve; });
+    openCreation(() => first, { "research.create-draft.read": () => resumed(step) });
+    await screen.findByRole("button", stepName(step === "team" ? 1 : 2));
+    await waitFor(() => expect(callsOf("research.draft.status")).toContainEqual({ workspaceId: "wks", agentId: "steward-1" }));
+    expect(isOff(next())).toBe(true);
+    answer(steward("done"));
+    await waitFor(() => expect(isOff(next())).toBe(false));
+  });
+
+  it("waits again while a reply lets the Steward work, also on a later step", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let status = "done";
+      openCreation(() => steward(status), { "research.create-draft.read": () => resumed("roles") });
+      await screen.findByRole("button", stepName(2));
+      await waitFor(() => expect(isOff(next())).toBe(false));
+      status = "running";
+      await vi.advanceTimersByTimeAsync(8500);
+      await waitFor(() => expect(isOff(next())).toBe(true));
+      status = "done";
+      await vi.advanceTimersByTimeAsync(2500);
+      await waitFor(() => expect(isOff(next())).toBe(false));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("goes on from a later step after the Steward's conversation was archived", async () => {
+    openCreation(() => ({ status: "idle" }), { "research.create-draft.read": () => resumed("roles") });
+    await screen.findByRole("button", stepName(2));
+    await waitFor(() => expect(isOff(next())).toBe(false));
   });
 });

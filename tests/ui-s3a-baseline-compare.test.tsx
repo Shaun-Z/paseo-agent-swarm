@@ -66,14 +66,14 @@ function baseDraft(withBackup = false): TeamEditorDraft {
   if (withBackup) draft = updateEditorMember(draft, memberKey, { backup: { launch: { provider: "other", model: "m" }, when: { failure: { usageLimitOver: "2h", signedOutAfter: "10m", runtimeLostAfter: "10m" } } } });
   return draft;
 }
-function setupRpc(read: object, saved: CreateDraftState | null) {
+function setupRpc(read: object, saved: CreateDraftState | null, drafter: object = { status: "idle" }) {
   const apply: unknown[] = [], writes: unknown[] = [], clears: unknown[] = [], cancels: unknown[] = [];
   mockRpc.mockImplementation(async (name, input) => {
     if (name === "research.read") return read;
     if (name === "research.create-draft.read") return { state: saved };
     if (name === "research.create-draft.write") { writes.push(input); return { saved: true }; }
     if (name === "research.create-draft.clear") { clears.push(input); return {}; }
-    if (name === "research.draft.status") return { status: "idle" };
+    if (name === "research.draft.status") return drafter;
     if (name === "research.draft.context") return { briefRequired: false };
     if (name === "research.draft.cancel") { cancels.push(input); return { warnings: [] }; }
     if (name === "research.apply") { apply.push(input); return { workspaceId: "wks", orchestratorAgentId: "agent-1", file: ".agents/swarms/baseline-team.yaml" }; }
@@ -233,7 +233,7 @@ describe("UI-S3a baseline compare: launch, backup and disabled values", () => {
   });
 
   it("keeps the disabled rules: pending drafter blocks Next but not Cancel; invalid Review blocks Apply; pending Apply blocks Apply/Cancel", async () => {
-    setupRpc(emptyReadState(), { draft: baseDraft(false), step: "team", pendingDrafter: "drafter-1" });
+    setupRpc(emptyReadState(), { draft: baseDraft(false), step: "team", pendingDrafter: "drafter-1" }, { status: "running", pending: true, running: true, agentId: "drafter-1" });
     const first = editor();
     expect(await screen.findByRole("button", stepName(1))).toBeDefined();
     expect(attr(screen.getByRole("button", { name: translate("createFlow.next") }), "aria-disabled")).toBe("true");

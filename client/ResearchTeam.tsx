@@ -1,5 +1,5 @@
 import { useCreateDraft } from "./useCreateDraft";
-import { SwarmDrafter } from "./SwarmDrafter";
+import { draftInterval, SwarmDrafter } from "./SwarmDrafter";
 import { currentLiveUpdates, LIVE_SYNC_BUSY, LiveSettingsSync, liveUpdateKey, PendingLiveSync } from "./LiveSettingsSync";
 import { StewardPanel, useSteward } from "./StewardPanel";
 import type { LiveUpdate } from "../shared/research-rpc";
@@ -200,6 +200,11 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
       onApplied(result);
     }
   } });
+  // The first step reads the status itself. The later ones need it too: a resumed draft may open there, and a reply lets the drafter work again.
+  const drafterStatus = useQuery({ queryKey: ["research", "draft", target, pendingDrafter ?? "none"], queryFn: () => draftStatus({ ...target, agentId: pendingDrafter! }),
+    enabled: createFlow && !!pendingDrafter && createStep !== "team" && !save.isPending, retry: false, refetchOnMount: "always", refetchInterval: result => draftInterval(result.state.data) });
+  // After its draft the drafter stays on (`pendingDrafter`) until Apply adopts it, but nothing waits for it any more. An answer from before this page opened does not count.
+  const drafting = !!pendingDrafter && !(drafterStatus.isFetchedAfterMount && (drafterStatus.data?.status === "done" || drafterStatus.data?.status === "idle"));
   const restart = useMutation({ mutationFn: (memberId: string) => reset({ workspaceId: "workspaceId" in target ? target.workspaceId : save.data!.workspaceId, memberId }), onSuccess: () => { void invalidateTeamQueries(cache); } });
   const discard = () => {
     setDraft(null); setOpenRole(null); setOpenMember(null);
@@ -328,6 +333,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
   const activeGeneratedMembers = data.generatedMembers?.filter(member =>
     data.members.some(state => state.id === member.id && state.agentId !== null)) ?? [];
   const creating = !draft.hasSavedDefinition, entered = creating && (edited || !!pendingDrafter);
+  // Another start would leave a finished drafter behind, which could bring its draft back or be adopted by the other swarm. Cancel creation ends it.
   const stopped = busy ? t("editor.busy") : pendingDrafter ? t("editor.drafting") : undefined;
   const entry = (id: string, label: string, icon: string, onPress: () => void, disabled: string | undefined): MenuEntry => ({ id, label, icon, onPress, ...(disabled && { disabled }) });
   const leave = () => cancelCreation.mutate(), loses = entered || edited;
@@ -360,7 +366,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
         {menu.length > 0 && <MenuIconButton label={t("editor.actions")} entries={menu} />}
       </>}>
       {guided ? <StepHeader current={createStep} left={leftSteps} missing={new Set(issues.map(issue => issue.step))} onSelect={goTo}
-        blocked={step => busy || CREATE_STEPS.indexOf(step) > CREATE_STEPS.indexOf(createStep) && !!pendingDrafter} /> : <EditorTabs<typeof section> current={visibleSection as typeof section} onSelect={setSection} tabs={tabs.map(id => ({ id,
+        blocked={step => busy || CREATE_STEPS.indexOf(step) > CREATE_STEPS.indexOf(createStep) && drafting} /> : <EditorTabs<typeof section> current={visibleSection as typeof section} onSelect={setSection} tabs={tabs.map(id => ({ id,
         label: t(id === "team" ? "research.ui.general" : id === "roles" ? "research.roles" : id === "members" ? "research.members" : id === "steward" ? "steward.tab" : "proposals.title"),
         ...((id === "roles" || id === "members") && { count: id === "roles" ? draft.roles.length : draft.members.length }),
         ...(id === "steward" && stewardState.data?.change && { waiting: t("steward.pending") }) }))} />}
@@ -473,7 +479,7 @@ export function ResearchTeamEditor({ target, onBack, onApplied, openDashboard, .
     </ScrollView>
     {guided && <StepFooter note={createStep === "review" ? t("createFlow.reviewHint") : undefined} back={createStep === "team" ? undefined : { onPress: () => goTo(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) - 1]!), disabled: busy }}
       next={createStep === "review" ? { label: t("review.apply"), onPress: submit, disabled: !canApply, busy: save.isPending }
-        : { label: t("createFlow.next"), onPress: () => goTo(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) + 1]!), disabled: busy || !!pendingDrafter, quiet: createStep === "team" && waitingForDraft }} />}
+        : { label: t("createFlow.next"), onPress: () => goTo(CREATE_STEPS[CREATE_STEPS.indexOf(createStep) + 1]!), disabled: busy || drafting, quiet: createStep === "team" && waitingForDraft }} />}
     {transfers(!!stopped, loses ? t("editor.loseOnLoad") : undefined)}
     <Dialog title={t(dialog === "reload" ? "editor.reloadTitle" : creating ? "editor.cancelTitle" : "editor.discardTitle")} open={dialog === "leave" || dialog === "reload"} onClose={closeDialog} cancel={t("editor.keep")}
       action={{ kind: "danger", label: t(dialog === "reload" ? "research.ui.reloadFile" : creating ? "editor.cancelCreation" : "editor.discard"), disabled: busy, onPress: () => { closeDialog(); if (dialog === "reload") reload.mutate(); else leave(); } }}>

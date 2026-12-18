@@ -11,6 +11,9 @@ import { Card, Notice, Section } from "./kit/layout";
 import { ChoiceRow } from "./kit/rows";
 import { space } from "./kit/theme";
 
+/** How often the status of a drafter is read: quickly while it works, slowly while it waits for the user or stays on after its draft. */
+export const draftInterval = (data?: { pending?: boolean; running?: boolean }) => !data?.pending ? false : data.running ? 2000 : 8000;
+
 export function SwarmDrafter({ initialAgentId, target, goal, cwd, loadedRevision, onResult, onPending, onBusyChange, onWaitingForDraft, onOpenAgent }: {
   initialAgentId?: string; target: { projectId: string } | { workspaceId: string }; goal: string; cwd: string; loadedRevision?: number;
   onResult(draft: SwarmDraft, goal: string, revision: number | undefined): void; onPending(agentId: string | null): void; onBusyChange?(busy: boolean): void; /** The user wants a draft and none is loaded, so drafting is the next thing to do. */ onWaitingForDraft?(waiting: boolean): void; onOpenAgent?(agentId: string): void;
@@ -38,7 +41,7 @@ export function SwarmDrafter({ initialAgentId, target, goal, cwd, loadedRevision
     return start({ ...target, goal, launch });
   }, onSuccess: result => { consumed.current = { agentId: result.agentId }; setAgentId(result.agentId); onPending(result.agentId); setWarnings(current => [...current, ...result.warnings ?? []]); }, onSettled: () => onBusyChange?.(false) });
   const query = useQuery({ queryKey: ["research", "draft", target, agentId], queryFn: () => status({ ...target, ...(agentId ? { agentId } : {}) }),
-    enabled: !begin.isPending, retry: false, refetchInterval: result => !result.state.data?.pending ? false : result.state.data.running ? 2000 : 8000,
+    enabled: !begin.isPending, retry: false, refetchInterval: result => draftInterval(result.state.data),
   });
   const stop = useMutation({ mutationFn: async () => {
     await cache.cancelQueries({ queryKey: ["research", "draft", target] });

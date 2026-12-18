@@ -328,7 +328,8 @@ describe("TASK-041 drafter schemas and server lifecycle", () => {
     // A submitted draft is done; the Steward stays open for refinement.
     expect((await submitDraft(harness, started.agentId, CLEAN_DRAFT)).isError).toBeFalsy();
     const done = await swarmDraftStatus({ workspaceId: "wks-1", agentId: started.agentId }, harness.ctx);
-    expect(done).toMatchObject({ status: "done", revision: 1, draft: CLEAN_DRAFT, launchIssues: [] });
+    // The client relies on this: `pending` names a Steward that Apply can adopt, not one that still drafts.
+    expect(done).toMatchObject({ status: "done", pending: true, running: false, revision: 1, draft: CLEAN_DRAFT, launchIssues: [] });
     expect(fixture.agents.find(a => a.id === started.agentId)?.archivedAt).toBeNull();
     expect(existsSync(join(fixture.root, ".agents", "swarms"))).toBe(false);
 
