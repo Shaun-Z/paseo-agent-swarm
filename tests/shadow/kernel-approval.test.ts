@@ -37,7 +37,7 @@ describe.skipIf(process.platform === "win32")("request files for the kernel's pa
     expect(await readdir(directory)).toEqual([]);
   });
 
-  // The canonical texts are those of the kernel's own tests (kernel/crates/proto/src/canonical.rs).
+  // The canonical texts are those of the kernel's own tests (crates/proto/src/canonical.rs in the swarm-kernel repository).
   it.each([
     ["driver.attach", { swarm_id: "swarm_x", operation_id: "op-1" },
       '{"method":"driver.attach","params":{"operation_id":"op-1","swarm_id":"swarm_x"}}'],

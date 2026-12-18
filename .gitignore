@@ -7,3 +7,6 @@ node_modules/
 
 # local swarm configuration used to develop this plugin
 /.agents/
+
+# the kernel moved to its own repository (swarm-kernel); an older checkout may keep its build output here
+/kernel/

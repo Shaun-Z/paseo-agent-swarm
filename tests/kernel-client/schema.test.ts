@@ -1,6 +1,8 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
+import { protocolDir } from "../../scripts/kernel";
 import { isObject } from "../../server/kernel-client/errors";
 import { downgradeCliV03, wireV03, wireReasonsV03 } from "../../server/kernel-client/wire-v03";
 import { shadowWindowPage } from "../../shared/shadow-rpc";
@@ -8,11 +10,11 @@ import { deliveryId, suffix } from "./fake-kernel";
 import { fieldValue, vector, vectors, type Vector } from "./fixtures";
 import { begin, errorData, kernelBegin, kernelManifestPage, nativeManifestPage, offlineFixtures, pagedStatusFixture, wireFixtures } from "./wire-v03-fixtures";
 
-const root = new URL("../../kernel/protocol/schema/", import.meta.url);
+const root = join(protocolDir(), "schema");
 const schemas = readdirSync(root).filter(name => name.endsWith(".json"))
   .map(name => ({
     name: name.replace(/\.json$/, ""),
-    schema: JSON.parse(readFileSync(new URL(name, root), "utf8")) as {
+    schema: JSON.parse(readFileSync(join(root, name), "utf8")) as {
       $id: string; $defs?: Record<string, unknown>;
     },
   }));

@@ -176,7 +176,7 @@ function hasReleased(record: FenceRecord, row: Readonly<Enrolment>) {
 /**
  * What became of the saved switch, read from the kernel's record alone. Use it when the replies to the earlier Operator
  * are out of reach after `swarm adopt`, or when a downgrade ran without a local plan. Undefined means that nothing here
- * explains the record, so admission stays closed. The table is in kernel/docs/phase3-swarm-adopt.md §4.
+ * explains the record, so admission stays closed. The table is in docs/phase3-swarm-adopt.md §4 of the swarm-kernel repository.
  */
 export function switchOutcome({ record, last_transition, last_handback }: ModeResult, local: FenceRecord) {
   if (record.transition) return;

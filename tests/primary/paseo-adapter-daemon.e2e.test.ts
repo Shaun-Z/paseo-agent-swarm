@@ -1,4 +1,4 @@
-// Check A of kernel/docs/phase3-activation.md: what only a running Paseo daemon can prove about the kernel adapters.
+// Check A of docs/phase3-activation.md in the swarm-kernel repository: what only a running Paseo daemon can prove about the kernel adapters.
 // It sends about six short prompts, so it COSTS TOKENS. With CHECK_A_RESTART=1 it also RESTARTS THE DEVELOPMENT DAEMON
 // once. Run it only with the human's consent for both, and for the named provider and model:
 //

@@ -75,7 +75,11 @@ Key details:
 
 ## Swarm communication kernel
 
-The Rust swarm communication kernel lives in `kernel/`: a self-contained Cargo workspace with its protocol specification and conformance vectors. Its toolchain, commands and rules belong in `kernel/AGENTS.md`, not in this file. Plugin behaviour stays on Paseo's native messaging path unless a change explicitly switches it.
+The Rust swarm communication kernel lives in its own repository, `swarm-kernel` (`Shaun-Z/swarm-kernel`; ADR 261218-041057). Its toolchain, commands and rules belong in that repository's `AGENTS.md`, not in this file. Plugin behaviour stays on Paseo's native messaging path unless a change explicitly switches it.
+
+- `kernel-protocol/protocol/` is a pinned, byte-identical copy of the kernel's `protocol/` (schemas, conformance vectors, `SPEC.md`, `stage-flow.md`). Never edit it by hand: change the protocol in `swarm-kernel`, then run `node scripts/kernel.ts sync`. `kernel-protocol/lock.json` records the kernel commit, the Git tree ID and a SHA-256 of the copy; `tests/kernel-protocol.test.ts` fails when they differ.
+- Tests read the protocol through `protocolDir()` in `scripts/kernel.ts`: the copy, or `$SWARM_KERNEL_SRC/protocol` when that variable names a kernel checkout. `server/kernel-client/wire-v03.ts` is generated from the schemas with `node tests/kernel-client/generate-wire-v03.ts --write`; `tests/kernel-client/wire-v03.test.ts` checks that it is current.
+- `scripts/` holds development tools only; nothing there runs at install, and plugin code never imports it. `node scripts/kernel.ts push-both` pushes the kernel first and refuses to push the plugin while the locked kernel commit is not on the kernel's remote. `node scripts/kernel.ts test` runs the plugin's tests against a kernel checkout and its built binary. See `kernel-protocol/README.md`.
 
 ## Publishing
 

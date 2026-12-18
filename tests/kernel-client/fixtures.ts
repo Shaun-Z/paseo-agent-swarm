@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { protocolDir } from "../../scripts/kernel";
 
 // Vector inputs are heterogeneous JSON fixtures owned by the verifier.
 export interface Vector {
@@ -11,7 +12,7 @@ export interface Vector {
   expected: Record<string, any>;
 }
 
-const root = new URL("../../kernel/protocol/vectors/", import.meta.url);
+const root = join(protocolDir(), "vectors");
 export const vectors: readonly Vector[] = readdirSync(root, { recursive: true, withFileTypes: true })
   .filter(entry => entry.isFile() && entry.name.endsWith(".json"))
   .map(entry => {

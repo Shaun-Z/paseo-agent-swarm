@@ -12,6 +12,7 @@ import { MEMBER_LABEL } from "../shared/research-team";
 import { teamFixture } from "./fixtures/research";
 import { createServerFixture } from "./fixtures/team-server";
 import { readFileSync } from "node:fs";
+import { protocolDir } from "../scripts/kernel";
 import Ajv2020 from "ajv/dist/2020.js";
 import { drainMessageOutbox as drainItems, expireOverdueMessages } from "../server/provider-queue";
 import { shadowRuntime, startShadowRuntime } from "../server/shadow/runtime";
@@ -569,7 +570,7 @@ describe("Shadow beside held messages", () => {
   /** The observation must fit the protocol, or the kernel refuses it. */
   const drainStage = () => {
     const ajv = new Ajv2020({ strict: false });
-    for (const name of ["common", "shadow"]) ajv.addSchema(JSON.parse(readFileSync(new URL(`../kernel/protocol/schema/${name}.json`, import.meta.url), "utf8")), name);
+    for (const name of ["common", "shadow"]) ajv.addSchema(JSON.parse(readFileSync(join(protocolDir(), "schema", `${name}.json`), "utf8")), name);
     return ajv.compile({ $ref: "shadow#/$defs/stage.drain" });
   };
 

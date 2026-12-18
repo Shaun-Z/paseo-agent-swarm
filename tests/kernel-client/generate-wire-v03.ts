@@ -1,7 +1,12 @@
 /** Regenerate with `node tests/kernel-client/generate-wire-v03.ts --write`. */
 import { readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const root = new URL("../../kernel/protocol/schema/", import.meta.url);
+// The schemas of the kernel checkout in SWARM_KERNEL_SRC, or the pinned copy. This file also runs on its own with node, so it does not
+// import protocolDir from scripts/kernel.ts, whose rule it repeats.
+const source = process.env.SWARM_KERNEL_SRC;
+const root = source ? pathToFileURL(`${join(resolve(source), "protocol", "schema")}/`) : new URL("../../kernel-protocol/protocol/schema/", import.meta.url);
 const output = new URL("../../server/kernel-client/wire-v03.ts", import.meta.url);
 
 interface Schema {
