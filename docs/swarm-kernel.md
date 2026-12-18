@@ -28,7 +28,7 @@ Once the Swarm has recorded work without unexplained differences, open the diagn
 
 A Swarm's records belong to the kernel folder it was enrolled with in Shadow mode (`<daemon home>/swarm-kernel`). Use that same kernel folder here; choosing another folder prevents the Swarm from switching.
 
-1. If needed, rebuild `swarm-kernel` in `kernel/` (`cargo build --release` in `kernel/`) and note its SHA-256 digest.
+1. If needed, build `swarm-kernel` from a checkout of [swarm-kernel](https://github.com/Shaun-Z/swarm-kernel) at the commit named in [`kernel-protocol/lock.json`](../kernel-protocol/lock.json) by running `cargo build --release` at its root (the Rust toolchain is pinned by `rust-toolchain.toml` there; the binary is `target/release/swarm-kernel`), and note its SHA-256 digest.
 2. Create a Driver principal for the kernel-primary connection in the same kernel folder:
 
    ```bash
