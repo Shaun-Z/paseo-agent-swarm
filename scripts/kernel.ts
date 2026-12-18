@@ -134,6 +134,10 @@ export function pushBoth({ src = kernelSource(), plugin = pluginRoot, remote = "
   if (changes) throw new Error(`Commit the protocol copy and its lock first:\n${changes}`);
   if (spawnSync("git", ["-C", src, "cat-file", "-e", `${lock.commit}^{commit}`], { stdio: "ignore" }).status !== 0)
     throw new Error(`The kernel checkout ${src} does not have the locked commit ${lock.commit}. Fetch it or sync again.`);
+  const resolved = spawnSync("git", ["-C", src, "rev-parse", "--verify", "--quiet", `${lock.commit}:${lock.path}`], { encoding: "utf8" });
+  const locked = resolved.status === 0 ? resolved.stdout.trim() : "";
+  if (locked !== lock.tree)
+    throw new Error(`The locked kernel commit ${lock.commit} has ${lock.path}/ ${locked || "(missing)"}, but the lock records ${lock.tree}. Sync again.`);
   const kernelBranch = branchOf(src), pluginBranch = branchOf(plugin), flag = dryRun ? ["--dry-run"] : [];
   log(`kernel: git push ${[...flag, kernelRemote, kernelBranch].join(" ")}`);
   git(src, "push", ...flag, kernelRemote, kernelBranch);
