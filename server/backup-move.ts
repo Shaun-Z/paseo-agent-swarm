@@ -8,6 +8,7 @@ import { BACKUP_DEFAULT_QUOTA, lowQuota } from "../shared/member-backup";
 import { CONTINUE_ID, RESET_MARGIN_MS } from "../shared/member-outage";
 import { canonical, MEMBER_LABEL, TEAM_LABEL, type Member, type ResearchTeam } from "../shared/research-team";
 import type { researchBackupMoveRpc } from "../shared/research-rpc";
+import { inBackground } from "./background";
 import { stillDue } from "./backup-auto";
 import { recordGeneratedEvent } from "./generated-events";
 import { generatedHash, hostFiles } from "./generated-layer";
@@ -386,7 +387,7 @@ function arm(scope: QueueScope, paseo: Api, delay: number) {
   clearTimeout(timers.get(key));
   const timer = setTimeout(() => {
     timers.delete(key);
-    void lookAtMoves(scope, paseo).then(() => { reported.delete(key); }, error => {
+    void inBackground(lookAtMoves(scope, paseo)).then(() => { reported.delete(key); }, error => {
       if (!(error instanceof MovesUnclear) || !reported.has(key)) warn("A member's move between its launches was not checked")(error);
       if (error instanceof MovesUnclear) reported.add(key);
       arm(scope, paseo, FAILED_MS);

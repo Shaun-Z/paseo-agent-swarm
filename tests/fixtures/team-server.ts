@@ -2,6 +2,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { backgroundEnded } from "../../server/background";
 import { MEMBER_LABEL, TEAM_LABEL } from "../../shared/research-team";
 import { hold, type Hold } from "./async";
 
@@ -240,7 +241,7 @@ export async function createServerFixture(): Promise<ServerFixture> {
     failWorkspaceArchiveResult(id, error = "native archive refused") { workspaceArchiveResult = id ? { id, error } : null; },
     hold(name) { const gate = hold(); gates[name] = gate; return gate; },
     addProjectAt(id, root) { const project = { id, name: id, root }; projects.push(project); return project; },
-    cleanup: async () => { await Promise.all(cleanupRoots.splice(0).map(root => rm(root, { recursive: true, force: true }))); },
+    cleanup: async () => { await backgroundEnded(5_000); await Promise.all(cleanupRoots.splice(0).map(root => rm(root, { recursive: true, force: true }))); },
   };
 }
 

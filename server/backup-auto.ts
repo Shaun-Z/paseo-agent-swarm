@@ -5,6 +5,7 @@ import { failureDue, quotaDue, type UsedWindow } from "../shared/backup-decision
 import { QUOTA_FRESH_MS, quotaReading } from "../shared/member-backup";
 import { PROBE_GAP_MS, type Outage, type OutageReason } from "../shared/member-outage";
 import { canonical, type Member, type ResearchTeam } from "../shared/research-team";
+import { inBackground } from "./background";
 import { changeMoves, moveMember, SessionNotCreated, tell } from "./backup-move";
 import { recordGeneratedEvent } from "./generated-events";
 import { generatedHash } from "./generated-layer";
@@ -124,7 +125,7 @@ export function wakeSwitches(scope: QueueScope, paseo: Api, delay = SETTLE_MS) {
   clearTimeout(timers.get(key));
   const timer = setTimeout(() => {
     timers.delete(key);
-    void checkSwitches(scope, paseo);
+    void inBackground(checkSwitches(scope, paseo));
   }, Math.min(Math.max(0, delay), LONGEST_TIMER_MS));
   (timer as unknown as NodeJS.Timeout).unref();
   timers.set(key, timer);

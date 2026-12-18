@@ -8,6 +8,7 @@ import { canProbe, continueAt, durationParts, isContinue, newWait, OutageSchema,
   usageResetAt, errorFamily, type providerErrorSettings, type Outage, type OutageReason, type OutageView } from "../shared/member-outage";
 import type { researchReleaseRpc } from "../shared/research-rpc";
 import { MEMBER_LABEL, TEAM_LABEL } from "../shared/research-team";
+import { inBackground } from "./background";
 import { checkSwitches, turnCompleted, wakeSwitches } from "./backup-auto";
 import { backupStopped } from "./backup-move";
 import { recordGeneratedEvent } from "./generated-events";
@@ -230,7 +231,7 @@ async function recordFailure(scope: QueueScope, paseo: Api, turn: Turn, error: P
   });
   // The provider's own number is better than the text, but asking can take seconds. The record is there already.
   if (reason === "usage_limit") {
-    void applyUsage(scope, paseo, provider).catch(warn("The usage limit of a Swarm member was not read")).then(() => wakeSwitches(scope, paseo));
+    void inBackground(applyUsage(scope, paseo, provider)).catch(warn("The usage limit of a Swarm member was not read")).then(() => wakeSwitches(scope, paseo));
   } else wakeSwitches(scope, paseo);
   await backupStopped(scope, paseo, memberId).catch(warn("The moves of a Swarm member were not read"));
 }
@@ -376,7 +377,7 @@ function arm(scope: QueueScope, paseo: Api, book: Pick<Outages, "members">, earl
   if (at === Infinity) return;
   const timer = setTimeout(() => {
     timers.delete(key);
-    void checkOutages(scope, paseo).catch(error => {
+    void inBackground(checkOutages(scope, paseo)).catch(error => {
       warn("The outages of a Swarm were not checked")(error);
       arm(scope, paseo, book, Date.now() + FAILED_CHECK_MS);
     });

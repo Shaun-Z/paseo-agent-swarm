@@ -5,6 +5,7 @@ import { defineAgentTool } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { randomUUID } from "node:crypto";
 import { appendFile, readFile, realpath } from "./guarded-files";
+import { inBackground } from "./background";
 import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
 import { z } from "zod";
@@ -608,6 +609,7 @@ type OwnTeam = NonNullable<Awaited<ReturnType<typeof researchContext>>["own"]>;
 type Effective = ReturnType<typeof effectiveGenerated>;
 const timers = new Map<string, { timer?: ReturnType<typeof setTimeout>; wake: boolean }>();
 let hooksAvailable = false;
+let stopped = false;
 let notify: PluginServerContext["notifications"] | undefined;
 
 /** Run `work` after every send and drain in progress has ended. Callers that need the Project lock take it first. */
@@ -791,7 +793,7 @@ async function drainForSwarm(scope: QueueScope, paseo: Api, own: OwnTeam, effect
   await drainMessageOutbox(outbox, own.team.concurrency, {
     ...nativeDelivery(scope, paseo, effective, () => assertNativeOwned(paseo, scope), capture),
     ...(capture && { onBackup: backupsInUse(own.team, await readResearchRuntime(scope.root, scope.teamId).catch(() => null)) }),
-    out: gate?.out, claiming: gate?.claiming, sessions,
+    out: gate?.out, claiming: gate?.claiming, sessions, stopping: () => stopped,
     // During a move, the sessions in these messages are about to change. "Continue" comes first.
     held: (item, recipient) => !!moves?.open.some(move => move.memberId === item.message.toMemberId || (!move.moved && move.memberId === item.message.fromMemberId)) ||
       !!gate?.held(item, recipient),
@@ -1002,7 +1004,7 @@ export function wakeTeamQueue(scope: QueueScope, paseo: Api) {
   const schedule = (delay: number) => {
     state.timer = setTimeout(async () => {
       state.timer = undefined;
-      const pending = await drainTeamQueue(scope, paseo).catch(() => { logQueueError(); return true; });
+      const pending = await inBackground(drainTeamQueue(scope, paseo)).catch(() => { logQueueError(); return true; });
       if (timers.get(key) !== state) return;
       if (!pending && !state.wake) { timers.delete(key); return; }
       const next = state.wake ? 0 : pending === "fenced" || pending === "held" ? 60_000 : 5_000;
@@ -1045,12 +1047,13 @@ export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addH
   try {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       // One after the other for each session, so that an older turn never overwrites a newer one.
-      void exclusive(`turn-ended:${agent.id}`, () => wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId, outcome }))
+      void inBackground(exclusive(`turn-ended:${agent.id}`, () => wake(agent, paseo, "turn", { event: outcome?.kind === "failed" ? "failed" : "finished", id: turnId, outcome })))
         .catch(logQueueError).finally(() => turnRecorded?.(paseo));
       void afterTurn?.(agent, paseo).catch(error => console.warn(`Could not reload updated swarm member ${agent.id}: ${String(error)}`));
     });
-    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void wake(agent, paseo, "archive").catch(logQueueError); });
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { void inBackground(wake(agent, paseo, "archive")).catch(logQueueError); });
     hooksAvailable = true;
+    stopped = false;
     notify = server.notifications;
   } catch {
     hooksAvailable = false;
@@ -1058,6 +1061,7 @@ export function registerConcurrencyHooks(server: Pick<PluginServerContext, "addH
   }
   return () => {
     hooksAvailable = false;
+    stopped = true;
     notify = undefined;
     for (const state of timers.values()) if (state.timer) clearTimeout(state.timer);
     timers.clear();

@@ -10,6 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { applyResearch, confirmLiveSync, dismissResearchHint, exportResearch, loadResearch, readResearch, reloadAfterTurn, resetResearchMember } from "./server/research-team";
 import { researchBackupMoveRpc, researchBackupQuotaRpc, researchContinueSetRpc, researchLiveSyncRpc, researchReleaseRpc } from "./shared/research-rpc";
 import { backupQuota } from "./server/member-backup";
+import { backgroundEnded } from "./server/background";
 import { registerSwitches } from "./server/backup-auto";
 import { moveMember, registerMoves, resumeMoves } from "./server/backup-move";
 import { setAutomaticContinue } from "./server/member-continue";
@@ -129,5 +130,5 @@ export default function contribute(plugin: PluginServerContext) {
   server.handle(teamDeleteRpc, deleteTeam);
   server.handle(teamReconnectRpc, reconnectTeam);
   server.handle(teamRestoreRpc, restoreTeam);
-  return async () => { stopConcurrency(); stopOutages(); stopMoves(); stopSwitches(); await primary.stop(); await stopShadow(); await cleanupGitImports(); };
+  return async () => { stopConcurrency(); stopOutages(); stopMoves(); stopSwitches(); await Promise.all([primary.stop(), backgroundEnded()]); await stopShadow(); await cleanupGitImports(); };
 }

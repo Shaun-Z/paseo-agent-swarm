@@ -174,6 +174,8 @@ type Delivery = {
   onBackup?: ReturnType<typeof backupsInUse>;
   /** Runs before the message is claimed and sent. */
   claiming?(item: QueueItem): Promise<void>;
+  /** The plugin stops, so no other send starts. The next start finds the message in the queue. */
+  stopping?(): boolean;
 };
 
 export async function drainMessageOutbox(outbox: MessageOutbox, policy: ConcurrencyPolicy | undefined, delivery: Delivery, now = Date.now) {
@@ -278,7 +280,12 @@ export async function drainMessageOutbox(outbox: MessageOutbox, policy: Concurre
     }
     // The permission check can take a while. The next pass ends a message whose time is over.
     if (now() >= item.expiresAt) {
-      decision?.("queued", false, "unknown");
+      // The kernel sees only a free slot, so the report names the cause, here and below. Otherwise it would count as a difference.
+      decision?.("queued", false, "unknown", ["expired_during_check"]);
+      continue;
+    }
+    if (delivery.stopping?.()) {
+      decision?.("queued", false, "unknown", ["plugin_stopping"]);
       continue;
     }
     await delivery.claiming?.(item);
